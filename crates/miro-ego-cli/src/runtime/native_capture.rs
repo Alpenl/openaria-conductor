@@ -564,6 +564,18 @@ impl ActiveCaptureHandle for NativeActiveHandle {
         }
     }
 
+    fn pause(&self) -> StorageResult<()> {
+        self.runtime.set_recording_paused(true).map_err(|err| {
+            StorageError::service_unavailable("capture_runtime_unavailable", err.message)
+        })
+    }
+
+    fn resume(&self) -> StorageResult<()> {
+        self.runtime.set_recording_paused(false).map_err(|err| {
+            StorageError::service_unavailable("capture_runtime_unavailable", err.message)
+        })
+    }
+
     fn take_failure(&self) -> Option<(String, String)> {
         self.failure_log.take()
     }
@@ -595,7 +607,7 @@ impl ActiveCaptureHandle for NativeActiveHandle {
             let mut enc = self.encoder.lock().map_err(|_| {
                 StorageError::service_unavailable("encoder_poisoned", "encoder mutex poisoned")
             })?;
-            enc.finish_media(Duration::from_secs(30)).map_err(|err| {
+            enc.finish_media(Duration::from_secs(60)).map_err(|err| {
                 StorageError::service_unavailable(
                     "encoder_finish_failed",
                     format!("{}: {}", err.code, err.message),

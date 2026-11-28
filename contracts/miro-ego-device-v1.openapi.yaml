@@ -756,6 +756,86 @@ paths:
           $ref: "#/components/responses/UnprocessableEntity"
         "500":
           $ref: "#/components/responses/InternalError"
+  /capture/pause:
+    post:
+      tags: [Capture]
+      operationId: pauseCapture
+      summary: Pause an active capture session cleanly
+      description: |
+        Transitions an active recording session from recording to paused without
+        closing the synchronized fMP4 session. Incoming frames and audio are
+        paused at a lossless frame boundary while preserving continuous timeline
+        offsets for subsequent resume or stop.
+      x-miro-ego-lab-access: allowed
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CapturePauseRequest"
+      responses:
+        "200":
+          description: Capture paused; response is the current authority-bearing daemon snapshot
+          headers:
+            Idempotency-Replayed:
+              $ref: "#/components/headers/IdempotencyReplayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CaptureStatusSnapshot"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /capture/resume:
+    post:
+      tags: [Capture]
+      operationId: resumeCapture
+      summary: Resume a paused capture session cleanly
+      description: |
+        Resumes a paused capture session back into active recording, appending
+        subsequent frames and audio onto the same synchronized fMP4 session.
+      x-miro-ego-lab-access: allowed
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CaptureResumeRequest"
+      responses:
+        "200":
+          description: Capture resumed; response is the current authority-bearing daemon snapshot
+          headers:
+            Idempotency-Replayed:
+              $ref: "#/components/headers/IdempotencyReplayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CaptureStatusSnapshot"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
   /capture/stop:
     post:
       tags: [Capture]
@@ -3600,6 +3680,20 @@ components:
             For new, the daemon allocates take_id and sequence 1. For continue, the
             daemon verifies a sealed same-device predecessor, derives the predecessor's
             take_id and next sequence, and rejects branches or mismatches with 422.
+    CapturePauseRequest:
+      type: object
+      additionalProperties: false
+      required: [schema]
+      properties:
+        schema:
+          const: miro-ego.capture-pause.v1
+    CaptureResumeRequest:
+      type: object
+      additionalProperties: false
+      required: [schema]
+      properties:
+        schema:
+          const: miro-ego.capture-resume.v1
     CaptureStopRequest:
       type: object
       additionalProperties: false
@@ -3720,7 +3814,7 @@ components:
         schema:
           const: miro-ego.capture-snapshot-event.v1
         device_state:
-          enum: [idle, recording, finalizing, encoding, verifying, blocked]
+          enum: [idle, recording, paused, finalizing, encoding, verifying, blocked]
         active_recording:
           oneOf:
             - $ref: "#/components/schemas/CaptureActiveRecording"
@@ -3738,7 +3832,7 @@ components:
             required: [device_state]
             properties:
               device_state:
-                enum: [recording, finalizing, encoding, verifying]
+                enum: [recording, paused, finalizing, encoding, verifying]
           then:
             properties:
               active_recording:
@@ -3778,7 +3872,7 @@ components:
               required: [state]
               properties:
                 state:
-                  enum: [recording, finalizing, encoding, verifying]
+                  enum: [recording, paused, finalizing, encoding, verifying]
     CaptureRetainedUnsuccessfulRecording:
       allOf:
         - $ref: "#/components/schemas/CaptureSnapshotRecording"
@@ -3798,7 +3892,7 @@ components:
         schema:
           const: miro-ego.capture-state-event.v1
         state:
-          enum: [recording, finalizing, encoding, verifying, recoverable, failed, abandoned]
+          enum: [recording, paused, finalizing, encoding, verifying, recoverable, failed, abandoned]
         volume_id:
           $ref: "#/components/schemas/UuidV4"
         generation_id:
@@ -3811,7 +3905,7 @@ components:
         schema:
           const: miro-ego.capture-progress-event.v1
         phase:
-          enum: [recording, finalizing, encoding, verifying]
+          enum: [recording, paused, finalizing, encoding, verifying]
         elapsed_seconds:
           type: number
           minimum: 0
@@ -4212,7 +4306,7 @@ components:
                   type: integer
                   minimum: 1
                 current_state:
-                  enum: [recording, finalizing, encoding, verifying]
+                  enum: [recording, paused, finalizing, encoding, verifying]
     CameraFocusUnsupportedError:
       type: object
       additionalProperties: false

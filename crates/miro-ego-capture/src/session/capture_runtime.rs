@@ -298,6 +298,7 @@ struct SplitSinkRecording {
     segment_planner: Arc<Mutex<recording::RecordingSegmentPlanner>>,
     recording_start_monotonic_ns: u64,
     capture_stopped_monotonic_ns: Arc<AtomicU64>,
+    paused: AtomicBool,
     on_failure: Arc<dyn FailureSink>,
     imu: Option<Arc<Collector>>,
     audio: Option<Arc<Recorder>>,
@@ -625,6 +626,7 @@ impl Runtime {
             segment_planner,
             recording_start_monotonic_ns,
             capture_stopped_monotonic_ns,
+            paused: AtomicBool::new(false),
             on_failure: Arc::clone(&on_failure),
             imu,
             audio: audio.clone(),
@@ -719,6 +721,33 @@ impl Runtime {
         // Always reap those workers before installing the next recording target.
         self.stop_recording(timeout)?;
         Ok(())
+    }
+
+    pub fn set_recording_paused(&self, paused: bool) -> Result<(), RuntimeError> {
+        let state = self.shared.state.lock().map_err(|_| {
+            RuntimeError::new(
+                "capture_runtime_poisoned",
+                "capture runtime state mutex is poisoned",
+            )
+        })?;
+        let recording = state.recording.as_ref().ok_or_else(|| {
+            RuntimeError::new("invalid_state", "capture runtime is not recording")
+        })?;
+        recording.paused.store(paused, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn is_recording_paused(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.recording
+                    .as_ref()
+                    .map(|r| r.paused.load(Ordering::Acquire))
+            })
+            .unwrap_or(false)
     }
 
     pub fn stop_recording(&self, timeout: Duration) -> Result<RuntimeSnapshot, RuntimeError> {
@@ -1571,6 +1600,43 @@ fn compute_synced_interval(
     }
 }
 
+fn flush_pending_synced_frame(
+    recording: &SplitSinkRecording,
+    shared: &Arc<Shared>,
+    synced: &SyncedCaptureConfig,
+    prev: PendingSyncedFrame,
+    last_synced_dur: Option<u32>,
+    drain_all_imu: bool,
+) -> Result<WriteFrameOutcome, RuntimeError> {
+    let clean = !recording.encoder_abort.is_aborted()
+        && shared
+            .state
+            .lock()
+            .is_ok_and(|s| s.terminal_error.is_none() && !s.fanout.snapshot().failure_reported);
+    if !clean {
+        return Ok(WriteFrameOutcome::Stopped);
+    }
+    let default_dur = (synced.timescale / synced.fps.max(1)).clamp(16, 65_535);
+    let dur = last_synced_dur.unwrap_or(default_dur).clamp(16, 65_535);
+    let imu_samples = if drain_all_imu {
+        synced.imu_queue.drain_all()
+    } else {
+        synced
+            .imu_queue
+            .drain_up_to(prev.item.frame.host_monotonic_ns)
+    };
+    submit_synced_frame_pair(
+        recording,
+        synced,
+        &prev.item,
+        prev.hw_sample_start,
+        dur,
+        Duration::from_millis(120),
+        &imu_samples,
+        false,
+    )
+}
+
 fn run_record_loop(
     recording: Arc<SplitSinkRecording>,
     queue: Arc<RecordWorkQueue>,
@@ -1581,6 +1647,52 @@ fn run_record_loop(
     let mut last_synced_dur: Option<u32> = None;
 
     while let Some(work) = queue.pop() {
+        if recording.paused.load(Ordering::Acquire) {
+            if let (Some(synced), Some(prev)) = (&recording.synced, synced_pending.take()) {
+                match flush_pending_synced_frame(
+                    &recording,
+                    &shared,
+                    synced,
+                    prev,
+                    last_synced_dur,
+                    false,
+                ) {
+                    Ok(WriteFrameOutcome::Written) => {}
+                    Ok(WriteFrameOutcome::Stopped) => {
+                        let remaining = queue.close_and_drain_remaining_frames();
+                        for _ in 0..remaining {
+                            let _ = finish_recording_frame(&shared);
+                        }
+                        if let RecordWork::Frame(_) = work {
+                            let _ = finish_recording_frame(&shared);
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        let remaining = queue.close_and_drain_remaining_frames();
+                        for _ in 0..remaining {
+                            let _ = finish_recording_frame(&shared);
+                        }
+                        if let RecordWork::Frame(_) = work {
+                            let _ = finish_recording_frame(&shared);
+                        }
+                        report_recording_failure(
+                            &shared,
+                            error,
+                            Some(Arc::clone(&recording.on_failure)),
+                        );
+                        return;
+                    }
+                }
+            }
+            if let RecordWork::Frame(item) = work {
+                if let Some(synced) = &recording.synced {
+                    let _ = synced.imu_queue.drain_up_to(item.frame.host_monotonic_ns);
+                }
+                let _ = finish_recording_frame(&shared);
+            }
+            continue;
+        }
         match work {
             RecordWork::RecoveredDrops {
                 dropped,
@@ -1716,27 +1828,10 @@ fn run_record_loop(
 
     // Flush the trailing 1-frame lookahead item on clean stop.
     if let (Some(synced), Some(prev)) = (&recording.synced, synced_pending.take()) {
-        let clean = !recording.encoder_abort.is_aborted()
-            && shared
-                .state
-                .lock()
-                .is_ok_and(|s| s.terminal_error.is_none() && !s.fanout.snapshot().failure_reported);
-        if clean {
-            let default_dur = (synced.timescale / synced.fps.max(1)).clamp(16, 65_535);
-            let dur = last_synced_dur.unwrap_or(default_dur).clamp(16, 65_535);
-            let imu_samples = synced.imu_queue.drain_all();
-            if let Err(error) = submit_synced_frame_pair(
-                &recording,
-                synced,
-                &prev.item,
-                prev.hw_sample_start,
-                dur,
-                Duration::from_millis(120),
-                &imu_samples,
-                false,
-            ) {
-                report_recording_failure(&shared, error, Some(Arc::clone(&recording.on_failure)));
-            }
+        if let Err(error) =
+            flush_pending_synced_frame(&recording, &shared, synced, prev, last_synced_dur, true)
+        {
+            report_recording_failure(&shared, error, Some(Arc::clone(&recording.on_failure)));
         }
     }
 }
@@ -2325,6 +2420,7 @@ mod tests {
             )),
             recording_start_monotonic_ns: 1,
             capture_stopped_monotonic_ns: Arc::new(AtomicU64::new(0)),
+            paused: AtomicBool::new(false),
             on_failure: sink_cb,
             imu: None,
             audio: None,
@@ -3792,5 +3888,137 @@ mod tests {
         assert_eq!(parsed["cam_ctr"], 7);
         assert_eq!(parsed["imu"].as_array().unwrap().len(), 1);
         assert_eq!(synced.imu_queue.drain_all().len(), 1);
+    }
+
+    #[test]
+    fn pause_and_resume_skips_paused_frames_and_maintains_continuity() {
+        let root = temp_root("pause-resume-continuity");
+        fs::create_dir_all(root.join("video")).unwrap();
+        let helper = root.join("sink-sh.sh");
+        fs::write(
+            &helper,
+            "#!/bin/sh\nprintf '{\"event\":\"ready\"}\\n'\ncat >/dev/null\n",
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut enc = stereo_encoder::EncoderProcess::with_transport(
+            stereo_encoder::EncoderConfig {
+                out_dir: &root.join("video"),
+                executable: &helper,
+                width: 64,
+                height: 32,
+                fps: 30,
+                bitrate_kbps: 8192,
+                segment_frames: 3,
+                path_prefix: "video/",
+            },
+            stereo_encoder::EncoderTransport::StdinPipe,
+        )
+        .unwrap();
+        enc.configure(&["--intra-period".to_owned(), "3".to_owned()])
+            .unwrap();
+        enc.start().unwrap();
+        let encoder = Arc::new(Mutex::new(enc));
+
+        let runtime = Runtime::new(
+            Arc::new(Stream::test_idle(4)),
+            Arc::new(LatestBuffer::new(120).unwrap()),
+            1,
+            Duration::from_millis(10),
+            None,
+        )
+        .unwrap();
+        runtime.shared.state.lock().unwrap().running = true;
+
+        let callbacks = Arc::new(TestFailureSink::default());
+        let active_take = Arc::new(Mutex::new(
+            active_take::ActiveTakeWriter::new("session").unwrap(),
+        ));
+        let sink = Arc::new(Mutex::new(
+            recording::RecordingSink::create(&root, "session").unwrap(),
+        ));
+        let planner = Arc::new(Mutex::new(
+            recording::RecordingSegmentPlanner::new(3).unwrap(),
+        ));
+        let stopped = Arc::new(AtomicU64::new(0));
+        let imu_q = Arc::new(SyncedImuQueue::new());
+
+        runtime
+            .start_recording(RecordingTarget {
+                active_take: Arc::clone(&active_take),
+                sink: Arc::clone(&sink),
+                encoder: Arc::clone(&encoder),
+                segment_planner: Arc::clone(&planner),
+                recording_start_monotonic_ns: 1_000_000,
+                on_failure: Arc::clone(&callbacks) as Arc<dyn FailureSink>,
+                imu: None,
+                imu_timeout: Duration::from_millis(10),
+                audio: None,
+                capture_stopped_monotonic_ns: Arc::clone(&stopped),
+                recover_source_gaps: false,
+                synced: Some(SyncedCaptureConfig {
+                    audio: None,
+                    imu_queue: Arc::clone(&imu_q),
+                    timescale: 48_000,
+                    fps: 30,
+                }),
+            })
+            .unwrap();
+
+        let make_frame = |seq: u64, ts_ns: u64| Frame {
+            host_monotonic_raw_ns: ts_ns,
+            ..evidence_frame(seq, Some(seq as u32))
+        };
+
+        assert!(!runtime.is_recording_paused());
+        process_frame(
+            &runtime.preview,
+            &runtime.shared,
+            make_frame(1, 30_000_000),
+            None,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(25));
+
+        runtime.set_recording_paused(true).unwrap();
+        assert!(runtime.is_recording_paused());
+        process_frame(
+            &runtime.preview,
+            &runtime.shared,
+            make_frame(2, 63_333_333),
+            None,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(25));
+
+        runtime.set_recording_paused(false).unwrap();
+        assert!(!runtime.is_recording_paused());
+        process_frame(
+            &runtime.preview,
+            &runtime.shared,
+            make_frame(3, 130_000_000),
+            None,
+        )
+        .unwrap();
+        process_frame(
+            &runtime.preview,
+            &runtime.shared,
+            make_frame(4, 163_333_333),
+            None,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(25));
+
+        let snap = runtime.stop_recording(Duration::from_secs(2)).unwrap();
+        assert!(!snap.failure_reported);
+        assert!(callbacks.calls.lock().unwrap().is_empty());
+
+        let summary = active_take.lock().unwrap().finish().unwrap();
+        assert_eq!(summary.frames_written, 3);
+        assert_eq!(summary.dropped_frames, 0);
+
+        encoder.lock().unwrap().abort();
+        let _ = fs::remove_dir_all(root);
     }
 }

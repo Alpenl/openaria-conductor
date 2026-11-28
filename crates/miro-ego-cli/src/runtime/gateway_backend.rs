@@ -589,7 +589,7 @@ impl GatewayBackend for ProductionGatewayBackend {
                 != Some("disconnected");
             let active_state = matches!(
                 status.snapshot.device_state.as_str(),
-                "recording" | "finalizing" | "encoding" | "verifying"
+                "recording" | "paused" | "finalizing" | "encoding" | "verifying"
             );
             let (cal_enabled, cal_disabled_reason) = if !camera_connected {
                 (false, Value::String("hardware_unavailable".to_owned()))
@@ -724,6 +724,41 @@ impl GatewayBackend for ProductionGatewayBackend {
                 ApiError::internal("serialize_failed", format!("serialize start status: {err}"))
             })?;
             Ok(CommandOutcome::accepted(body, outcome.replayed))
+        })
+        .await
+    }
+
+    async fn pause_capture(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome> {
+        let coordinator = Arc::clone(&self.coordinator);
+        let key = cmd.idempotency_key;
+        let principal_id = cmd.principal_id;
+        run_blocking(move || {
+            let outcome = coordinator
+                .pause_capture_for_principal(Some(&key), &principal_id)
+                .map_err(map_storage_error)?;
+            let body = serde_json::to_value(&outcome.value).map_err(|err| {
+                ApiError::internal("serialize_failed", format!("serialize pause status: {err}"))
+            })?;
+            Ok(CommandOutcome::ok(body, outcome.replayed))
+        })
+        .await
+    }
+
+    async fn resume_capture(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome> {
+        let coordinator = Arc::clone(&self.coordinator);
+        let key = cmd.idempotency_key;
+        let principal_id = cmd.principal_id;
+        run_blocking(move || {
+            let outcome = coordinator
+                .resume_capture_for_principal(Some(&key), &principal_id)
+                .map_err(map_storage_error)?;
+            let body = serde_json::to_value(&outcome.value).map_err(|err| {
+                ApiError::internal(
+                    "serialize_failed",
+                    format!("serialize resume status: {err}"),
+                )
+            })?;
+            Ok(CommandOutcome::ok(body, outcome.replayed))
         })
         .await
     }
@@ -882,6 +917,7 @@ impl GatewayBackend for ProductionGatewayBackend {
         let phase = self.coordinator.phase().map_err(map_storage_error)?;
         let busy = match phase {
             CapturePhase::Starting | CapturePhase::Recording => Some("recording".to_owned()),
+            CapturePhase::Paused => Some("paused".to_owned()),
             CapturePhase::Stopping | CapturePhase::Recovering => Some("finalizing".to_owned()),
             CapturePhase::Idle
             | CapturePhase::Deleting

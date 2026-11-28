@@ -9,8 +9,8 @@
     {
       "major": 1,
       "path": "contracts/miro-ego-device-v1.openapi.yaml",
-      "sha256": "0edd3e01d0c27d8685d74047e082067438b26a23aab727e4e41244152cc67734",
-      "bytes": 163390,
+      "sha256": "556050ea0b16af67a424fe0a163d9f43814410ecd1043a5f61a4b9fad6638ab0",
+      "bytes": 166648,
       "info_version": "1.0.0",
       "server_base_path": "/api/v1",
       "lifecycle": "current"
@@ -47,9 +47,23 @@
       "lab_access": true
     },
     {
+      "path": "/capture/pause",
+      "method": "post",
+      "operation_id": "pauseCapture",
+      "tag": "Capture",
+      "lab_access": true
+    },
+    {
       "path": "/capture/readiness",
       "method": "get",
       "operation_id": "getCaptureReadiness",
+      "tag": "Capture",
+      "lab_access": true
+    },
+    {
+      "path": "/capture/resume",
+      "method": "post",
+      "operation_id": "resumeCapture",
       "tag": "Capture",
       "lab_access": true
     },
@@ -325,8 +339,8 @@
       "id": "urn:miro-ego:schema:recording-state:v1",
       "schema": "miro-ego.recording-state.v1",
       "path": "contracts/schemas/miro-ego-recording-state-v1.schema.json",
-      "sha256": "f6ad048cc9f543da25730c5fe8fcea859726ed7c596d775acdf8d55525d4799b",
-      "bytes": 11843
+      "sha256": "45cf2717519fb38138a50804cb08a20f77eb90a3638f1256a74d969cd71f955a",
+      "bytes": 11861
     }
   ],
   "wire_schema_identifiers": [
@@ -339,8 +353,10 @@
     "miro-ego.capture-audit.v1",
     "miro-ego.capture-diagnostic-event.v1",
     "miro-ego.capture-event.v1",
+    "miro-ego.capture-pause.v1",
     "miro-ego.capture-progress-event.v1",
     "miro-ego.capture-readiness.v1",
+    "miro-ego.capture-resume.v1",
     "miro-ego.capture-snapshot-event.v1",
     "miro-ego.capture-start.v1",
     "miro-ego.capture-state-event.v1",

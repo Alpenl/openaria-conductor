@@ -3,6 +3,7 @@
 #include "miro_ego_flac.h"
 #include "miro_ego_fmp4.h"
 #include "miro_ego_packet_queue.h"
+#include "miro_ego_sha256.h"
 #include "miro_ego_split.h"
 
 #include <assert.h>
@@ -449,14 +450,85 @@ static void test_packet_queue(void)
     miro_ego_packet_queue_destroy(&q);
 }
 
+static void test_streaming_fmp4_sha256_matches_disk(void)
+{
+    const unsigned char h264_annexb[] = {
+        0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e,
+        0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
+        0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21
+    };
+    const char *path = "/tmp/test_streaming_fmp4_sha.mp4";
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    assert(fd >= 0);
+
+    miro_ego_video_ps_t ps[2];
+    memset(ps, 0, sizeof(ps));
+    miro_ego_bbuf_t avcc[2];
+    memset(avcc, 0, sizeof(avcc));
+    int idr0 = 0, idr1 = 0;
+    assert(miro_ego_annexb_to_avcc(0, h264_annexb, sizeof(h264_annexb), &ps[0], &avcc[0], &idr0) == 0);
+    assert(miro_ego_annexb_to_avcc(0, h264_annexb, sizeof(h264_annexb), &ps[1], &avcc[1], &idr1) == 0);
+
+    miro_ego_fmp4_t mx;
+    assert(miro_ego_fmp4_init(&mx, fd, 0, 1, 64, 32, 48000u) == 0);
+    miro_ego_bbuf_t hdr = {0};
+    assert(miro_ego_fmp4_build_header(&mx, ps, &hdr, 0) == 0);
+    assert(hdr.len > 64u && mx.mehd_dur_file_off == 0u);
+    assert(write(fd, hdr.data, hdr.len) == (ssize_t)hdr.len);
+
+    miro_ego_sha256_ctx_t ctx;
+    miro_ego_sha256_init(&ctx);
+    miro_ego_sha256_update(&ctx, hdr.data, hdr.len);
+
+    const uint8_t fake_flac[8] = {0xff, 0xf9, 0x7a, 0x18, 0x00, 0x00, 0x00, 0x00};
+    const char *meta = "{\"seq\":0}";
+    assert(miro_ego_fmp4_push_sample(&mx, 0, 1600u, avcc[0].data, (uint32_t)avcc[0].len, 0x02000000u) == 0);
+    assert(miro_ego_fmp4_push_sample(&mx, 1, 1600u, avcc[1].data, (uint32_t)avcc[1].len, 0x02000000u) == 0);
+    assert(miro_ego_fmp4_push_sample(&mx, 2, 1600u, fake_flac, sizeof(fake_flac), 0x02000000u) == 0);
+    assert(miro_ego_fmp4_push_sample(&mx, 3, 1600u, (const uint8_t *)meta, (uint32_t)strlen(meta), 0x02000000u) == 0);
+
+    miro_ego_bbuf_t frag = {0};
+    uint64_t frag_off = 0u, frag_dur = 0u;
+    assert(miro_ego_fmp4_build_fragment(&mx, &frag, &frag_off, &frag_dur) == 0);
+    assert(write(fd, frag.data, frag.len) == (ssize_t)frag.len);
+    miro_ego_sha256_update(&ctx, frag.data, frag.len);
+
+    miro_ego_bbuf_t mfra = {0};
+    assert(miro_ego_fmp4_build_mfra(&mx, &mfra) == 0);
+    assert(write(fd, mfra.data, mfra.len) == (ssize_t)mfra.len);
+    miro_ego_sha256_update(&ctx, mfra.data, mfra.len);
+
+    uint8_t digest[MIRO_EGO_SHA256_DIGEST_LEN];
+    char stream_hex[MIRO_EGO_SHA256_HEX_LEN];
+    char disk_hex[MIRO_EGO_SHA256_HEX_LEN];
+    unsigned long long disk_bytes = 0ULL;
+    miro_ego_sha256_final(&ctx, digest);
+    miro_ego_sha256_to_hex(digest, stream_hex);
+    assert(miro_ego_sha256_fd(fd, disk_hex, &disk_bytes) == 0);
+    assert(disk_bytes == hdr.len + frag.len + mfra.len);
+    assert(strcmp(stream_hex, disk_hex) == 0);
+    close(fd);
+    unlink(path);
+
+    miro_ego_bbuf_free(&hdr);
+    miro_ego_bbuf_free(&frag);
+    miro_ego_bbuf_free(&mfra);
+    miro_ego_bbuf_free(&avcc[0]);
+    miro_ego_bbuf_free(&avcc[1]);
+    miro_ego_video_ps_free(&ps[0]);
+    miro_ego_video_ps_free(&ps[1]);
+    miro_ego_fmp4_destroy(&mx);
+}
+
 int main(void)
 {
     test_nv12_split_and_preview();
     test_flac_frame_encoding();
     test_fmp4_writer_h264_and_hevc();
+    test_streaming_fmp4_sha256_matches_disk();
     test_idr_detection();
     test_json_escaping_and_cli();
     test_packet_queue();
-    printf("test_pipeline_helpers: PASS (NV12 split + preview + FLAC + fMP4 H.264/HEVC + IDR + JSON + queue)\n");
+    printf("test_pipeline_helpers: PASS (NV12 split + preview + FLAC + fMP4 H.264/HEVC + stream SHA256 + IDR + JSON + queue)\n");
     return 0;
 }

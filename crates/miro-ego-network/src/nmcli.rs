@@ -23,8 +23,8 @@ pub const DEFAULT_WIFI_INTERFACE: &str = "wlan0";
 pub const DEFAULT_ETHERNET_INTERFACE: &str = "eth0";
 pub const DEFAULT_HOTSPOT_IPV4_CIDR: &str = "10.42.0.1/24";
 pub const DEFAULT_RESCUE_HOTSPOT_PSK: &str = "12345678";
-pub const DEFAULT_ACTIVATION_WAIT_SECS: u64 = 10;
-pub const DEFAULT_NMCLI_TIMEOUT: Duration = Duration::from_secs(12);
+pub const DEFAULT_ACTIVATION_WAIT_SECS: u64 = 25;
+pub const DEFAULT_NMCLI_TIMEOUT: Duration = Duration::from_secs(27);
 pub const MAX_SCAN_ENTRIES: usize = 256;
 pub const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 
@@ -1785,6 +1785,45 @@ impl NmcliBackend {
             ipv4,
             signal_dbm: snap.signal_dbm,
         })
+    }
+
+    /// Count currently associated stations on `wifi_interface` via `iw dev <iface> station dump`.
+    /// Fails closed (`Err`) whenever `iw` exits non-zero or cannot be spawned.
+    pub fn ap_station_count(&self) -> NetworkResult<usize> {
+        let out = self.runner.run(
+            "iw",
+            &["dev", &self.wifi_interface, "station", "dump"],
+            Duration::from_secs(5),
+        )?;
+        if out.exit_code != 0 {
+            return Err(NetworkError::Backend {
+                message: format!(
+                    "station_dump_failed: {}: {}",
+                    self.wifi_interface,
+                    out.stderr.trim()
+                ),
+            });
+        }
+        let count = out
+            .stdout
+            .lines()
+            .filter(|line| line.starts_with("Station "))
+            .count();
+        Ok(count)
+    }
+
+    /// Return `true` when `wifi_interface` is actively connected as a Wi-Fi client to `ssid`
+    /// with a usable IPv4 address and owns the default route.
+    pub fn is_wifi_connected_to_ssid_healthy(&self, ssid: &str) -> bool {
+        let obs = self.observed_network_state(
+            None,
+            "miro-ego",
+            crate::mdns::DEFAULT_MDNS_PORT,
+            crate::mdns::MdnsScheme::Http,
+        );
+        obs.wifi_client.state == "connected"
+            && obs.wifi_client.peer_or_ssid.as_deref() == Some(ssid)
+            && matches!(obs.default_route, ObservedDefaultRoute::WifiClient)
     }
 
     fn read_profile_ssid(&self, profile_name: &str) -> Option<String> {

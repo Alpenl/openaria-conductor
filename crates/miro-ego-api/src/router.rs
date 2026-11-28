@@ -38,8 +38,8 @@ pub struct RouteOperationSpec {
     pub allowed_headers: &'static [&'static str],
 }
 
-/// Authoritative compile-time table of all 37 Miro-Ego Device API v1 operations.
-pub const ROUTE_TABLE: [RouteOperationSpec; 37] = [
+/// Authoritative compile-time table of all 39 Miro-Ego Device API v1 operations.
+pub const ROUTE_TABLE: [RouteOperationSpec; 39] = [
     RouteOperationSpec {
         path_template: "/device",
         method: "GET",
@@ -156,6 +156,20 @@ pub const ROUTE_TABLE: [RouteOperationSpec; 37] = [
         path_template: "/capture/start",
         method: "POST",
         operation_id: "startCapture",
+        allow_methods: &["POST", "OPTIONS"],
+        allowed_headers: POST_COMMAND_HEADERS,
+    },
+    RouteOperationSpec {
+        path_template: "/capture/pause",
+        method: "POST",
+        operation_id: "pauseCapture",
+        allow_methods: &["POST", "OPTIONS"],
+        allowed_headers: POST_COMMAND_HEADERS,
+    },
+    RouteOperationSpec {
+        path_template: "/capture/resume",
+        method: "POST",
+        operation_id: "resumeCapture",
         allow_methods: &["POST", "OPTIONS"],
         allowed_headers: POST_COMMAND_HEADERS,
     },
@@ -487,6 +501,22 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/capture/start",
             attach_options_and_405(
                 post(capture::start_capture),
+                &["POST", "OPTIONS"],
+                post_command_headers,
+            ),
+        )
+        .route(
+            "/capture/pause",
+            attach_options_and_405(
+                post(capture::pause_capture),
+                &["POST", "OPTIONS"],
+                post_command_headers,
+            ),
+        )
+        .route(
+            "/capture/resume",
+            attach_options_and_405(
+                post(capture::resume_capture),
                 &["POST", "OPTIONS"],
                 post_command_headers,
             ),

@@ -128,6 +128,18 @@ pub trait GatewayBackend: Send + Sync + 'static {
     async fn capture_readiness(&self) -> ApiResult<Value>;
     async fn capture_safe_swap(&self) -> ApiResult<Option<Value>>;
     async fn start_capture(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome>;
+    async fn pause_capture(&self, _cmd: IdempotentCommand) -> ApiResult<CommandOutcome> {
+        Err(ApiError::conflict(
+            "capture_state_conflict",
+            "capture is not active",
+        ))
+    }
+    async fn resume_capture(&self, _cmd: IdempotentCommand) -> ApiResult<CommandOutcome> {
+        Err(ApiError::conflict(
+            "capture_state_conflict",
+            "capture is not paused",
+        ))
+    }
     async fn stop_capture(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome>;
     async fn capture_timer(&self) -> ApiResult<Value>;
     async fn set_capture_timer(&self, enabled: bool, duration_seconds: u64) -> ApiResult<Value>;
@@ -138,7 +150,7 @@ pub trait GatewayBackend: Send + Sync + 'static {
     async fn list_sessions(&self, query: ListSessionsQuery) -> ApiResult<Value>;
     async fn open_session_manifest(&self, session_id: &str) -> ApiResult<RawManifest>;
     async fn retained_unsuccessful_outcome(&self, session_id: &str) -> ApiResult<Option<Value>>;
-    /// Return `Some("recording" | "finalizing" | "encoding" | "verifying")` when capture
+    /// Return `Some("recording" | "paused" | "finalizing" | "encoding" | "verifying")` when capture
     /// currently owns device I/O resources and artifact downloads must return `423 capture_busy`.
     async fn artifact_io_busy_state(&self) -> ApiResult<Option<String>>;
     async fn open_session_artifact(
@@ -1075,7 +1087,7 @@ mod mock {
     fn mock_capture_snapshot_data(state: &MockState) -> Value {
         let active_recording = if matches!(
             state.device_state.as_str(),
-            "recording" | "finalizing" | "encoding" | "verifying"
+            "recording" | "paused" | "finalizing" | "encoding" | "verifying"
         ) {
             let sid = state.active_session_id.clone().unwrap_or_else(new_uuid_v7);
             let tid = state.active_take_id.clone().unwrap_or_else(new_uuid_v7);
@@ -1426,6 +1438,95 @@ mod mock {
             Ok(outcome)
         }
 
+        async fn pause_capture(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome> {
+            let (outcome, state_event) = {
+                let mut state = self.lock_state()?;
+                if let Some(replayed) = check_idempotency(&state, "capture_pause", &cmd)? {
+                    return Ok(replayed);
+                }
+                if state.device_state != "recording" {
+                    return Err(ApiError::conflict(
+                        "invalid_state",
+                        format!("cannot pause capture when device is {}", state.device_state),
+                    )
+                    .with_error_code_header());
+                }
+                state.device_state = "paused".to_owned();
+                state.source_revision += 1;
+                let sid = state.active_session_id.clone();
+                let gen_id = state
+                    .active_generation_id
+                    .clone()
+                    .unwrap_or_else(new_uuid_v4);
+                let ev = json!({
+                    "authority_epoch": state.authority_epoch,
+                    "source_revision": state.source_revision,
+                    "type": "state",
+                    "occurred_at": rfc3339_now_utc(),
+                    "session_id": sid,
+                    "data": {
+                        "schema": "miro-ego.capture-state-event.v1",
+                        "state": "paused",
+                        "volume_id": state.volume_id,
+                        "generation_id": gen_id
+                    }
+                });
+                let outcome = CommandOutcome::ok(mock_capture_status_json(&state), false);
+                store_idempotency(&mut state, "capture_pause", &cmd, &outcome);
+                (outcome, Some(ev))
+            };
+            if let Some(ev) = state_event {
+                let _ = self.capture_events.publish(ev);
+            }
+            Ok(outcome)
+        }
+
+        async fn resume_capture(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome> {
+            let (outcome, state_event) = {
+                let mut state = self.lock_state()?;
+                if let Some(replayed) = check_idempotency(&state, "capture_resume", &cmd)? {
+                    return Ok(replayed);
+                }
+                if state.device_state != "paused" {
+                    return Err(ApiError::conflict(
+                        "invalid_state",
+                        format!(
+                            "cannot resume capture when device is {}",
+                            state.device_state
+                        ),
+                    )
+                    .with_error_code_header());
+                }
+                state.device_state = "recording".to_owned();
+                state.source_revision += 1;
+                let sid = state.active_session_id.clone();
+                let gen_id = state
+                    .active_generation_id
+                    .clone()
+                    .unwrap_or_else(new_uuid_v4);
+                let ev = json!({
+                    "authority_epoch": state.authority_epoch,
+                    "source_revision": state.source_revision,
+                    "type": "state",
+                    "occurred_at": rfc3339_now_utc(),
+                    "session_id": sid,
+                    "data": {
+                        "schema": "miro-ego.capture-state-event.v1",
+                        "state": "recording",
+                        "volume_id": state.volume_id,
+                        "generation_id": gen_id
+                    }
+                });
+                let outcome = CommandOutcome::ok(mock_capture_status_json(&state), false);
+                store_idempotency(&mut state, "capture_resume", &cmd, &outcome);
+                (outcome, Some(ev))
+            };
+            if let Some(ev) = state_event {
+                let _ = self.capture_events.publish(ev);
+            }
+            Ok(outcome)
+        }
+
         async fn stop_capture(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome> {
             let (outcome, stop_event) = {
                 let mut state = self.lock_state()?;
@@ -1671,7 +1772,7 @@ mod mock {
             let state = self.lock_state()?;
             if matches!(
                 state.device_state.as_str(),
-                "recording" | "finalizing" | "encoding" | "verifying"
+                "recording" | "paused" | "finalizing" | "encoding" | "verifying"
             ) {
                 return Ok(Some(state.device_state.clone()));
             }

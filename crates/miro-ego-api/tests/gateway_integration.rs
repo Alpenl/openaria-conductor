@@ -263,8 +263,8 @@ async fn all_37_openapi_operations_match_contract_and_respond_with_options_and_4
     let openapi_ops = parse_openapi_operations(openapi_str);
     assert_eq!(
         openapi_ops.len(),
-        37,
-        "OpenAPI v1 must define 37 operations"
+        39,
+        "OpenAPI v1 must define 39 operations"
     );
 
     // Cross-check ROUTE_TABLE against OpenAPI YAML and support JSON.
@@ -277,11 +277,11 @@ async fn all_37_openapi_operations_match_contract_and_respond_with_options_and_4
     }
     assert_eq!(
         table_ops, openapi_ops,
-        "ROUTE_TABLE must match all 37 OpenAPI v1 operations exactly"
+        "ROUTE_TABLE must match all 39 OpenAPI v1 operations exactly"
     );
 
     let support_routes = support["routes"].as_array().unwrap();
-    assert_eq!(support_routes.len(), 37);
+    assert_eq!(support_routes.len(), 39);
 
     // Start live HTTP server in Lab mode with an allowed CORS origin to test OPTIONS + CORS + 405 + all 37 routes.
     let backend = Arc::new(MockGatewayBackend::new());
@@ -585,7 +585,7 @@ async fn all_37_openapi_operations_match_contract_and_respond_with_options_and_4
     )
     .await;
     assert_eq!(st, StatusCode::NO_CONTENT);
-    // Start -> 202, then stop -> 202
+    // Start -> 202, pause -> 200, resume -> 200, then stop -> 202
     let (st, _, _) = http_request(
         srv.addr,
         Method::POST,
@@ -597,6 +597,28 @@ async fn all_37_openapi_operations_match_contract_and_respond_with_options_and_4
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED);
+    let (st, _, _) = http_request(
+        srv.addr,
+        Method::POST,
+        "/api/v1/capture/pause",
+        &cmd_headers("pause-1"),
+        Some(Bytes::from(
+            json!({"schema": "miro-ego.capture-pause.v1"}).to_string(),
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, _) = http_request(
+        srv.addr,
+        Method::POST,
+        "/api/v1/capture/resume",
+        &cmd_headers("resume-1"),
+        Some(Bytes::from(
+            json!({"schema": "miro-ego.capture-resume.v1"}).to_string(),
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
     let (st, _, _) = http_request(
         srv.addr,
         Method::POST,

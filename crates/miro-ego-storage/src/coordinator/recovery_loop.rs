@@ -567,7 +567,7 @@ impl CaptureCoordinator {
                 .state
                 .lock()
                 .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
-            if guard.phase != CapturePhase::Recording {
+            if !matches!(guard.phase, CapturePhase::Recording | CapturePhase::Paused) {
                 return Ok(false);
             }
             let failure = guard
@@ -582,10 +582,12 @@ impl CaptureCoordinator {
                 StorageError::conflict("invalid_state", "missing active session context")
             })?;
             let handle = ctx.handle.take();
-            let progress = handle
-                .as_ref()
-                .map(|h| h.progress())
-                .unwrap_or(ctx.last_progress);
+            let progress = ctx.snapshot_progress(
+                handle
+                    .as_ref()
+                    .map(|h| h.progress())
+                    .unwrap_or(ctx.last_progress),
+            );
             ctx.recording_stage = "finalizing".to_owned();
             ctx.last_progress = progress;
             let meta = ctx.metadata_snapshot();
@@ -681,7 +683,7 @@ impl CaptureCoordinator {
             )
         };
 
-        if phase != CapturePhase::Recording {
+        if !matches!(phase, CapturePhase::Recording | CapturePhase::Paused) {
             if !busy_for_ops && phase != CapturePhase::Closing {
                 if phase == CapturePhase::Failed || volume_released {
                     match self.volume.probe_raw_volume() {
@@ -757,14 +759,16 @@ impl CaptureCoordinator {
                     .state
                     .lock()
                     .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
-                if guard.phase != CapturePhase::Recording {
+                if !matches!(guard.phase, CapturePhase::Recording | CapturePhase::Paused) {
                     None
                 } else if let Some(ctx) = guard.active.as_mut() {
                     let handle = ctx.handle.take();
-                    let progress = handle
-                        .as_ref()
-                        .map(|h| h.progress())
-                        .unwrap_or(ctx.last_progress);
+                    let progress = ctx.snapshot_progress(
+                        handle
+                            .as_ref()
+                            .map(|h| h.progress())
+                            .unwrap_or(ctx.last_progress),
+                    );
                     ctx.recording_stage = "finalizing".to_owned();
                     ctx.last_progress = progress;
                     let meta = ctx.metadata_snapshot();

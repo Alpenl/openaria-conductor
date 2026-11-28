@@ -11,6 +11,8 @@ RECOVERY_COOLDOWN=${WIFI_RECOVERY_COOLDOWN_SECONDS:-900}
 DRIVER_MODULE=${WIFI_DRIVER_MODULE:-aic8800_fdrv}
 REBOOT_ON_FAILURE=${WIFI_REBOOT_ON_RECOVERY_FAILURE:-1}
 REBOOT_COOLDOWN=${WIFI_REBOOT_COOLDOWN_SECONDS:-21600}
+RESCUE_AP_IDLE_RECONNECT=${WIFI_RESCUE_AP_IDLE_RECONNECT_SECONDS:-180}
+RESCUE_AP_RECONNECT_COOLDOWN=${WIFI_RESCUE_AP_RECONNECT_COOLDOWN_SECONDS:-180}
 STATE_DIRECTORY=${STATE_DIRECTORY:-/var/lib/miro-ego-wifi-watchdog}
 RUNTIME_DIRECTORY=${RUNTIME_DIRECTORY:-/run/miro-ego-wifi-watchdog}
 DATA_MOUNT=${MIRO_EGO_DATA_MOUNT:-/data}
@@ -25,6 +27,8 @@ RUNTIME_DIAGNOSTIC_LOG_LIMIT=${WIFI_RUNTIME_DIAGNOSTIC_LOG_LIMIT:-3}
 
 FAILURE_FILE=$RUNTIME_DIRECTORY/failures
 LOCK_FILE=$RUNTIME_DIRECTORY/lock
+RESCUE_IDLE_SINCE_FILE=$RUNTIME_DIRECTORY/rescue-ap-idle-since
+LAST_RESCUE_RECONNECT_FILE=$RUNTIME_DIRECTORY/last-rescue-reconnect-epoch
 LAST_RECOVERY_FILE=$STATE_DIRECTORY/last-recovery-epoch
 LAST_REBOOT_FILE=$STATE_DIRECTORY/last-automatic-reboot-epoch
 
@@ -50,6 +54,8 @@ require_unsigned_integer WIFI_RELOAD_TIMEOUT_SECONDS "$RELOAD_TIMEOUT"
 require_unsigned_integer WIFI_NMCLI_TIMEOUT_SECONDS "$NMCLI_TIMEOUT"
 require_unsigned_integer WIFI_RECOVERY_COOLDOWN_SECONDS "$RECOVERY_COOLDOWN"
 require_unsigned_integer WIFI_REBOOT_COOLDOWN_SECONDS "$REBOOT_COOLDOWN"
+require_unsigned_integer WIFI_RESCUE_AP_IDLE_RECONNECT_SECONDS "$RESCUE_AP_IDLE_RECONNECT"
+require_unsigned_integer WIFI_RESCUE_AP_RECONNECT_COOLDOWN_SECONDS "$RESCUE_AP_RECONNECT_COOLDOWN"
 require_unsigned_integer WIFI_DIAGNOSTIC_LOG_LIMIT "$DIAGNOSTIC_LOG_LIMIT"
 require_unsigned_integer WIFI_RUNTIME_DIAGNOSTIC_LOG_LIMIT "$RUNTIME_DIAGNOSTIC_LOG_LIMIT"
 
@@ -61,21 +67,24 @@ if ! flock -n 9; then
 fi
 
 MAINTENANCE_LOCK_ACTIVE=0
+LAST_WATCHDOG_MODE=unknown
 
 ensure_wifi_client_mode()
 {
     desired_mode=$("$MIRO_EGO_COMMAND" network-control watchdog-mode 2>/dev/null || printf 'unknown')
+    LAST_WATCHDOG_MODE=$desired_mode
     case "$desired_mode" in
         wifi-client)
+            rm -f "$RESCUE_IDLE_SINCE_FILE"
             return 0
             ;;
         hotspot)
-            rm -f "$FAILURE_FILE"
+            rm -f "$FAILURE_FILE" "$RESCUE_IDLE_SINCE_FILE"
             log "desired hotspot mode does not require an upstream default route"
             return 1
             ;;
         ethernet-dhcp|ethernet-static)
-            rm -f "$FAILURE_FILE"
+            rm -f "$FAILURE_FILE" "$RESCUE_IDLE_SINCE_FILE"
             log "desired ethernet mode does not permit Wi-Fi recovery"
             return 1
             ;;
@@ -90,6 +99,73 @@ ensure_wifi_client_mode()
             return 1
             ;;
     esac
+}
+
+maybe_reconnect_idle_rescue_ap()
+{
+    [ "$RESCUE_AP_IDLE_RECONNECT" -gt 0 ] || return 0
+    if ! iw dev "$INTERFACE" info 2>/dev/null | grep -q 'type AP'; then
+        rm -f "$RESCUE_IDLE_SINCE_FILE"
+        return 0
+    fi
+    if ! stations=$(iw dev "$INTERFACE" station dump 2>/dev/null); then
+        rm -f "$RESCUE_IDLE_SINCE_FILE"
+        return 0
+    fi
+    case "$stations" in
+        *"Station "*)
+            rm -f "$RESCUE_IDLE_SINCE_FILE"
+            return 0
+            ;;
+    esac
+
+    now=$(date +%s)
+    idle_since=0
+    if [ -r "$RESCUE_IDLE_SINCE_FILE" ]; then
+        raw_idle=$(cat "$RESCUE_IDLE_SINCE_FILE" 2>/dev/null || printf '0')
+        case "$raw_idle" in
+            ''|*[!0-9]*) idle_since=0 ;;
+            *) idle_since=$raw_idle ;;
+        esac
+    fi
+    if [ "$idle_since" -le 0 ] || [ "$now" -lt "$idle_since" ]; then
+        printf '%s\n' "$now" >"$RESCUE_IDLE_SINCE_FILE"
+        return 0
+    fi
+    if [ $((now - idle_since)) -lt "$RESCUE_AP_IDLE_RECONNECT" ]; then
+        return 0
+    fi
+
+    if [ -r "$LAST_RESCUE_RECONNECT_FILE" ]; then
+        last_try=$(cat "$LAST_RESCUE_RECONNECT_FILE" 2>/dev/null || printf '0')
+        case "$last_try" in
+            ''|*[!0-9]*) ;;
+            *)
+                if [ "$now" -ge "$last_try" ] && [ $((now - last_try)) -lt "$RESCUE_AP_RECONNECT_COOLDOWN" ]; then
+                    return 0
+                fi
+                ;;
+        esac
+    fi
+
+    if [ -L "$MAINTENANCE_LOCK" ] || [ ! -f "$MAINTENANCE_LOCK" ]; then
+        return 0
+    fi
+    exec 6<"$MAINTENANCE_LOCK"
+    if ! flock -x -n 6; then
+        log "capture or maintenance is active; skipping idle rescue-AP reconnect"
+        return 0
+    fi
+    printf '%s\n' "$now" >"$LAST_RESCUE_RECONNECT_FILE"
+    log "rescue AP idle with 0 stations for >=${RESCUE_AP_IDLE_RECONNECT}s; attempting Wi-Fi reconnect"
+    if "$MIRO_EGO_COMMAND" network-control rescue-reconnect >/dev/null 2>&1; then
+        post_mode=$("$MIRO_EGO_COMMAND" network-control watchdog-mode 2>/dev/null || printf 'unknown')
+        if [ "$post_mode" = wifi-client ]; then
+            rm -f "$RESCUE_IDLE_SINCE_FILE"
+            log "reconnected from idle rescue AP to desired Wi-Fi client"
+        fi
+    fi
+    flock -u 6 || true
 }
 
 acquire_recovery_locks()
@@ -392,6 +468,9 @@ force_recovery()
 check_health()
 {
     if ! ensure_wifi_client_mode; then
+        if [ "$LAST_WATCHDOG_MODE" = defer ]; then
+            maybe_reconnect_idle_rescue_ap
+        fi
         exit 0
     fi
     if is_healthy; then

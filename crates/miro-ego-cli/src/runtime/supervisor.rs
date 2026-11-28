@@ -232,7 +232,10 @@ where
             thread::sleep(Duration::from_millis(20));
         }
         let _ = shutdown_coord.poll_active_failure();
-        if matches!(shutdown_coord.phase(), Ok(CapturePhase::Recording)) {
+        if matches!(
+            shutdown_coord.phase(),
+            Ok(CapturePhase::Recording | CapturePhase::Paused)
+        ) {
             let _ = shutdown_coord.stop_capture(CaptureStopRequest::user(), None);
         }
         let stop_wait_deadline = Instant::now() + Duration::from_secs(30);

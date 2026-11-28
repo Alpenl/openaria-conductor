@@ -288,6 +288,109 @@ fn validate_capture_start_body(body: &Value) -> Result<(), ApiError> {
     }
 }
 
+/// `POST /api/v1/capture/pause` (`pauseCapture`)
+pub async fn pause_capture(
+    State(state): State<Arc<GatewayState>>,
+    req: Request<Body>,
+) -> Response<Body> {
+    handle_pause_resume(state, req, true).await
+}
+
+/// `POST /api/v1/capture/resume` (`resumeCapture`)
+pub async fn resume_capture(
+    State(state): State<Arc<GatewayState>>,
+    req: Request<Body>,
+) -> Response<Body> {
+    handle_pause_resume(state, req, false).await
+}
+
+async fn handle_pause_resume(
+    state: Arc<GatewayState>,
+    req: Request<Body>,
+    pause: bool,
+) -> Response<Body> {
+    let op_id = if pause {
+        "pauseCapture"
+    } else {
+        "resumeCapture"
+    };
+    let expected_schema = if pause {
+        "miro-ego.capture-pause.v1"
+    } else {
+        "miro-ego.capture-resume.v1"
+    };
+    let (parts, body) = req.into_parts();
+    let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
+    let (principal, key) = match ctx.authorize_command_headers(&state, &parts.headers, op_id) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let (json, canonical) = match read_strict_json_object_with_timeout(
+        &parts.headers,
+        body,
+        state.config.request_body_timeout,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            ctx.audit(&state, op_id, None, &err.code, Some(&principal));
+            return ctx.error_response(err);
+        }
+    };
+    let valid_body = json.as_object().is_some_and(|o| {
+        o.len() == 1 && o.get("schema").and_then(Value::as_str) == Some(expected_schema)
+    });
+    if !valid_body {
+        let err = ApiError::bad_request(format!("request must have only schema={expected_schema}"));
+        ctx.audit(&state, op_id, None, &err.code, Some(&principal));
+        return ctx.error_response(err);
+    }
+    if let Err(resp) = ctx.record_allowed(&state, op_id, None, &principal) {
+        return *resp;
+    }
+    let principal_id = principal.principal_id().to_owned();
+    let cmd = IdempotentCommand {
+        principal_id: principal_id.clone(),
+        idempotency_key: key.clone(),
+        body: json,
+        canonical_body: canonical.clone(),
+    };
+    let backend = Arc::clone(&state.backend);
+    let res = state
+        .idempotency_coalescer
+        .execute(
+            &principal_id,
+            op_id,
+            op_id,
+            &key,
+            &canonical,
+            || async move {
+                if pause {
+                    backend.pause_capture(cmd).await
+                } else {
+                    backend.resume_capture(cmd).await
+                }
+            },
+        )
+        .await;
+    match res {
+        Ok(outcome) => {
+            let headers = if outcome.replayed {
+                vec![("Idempotency-Replayed", "true")]
+            } else {
+                Vec::new()
+            };
+            let status = StatusCode::from_u16(outcome.status_code).unwrap_or(StatusCode::OK);
+            match outcome.body {
+                Some(ref val) => ctx.json_response(status, val, &headers),
+                None => ctx.empty_response(status, &headers),
+            }
+        }
+        Err(err) => ctx.error_response(err),
+    }
+}
+
 /// `POST /api/v1/capture/stop` (`stopCapture`)
 pub async fn stop_capture(
     State(state): State<Arc<GatewayState>>,

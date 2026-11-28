@@ -288,7 +288,7 @@ impl CaptureCoordinator {
                     let snap = self.build_status_snapshot_locked(&guard, runtime_json);
                     return Ok((Some(snap), None));
                 }
-                if guard.phase != CapturePhase::Recording {
+                if !matches!(guard.phase, CapturePhase::Recording | CapturePhase::Paused) {
                     return Err(guard.busy_error("stop capture"));
                 }
 
@@ -298,7 +298,7 @@ impl CaptureCoordinator {
                 let handle = ctx.handle.take().ok_or_else(|| {
                     StorageError::conflict("invalid_state", "missing active capture backend handle")
                 })?;
-                let last_progress = handle.progress();
+                let last_progress = ctx.snapshot_progress(handle.progress());
                 ctx.recording_stage = "finalizing".to_owned();
                 ctx.stop_reason = Some(StopReason::User);
                 ctx.last_progress = last_progress;
@@ -478,7 +478,7 @@ impl CaptureCoordinator {
                     return Err(guard.busy_error("safe-swap while finalizing without safe_swap"));
                 }
                 StopDecision::AlreadyStopping
-            } else if guard.phase != CapturePhase::Recording {
+            } else if !matches!(guard.phase, CapturePhase::Recording | CapturePhase::Paused) {
                 return Err(guard.busy_error("stop capture"));
             } else {
                 let ctx = guard.active.as_mut().ok_or_else(|| {
@@ -487,7 +487,7 @@ impl CaptureCoordinator {
                 let handle = ctx.handle.take().ok_or_else(|| {
                     StorageError::conflict("invalid_state", "missing active capture backend handle")
                 })?;
-                let last_progress = handle.progress();
+                let last_progress = ctx.snapshot_progress(handle.progress());
                 ctx.recording_stage = "finalizing".to_owned();
                 ctx.stop_reason = Some(req.reason);
                 ctx.last_progress = last_progress;

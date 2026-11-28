@@ -5,19 +5,20 @@ use super::events::{CaptureEventBroadcaster, CaptureEventSubscription};
 use super::receipts::{InFlightRegistration, InFlightTracker, ReceiptStore};
 use super::types::{
     ActiveCaptureHandle, ActiveCaptureTimer, BackendStartRequest, CAMERA_FOCUS_SET_SCHEMA,
-    CAPTURE_DIAGNOSTIC_EVENT_SCHEMA, CAPTURE_READINESS_SCHEMA, CAPTURE_SNAPSHOT_EVENT_SCHEMA,
-    CAPTURE_STATE_EVENT_SCHEMA, CAPTURE_STATUS_SCHEMA, CAPTURE_TIMER_SCHEMA,
-    CAPTURE_TIMER_SET_SCHEMA, CLOCK_CALIBRATION_SCHEMA, CameraFocusSetRequest, CameraFocusStatus,
-    CaptureBackend, CaptureBusyState, CaptureEventType, CaptureMode, CapturePhase,
-    CaptureProgressSnapshot, CaptureReadiness, CaptureReadinessStorage, CaptureSnapshotEventData,
-    CaptureSnapshotRecording, CaptureStartRequest, CaptureStatusSnapshot, CaptureTimerSetRequest,
-    CaptureTimerSettings, CaptureTimerStatus, CapturedArtifact, ClockSyncProbe, CoordinatorConfig,
-    IdempotentOutcome, MAX_CALIBRATION_FILE_BYTES, MAX_TIMER_DURATION_SECONDS,
-    RECORDING_STATE_SCHEMA, RETAINED_UNSUCCESSFUL_SCHEMA, RecordingDiagnostic, RecordingState,
-    RecordingStateProgress, RecordingStateStorage, RetainedUnsuccessfulSessionResource,
-    SAFE_SWAP_RECEIPT_RESOURCE_SCHEMA, SafeSwapReceiptResource, StopReason, TakeRequest,
-    VerificationCounter, map_start_volume_error, request_fingerprint, sanitize_diag_code,
-    sanitize_diag_message, validate_idempotency_key, validate_start_request,
+    CAPTURE_DIAGNOSTIC_EVENT_SCHEMA, CAPTURE_PAUSE_SCHEMA, CAPTURE_READINESS_SCHEMA,
+    CAPTURE_RESUME_SCHEMA, CAPTURE_SNAPSHOT_EVENT_SCHEMA, CAPTURE_STATE_EVENT_SCHEMA,
+    CAPTURE_STATUS_SCHEMA, CAPTURE_TIMER_SCHEMA, CAPTURE_TIMER_SET_SCHEMA,
+    CLOCK_CALIBRATION_SCHEMA, CameraFocusSetRequest, CameraFocusStatus, CaptureBackend,
+    CaptureBusyState, CaptureEventType, CaptureMode, CapturePhase, CaptureProgressSnapshot,
+    CaptureReadiness, CaptureReadinessStorage, CaptureSnapshotEventData, CaptureSnapshotRecording,
+    CaptureStartRequest, CaptureStatusSnapshot, CaptureTimerSetRequest, CaptureTimerSettings,
+    CaptureTimerStatus, CapturedArtifact, ClockSyncProbe, CoordinatorConfig, IdempotentOutcome,
+    MAX_CALIBRATION_FILE_BYTES, MAX_TIMER_DURATION_SECONDS, RECORDING_STATE_SCHEMA,
+    RETAINED_UNSUCCESSFUL_SCHEMA, RecordingDiagnostic, RecordingState, RecordingStateProgress,
+    RecordingStateStorage, RetainedUnsuccessfulSessionResource, SAFE_SWAP_RECEIPT_RESOURCE_SCHEMA,
+    SafeSwapReceiptResource, StopReason, TakeRequest, VerificationCounter, map_start_volume_error,
+    request_fingerprint, sanitize_diag_code, sanitize_diag_message, validate_idempotency_key,
+    validate_start_request,
 };
 use crate::audit::AuditLogger;
 use crate::catalog::BinarySessionCatalog;
@@ -72,11 +73,34 @@ pub(super) struct ActiveSessionContext {
     pub extra_logs: Vec<CapturedArtifact>,
     pub timer_deadline_ns: Option<u64>,
     pub timer_duration_seconds: Option<u32>,
+    pub paused_started_ns: Option<u64>,
+    pub paused_accumulated_ns: u64,
     pub handle: Option<Box<dyn ActiveCaptureHandle>>,
     pub _maintenance_lock: Option<Arc<FlockGuard>>,
 }
 
 impl ActiveSessionContext {
+    pub(super) fn effective_paused_ns(&self, now_ns: u64) -> u64 {
+        self.paused_accumulated_ns.saturating_add(
+            self.paused_started_ns
+                .map(|started| now_ns.saturating_sub(started))
+                .unwrap_or(0),
+        )
+    }
+
+    pub(super) fn snapshot_progress(
+        &self,
+        mut progress: CaptureProgressSnapshot,
+    ) -> CaptureProgressSnapshot {
+        let now_ns = monotonic_ns().unwrap_or(self.started_monotonic_ns);
+        let paused_secs = self.effective_paused_ns(now_ns.max(self.started_monotonic_ns)) as f64
+            / 1_000_000_000.0;
+        if progress.elapsed_seconds > 0.0 {
+            progress.elapsed_seconds = (progress.elapsed_seconds - paused_secs).max(0.0);
+        }
+        progress
+    }
+
     pub(super) fn metadata_snapshot(&self) -> SessionMetadata {
         SessionMetadata {
             session_id: self.session_id.clone(),
@@ -164,6 +188,7 @@ impl CoordinatorState {
             CapturePhase::Starting | CapturePhase::Recording => {
                 StorageError::capture_busy(CaptureBusyState::Recording, msg)
             }
+            CapturePhase::Paused => StorageError::capture_busy(CaptureBusyState::Paused, msg),
             CapturePhase::Stopping => {
                 let stage = self
                     .active
@@ -416,6 +441,7 @@ impl CaptureCoordinator {
             .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
         let state = match guard.phase {
             CapturePhase::Starting | CapturePhase::Recording => Some(CaptureBusyState::Recording),
+            CapturePhase::Paused => Some(CaptureBusyState::Paused),
             CapturePhase::Stopping => Some(
                 guard
                     .active
@@ -738,14 +764,19 @@ impl CaptureCoordinator {
             .state
             .lock()
             .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
-        let active = if guard.phase == CapturePhase::Recording {
+        let active = if matches!(guard.phase, CapturePhase::Recording | CapturePhase::Paused) {
             guard.active.as_ref().and_then(|ctx| {
                 let deadline = ctx.timer_deadline_ns?;
                 let duration = ctx.timer_duration_seconds?;
-                let remaining = if now_ns >= deadline {
+                let effective_now_ns = if guard.phase == CapturePhase::Paused {
+                    ctx.paused_started_ns.unwrap_or(now_ns)
+                } else {
+                    now_ns
+                };
+                let remaining = if effective_now_ns >= deadline {
                     0.0
                 } else {
-                    (deadline - now_ns) as f64 / 1_000_000_000.0
+                    (deadline - effective_now_ns) as f64 / 1_000_000_000.0
                 };
                 Some(ActiveCaptureTimer {
                     session_id: ctx.session_id.clone(),
@@ -1091,6 +1122,8 @@ impl CaptureCoordinator {
                 extra_logs: Vec::new(),
                 timer_deadline_ns,
                 timer_duration_seconds,
+                paused_started_ns: None,
+                paused_accumulated_ns: 0,
                 handle: None,
                 _maintenance_lock: maintenance_lock,
             });
@@ -1569,6 +1602,250 @@ impl CaptureCoordinator {
         Ok(status_snapshot)
     }
 
+    /// Pause an active `Recording` session (`POST /api/v1/capture/pause`).
+    pub fn pause_capture_for_principal(
+        &self,
+        idempotency_key: Option<&str>,
+        principal_id: &str,
+    ) -> StorageResult<IdempotentOutcome<CaptureStatusSnapshot>> {
+        self.set_capture_paused_for_principal(true, idempotency_key, principal_id)
+    }
+
+    /// Resume a `Paused` recording session (`POST /api/v1/capture/resume`).
+    pub fn resume_capture_for_principal(
+        &self,
+        idempotency_key: Option<&str>,
+        principal_id: &str,
+    ) -> StorageResult<IdempotentOutcome<CaptureStatusSnapshot>> {
+        self.set_capture_paused_for_principal(false, idempotency_key, principal_id)
+    }
+
+    fn set_capture_paused_for_principal(
+        &self,
+        target_paused: bool,
+        idempotency_key: Option<&str>,
+        principal_id: &str,
+    ) -> StorageResult<IdempotentOutcome<CaptureStatusSnapshot>> {
+        let op_name = if target_paused {
+            "pause_capture"
+        } else {
+            "resume_capture"
+        };
+        let action_label = if target_paused {
+            "pause capture"
+        } else {
+            "resume capture"
+        };
+        let req_hash = request_fingerprint(&serde_json::json!({
+            "schema": if target_paused { CAPTURE_PAUSE_SCHEMA } else { CAPTURE_RESUME_SCHEMA }
+        }))?;
+        let volume_writable_hint = self.volume.is_mounted_and_writable();
+
+        let mut inflight_guard = None;
+        if let Some(key) = idempotency_key {
+            validate_idempotency_key(key)?;
+            if let Some(cached) = self.receipts.lookup_idempotency(
+                principal_id,
+                op_name,
+                key,
+                &req_hash,
+                volume_writable_hint,
+            )? {
+                let snap: CaptureStatusSnapshot =
+                    serde_json::from_value(cached).map_err(|e| StorageError::Catalog {
+                        message: format!("corrupt cached {op_name} receipt: {e}"),
+                    })?;
+                return Ok(IdempotentOutcome {
+                    value: snap,
+                    replayed: true,
+                });
+            }
+            match self
+                .inflight
+                .acquire(principal_id, op_name, key, &req_hash)?
+            {
+                InFlightRegistration::Replayed(cached) => {
+                    let snap: CaptureStatusSnapshot =
+                        serde_json::from_value(cached).map_err(|e| StorageError::Catalog {
+                            message: format!("corrupt replayed {op_name} receipt: {e}"),
+                        })?;
+                    return Ok(IdempotentOutcome {
+                        value: snap,
+                        replayed: true,
+                    });
+                }
+                InFlightRegistration::Leader(leader) => {
+                    if let Some(cached) = self.receipts.lookup_idempotency(
+                        principal_id,
+                        op_name,
+                        key,
+                        &req_hash,
+                        volume_writable_hint,
+                    )? {
+                        let snap: CaptureStatusSnapshot = serde_json::from_value(cached.clone())
+                            .map_err(|e| StorageError::Catalog {
+                                message: format!("corrupt cached {op_name} receipt: {e}"),
+                            })?;
+                        leader.succeed(cached);
+                        return Ok(IdempotentOutcome {
+                            value: snap,
+                            replayed: true,
+                        });
+                    }
+                    inflight_guard = Some(leader);
+                }
+            }
+        }
+
+        let runtime_json = self.backend.runtime_observation().to_openapi_runtime_json();
+        let res: StorageResult<(
+            CaptureStatusSnapshot,
+            String,
+            u64,
+            String,
+            String,
+            String,
+            bool,
+        )> = (|| {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
+            let expected_phase = if target_paused {
+                CapturePhase::Recording
+            } else {
+                CapturePhase::Paused
+            };
+            let next_phase = if target_paused {
+                CapturePhase::Paused
+            } else {
+                CapturePhase::Recording
+            };
+            if guard.phase == next_phase {
+                let snap = self.build_status_snapshot_locked(&guard, runtime_json);
+                return Ok((
+                    snap,
+                    guard.authority_epoch.clone(),
+                    guard.source_revision,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    false,
+                ));
+            }
+            if guard.phase != expected_phase {
+                if matches!(guard.phase, CapturePhase::Idle | CapturePhase::Failed) {
+                    return Err(StorageError::conflict(
+                        "invalid_state",
+                        format!(
+                            "cannot {action_label} when device is {}",
+                            guard.phase.as_str()
+                        ),
+                    ));
+                }
+                return Err(guard.busy_error(action_label));
+            }
+            let stage_str = next_phase.as_str().to_owned();
+            let now_ns = monotonic_ns().unwrap_or(0);
+            {
+                let ctx = guard.active.as_mut().ok_or_else(|| {
+                    StorageError::conflict("invalid_state", "missing active session context")
+                })?;
+                let handle = ctx.handle.as_ref().ok_or_else(|| {
+                    StorageError::conflict("invalid_state", "missing active capture backend handle")
+                })?;
+                if target_paused {
+                    handle.pause()?;
+                    ctx.paused_started_ns = Some(now_ns.max(ctx.started_monotonic_ns));
+                } else {
+                    handle.resume()?;
+                    if let Some(paused_at) = ctx.paused_started_ns.take() {
+                        let delta = now_ns.saturating_sub(paused_at);
+                        ctx.paused_accumulated_ns = ctx.paused_accumulated_ns.saturating_add(delta);
+                        if let Some(deadline) = ctx.timer_deadline_ns.as_mut() {
+                            *deadline = deadline.saturating_add(delta);
+                        }
+                    }
+                }
+                ctx.recording_stage = stage_str.clone();
+            }
+            guard.transition(next_phase)?;
+            self.phase_cv.notify_all();
+            let snap = self.build_status_snapshot_locked(&guard, runtime_json);
+            let epoch = guard.authority_epoch.clone();
+            let rev = guard.source_revision;
+            let (sid, vid, gid) = guard
+                .active
+                .as_ref()
+                .map(|c| {
+                    (
+                        c.session_id.clone(),
+                        c.admission.volume_id.clone(),
+                        c.admission.generation_id.clone(),
+                    )
+                })
+                .unwrap_or_default();
+            Ok((snap, epoch, rev, sid, vid, gid, true))
+        })();
+
+        let (status_snapshot, epoch, rev, session_id, volume_id, generation_id, transitioned) =
+            match res {
+                Ok(v) => v,
+                Err(err) => {
+                    if let Some(leader) = inflight_guard {
+                        leader.fail(&err);
+                    }
+                    return Err(err);
+                }
+            };
+
+        if transitioned {
+            self.events.emit(
+                &epoch,
+                rev,
+                CaptureEventType::State,
+                Some(session_id.clone()),
+                json!({
+                    "schema": CAPTURE_STATE_EVENT_SCHEMA,
+                    "state": if target_paused { "paused" } else { "recording" },
+                    "volume_id": volume_id,
+                    "generation_id": generation_id,
+                }),
+            );
+            self.events.emit(
+                &epoch,
+                rev,
+                CaptureEventType::Snapshot,
+                Some(session_id),
+                serde_json::to_value(&status_snapshot.snapshot).unwrap_or(Value::Null),
+            );
+        }
+
+        if let Some(key) = idempotency_key
+            && let Ok(json_val) = serde_json::to_value(&status_snapshot)
+        {
+            self.receipts.store_idempotency(
+                principal_id,
+                op_name,
+                key,
+                &req_hash,
+                json_val.clone(),
+                volume_writable_hint,
+            );
+            if let Some(leader) = inflight_guard {
+                leader.succeed(json_val);
+            }
+        } else if let Some(leader) = inflight_guard {
+            let json_val = serde_json::to_value(&status_snapshot).unwrap_or(Value::Null);
+            leader.succeed(json_val);
+        }
+
+        Ok(IdempotentOutcome {
+            value: status_snapshot,
+            replayed: false,
+        })
+    }
+
     fn resolve_continuation_locked(
         &self,
         continuation_of: &str,
@@ -1928,19 +2205,27 @@ impl CaptureCoordinator {
         runtime_json: Value,
     ) -> CaptureStatusSnapshot {
         let (device_state, active_recording, retained_unsuccessful) = match guard.phase {
-            CapturePhase::Starting | CapturePhase::Recording => {
+            CapturePhase::Starting | CapturePhase::Recording | CapturePhase::Paused => {
+                let is_paused = guard.phase == CapturePhase::Paused;
+                let now_ns = monotonic_ns().unwrap_or(0);
                 let active_rec = guard.active.as_ref().map(|ctx| {
                     let progress = ctx
                         .handle
                         .as_ref()
                         .map(|h| h.progress())
                         .unwrap_or_default();
+                    let paused_secs = ctx.effective_paused_ns(now_ns.max(ctx.started_monotonic_ns))
+                        as f64
+                        / 1_000_000_000.0;
                     let elapsed_seconds = if progress.elapsed_seconds > 0.0 {
-                        progress.elapsed_seconds
+                        (progress.elapsed_seconds - paused_secs).max(0.0)
                     } else {
-                        monotonic_ns()
-                            .unwrap_or(ctx.started_monotonic_ns)
-                            .saturating_sub(ctx.started_monotonic_ns) as f64
+                        now_ns
+                            .max(ctx.started_monotonic_ns)
+                            .saturating_sub(ctx.started_monotonic_ns)
+                            .saturating_sub(
+                                ctx.effective_paused_ns(now_ns.max(ctx.started_monotonic_ns)),
+                            ) as f64
                             / 1_000_000_000.0
                     };
                     CaptureSnapshotRecording {
@@ -1972,7 +2257,7 @@ impl CaptureCoordinator {
                     }
                 });
                 let state_str = if active_rec.is_some() {
-                    "recording"
+                    if is_paused { "paused" } else { "recording" }
                 } else {
                     "blocked"
                 };

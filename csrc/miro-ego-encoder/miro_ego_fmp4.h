@@ -92,6 +92,14 @@ void miro_ego_bbuf_free(miro_ego_bbuf_t *buf);
 int miro_ego_fmp4_init(miro_ego_fmp4_t *mx, int fd, int hevc, int has_audio,
                        int eye_width, int height, uint32_t timescale);
 
+/*
+ * Builds ftyp + moov using extracted left/right parameter sets into `*out_hdr`
+ * and updates `mx->file_pos = out_hdr->len`. When `include_mehd == 0`, omits
+ * `mvex/mehd` so streaming writers never need to seek back into `moov`.
+ */
+int miro_ego_fmp4_build_header(miro_ego_fmp4_t *mx, const miro_ego_video_ps_t ps[2],
+                               miro_ego_bbuf_t *out_hdr, int include_mehd);
+
 /* Writes ftyp + moov using extracted left/right parameter sets. */
 int miro_ego_fmp4_write_header(miro_ego_fmp4_t *mx, const miro_ego_video_ps_t ps[2]);
 

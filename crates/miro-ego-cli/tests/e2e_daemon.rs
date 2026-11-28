@@ -1729,3 +1729,344 @@ async fn wave5_embedded_console_clock_guard_provenance_async_stop_network_busy_a
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_capture_pause_and_resume_preserves_continuity_and_supports_stop_from_paused() {
+    let encoder_bin = ensure_mock_encoder_bin();
+    let root = temp_test_dir("pause-resume");
+    let data_dir = root.join("data");
+    let system_dir = root.join("system-state");
+    let net_dir = root.join("net");
+    let run_dir = root.join("run");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&system_dir).unwrap();
+    fs::create_dir_all(&net_dir).unwrap();
+    fs::create_dir_all(&run_dir).unwrap();
+
+    let _volume_id = init_test_volume(&data_dir);
+    let device_cfg = make_lab_device_config(&data_dir, &system_dir);
+    let (net_sock, net_server) = spawn_test_network_rpc(&net_dir, &device_cfg.device.device_id);
+
+    let mut options = DaemonServeOptions::from_device_config(device_cfg, true);
+    options.capture_mode = CaptureModeKind::ShmEncoder {
+        encoder_bin,
+        segment_frames: 3,
+    };
+    options.listen_override = Some("127.0.0.1:0".parse().unwrap());
+    options.network_socket = Some(net_sock);
+    options.relaxed_volume = true;
+    options.run_dir = Some(run_dir);
+    options.release_paths = ReleaseManagerPaths {
+        install_root: root.join("opt"),
+        config_root: root.join("etc"),
+        state_root: system_dir,
+        deploy_state_root: root.join("var/lib/miro-ego-deploy"),
+        run_dir: root.join("deploy-run"),
+        system_root: root.join("sysroot"),
+    };
+
+    let bound = bind_daemon(options)
+        .await
+        .expect("bind pause-resume daemon");
+    let addr = bound.server.local_addr();
+    let origin = format!("http://{addr}");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let daemon_task = tokio::spawn(async move {
+        run_bound_daemon_with_shutdown(bound, async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    // 1. Pausing or resuming while idle returns 409 conflict.
+    let (idle_pause_code, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/pause",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(serde_json::to_vec(&json!({ "schema": "miro-ego.capture-pause.v1" })).unwrap()),
+    )
+    .await;
+    assert_eq!(idle_pause_code, 409);
+
+    let (idle_resume_code, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/resume",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(serde_json::to_vec(&json!({ "schema": "miro-ego.capture-resume.v1" })).unwrap()),
+    )
+    .await;
+    assert_eq!(idle_resume_code, 409);
+
+    // 2. Start -> record -> Pause -> verify frozen elapsed & readiness -> Resume -> record -> Stop.
+    let (start_code, _, start_body) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/start",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-start.v1",
+                "mode": "production",
+                "take": { "kind": "new" }
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(start_code, 202);
+    let start_doc: Value = serde_json::from_slice(&start_body).unwrap();
+    let session_1 = start_doc["snapshot"]["active_recording"]["recording_state"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    let (pause_code, _, pause_body) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/pause",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(serde_json::to_vec(&json!({ "schema": "miro-ego.capture-pause.v1" })).unwrap()),
+    )
+    .await;
+    assert_eq!(pause_code, 200);
+    let pause_doc: Value = serde_json::from_slice(&pause_body).unwrap();
+    assert_eq!(pause_doc["snapshot"]["device_state"], "paused");
+    assert_eq!(
+        pause_doc["snapshot"]["active_recording"]["recording_state"]["state"],
+        "paused"
+    );
+    let paused_elapsed_1 = pause_doc["snapshot"]["active_recording"]["recording_state"]["progress"]
+        ["elapsed_seconds"]
+        .as_f64()
+        .unwrap();
+
+    // Calling pause again while already paused is idempotent (200 OK).
+    let (pause_again_code, _, pause_again_body) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/pause",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(serde_json::to_vec(&json!({ "schema": "miro-ego.capture-pause.v1" })).unwrap()),
+    )
+    .await;
+    assert_eq!(pause_again_code, 200);
+    let pause_again_doc: Value = serde_json::from_slice(&pause_again_body).unwrap();
+    assert_eq!(pause_again_doc["snapshot"]["device_state"], "paused");
+
+    tokio::time::sleep(Duration::from_millis(160)).await;
+
+    let (status_paused_code, _, status_paused_body) =
+        http_request(addr, Method::GET, "/api/v1/capture/status", &[], None).await;
+    assert_eq!(status_paused_code, 200);
+    let status_paused_doc: Value = serde_json::from_slice(&status_paused_body).unwrap();
+    assert_eq!(status_paused_doc["snapshot"]["device_state"], "paused");
+    let paused_elapsed_2 = status_paused_doc["snapshot"]["active_recording"]["recording_state"]
+        ["progress"]["elapsed_seconds"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        (paused_elapsed_2 - paused_elapsed_1).abs() < 0.02,
+        "elapsed_seconds must stay frozen while paused ({paused_elapsed_1} vs {paused_elapsed_2})"
+    );
+
+    let (ready_code, _, ready_body) =
+        http_request(addr, Method::GET, "/api/v1/capture/readiness", &[], None).await;
+    assert_eq!(ready_code, 200);
+    let ready_doc: Value = serde_json::from_slice(&ready_body).unwrap();
+    assert_eq!(ready_doc["allowed"], false);
+    assert_eq!(ready_doc["code"], "capture_busy");
+
+    let (resume_code, _, resume_body) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/resume",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(serde_json::to_vec(&json!({ "schema": "miro-ego.capture-resume.v1" })).unwrap()),
+    )
+    .await;
+    assert_eq!(resume_code, 200);
+    let resume_doc: Value = serde_json::from_slice(&resume_body).unwrap();
+    assert_eq!(resume_doc["snapshot"]["device_state"], "recording");
+    assert_eq!(
+        resume_doc["snapshot"]["active_recording"]["recording_state"]["state"],
+        "recording"
+    );
+
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    let (stop_code, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/stop",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-stop.v1",
+                "reason": "user"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(stop_code, 202);
+    let _ = wait_for_capture_idle(addr).await;
+
+    let (m1_code, _, m1_raw) = http_request(
+        addr,
+        Method::GET,
+        &format!("/api/v1/sessions/{session_1}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(m1_code, 200);
+    let validator = SchemaValidator::new(DEVICE_SESSION_V2_SCHEMA).expect("compile v2 schema");
+    assert!(
+        validator
+            .is_valid(std::str::from_utf8(&m1_raw).unwrap())
+            .unwrap()
+    );
+    let m1_doc: Value = serde_json::from_slice(&m1_raw).unwrap();
+    assert_eq!(m1_doc["integrity"]["dropped_frames"], 0);
+    assert!(m1_doc["frames"]["count"].as_u64().unwrap() >= 4);
+    let mp4_sha_1 = m1_doc["media"]["artifact"]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 3. Start -> record -> Pause -> artifact download returns 423 (current_state=paused) -> Stop directly from Paused.
+    let (start2_code, _, start2_body) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/start",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-start.v1",
+                "mode": "production",
+                "take": { "kind": "new" }
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(start2_code, 202);
+    let start2_doc: Value = serde_json::from_slice(&start2_body).unwrap();
+    let session_2 = start2_doc["snapshot"]["active_recording"]["recording_state"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    let (pause2_code, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/pause",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(serde_json::to_vec(&json!({ "schema": "miro-ego.capture-pause.v1" })).unwrap()),
+    )
+    .await;
+    assert_eq!(pause2_code, 200);
+
+    let (art_busy_code, _, art_busy_body) = http_request(
+        addr,
+        Method::GET,
+        &format!("/api/v1/sessions/{session_1}/artifacts/{mp4_sha_1}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(art_busy_code, 423);
+    let art_busy_doc: Value = serde_json::from_slice(&art_busy_body).unwrap();
+    assert_eq!(
+        art_busy_doc["error"]["details"]["current_state"], "paused",
+        "artifact busy error while paused must report current_state=paused"
+    );
+
+    let (stop2_code, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/stop",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-stop.v1",
+                "reason": "user"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(stop2_code, 202);
+    let _ = wait_for_capture_idle(addr).await;
+
+    let (m2_code, _, m2_raw) = http_request(
+        addr,
+        Method::GET,
+        &format!("/api/v1/sessions/{session_2}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(m2_code, 200);
+    assert!(
+        validator
+            .is_valid(std::str::from_utf8(&m2_raw).unwrap())
+            .unwrap()
+    );
+    let m2_doc: Value = serde_json::from_slice(&m2_raw).unwrap();
+    assert!(m2_doc["frames"]["count"].as_u64().unwrap() >= 2);
+
+    let _ = shutdown_tx.send(());
+    daemon_task
+        .await
+        .expect("join pause-resume daemon")
+        .expect("clean pause-resume daemon exit");
+    net_server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}

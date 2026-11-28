@@ -2666,6 +2666,16 @@ const Api = Object.freeze({
       })
     ).then(validateCaptureStatus);
   },
+  pauseCapture: () =>
+    apiJson(
+      "/capture/pause",
+      commandInit({ schema: "miro-ego.capture-pause.v1" })
+    ).then(validateCaptureStatus),
+  resumeCapture: () =>
+    apiJson(
+      "/capture/resume",
+      commandInit({ schema: "miro-ego.capture-resume.v1" })
+    ).then(validateCaptureStatus),
   stopCapture: (reason = "user") =>
     apiJson(
       "/capture/stop",
@@ -3035,7 +3045,7 @@ function reduceState(state, action) {
     case "capture.snapshot": {
       if (isOlderAuthorityRevision(state.capture, action.payload)) return state;
       const devState = action.payload.snapshot.device_state;
-      const keepProgress = ["recording", "finalizing", "encoding", "verifying"].includes(devState);
+      const keepProgress = ["recording", "paused", "finalizing", "encoding", "verifying"].includes(devState);
       return {
         ...state,
         capture: action.payload,
@@ -3045,7 +3055,7 @@ function reduceState(state, action) {
     case "capture.state-projected": {
       if (!state.capture || isOlderAuthorityRevision(state.capture, action.event)) return state;
       const nextState = action.event.data.state;
-      if (!["recording", "finalizing", "encoding", "verifying"].includes(nextState)) return state;
+      if (!["recording", "paused", "finalizing", "encoding", "verifying"].includes(nextState)) return state;
       const prevSnap = state.capture.snapshot;
       const prevActive = prevSnap.active_recording;
       return {
@@ -3805,6 +3815,36 @@ class ConsoleStore {
     }
   };
 
+  pauseCapture = async () => {
+    if (this.state.commandPending || this.state.connection !== "connected") return;
+    this.dispatch({ type: "command.pending" });
+    try {
+      const snap = await Api.pauseCapture();
+      if (snap) this.dispatch({ type: "capture.snapshot", payload: snap });
+      await this.refreshCapture();
+      this.dispatch({ type: "command.succeeded" });
+    } catch (err) {
+      this.dispatch({ type: "command.failed", error: toUiError(err) });
+    } finally {
+      this.dispatch({ type: "command.settled" });
+    }
+  };
+
+  resumeCapture = async () => {
+    if (this.state.commandPending || this.state.connection !== "connected") return;
+    this.dispatch({ type: "command.pending" });
+    try {
+      const snap = await Api.resumeCapture();
+      if (snap) this.dispatch({ type: "capture.snapshot", payload: snap });
+      await this.refreshCapture();
+      this.dispatch({ type: "command.succeeded" });
+    } catch (err) {
+      this.dispatch({ type: "command.failed", error: toUiError(err) });
+    } finally {
+      this.dispatch({ type: "command.settled" });
+    }
+  };
+
   stopCapture = async (reason = "user") => {
     if (this.state.commandPending || this.state.connection !== "connected") return;
     const activeSessionId =
@@ -4158,6 +4198,7 @@ const DEVICE_STATE_LABELS = {
   encoding: "编码中",
   finalizing: "正在结束",
   idle: "待机",
+  paused: "已暂停",
   recording: "录制中",
   verifying: "正在校验封存",
 };
@@ -4983,6 +5024,8 @@ function BottomCommandDeck({ state }) {
 
   const connected = state.connection === "connected";
   const isRecording = deviceState === "recording";
+  const isPaused = deviceState === "paused";
+  const isRecordingOrPaused = isRecording || isPaused;
   const isFinalizingChain = ["finalizing", "encoding", "verifying"].includes(deviceState ?? "");
   const elapsed = useSmoothElapsedSeconds(
     progress?.elapsed_seconds ?? 0,
@@ -5002,7 +5045,7 @@ function BottomCommandDeck({ state }) {
     storageWritable &&
     deviceState === "idle" &&
     !state.commandPending;
-  const canStop = connected && isRecording && !state.commandPending;
+  const canStop = connected && isRecordingOrPaused && !state.commandPending;
 
   const calCap = state.device?.capabilities.calibration_capture;
   const calEnabled = calCap?.enabled === true;
@@ -5013,11 +5056,11 @@ function BottomCommandDeck({ state }) {
       ? CALIBRATION_DISABLED_LABELS[calCap.disabled_reason] ?? "标定不可用"
       : "设备未报告标定录制能力";
   const isCalSelected = captureMode === "calibration" && calEnabled;
-  const shutterEnabled = isRecording ? canStop : isCalSelected ? canStartCal : canStartProd;
+  const shutterEnabled = isRecordingOrPaused ? canStop : isCalSelected ? canStartCal : canStartProd;
 
   const shutterLabel = state.commandPending
     ? "正在发送"
-    : isRecording
+    : isRecordingOrPaused
       ? "结束录制"
       : isFinalizingChain
         ? DEVICE_STATE_LABELS[deviceState] ?? "正在处理"
@@ -5064,7 +5107,7 @@ function BottomCommandDeck({ state }) {
         class: "command-form",
         onSubmit: (ev) => {
           ev.preventDefault();
-          if (isRecording) {
+          if (isRecordingOrPaused) {
             if (canStop) Store.stopCapture("user");
           } else if (isCalSelected) {
             if (canStartCal) Store.startCapture(sessionName, "calibration");
@@ -5094,14 +5137,14 @@ function BottomCommandDeck({ state }) {
                   h("button", {
                     type: "button",
                     "aria-pressed": captureMode === "record",
-                    disabled: isRecording || isFinalizingChain || state.commandPending,
+                    disabled: isRecordingOrPaused || isFinalizingChain || state.commandPending,
                     onClick: () => setCaptureMode("record"),
                     children: "录制",
                   }),
                   h("button", {
                     type: "button",
                     "aria-pressed": captureMode === "calibration",
-                    disabled: isRecording || isFinalizingChain || state.commandPending || !calEnabled,
+                    disabled: isRecordingOrPaused || isFinalizingChain || state.commandPending || !calEnabled,
                     title: calReasonText,
                     "aria-describedby": calEnabled ? undefined : "calibration-reason",
                     onClick: () => {
@@ -5117,7 +5160,7 @@ function BottomCommandDeck({ state }) {
               h("button", {
                 type: "submit",
                 class: "shutter",
-                "data-recording": String(isRecording),
+                "data-recording": String(isRecordingOrPaused),
                 "aria-label": shutterLabel,
                 title: shutterLabel,
                 disabled: !shutterEnabled,
@@ -5128,6 +5171,16 @@ function BottomCommandDeck({ state }) {
                 "aria-hidden": "true",
                 children: shutterLabel,
               }),
+              isRecordingOrPaused
+                ? h("button", {
+                    type: "button",
+                    class: "quiet-btn",
+                    "data-testid": "pause-resume-button",
+                    disabled: !connected || state.commandPending,
+                    onClick: () => (isPaused ? Store.resumeCapture() : Store.pauseCapture()),
+                    children: isPaused ? "继续录制" : "暂停录制",
+                  })
+                : null,
               h("div", {
                 class: "capture-preferences",
                 children: [
@@ -5138,7 +5191,7 @@ function BottomCommandDeck({ state }) {
                   h(CaptureTimerControl, {
                     connected,
                     idle: deviceState === "idle" && !state.commandPending,
-                    sessionId: isRecording ? activeRec?.session_id ?? null : null,
+                    sessionId: isRecordingOrPaused ? activeRec?.session_id ?? null : null,
                   }),
                 ],
               }),

@@ -600,21 +600,34 @@ impl AuthoritativeNetworkController {
                                 security: wifi.security,
                                 psk: None,
                             };
-                            let connected_ok = self
+                            let already_healthy = self
                                 .core
                                 .backend
-                                .activate_connection(
-                                    lkg_profile,
-                                    self.core.backend.wifi_interface(),
-                                    self.core.config.activation_wait_secs,
-                                    true,
-                                )
-                                .and_then(|()| {
-                                    self.core
+                                .verify_activated_profile(lkg_profile, &spec)
+                                .is_ok()
+                                || (!self.core.is_rescue_hotspot_active_on_wlan()
+                                    && self
+                                        .core
                                         .backend
-                                        .verify_activated_profile(lkg_profile, &spec)
-                                        .map(|_| ())
-                                });
+                                        .is_wifi_connected_to_ssid_healthy(&wifi.ssid));
+                            let connected_ok = if already_healthy {
+                                Ok(())
+                            } else {
+                                self.core
+                                    .backend
+                                    .activate_connection(
+                                        lkg_profile,
+                                        self.core.backend.wifi_interface(),
+                                        self.core.config.activation_wait_secs,
+                                        true,
+                                    )
+                                    .and_then(|()| {
+                                        self.core
+                                            .backend
+                                            .verify_activated_profile(lkg_profile, &spec)
+                                            .map(|_| ())
+                                    })
+                            };
                             if connected_ok.is_ok() {
                                 let _ = self
                                     .core
@@ -673,21 +686,29 @@ impl AuthoritativeNetworkController {
         if full.verified || !latest_unhealthy {
             if let Some(lkg_eth) = &full.lkg_ethernet_profile {
                 if self.core.backend.profile_path(lkg_eth).is_file() {
-                    let connected_ok = self
+                    let already_healthy = self
                         .core
                         .backend
-                        .activate_connection(
-                            lkg_eth,
-                            self.core.backend.ethernet_interface(),
-                            self.core.config.activation_wait_secs,
-                            false,
-                        )
-                        .and_then(|()| {
-                            self.core
-                                .backend
-                                .verify_activated_profile(lkg_eth, spec)
-                                .map(|_| ())
-                        });
+                        .verify_activated_profile(lkg_eth, spec)
+                        .is_ok();
+                    let connected_ok = if already_healthy {
+                        Ok(())
+                    } else {
+                        self.core
+                            .backend
+                            .activate_connection(
+                                lkg_eth,
+                                self.core.backend.ethernet_interface(),
+                                self.core.config.activation_wait_secs,
+                                false,
+                            )
+                            .and_then(|()| {
+                                self.core
+                                    .backend
+                                    .verify_activated_profile(lkg_eth, spec)
+                                    .map(|_| ())
+                            })
+                    };
                     if connected_ok.is_ok() {
                         let _ = self
                             .core
@@ -844,7 +865,186 @@ impl AuthoritativeNetworkController {
         if mode == WatchdogMode::WifiClient && self.core.is_rescue_hotspot_active_on_wlan() {
             return Ok(WatchdogMode::Defer);
         }
+        if mode == WatchdogMode::Defer
+            && snap.desired.mode == DesiredMode::WifiClient
+            && snap.verified
+            && snap.transaction.current.is_none()
+            && snap
+                .transaction
+                .latest
+                .as_ref()
+                .is_some_and(|tx| tx.status == TransactionStatus::Rescued)
+            && !self.core.is_rescue_hotspot_active_on_wlan()
+            && snap
+                .desired
+                .wifi_client
+                .as_ref()
+                .is_some_and(|w| self.core.backend.is_wifi_connected_to_ssid_healthy(&w.ssid))
+        {
+            let _ = self
+                .core
+                .state
+                .record_startup_wifi_recovered(utc_now_iso8601());
+            return Ok(WatchdogMode::WifiClient);
+        }
         Ok(mode)
+    }
+
+    /// Non-disruptively attempt reconnecting from an idle passive rescue hotspot back to the
+    /// verified `lkg_wifi_profile` when `desired.mode == wifi-client` and zero stations are
+    /// associated to the rescue AP. Restores the rescue AP immediately on failure.
+    pub fn try_rescue_reconnect(&self) -> NetworkResult<serde_json::Value> {
+        if self.core.is_busy()? {
+            return Ok(serde_json::json!({
+                "action": "skipped",
+                "reason": "controller_busy",
+            }));
+        }
+        let Ok(_lock) =
+            acquire_network_operation_lock(&self.core.config.run_dir, LockMode::Exclusive, true)
+        else {
+            return Ok(serde_json::json!({
+                "action": "skipped",
+                "reason": "lock_busy",
+            }));
+        };
+        if self.core.is_busy()? {
+            return Ok(serde_json::json!({
+                "action": "skipped",
+                "reason": "controller_busy",
+            }));
+        }
+
+        let full = self.core.state.full_state()?;
+        if full.desired.mode != DesiredMode::WifiClient {
+            return Ok(serde_json::json!({
+                "action": "skipped",
+                "reason": "desired_mode_not_wifi_client",
+            }));
+        }
+        if !full.saved || !full.verified {
+            return Ok(serde_json::json!({
+                "action": "skipped",
+                "reason": "wifi_client_not_verified",
+            }));
+        }
+        if full.transaction.current.is_some() {
+            return Ok(serde_json::json!({
+                "action": "skipped",
+                "reason": "transaction_active",
+            }));
+        }
+        let (Some(lkg_profile), Some(wifi)) = (&full.lkg_wifi_profile, &full.desired.wifi_client)
+        else {
+            return Ok(serde_json::json!({
+                "action": "skipped",
+                "reason": "missing_lkg_profile",
+            }));
+        };
+        if !self.core.backend.profile_path(lkg_profile).is_file() {
+            return Ok(serde_json::json!({
+                "action": "skipped",
+                "reason": "missing_lkg_profile",
+            }));
+        }
+        if !self.core.is_rescue_hotspot_active_on_wlan() {
+            if self
+                .core
+                .backend
+                .is_wifi_connected_to_ssid_healthy(&wifi.ssid)
+                && full
+                    .transaction
+                    .latest
+                    .as_ref()
+                    .is_some_and(|tx| tx.status == TransactionStatus::Rescued)
+            {
+                let _ = self
+                    .core
+                    .state
+                    .record_startup_wifi_recovered(utc_now_iso8601());
+            }
+            return Ok(serde_json::json!({
+                "action": "skipped",
+                "reason": "rescue_hotspot_not_active",
+            }));
+        }
+
+        match self.core.backend.ap_station_count() {
+            Ok(0) => {}
+            Ok(count) => {
+                return Ok(serde_json::json!({
+                    "action": "skipped",
+                    "reason": "ap_clients_connected",
+                    "station_count": count,
+                }));
+            }
+            Err(err) => {
+                return Ok(serde_json::json!({
+                    "action": "skipped",
+                    "reason": "station_check_failed",
+                    "detail": err.to_string(),
+                }));
+            }
+        }
+
+        if let Ok(networks) = self.core.backend.scan_wifi() {
+            if !networks.is_empty()
+                && !networks
+                    .iter()
+                    .any(|n| n.ssid.as_deref() == Some(wifi.ssid.as_str()))
+            {
+                return Ok(serde_json::json!({
+                    "action": "skipped",
+                    "reason": "ssid_not_visible",
+                }));
+            }
+        }
+
+        let spec = ProfileSpec::WifiClient {
+            ssid: wifi.ssid.clone(),
+            security: wifi.security,
+            psk: None,
+        };
+        let reconnect_res = self
+            .core
+            .backend
+            .activate_connection(
+                lkg_profile,
+                self.core.backend.wifi_interface(),
+                self.core.config.activation_wait_secs,
+                true,
+            )
+            .and_then(|()| {
+                self.core
+                    .backend
+                    .verify_activated_profile(lkg_profile, &spec)
+                    .map(|_| ())
+            });
+
+        match reconnect_res {
+            Ok(()) => {
+                let _ = self
+                    .core
+                    .backend
+                    .promote_wifi_client_autoconnect(lkg_profile);
+                let _ = self
+                    .core
+                    .state
+                    .record_startup_wifi_recovered(utc_now_iso8601());
+                Ok(serde_json::json!({
+                    "action": "reconnected",
+                    "ssid": wifi.ssid,
+                }))
+            }
+            Err(err) => {
+                let rescue_restored = self.core.activate_rescue_hotspot_locked().is_ok();
+                Ok(serde_json::json!({
+                    "action": "kept_rescue",
+                    "rescue_restored": rescue_restored,
+                    "reason": err.to_string(),
+                }))
+            }
+        }
     }
 
     /// Scan Wi-Fi networks while holding a shared `network-operation.lock` across the scan,
@@ -2203,6 +2403,8 @@ mod tests {
         active_eth_route: Option<String>,
         fail_client_activation: bool,
         fail_rescue_activation: bool,
+        ap_stations: usize,
+        fail_station_dump: bool,
         calls: Vec<Vec<String>>,
     }
 
@@ -2222,6 +2424,8 @@ mod tests {
                     active_eth_route: None,
                     fail_client_activation,
                     fail_rescue_activation: false,
+                    ap_stations: 0,
+                    fail_station_dump: false,
                     calls: Vec::new(),
                 }),
             })
@@ -2231,13 +2435,32 @@ mod tests {
     impl CommandRunner for MockNmcli {
         fn run(
             &self,
-            _program: &str,
+            program: &str,
             args: &[&str],
             _timeout: Duration,
         ) -> NetworkResult<CommandOutput> {
             let mut st = self.inner.lock().unwrap();
             st.calls
                 .push(args.iter().map(|s| (*s).to_owned()).collect());
+
+            if program == "iw" && args.ends_with(&["station", "dump"]) {
+                if st.fail_station_dump {
+                    return Ok(CommandOutput {
+                        exit_code: 237,
+                        stdout: String::new(),
+                        stderr: "command failed: No such device (-19)".to_owned(),
+                    });
+                }
+                let mut stdout = String::new();
+                for idx in 0..st.ap_stations {
+                    stdout.push_str(&format!("Station aa:bb:cc:dd:ee:{idx:02x} (on wlan0)\n"));
+                }
+                return Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout,
+                    stderr: String::new(),
+                });
+            }
 
             if args == ["connection", "reload"] {
                 return Ok(CommandOutput {
@@ -3103,6 +3326,141 @@ mod tests {
         .unwrap();
         assert_eq!(ctrl3.status().unwrap().mode, crate::NetworkMode::Offline);
         assert!(ctrl3.controller_status().unwrap().verified);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn non_disruptive_startup_and_idle_rescue_reconnect_preserve_active_sessions() {
+        let root = temp_root("rescue-reconnect");
+        let state_path = root.join("network-state.json");
+        let mock = MockNmcli::new(false);
+        let backend = NmcliBackend::new(mock.clone(), root.join("profiles"), "wlan0", "eth0");
+        let state = NetworkStateStore::open_or_init(&state_path).unwrap();
+        let cfg = ControllerConfig::new("rdk-x5-nondisrupt", root.join("run"))
+            .with_synchronous_mutations(true);
+        let ctrl = AuthoritativeNetworkController::new(backend, state, cfg).unwrap();
+
+        // Explicit hotspot mode must never auto-reconnect via try_rescue_reconnect.
+        let skip_hotspot = ctrl.try_rescue_reconnect().unwrap();
+        assert_eq!(skip_hotspot["action"], "skipped");
+        assert_eq!(skip_hotspot["reason"], "desired_mode_not_wifi_client");
+
+        // Commit a verified WifiClient profile.
+        let cred = ctrl.create_credential("valid-passphrase-123").unwrap();
+        let committed = ctrl
+            .apply(
+                "client-1",
+                "idem-wifi-ok",
+                &ApplyDesiredState {
+                    mode: DesiredMode::WifiClient,
+                    wifi_client: Some(ApplyWifiClient {
+                        ssid: "LabWiFi".to_owned(),
+                        security: WifiSecurity::Wpa2Personal,
+                        credential_ref: Some(cred.credential_ref),
+                    }),
+                    ethernet: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(committed.final_status, TransactionStatus::Committed);
+
+        // 1. Restarting controller on the SAME already-connected MockNmcli must NOT call `connection up`!
+        drop(ctrl);
+        mock.inner.lock().unwrap().calls.clear();
+        let backend_restart =
+            NmcliBackend::new(mock.clone(), root.join("profiles"), "wlan0", "eth0");
+        let state_restart = NetworkStateStore::open_or_init(&state_path).unwrap();
+        let ctrl_restart = AuthoritativeNetworkController::new(
+            backend_restart,
+            state_restart,
+            ControllerConfig::new("rdk-x5-nondisrupt", root.join("run")),
+        )
+        .unwrap();
+        assert!(
+            !mock
+                .inner
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .any(|c| c.contains(&"up".to_owned())),
+            "reconcile_startup must not tear down or re-up an already healthy Wi-Fi client"
+        );
+        assert_eq!(
+            ctrl_restart.watchdog_mode().unwrap(),
+            WatchdogMode::WifiClient
+        );
+
+        // 2. Simulate transient router outage at boot -> enters passive rescue hotspot (`Rescued`, `Defer`).
+        drop(ctrl_restart);
+        let mock_rescue = MockNmcli::new(true);
+        let backend_rescue =
+            NmcliBackend::new(mock_rescue.clone(), root.join("profiles"), "wlan0", "eth0");
+        let state_rescue = NetworkStateStore::open_or_init(&state_path).unwrap();
+        let ctrl_rescue = AuthoritativeNetworkController::new(
+            backend_rescue,
+            state_rescue,
+            ControllerConfig::new("rdk-x5-nondisrupt", root.join("run")),
+        )
+        .unwrap();
+        assert_eq!(ctrl_rescue.watchdog_mode().unwrap(), WatchdogMode::Defer);
+
+        // 3. When >=1 station is associated to the rescue AP, try_rescue_reconnect MUST skip!
+        mock_rescue.inner.lock().unwrap().ap_stations = 1;
+        mock_rescue.inner.lock().unwrap().fail_client_activation = false;
+        let skip_client = ctrl_rescue.try_rescue_reconnect().unwrap();
+        assert_eq!(skip_client["action"], "skipped");
+        assert_eq!(skip_client["reason"], "ap_clients_connected");
+        assert_eq!(skip_client["station_count"], 1);
+        assert_eq!(
+            ctrl_rescue.status().unwrap().mode,
+            crate::NetworkMode::Hotspot
+        );
+
+        // Fail-closed if `iw station dump` fails!
+        mock_rescue.inner.lock().unwrap().ap_stations = 0;
+        mock_rescue.inner.lock().unwrap().fail_station_dump = true;
+        let skip_iw_err = ctrl_rescue.try_rescue_reconnect().unwrap();
+        assert_eq!(skip_iw_err["action"], "skipped");
+        assert_eq!(skip_iw_err["reason"], "station_check_failed");
+
+        // 4. When 0 stations are connected, if router is still failing, rescue AP is restored immediately!
+        mock_rescue.inner.lock().unwrap().fail_station_dump = false;
+        mock_rescue.inner.lock().unwrap().fail_client_activation = true;
+        let kept = ctrl_rescue.try_rescue_reconnect().unwrap();
+        assert_eq!(kept["action"], "kept_rescue");
+        assert_eq!(kept["rescue_restored"], true);
+        assert_eq!(
+            ctrl_rescue.status().unwrap().mode,
+            crate::NetworkMode::Hotspot
+        );
+        assert_eq!(ctrl_rescue.watchdog_mode().unwrap(), WatchdogMode::Defer);
+
+        // 5. When 0 stations are connected and router recovers, try_rescue_reconnect reconnects & clears Defer!
+        mock_rescue.inner.lock().unwrap().fail_client_activation = false;
+        let reconnected = ctrl_rescue.try_rescue_reconnect().unwrap();
+        assert_eq!(reconnected["action"], "reconnected");
+        assert_eq!(reconnected["ssid"], "LabWiFi");
+        assert_eq!(
+            ctrl_rescue.status().unwrap().mode,
+            crate::NetworkMode::Station
+        );
+        assert_eq!(
+            ctrl_rescue.watchdog_mode().unwrap(),
+            WatchdogMode::WifiClient
+        );
+
+        // 6. Also verify manual Wi-Fi reconnect auto-clears stale `Rescued` defer in `watchdog_mode()`!
+        ctrl_rescue
+            .state_store()
+            .record_startup_rescue_preserving_verified(true, "2026-11-28T12:00:00Z".to_owned())
+            .unwrap();
+        assert_eq!(
+            ctrl_rescue.watchdog_mode().unwrap(),
+            WatchdogMode::WifiClient,
+            "watchdog_mode must auto-clear stale Rescued defer when wlan0 is already healthy on desired SSID"
+        );
 
         fs::remove_dir_all(root).unwrap();
     }

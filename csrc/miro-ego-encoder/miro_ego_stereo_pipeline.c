@@ -100,8 +100,11 @@ struct miro_ego_pipeline {
     void *split_ctx;
     int split_ops_initialized;
 
-    /* Reusable 256 KiB page-aligned read buffer for finalizing session.mp4 SHA-256. */
+    /* Reusable 256 KiB page-aligned buffer & incremental streaming SHA-256 for O(1) seal. */
     void *seal_io_buf;
+    miro_ego_sha256_ctx_t stream_sha;
+    uint64_t stream_sha_bytes;
+    int stream_sha_init;
 
     media_codec_context_t decoder;
     eye_t eyes[MIRO_EGO_EYES];
@@ -537,6 +540,10 @@ static void *writer_thread_main(void *argument)
                 fail(pipeline, "fragment_write_failed: index=%d: %s",
                      job->index, strerror(errno));
             } else {
+                if (pipeline->stream_sha_init && job->len > 0u) {
+                    miro_ego_sha256_update(&pipeline->stream_sha, job->data, job->len);
+                    pipeline->stream_sha_bytes += (uint64_t)job->len;
+                }
                 unsigned long long fs0 = monotonic_time_ns();
                 if (durable_sync_fd(fd) != 0) {
                     fail(pipeline, "fragment_sync_failed: index=%d: %s",
@@ -659,6 +666,7 @@ static void *mux_combiner_thread_main(void *argument)
             }
 
             if (writable && !mx_opened) {
+                miro_ego_bbuf_t hdr_buf = {0};
                 do {
                     out_fd = open(abs_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
                                   0640);
@@ -671,11 +679,18 @@ static void *mux_combiner_thread_main(void *argument)
                                               pipeline->audio_tracks, pipeline->eye_width,
                                               pipeline->config.height,
                                               pipeline->timescale) != 0 ||
-                           miro_ego_fmp4_write_header(&mx, ps) != 0 ||
+                           miro_ego_fmp4_build_header(&mx, ps, &hdr_buf, 0) != 0 ||
+                           write_all_fd(out_fd, hdr_buf.data, hdr_buf.len) != 0 ||
                            durable_sync_fd(out_fd) != 0) {
+                    miro_ego_bbuf_free(&hdr_buf);
                     fail(pipeline, "muxer_header_failed: %s", rel_path);
                     writable = 0;
                 } else {
+                    miro_ego_sha256_init(&pipeline->stream_sha);
+                    miro_ego_sha256_update(&pipeline->stream_sha, hdr_buf.data, hdr_buf.len);
+                    pipeline->stream_sha_bytes = (uint64_t)hdr_buf.len;
+                    pipeline->stream_sha_init = 1;
+                    miro_ego_bbuf_free(&hdr_buf);
                     pthread_mutex_lock(&pipeline->writer_lock);
                     pipeline->writer_fd = out_fd;
                     pthread_mutex_unlock(&pipeline->writer_lock);
@@ -687,7 +702,7 @@ static void *mux_combiner_thread_main(void *argument)
                 uint32_t dur = (sb != NULL && sb->duration_ticks > 0u)
                                    ? sb->duration_ticks
                                    : default_dur;
-                uint64_t sample_no = (sb != NULL) ? sb->sample_number : total_ticks;
+                uint64_t sample_no = total_ticks;
 
                 if (pipeline->audio_tracks > 0) {
                     const int16_t *pcm_ptr = NULL;
@@ -871,7 +886,6 @@ static void *mux_combiner_thread_main(void *argument)
         unsigned long long seal_started = monotonic_time_ns();
         if (miro_ego_fmp4_build_mfra(&mx, &mfra_buf) != 0 ||
             write_all_fd(out_fd, mfra_buf.data, mfra_buf.len) != 0 ||
-            miro_ego_fmp4_patch_moov_durations(&mx, out_fd, total_ticks) != 0 ||
             durable_sync_fd(out_fd) != 0) {
             fail(pipeline, "segment_seal_failed: finalize %s: %s",
                  rel_path, strerror(errno));
@@ -879,20 +893,22 @@ static void *mux_combiner_thread_main(void *argument)
             struct stat st;
             memset(&st, 0, sizeof(st));
             char sha256_hex[MIRO_EGO_SHA256_HEX_LEN] = {0};
-            unsigned long long hashed_bytes = 0ULL;
+            uint8_t digest[MIRO_EGO_SHA256_DIGEST_LEN] = {0};
             if (fstat(out_fd, &st) != 0 || st.st_size < 0) {
                 fail(pipeline, "segment_seal_failed: fstat %s: %s",
                      rel_path, strerror(errno));
+            } else if (!pipeline->stream_sha_init) {
+                fail(pipeline, "segment_seal_failed: stream sha uninitialized for %s",
+                     rel_path);
             } else {
                 const unsigned long long bytes = (unsigned long long)st.st_size;
-                int hret = pipeline->seal_io_buf != NULL
-                               ? miro_ego_sha256_fd_with_buf(out_fd, pipeline->seal_io_buf,
-                                                             MIRO_EGO_SHA256_IO_BUF_SIZE,
-                                                             sha256_hex, &hashed_bytes)
-                               : miro_ego_sha256_fd(out_fd, sha256_hex, &hashed_bytes);
-                if (hret != 0 || hashed_bytes != bytes) {
+                miro_ego_sha256_update(&pipeline->stream_sha, mfra_buf.data, mfra_buf.len);
+                pipeline->stream_sha_bytes += (uint64_t)mfra_buf.len;
+                miro_ego_sha256_final(&pipeline->stream_sha, digest);
+                miro_ego_sha256_to_hex(digest, sha256_hex);
+                if (pipeline->stream_sha_bytes != bytes) {
                     fail(pipeline, "segment_seal_failed: sha256 %s (stat=%llu hashed=%llu)",
-                         rel_path, bytes, hashed_bytes);
+                         rel_path, bytes, (unsigned long long)pipeline->stream_sha_bytes);
                 } else {
                     (void)posix_fadvise(out_fd, 0, 0, POSIX_FADV_DONTNEED);
                     close(out_fd);

@@ -107,6 +107,9 @@ pub enum NetworkControlSubcommand {
     Status {
         socket: PathBuf,
     },
+    RescueReconnect {
+        socket: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,8 +424,14 @@ fn parse_network_control_args(args: &[String]) -> Result<Command, String> {
                 socket,
             }))
         }
+        "rescue-reconnect" => {
+            let socket = parse_single_socket_flag(rest, default_sock, "rescue-reconnect")?;
+            Ok(Command::NetworkControl(
+                NetworkControlSubcommand::RescueReconnect { socket },
+            ))
+        }
         other => Err(format!(
-            "unknown network-control subcommand '{other}'; expected serve, watchdog-mode, or status"
+            "unknown network-control subcommand '{other}'; expected serve, watchdog-mode, status, or rescue-reconnect"
         )),
     }
 }
@@ -813,7 +822,7 @@ pub fn run(command: Command) -> Result<(), String> {
                  \n\
                  COMMANDS:\n\
                  \tserve [--config <path>] [--mock] [--listen <host:port>]\n\
-                 \tnetwork-control [serve | watchdog-mode | status] [--socket <path>]\n\
+                 \tnetwork-control [serve | watchdog-mode | status | rescue-reconnect] [--socket <path>]\n\
                  \tbutton [--config <path>] [--device-config <path>]\n\
                  \tdeploy <status | install <bundle-dir> | rollback | recover | uninstall | serve-rpc>\n\
                  \tvolume <init [--relaxed-volume] [mountpoint] | hide <path> | inspect [mountpoint]>\n\
@@ -1138,6 +1147,13 @@ fn run_network_control(sub: NetworkControlSubcommand) -> Result<(), String> {
                 .status()
                 .map_err(|err| format!("failed to query network-control status: {err}"))?;
             print_json(&status)
+        }
+        NetworkControlSubcommand::RescueReconnect { socket } => {
+            let client = NetworkRpcClient::new(socket);
+            let out = client
+                .rescue_reconnect()
+                .map_err(|err| format!("failed to run network-control rescue-reconnect: {err}"))?;
+            print_json(&out)
         }
         NetworkControlSubcommand::Serve {
             socket,

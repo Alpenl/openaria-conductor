@@ -15,6 +15,8 @@ use std::fmt;
 use std::path::PathBuf;
 
 pub const CAPTURE_START_SCHEMA: &str = "miro-ego.capture-start.v1";
+pub const CAPTURE_PAUSE_SCHEMA: &str = "miro-ego.capture-pause.v1";
+pub const CAPTURE_RESUME_SCHEMA: &str = "miro-ego.capture-resume.v1";
 pub const CAPTURE_STOP_SCHEMA: &str = "miro-ego.capture-stop.v1";
 pub const CAPTURE_STATUS_SCHEMA: &str = "miro-ego.capture-status.v1";
 pub const CAPTURE_READINESS_SCHEMA: &str = "miro-ego.capture-readiness.v1";
@@ -48,6 +50,7 @@ pub(super) const MAX_CALIBRATION_FILE_BYTES: usize = 4 * 1024 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum CaptureBusyState {
     Recording,
+    Paused,
     Finalizing,
     Encoding,
     Verifying,
@@ -57,6 +60,7 @@ impl CaptureBusyState {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Recording => "recording",
+            Self::Paused => "paused",
             Self::Finalizing => "finalizing",
             Self::Encoding => "encoding",
             Self::Verifying => "verifying",
@@ -65,6 +69,7 @@ impl CaptureBusyState {
 
     pub fn from_recording_stage(stage: &str) -> Self {
         match stage {
+            "paused" => Self::Paused,
             "encoding" => Self::Encoding,
             "verifying" => Self::Verifying,
             "finalizing" => Self::Finalizing,
@@ -126,6 +131,7 @@ pub enum CapturePhase {
     Idle,
     Starting,
     Recording,
+    Paused,
     Stopping,
     Recovering,
     Deleting,
@@ -150,7 +156,14 @@ impl CapturePhase {
                     Self::Recording | Self::Idle | Self::Failed | Self::Closing
                 )
             }
-            Self::Recording => matches!(next, Self::Stopping | Self::Failed | Self::Closing),
+            Self::Recording => matches!(
+                next,
+                Self::Paused | Self::Stopping | Self::Failed | Self::Closing
+            ),
+            Self::Paused => matches!(
+                next,
+                Self::Recording | Self::Stopping | Self::Failed | Self::Closing
+            ),
             Self::Stopping => matches!(next, Self::Idle | Self::Failed | Self::Closing),
             Self::Recovering => matches!(next, Self::Idle | Self::Failed | Self::Closing),
             Self::Deleting => matches!(next, Self::Idle | Self::Failed | Self::Closing),
@@ -162,7 +175,12 @@ impl CapturePhase {
     pub fn is_busy(self) -> bool {
         matches!(
             self,
-            Self::Starting | Self::Recording | Self::Stopping | Self::Recovering | Self::Deleting
+            Self::Starting
+                | Self::Recording
+                | Self::Paused
+                | Self::Stopping
+                | Self::Recovering
+                | Self::Deleting
         )
     }
 
@@ -171,6 +189,7 @@ impl CapturePhase {
             Self::Idle => "idle",
             Self::Starting => "starting",
             Self::Recording => "recording",
+            Self::Paused => "paused",
             Self::Stopping => "stopping",
             Self::Recovering => "recovering",
             Self::Deleting => "deleting",
@@ -189,6 +208,7 @@ impl CapturePhase {
             Self::Deleting => 5,
             Self::Failed => 6,
             Self::Closing => 7,
+            Self::Paused => 8,
         }
     }
 
@@ -201,6 +221,7 @@ impl CapturePhase {
             4 => Self::Recovering,
             5 => Self::Deleting,
             6 => Self::Failed,
+            8 => Self::Paused,
             _ => Self::Closing,
         }
     }
@@ -815,6 +836,12 @@ pub struct CapturedSessionArtifacts {
 /// Active recording session owned by [`super::CaptureCoordinator`] between start and stop.
 pub trait ActiveCaptureHandle: Send + Sync {
     fn progress(&self) -> CaptureProgressSnapshot;
+    fn pause(&self) -> StorageResult<()> {
+        Ok(())
+    }
+    fn resume(&self) -> StorageResult<()> {
+        Ok(())
+    }
     fn finish(self: Box<Self>, reason: StopReason) -> StorageResult<CapturedSessionArtifacts>;
     fn abort(self: Box<Self>);
     /// Poll and take any asynchronous mid-recording failure `(error_code, error_message)`

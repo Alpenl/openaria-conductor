@@ -538,9 +538,10 @@ int miro_ego_fmp4_init(miro_ego_fmp4_t *mx, int fd, int hevc, int has_audio,
     return 0;
 }
 
-int miro_ego_fmp4_write_header(miro_ego_fmp4_t *mx, const miro_ego_video_ps_t ps[2])
+int miro_ego_fmp4_build_header(miro_ego_fmp4_t *mx, const miro_ego_video_ps_t ps[2],
+                               miro_ego_bbuf_t *out_hdr, int include_mehd)
 {
-    if (mx == NULL || mx->fd < 0 || ps == NULL) {
+    if (mx == NULL || mx->fd < 0 || ps == NULL || out_hdr == NULL) {
         return -1;
     }
     miro_ego_bbuf_t b = {0};
@@ -573,15 +574,19 @@ int miro_ego_fmp4_write_header(miro_ego_fmp4_t *mx, const miro_ego_video_ps_t ps
     box_end(&b, mvhd, &err);
 
     size_t mvex = box_begin(&b, "mvex", &err);
-    size_t mehd = box_begin(&b, "mehd", &err);
-    if (bbuf_u32(&b, 0u) != 0) {
-        err = 1;
+    if (include_mehd) {
+        size_t mehd = box_begin(&b, "mehd", &err);
+        if (bbuf_u32(&b, 0u) != 0) {
+            err = 1;
+        }
+        mx->mehd_dur_file_off = (uint64_t)b.len;
+        if (bbuf_u32(&b, 0u) != 0) {
+            err = 1;
+        }
+        box_end(&b, mehd, &err);
+    } else {
+        mx->mehd_dur_file_off = 0u;
     }
-    mx->mehd_dur_file_off = (uint64_t)b.len;
-    if (bbuf_u32(&b, 0u) != 0) {
-        err = 1;
-    }
-    box_end(&b, mehd, &err);
 
     for (int t = 0; t < mx->num_tracks; t += 1) {
         size_t trex = box_begin(&b, "trex", &err);
@@ -723,12 +728,25 @@ int miro_ego_fmp4_write_header(miro_ego_fmp4_t *mx, const miro_ego_video_ps_t ps
     }
     box_end(&b, moov, &err);
 
-    int rc = 0;
-    if (err != 0 || write_all_fd(mx->fd, b.data, b.len) != 0) {
-        rc = -1;
-    } else {
-        mx->file_pos = (uint64_t)b.len;
+    if (err != 0) {
+        free(b.data);
+        return -1;
     }
+    mx->file_pos = (uint64_t)b.len;
+    *out_hdr = b;
+    return 0;
+}
+
+int miro_ego_fmp4_write_header(miro_ego_fmp4_t *mx, const miro_ego_video_ps_t ps[2])
+{
+    if (mx == NULL || mx->fd < 0 || ps == NULL) {
+        return -1;
+    }
+    miro_ego_bbuf_t b = {0};
+    if (miro_ego_fmp4_build_header(mx, ps, &b, 1) != 0) {
+        return -1;
+    }
+    int rc = write_all_fd(mx->fd, b.data, b.len) != 0 ? -1 : 0;
     free(b.data);
     return rc;
 }
@@ -950,7 +968,10 @@ int miro_ego_fmp4_patch_moov_durations(const miro_ego_fmp4_t *mx, int fd,
         (uint8_t)(d32 >> 8),
         (uint8_t)d32,
     };
-    if (pwrite_all_fd(fd, be, 4u, (off_t)mx->mvhd_dur_file_off) != 0 ||
+    if (pwrite_all_fd(fd, be, 4u, (off_t)mx->mvhd_dur_file_off) != 0) {
+        return -1;
+    }
+    if (mx->mehd_dur_file_off > 0u &&
         pwrite_all_fd(fd, be, 4u, (off_t)mx->mehd_dur_file_off) != 0) {
         return -1;
     }

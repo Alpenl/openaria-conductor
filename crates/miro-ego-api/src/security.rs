@@ -12,8 +12,8 @@ use subtle::ConstantTimeEq;
 
 pub const AUDIT_EVENT_SCHEMA: &str = "miro-ego.api-audit-event.v1";
 
-/// Exact list of all 37 Miro-Ego v1 OpenAPI `operationId`s.
-pub const ALL_V1_OPERATION_IDS: [&str; 37] = [
+/// Exact list of all 39 Miro-Ego v1 OpenAPI `operationId`s.
+pub const ALL_V1_OPERATION_IDS: [&str; 39] = [
     "getDevice",
     "getDeviceClock",
     "inspectDeviceClock",
@@ -29,6 +29,8 @@ pub const ALL_V1_OPERATION_IDS: [&str; 37] = [
     "getCaptureTimer",
     "setCaptureTimer",
     "startCapture",
+    "pauseCapture",
+    "resumeCapture",
     "stopCapture",
     "streamCaptureEvents",
     "getCurrentSafeSwapReceipt",
@@ -53,9 +55,11 @@ pub const ALL_V1_OPERATION_IDS: [&str; 37] = [
     "getLogFile",
 ];
 
-/// All 13 mutation operations subject to Origin and CSRF protection.
-pub const MUTATION_OPERATION_IDS: [&str; 13] = [
+/// All 15 mutation operations subject to Origin and CSRF protection.
+pub const MUTATION_OPERATION_IDS: [&str; 15] = [
     "startCapture",
+    "pauseCapture",
+    "resumeCapture",
     "stopCapture",
     "deleteSessions",
     "applyNetworkDesiredState",
@@ -70,9 +74,11 @@ pub const MUTATION_OPERATION_IDS: [&str; 13] = [
     "syncDeviceClock",
 ];
 
-/// Subset of 9 mutation operations requiring an `Idempotency-Key` header.
-pub const IDEMPOTENCY_OPERATION_IDS: [&str; 9] = [
+/// Subset of 11 mutation operations requiring an `Idempotency-Key` header.
+pub const IDEMPOTENCY_OPERATION_IDS: [&str; 11] = [
     "startCapture",
+    "pauseCapture",
+    "resumeCapture",
     "stopCapture",
     "deleteSessions",
     "applyNetworkDesiredState",

@@ -7,12 +7,12 @@
       "required_major": 1
     }
   },
-  "total_bytes": 382098,
+  "total_bytes": 384197,
   "files": [
     {
       "path": "app.js",
-      "bytes": 338894,
-      "sha256": "b8330a4b11aa51db773155c15e84c5582e089cb707d3212eba5e5f0d4991fe6c",
+      "bytes": 340993,
+      "sha256": "e523d2160fd3207375819b4c4529a67207c8caeef3695bdc073f9ba962554240",
       "content_type": "application/javascript; charset=utf-8"
     },
     {

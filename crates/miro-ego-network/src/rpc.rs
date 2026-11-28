@@ -698,6 +698,10 @@ fn execute_operation(
             Ok(mode) => RpcResponse::ok("watchdog_mode", 200, json!({ "mode": mode.as_str() })),
             Err(err) => error_from_network_error(op, &err),
         },
+        "rescue_reconnect" => match controller.try_rescue_reconnect() {
+            Ok(body) => RpcResponse::ok("rescue_reconnect", 200, body),
+            Err(err) => error_from_network_error(op, &err),
+        },
         "scan" => match controller.scan() {
             Ok(scan) => serialize_ok("scan", 200, &scan, None),
             Err(err) => error_from_network_error(op, &err),
@@ -1235,6 +1239,19 @@ impl NetworkRpcClient {
         serde_json::from_value(mode_val).map_err(|err| NetworkError::Backend {
             message: format!("response_invalid: invalid watchdog mode: {err}"),
         })
+    }
+
+    /// Non-disruptively attempt reconnecting from an idle passive rescue hotspot back to the
+    /// verified `wifi-client` profile when zero stations are connected.
+    pub fn rescue_reconnect(&self) -> NetworkResult<Value> {
+        let resp = self.send(&RpcRequest {
+            schema: CONTROL_REQUEST_SCHEMA.to_owned(),
+            operation: "rescue_reconnect".to_owned(),
+            principal_id: None,
+            idempotency_key: None,
+            body: None,
+        })?;
+        extract_body(resp)
     }
 
     pub fn scan(&self) -> NetworkResult<ScanResponse> {
