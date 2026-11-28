@@ -670,6 +670,7 @@ fn render_nmconnection_with_autoconnect(
             lines.extend([
                 "[wifi]".to_owned(),
                 "mode=ap".to_owned(),
+                "band=bg".to_owned(),
                 "powersave=2".to_owned(),
                 format!("ssid={}", format_nm_ssid_value(ssid)),
                 String::new(),
@@ -763,6 +764,7 @@ struct ExistingHotspotProfile {
     existing_psk: Option<String>,
     existing_ssid: Option<String>,
     autoconnect_false: bool,
+    wifi_band_present: bool,
     wifi_powersave_disabled: bool,
     customized_outside_psk: bool,
 }
@@ -771,6 +773,7 @@ fn inspect_existing_hotspot_profile(content: &str, expected_ssid: &str) -> Exist
     let mut section = String::new();
     let mut existing_psk: Option<String> = None;
     let mut existing_ssid: Option<String> = None;
+    let mut wifi_band: Option<String> = None;
     let mut key_mgmt: Option<String> = None;
     let mut ipv4_addr: Option<String> = None;
     let mut autoconnect_false = false;
@@ -800,6 +803,11 @@ fn inspect_existing_hotspot_profile(content: &str, expected_ssid: &str) -> Exist
                         existing_ssid = Some(parsed_ssid);
                     }
                 }
+                ("wifi", "band") => {
+                    if !val_trimmed.is_empty() {
+                        wifi_band = Some(val_trimmed.to_owned());
+                    }
+                }
                 ("wifi", "powersave") => wifi_powersave_disabled = val_trimmed == "2",
                 ("wifi-security", "psk") => {
                     let parsed_psk = keyfile_unescape(v);
@@ -815,6 +823,7 @@ fn inspect_existing_hotspot_profile(content: &str, expected_ssid: &str) -> Exist
     }
 
     let customized_outside_psk = has_timestamp_or_perms
+        || wifi_band.as_deref().is_some_and(|b| b != "bg")
         || key_mgmt.as_deref().unwrap_or("wpa-psk") != "wpa-psk"
         || existing_ssid.as_deref() != Some(expected_ssid)
         || ipv4_addr.as_deref() != Some(DEFAULT_HOTSPOT_IPV4_CIDR);
@@ -823,6 +832,7 @@ fn inspect_existing_hotspot_profile(content: &str, expected_ssid: &str) -> Exist
         existing_psk,
         existing_ssid,
         autoconnect_false,
+        wifi_band_present: wifi_band.is_some(),
         wifi_powersave_disabled,
         customized_outside_psk,
     }
@@ -888,6 +898,11 @@ fn rewrite_autoconnect(content: &str, enabled: bool) -> String {
 /// Rewrite only `autoconnect=false` inside `[connection]` while preserving PSK and all other settings.
 fn rewrite_autoconnect_false(content: &str) -> String {
     rewrite_autoconnect(content, false)
+}
+
+/// Rewrite only `[wifi]` `band=bg` (2.4 GHz, permitted in world regdomain `00`) while preserving PSK.
+fn rewrite_wifi_band_bg(content: &str) -> String {
+    rewrite_section_key(content, "[wifi]", "band", "bg")
 }
 
 /// Rewrite only `[wifi]` `powersave=2` while preserving PSK and all other settings.
@@ -1491,10 +1506,13 @@ impl NmcliBackend {
             let has_preserved_psk = preserve_existing_psk && inspected.existing_psk.is_some();
 
             if inspected.customized_outside_psk || has_preserved_psk {
-                // Preserve existing PSK and custom fields; ensure autoconnect=false and powersave=2.
+                // Preserve existing PSK and custom fields; ensure autoconnect=false, band=bg, and powersave=2.
                 let mut updated = previous.clone();
                 if !inspected.autoconnect_false {
                     updated = rewrite_autoconnect_false(&updated);
+                }
+                if !inspected.wifi_band_present {
+                    updated = rewrite_wifi_band_bg(&updated);
                 }
                 if !inspected.wifi_powersave_disabled {
                     updated = rewrite_wifi_powersave_disabled(&updated);
@@ -2597,6 +2615,7 @@ mod tests {
         let updated = fs::read_to_string(&path).unwrap();
         assert!(updated.contains("autoconnect=false\n"));
         assert!(updated.contains("[wifi]\nmode=ap\nssid="));
+        assert!(updated.contains("band=bg\n"));
         assert!(updated.contains("powersave=2\n\n[wifi-security]"));
         assert!(updated.contains("psk=operator-custom-psk\n"));
 

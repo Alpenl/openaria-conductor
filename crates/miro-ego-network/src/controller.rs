@@ -643,10 +643,13 @@ impl AuthoritativeNetworkController {
                             }
                             if full.verified {
                                 let rescue_res = self.core.activate_rescue_hotspot_locked();
-                                let _ = self.core.state.record_startup_rescue_preserving_verified(
-                                    rescue_res.is_ok(),
-                                    utc_now_iso8601(),
-                                );
+                                if rescue_res.is_ok() {
+                                    let _ =
+                                        self.core.state.record_startup_rescue_preserving_verified(
+                                            true,
+                                            utc_now_iso8601(),
+                                        );
+                                }
                                 return rescue_res;
                             }
                         }
@@ -724,10 +727,12 @@ impl AuthoritativeNetworkController {
                     }
                     if full.verified {
                         let rescue_res = self.core.activate_rescue_hotspot_locked();
-                        let _ = self.core.state.record_startup_rescue_preserving_verified(
-                            rescue_res.is_ok(),
-                            utc_now_iso8601(),
-                        );
+                        if rescue_res.is_ok() {
+                            let _ = self
+                                .core
+                                .state
+                                .record_startup_rescue_preserving_verified(true, utc_now_iso8601());
+                        }
                         return rescue_res;
                     }
                 }
@@ -865,34 +870,36 @@ impl AuthoritativeNetworkController {
         if mode == WatchdogMode::WifiClient && self.core.is_rescue_hotspot_active_on_wlan() {
             return Ok(WatchdogMode::Defer);
         }
+        // Never trap a verified `wifi-client` board in `Defer` when NO rescue hotspot is actually
+        // active on `wlan0` (e.g. after manual client recovery OR if both client and rescue AP
+        // failed during transient SDIO firmware init, which would otherwise create a radio-silent
+        // black hole where neither Wi-Fi client, rescue AP, nor watchdog recovery runs).
         if mode == WatchdogMode::Defer
             && snap.desired.mode == DesiredMode::WifiClient
             && snap.verified
             && snap.transaction.current.is_none()
-            && snap
-                .transaction
-                .latest
-                .as_ref()
-                .is_some_and(|tx| tx.status == TransactionStatus::Rescued)
             && !self.core.is_rescue_hotspot_active_on_wlan()
-            && snap
+        {
+            if snap
                 .desired
                 .wifi_client
                 .as_ref()
                 .is_some_and(|w| self.core.backend.is_wifi_connected_to_ssid_healthy(&w.ssid))
-        {
-            let _ = self
-                .core
-                .state
-                .record_startup_wifi_recovered(utc_now_iso8601());
+            {
+                let _ = self
+                    .core
+                    .state
+                    .record_startup_wifi_recovered(utc_now_iso8601());
+            }
             return Ok(WatchdogMode::WifiClient);
         }
         Ok(mode)
     }
 
-    /// Non-disruptively attempt reconnecting from an idle passive rescue hotspot back to the
-    /// verified `lkg_wifi_profile` when `desired.mode == wifi-client` and zero stations are
-    /// associated to the rescue AP. Restores the rescue AP immediately on failure.
+    /// Non-disruptively attempt reconnecting from an idle passive rescue hotspot (or a completely
+    /// disconnected radio-silent `wlan0`) back to the verified `lkg_wifi_profile` when
+    /// `desired.mode == wifi-client` and zero stations are associated to the rescue AP.
+    /// Restores the rescue AP immediately on failure.
     pub fn try_rescue_reconnect(&self) -> NetworkResult<serde_json::Value> {
         if self.core.is_busy()? {
             return Ok(serde_json::json!({
@@ -947,42 +954,51 @@ impl AuthoritativeNetworkController {
                 "reason": "missing_lkg_profile",
             }));
         }
-        if !self.core.is_rescue_hotspot_active_on_wlan() {
-            if self
+        if self.core.is_rescue_hotspot_active_on_wlan() {
+            match self.core.backend.ap_station_count() {
+                Ok(0) => {}
+                Ok(count) => {
+                    return Ok(serde_json::json!({
+                        "action": "skipped",
+                        "reason": "ap_clients_connected",
+                        "station_count": count,
+                    }));
+                }
+                Err(err) => {
+                    return Ok(serde_json::json!({
+                        "action": "skipped",
+                        "reason": "station_check_failed",
+                        "detail": err.to_string(),
+                    }));
+                }
+            }
+        } else {
+            let wlan_disconnected = self
                 .core
                 .backend
-                .is_wifi_connected_to_ssid_healthy(&wifi.ssid)
-                && full
-                    .transaction
-                    .latest
-                    .as_ref()
-                    .is_some_and(|tx| tx.status == TransactionStatus::Rescued)
-            {
-                let _ = self
+                .inspect_device(self.core.backend.wifi_interface())
+                .map(|d| !d.connected)
+                .unwrap_or(false);
+            if !wlan_disconnected {
+                if self
                     .core
-                    .state
-                    .record_startup_wifi_recovered(utc_now_iso8601());
-            }
-            return Ok(serde_json::json!({
-                "action": "skipped",
-                "reason": "rescue_hotspot_not_active",
-            }));
-        }
-
-        match self.core.backend.ap_station_count() {
-            Ok(0) => {}
-            Ok(count) => {
+                    .backend
+                    .is_wifi_connected_to_ssid_healthy(&wifi.ssid)
+                    && full.transaction.latest.as_ref().is_some_and(|tx| {
+                        matches!(
+                            tx.status,
+                            TransactionStatus::Rescued | TransactionStatus::Failed
+                        )
+                    })
+                {
+                    let _ = self
+                        .core
+                        .state
+                        .record_startup_wifi_recovered(utc_now_iso8601());
+                }
                 return Ok(serde_json::json!({
                     "action": "skipped",
-                    "reason": "ap_clients_connected",
-                    "station_count": count,
-                }));
-            }
-            Err(err) => {
-                return Ok(serde_json::json!({
-                    "action": "skipped",
-                    "reason": "station_check_failed",
-                    "detail": err.to_string(),
+                    "reason": "rescue_hotspot_not_active",
                 }));
             }
         }
@@ -3468,6 +3484,55 @@ mod tests {
             WatchdogMode::WifiClient,
             "watchdog_mode must auto-clear stale Rescued defer when wlan0 is already healthy on desired SSID"
         );
+
+        // 7. Regression for the overnight "radio-silent black hole": if BOTH Wi-Fi client AND
+        //    rescue AP fail during startup reconciliation (e.g. `wlan0` still unavailable right
+        //    after `modprobe aic8800_fdrv` or regdomain `00` AP failure), `watchdog_mode()` MUST
+        //    remain `WifiClient` (never `Defer`) so `miro-ego-wifi-watchdog` keeps recovering,
+        //    and `try_rescue_reconnect()` heals `wlan0` once radio hardware becomes ready!
+        drop(ctrl_rescue);
+        let mock_dead_radio = MockNmcli::new(true);
+        mock_dead_radio.inner.lock().unwrap().fail_rescue_activation = true;
+        let backend_dead = NmcliBackend::new(
+            mock_dead_radio.clone(),
+            root.join("profiles"),
+            "wlan0",
+            "eth0",
+        );
+        let state_dead = NetworkStateStore::open_or_init(&state_path).unwrap();
+        let ctrl_dead = AuthoritativeNetworkController::new(
+            backend_dead,
+            state_dead,
+            ControllerConfig::new("rdk-x5-nondisrupt", root.join("run")),
+        )
+        .unwrap();
+        assert_eq!(
+            ctrl_dead.status().unwrap().mode,
+            crate::NetworkMode::Offline
+        );
+        assert_eq!(
+            ctrl_dead.watchdog_mode().unwrap(),
+            WatchdogMode::WifiClient,
+            "verified wifi-client must NEVER enter Defer when neither Wi-Fi client nor rescue AP is active"
+        );
+        // Even if a prior boot had left `Rescued` on disk before radio died, `watchdog_mode()`
+        // still returns `WifiClient` while `wlan0` is radio-silent!
+        ctrl_dead
+            .state_store()
+            .record_startup_rescue_preserving_verified(true, "2026-11-29T02:00:00Z".to_owned())
+            .unwrap();
+        assert_eq!(ctrl_dead.watchdog_mode().unwrap(), WatchdogMode::WifiClient);
+        // Once SDIO firmware finishes initializing, `try_rescue_reconnect()` brings up either
+        // the rescue AP (if router is still down) or the verified Wi-Fi client!
+        mock_dead_radio.inner.lock().unwrap().fail_rescue_activation = false;
+        let healed_ap = ctrl_dead.try_rescue_reconnect().unwrap();
+        assert_eq!(healed_ap["action"], "kept_rescue");
+        assert_eq!(healed_ap["rescue_restored"], true);
+        assert_eq!(
+            ctrl_dead.status().unwrap().mode,
+            crate::NetworkMode::Hotspot
+        );
+        assert_eq!(ctrl_dead.watchdog_mode().unwrap(), WatchdogMode::Defer);
 
         fs::remove_dir_all(root).unwrap();
     }

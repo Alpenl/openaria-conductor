@@ -1184,6 +1184,116 @@ exit 0
             self.assertIn("reconnected from idle rescue AP", proc_rec.stdout)
             self.assertFalse((tmp / "run" / "rescue-ap-idle-since").exists())
 
+    @unittest.skipUnless(
+        os.name == "posix" and shutil.which("flock") is not None,
+        "POSIX sh + flock required for watchdog radio-silent recovery failure test",
+    )
+    def test_wifi_watchdog_driver_reload_rejects_radio_silent_defer_without_ap(self) -> None:
+        repo_root = Path(__file__).resolve().parents[3]
+        watchdog_script = repo_root / "deploy" / "miro-ego" / "miro-ego-wifi-watchdog"
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            net_sys = tmp / "sys_net" / "wlan0"
+            net_sys.mkdir(parents=True)
+            net_lock = tmp / "network-operation.lock"
+            maint_lock = tmp / "maintenance.lock"
+            net_lock.write_bytes(b"")
+            maint_lock.write_bytes(b"")
+
+            mode_file = tmp / "mode.txt"
+            mode_file.write_text("wifi-client\n", encoding="utf-8")
+            iw_info_file = tmp / "iw_info.txt"
+            iw_info_file.write_text("Interface wlan0\n\ttype managed\n", encoding="utf-8")
+            reboot_marker = tmp / "rebooted.txt"
+
+            fake_miro = bin_dir / "miro-ego"
+            fake_miro.write_text(
+                f"#!/bin/sh\ncat {str(mode_file)!r}\n",
+                encoding="utf-8",
+            )
+            fake_miro.chmod(0o755)
+
+            for name, script_body in (
+                ("ping", "#!/bin/sh\nexit 1\n"),
+                ("sleep", "#!/bin/sh\nexit 0\n"),
+                ("modprobe", "#!/bin/sh\nexit 0\n"),
+                (
+                    "nmcli",
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "--terse" ]; then printf \'wlan0:disconnected\\n\'; fi\n'
+                    "exit 0\n",
+                ),
+                ("journalctl", "#!/bin/sh\nexit 0\n"),
+                ("sync", "#!/bin/sh\nexit 0\n"),
+                (
+                    "iw",
+                    "#!/bin/sh\n"
+                    f'if [ "$3" = "info" ]; then cat {str(iw_info_file)!r}; fi\n'
+                    "exit 0\n",
+                ),
+                (
+                    "systemctl",
+                    "#!/bin/sh\n"
+                    f'if [ "$1" = "restart" ]; then\n'
+                    f"    cat {str(tmp / 'post_mode.txt')!r} > {str(mode_file)!r}\n"
+                    "    exit 0\n"
+                    "fi\n"
+                    'if [ "$1" = "reboot" ]; then\n'
+                    f"    printf 'rebooted\\n' > {str(reboot_marker)!r}\n"
+                    "    exit 0\n"
+                    "fi\n"
+                    "exit 0\n",
+                ),
+            ):
+                helper = bin_dir / name
+                helper.write_text(script_body, encoding="utf-8")
+                helper.chmod(0o755)
+
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "WIFI_INTERFACE": "wlan0",
+                "WIFI_GATEWAY": "192.0.2.1",
+                "WIFI_FAILURE_THRESHOLD": "1",
+                "WIFI_RELOAD_TIMEOUT_SECONDS": "2",
+                "WIFI_RECOVERY_COOLDOWN_SECONDS": "0",
+                "WIFI_REBOOT_ON_RECOVERY_FAILURE": "1",
+                "STATE_DIRECTORY": str(tmp / "state"),
+                "RUNTIME_DIRECTORY": str(tmp / "run"),
+                "WIFI_SYS_CLASS_NET": str(tmp / "sys_net"),
+                "MIRO_EGO_COMMAND": str(fake_miro),
+                "MIRO_EGO_NETWORK_OPERATION_LOCK_PATH": str(net_lock),
+                "MIRO_EGO_MAINTENANCE_LOCK": str(maint_lock),
+            }
+
+            # Case 1: `defer` WITHOUT `type AP` must fail (`rc=1`), NOT claim convergence!
+            (tmp / "post_mode.txt").write_text("defer\n", encoding="utf-8")
+            proc_fail = subprocess.run(
+                ["/bin/sh", str(watchdog_script), "recover"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_fail.returncode, 1)
+            self.assertIn("not broadcasting an AP", proc_fail.stdout)
+            self.assertNotIn("converged to active rescue AP", proc_fail.stdout)
+
+            # Case 2: `wifi-client` (returned when no AP is active) triggers automatic reboot!
+            mode_file.write_text("wifi-client\n", encoding="utf-8")
+            (tmp / "post_mode.txt").write_text("wifi-client\n", encoding="utf-8")
+            proc_rb = subprocess.run(
+                ["/bin/sh", str(watchdog_script), "recover"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_rb.returncode, 1)
+            self.assertTrue(reboot_marker.exists())
+
     def test_compose_records_trusted_public_key_and_auto_flash_checks_output_disk(self) -> None:
         import types
 

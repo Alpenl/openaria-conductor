@@ -403,11 +403,23 @@ reconcile_after_driver_reload()
     fi
     post_recovery_mode=$("$MIRO_EGO_COMMAND" network-control watchdog-mode 2>/dev/null \
         || printf 'unknown')
-    if [ "$post_recovery_mode" != wifi-client ]; then
-        log "network controller converged to a non-client rescue state"
-        return 0
-    fi
-    return 1
+    case "$post_recovery_mode" in
+        ethernet-dhcp|ethernet-static)
+            log "network controller converged to ethernet mode ($post_recovery_mode)"
+            return 0
+            ;;
+        hotspot|defer)
+            if iw dev "$INTERFACE" info 2>/dev/null | grep -q 'type AP'; then
+                log "network controller converged to active rescue AP ($post_recovery_mode)"
+                return 0
+            fi
+            log "watchdog-mode is $post_recovery_mode, but $INTERFACE is not broadcasting an AP"
+            return 1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
 automatic_reboot_is_in_cooldown()
