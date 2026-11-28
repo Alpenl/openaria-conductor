@@ -1074,12 +1074,22 @@ impl Capture {
         if let Some(previous) = self.last_timestamp_ns {
             if value <= previous {
                 if driver_monotonic {
-                    return Err(CaptureError::new(
-                        "timestamp_regression",
-                        "V4L2 monotonic timestamp repeated or regressed",
-                    ));
+                    // `uvcvideo` (`hwtimestamps=1`) translates UVC device PTS via a sliding USB SOF
+                    // linear regression (`uvc_video_clock_decode`) that can momentarily repeat or
+                    // step backward by microseconds/milliseconds across a single dropped USB frame.
+                    // Clamp bounded sub-100ms clock-resync jitter monotonically while still failing
+                    // closed on genuine multi-100ms/second driver clock regressions.
+                    const MAX_DRIVER_TIMESTAMP_JITTER_NS: u64 = 100_000_000;
+                    if previous - value > MAX_DRIVER_TIMESTAMP_JITTER_NS {
+                        return Err(CaptureError::new(
+                            "timestamp_regression",
+                            "V4L2 monotonic timestamp repeated or regressed",
+                        ));
+                    }
+                    value = previous.saturating_add(1_000);
+                } else {
+                    value = value.max(previous.saturating_add(1));
                 }
-                value = value.max(previous.saturating_add(1));
             }
         }
         self.last_timestamp_ns = Some(value);
@@ -1972,6 +1982,40 @@ mod tests {
             assert_eq!(calls[dequeues[1] + 1], QUEUE_BUFFER);
             assert!(calls[dequeues[1] + 2..].contains(&STREAM_OFF));
         }
+
+        // Sub-100ms `uvcvideo` (`hwtimestamps=1`) USB SOF linear-regression jitter across a frame
+        // boundary clamps monotonically (+1 us) instead of tearing down `/dev/video0`.
+        let jitter_frames = vec![
+            (
+                10,
+                2_000_000_000,
+                b"first".to_vec(),
+                BUF_FLAG_TIMESTAMP_MONOTONIC,
+            ),
+            (
+                12,
+                1_998_500_000,
+                b"after-usb-gap".to_vec(),
+                BUF_FLAG_TIMESTAMP_MONOTONIC,
+            ),
+            (
+                13,
+                2_033_333_000,
+                b"recovered".to_vec(),
+                BUF_FLAG_TIMESTAMP_MONOTONIC,
+            ),
+        ];
+        let jitter_io = Arc::new(FakeIo::new(jitter_frames));
+        let mut jitter_cap =
+            Capture::with_io(jitter_io.clone(), "/dev/video0", 3840, 1080, 60, "mjpg", 2).unwrap();
+        jitter_cap.start().unwrap();
+        let f1 = jitter_cap.read(Duration::from_secs(1)).unwrap();
+        let f2 = jitter_cap.read(Duration::from_secs(1)).unwrap();
+        let f3 = jitter_cap.read(Duration::from_secs(1)).unwrap();
+        assert_eq!(f1.host_monotonic_ns, 2_000_000_000);
+        assert_eq!(f2.host_monotonic_ns, 2_000_001_000);
+        assert_eq!(f3.host_monotonic_ns, 2_033_333_000);
+        assert_eq!(*jitter_io.closed.lock().unwrap(), 0);
     }
 
     #[test]
