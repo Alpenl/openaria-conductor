@@ -2079,6 +2079,148 @@ async fn e2e_capture_pause_and_resume_preserves_continuity_and_supports_stop_fro
     let m2_doc: Value = serde_json::from_slice(&m2_raw).unwrap();
     assert!(m2_doc["frames"]["count"].as_u64().unwrap() >= 2);
 
+    // 4. Enable capture timer (10s) -> Start -> immediate 0ms Pause -> verify timer remaining_seconds
+    //    stays frozen while paused -> rapid Resume/Pause toggling -> Stop seals valid >=1-frame v2 session!
+    let (tmr_set_code, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/timer",
+        &[("Content-Type", "application/json"), ("Origin", &origin)],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-timer-set.v1",
+                "enabled": true,
+                "duration_seconds": 10
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(tmr_set_code, 200);
+
+    let (start3_code, _, start3_body) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/start",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-start.v1",
+                "mode": "calibration",
+                "take": { "kind": "new" }
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(start3_code, 202);
+    let start3_doc: Value = serde_json::from_slice(&start3_body).unwrap();
+    let session_3 = start3_doc["snapshot"]["active_recording"]["recording_state"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Immediate 0ms Pause before extra frames accumulate!
+    let (pause3_code, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/pause",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(serde_json::to_vec(&json!({ "schema": "miro-ego.capture-pause.v1" })).unwrap()),
+    )
+    .await;
+    assert_eq!(pause3_code, 200);
+
+    let (_, _, tmr1_body) =
+        http_request(addr, Method::GET, "/api/v1/capture/timer", &[], None).await;
+    let tmr1_doc: Value = serde_json::from_slice(&tmr1_body).unwrap();
+    let rem_1 = tmr1_doc["active"]["remaining_seconds"].as_f64().unwrap();
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    let (_, _, tmr2_body) =
+        http_request(addr, Method::GET, "/api/v1/capture/timer", &[], None).await;
+    let tmr2_doc: Value = serde_json::from_slice(&tmr2_body).unwrap();
+    let rem_2 = tmr2_doc["active"]["remaining_seconds"].as_f64().unwrap();
+    assert!(
+        (rem_2 - rem_1).abs() < 0.01,
+        "capture timer remaining_seconds must freeze while paused ({rem_1} vs {rem_2})"
+    );
+
+    // Rapid Resume <-> Pause toggling followed by direct Stop from Paused
+    for _ in 0..3 {
+        let (rc, _, _) = http_request(
+            addr,
+            Method::POST,
+            "/api/v1/capture/resume",
+            &[
+                ("Content-Type", "application/json"),
+                ("Origin", &origin),
+                ("Idempotency-Key", &new_uuid_v4()),
+            ],
+            Some(serde_json::to_vec(&json!({ "schema": "miro-ego.capture-resume.v1" })).unwrap()),
+        )
+        .await;
+        assert_eq!(rc, 200);
+        let (pc, _, _) = http_request(
+            addr,
+            Method::POST,
+            "/api/v1/capture/pause",
+            &[
+                ("Content-Type", "application/json"),
+                ("Origin", &origin),
+                ("Idempotency-Key", &new_uuid_v4()),
+            ],
+            Some(serde_json::to_vec(&json!({ "schema": "miro-ego.capture-pause.v1" })).unwrap()),
+        )
+        .await;
+        assert_eq!(pc, 200);
+    }
+
+    let (stop3_code, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/stop",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-stop.v1",
+                "reason": "user"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(stop3_code, 202);
+    let _ = wait_for_capture_idle(addr).await;
+
+    let (m3_code, _, m3_raw) = http_request(
+        addr,
+        Method::GET,
+        &format!("/api/v1/sessions/{session_3}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(m3_code, 200);
+    assert!(
+        validator
+            .is_valid(std::str::from_utf8(&m3_raw).unwrap())
+            .unwrap()
+    );
+    let m3_doc: Value = serde_json::from_slice(&m3_raw).unwrap();
+    assert!(m3_doc["frames"]["count"].as_u64().unwrap() >= 1);
+
     let _ = shutdown_tx.send(());
     daemon_task
         .await

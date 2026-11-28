@@ -1645,10 +1645,14 @@ fn run_record_loop(
 ) {
     let mut synced_pending: Option<PendingSyncedFrame> = None;
     let mut last_synced_dur: Option<u32> = None;
+    let mut next_unanchored_tick: u64 = 0;
 
     while let Some(work) = queue.pop() {
         if recording.paused.load(Ordering::Acquire) {
             if let (Some(synced), Some(prev)) = (&recording.synced, synced_pending.take()) {
+                let default_dur = (synced.timescale / synced.fps.max(1)).clamp(16, 65_535);
+                let planned_dur = last_synced_dur.unwrap_or(default_dur).clamp(16, 65_535);
+                let planned_next_tick = prev.hw_sample_start.saturating_add(u64::from(planned_dur));
                 match flush_pending_synced_frame(
                     &recording,
                     &shared,
@@ -1657,7 +1661,9 @@ fn run_record_loop(
                     last_synced_dur,
                     false,
                 ) {
-                    Ok(WriteFrameOutcome::Written) => {}
+                    Ok(WriteFrameOutcome::Written) => {
+                        next_unanchored_tick = planned_next_tick;
+                    }
                     Ok(WriteFrameOutcome::Stopped) => {
                         let remaining = queue.close_and_drain_remaining_frames();
                         for _ in 0..remaining {
@@ -1756,6 +1762,7 @@ fn run_record_loop(
                         );
                         match res {
                             Ok(WriteFrameOutcome::Written) => {
+                                next_unanchored_tick = s_next;
                                 synced_pending = Some(PendingSyncedFrame {
                                     item,
                                     hw_sample_start: s_next,
@@ -1772,7 +1779,7 @@ fn run_record_loop(
                             .audio
                             .as_ref()
                             .and_then(|a| a.map_raw_ns_to_sample(item.frame.host_monotonic_raw_ns))
-                            .unwrap_or(0);
+                            .unwrap_or(next_unanchored_tick);
                         if let Some(audio) = &synced.audio {
                             audio.drop_samples_before(s0);
                         }

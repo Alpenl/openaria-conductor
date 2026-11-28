@@ -315,6 +315,16 @@ impl EventFeedbackTracker {
                             }
                         }
                     }
+                    "paused" => {
+                        self.blocked_latched = false;
+                        self.error_latched_session = None;
+                        if !self.capture_active {
+                            self.capture_active = true;
+                            if let Some(l) = led {
+                                let _ = l.set_state(IndicatorState::Recording);
+                            }
+                        }
+                    }
                     "finalizing" | "encoding" | "verifying" => {
                         self.capture_active = true;
                     }
@@ -383,6 +393,16 @@ impl EventFeedbackTracker {
                             }
                             if let Some(v) = voice {
                                 let _ = v.play_cue(VoiceCue::RecordingStarted);
+                            }
+                        }
+                    }
+                    "paused" => {
+                        self.blocked_latched = false;
+                        self.error_latched_session = None;
+                        if !self.capture_active {
+                            self.capture_active = true;
+                            if let Some(l) = led {
+                                let _ = l.set_state(IndicatorState::Recording);
                             }
                         }
                     }

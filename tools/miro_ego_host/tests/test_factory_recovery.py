@@ -1083,6 +1083,107 @@ class FactoryRecoveryTests(unittest.TestCase):
                 )
                 self.assertIn("deferring driver recovery", proc2.stdout)
 
+    @unittest.skipUnless(
+        os.name == "posix" and shutil.which("flock") is not None,
+        "POSIX sh + flock required for idle rescue-AP reconnect watchdog test",
+    )
+    def test_wifi_watchdog_idle_rescue_ap_reconnect_and_station_guard(self) -> None:
+        repo_root = Path(__file__).resolve().parents[3]
+        watchdog_script = repo_root / "deploy" / "miro-ego" / "miro-ego-wifi-watchdog"
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            net_lock = tmp / "network-operation.lock"
+            maint_lock = tmp / "maintenance.lock"
+            net_lock.write_bytes(b"")
+            maint_lock.write_bytes(b"")
+
+            mode_file = tmp / "mode.txt"
+            mode_file.write_text("defer\n", encoding="utf-8")
+            stations_file = tmp / "stations.txt"
+            stations_file.write_text("Station aa:bb:cc:dd:ee:ff (on wlan0)\n", encoding="utf-8")
+            reconnect_calls = tmp / "reconnect_calls.log"
+
+            fake_miro = bin_dir / "miro-ego"
+            fake_miro.write_text(
+                f"""#!/bin/sh
+if [ "$1" = "network-control" ] && [ "$2" = "rescue-reconnect" ]; then
+    printf 'called\\n' >> {str(reconnect_calls)!r}
+    printf 'wifi-client\\n' > {str(mode_file)!r}
+    printf '{{"action":"reconnected","ssid":"HKU-CGVU"}}\\n'
+    exit 0
+fi
+cat {str(mode_file)!r}
+""",
+                encoding="utf-8",
+            )
+            fake_miro.chmod(0o755)
+
+            fake_iw = bin_dir / "iw"
+            fake_iw.write_text(
+                f"""#!/bin/sh
+if [ "$3" = "info" ]; then
+    printf 'Interface wlan0\\n\\ttype AP\\n'
+    exit 0
+fi
+if [ "$3" = "station" ]; then
+    cat {str(stations_file)!r}
+    exit 0
+fi
+exit 0
+""",
+                encoding="utf-8",
+            )
+            fake_iw.chmod(0o755)
+
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "WIFI_INTERFACE": "wlan0",
+                "WIFI_RESCUE_AP_IDLE_RECONNECT_SECONDS": "1",
+                "WIFI_RESCUE_AP_RECONNECT_COOLDOWN_SECONDS": "1",
+                "STATE_DIRECTORY": str(tmp / "state"),
+                "RUNTIME_DIRECTORY": str(tmp / "run"),
+                "MIRO_EGO_COMMAND": str(fake_miro),
+                "MIRO_EGO_NETWORK_OPERATION_LOCK_PATH": str(net_lock),
+                "MIRO_EGO_MAINTENANCE_LOCK": str(maint_lock),
+            }
+
+            # 1. Station associated -> must NOT start idle timer or call rescue-reconnect!
+            subprocess.run(
+                ["/bin/sh", str(watchdog_script), "check"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertFalse(reconnect_calls.exists())
+            self.assertFalse((tmp / "run" / "rescue-ap-idle-since").exists())
+
+            # 2. Zero stations -> seeds idle-since, then triggers rescue-reconnect after 1s!
+            stations_file.write_text("", encoding="utf-8")
+            subprocess.run(
+                ["/bin/sh", str(watchdog_script), "check"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertTrue((tmp / "run" / "rescue-ap-idle-since").exists())
+            (tmp / "run" / "rescue-ap-idle-since").write_text("100\n", encoding="utf-8")
+            proc_rec = subprocess.run(
+                ["/bin/sh", str(watchdog_script), "check"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertTrue(reconnect_calls.exists())
+            self.assertIn('rescue-reconnect: {"action":"reconnected"', proc_rec.stdout)
+            self.assertIn("reconnected from idle rescue AP", proc_rec.stdout)
+            self.assertFalse((tmp / "run" / "rescue-ap-idle-since").exists())
+
     def test_compose_records_trusted_public_key_and_auto_flash_checks_output_disk(self) -> None:
         import types
 

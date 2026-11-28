@@ -2445,6 +2445,60 @@ fn event_feedback_tracker_and_error_translators_cover_stop_failure_focus_deploy_
     assert_eq!(led.take(), vec![IndicatorState::Recording]);
     assert_eq!(voice.take(), vec![VoiceCue::RecordingStarted]);
 
+    // 1b. Pause -> Resume -> must NOT replay RecordingStarted or flicker LED!
+    tracker.observe(
+        &mk_ev(
+            CaptureEventType::State,
+            Some(&sid1),
+            json!({ "state": "paused" }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    tracker.observe(
+        &mk_ev(
+            CaptureEventType::Snapshot,
+            Some(&sid1),
+            json!({ "device_state": "paused" }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    tracker.observe(
+        &mk_ev(
+            CaptureEventType::State,
+            Some(&sid1),
+            json!({ "state": "recording" }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    assert!(led.take().is_empty());
+    assert!(voice.take().is_empty());
+
+    // 1c. Fresh tracker observing Paused first latches active without playing RecordingStarted on Resume!
+    let mut fresh_paused = EventFeedbackTracker::default();
+    fresh_paused.observe(
+        &mk_ev(
+            CaptureEventType::Snapshot,
+            Some(&sid1),
+            json!({ "device_state": "paused" }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    fresh_paused.observe(
+        &mk_ev(
+            CaptureEventType::State,
+            Some(&sid1),
+            json!({ "state": "recording" }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    assert_eq!(led.take(), vec![IndicatorState::Recording]);
+    assert!(voice.take().is_empty());
+
     // 2. Normal stop -> State("finalizing") -> State("verifying") -> Snapshot("idle") -> Ready + RecordingStopped!
     tracker.observe(
         &mk_ev(

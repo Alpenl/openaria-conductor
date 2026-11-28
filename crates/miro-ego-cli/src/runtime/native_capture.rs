@@ -53,6 +53,10 @@ impl CaptureFailureLog {
     pub(super) fn take(&self) -> Option<(String, String)> {
         self.last_error.lock().ok().and_then(|mut g| g.take())
     }
+
+    pub(super) fn has_error(&self) -> bool {
+        self.last_error.lock().is_ok_and(|g| g.is_some())
+    }
 }
 
 impl FailureSink for CaptureFailureLog {
@@ -601,6 +605,20 @@ impl ActiveCaptureHandle for NativeActiveHandle {
     }
 
     fn finish(mut self: Box<Self>, _reason: StopReason) -> StorageResult<CapturedSessionArtifacts> {
+        // Guarantee at least one recorded frame on immediate `Start -> Stop` or `Start -> 0-frame
+        // Pause -> Stop` (matching `ShmActiveHandle`'s `min_frames = 1` contract) so the stereo
+        // encoder always opens and seals a valid `session.mp4`.
+        if self.progress().captured_frames == 0 && !self.failure_log.has_error() {
+            let _ = self.runtime.set_recording_paused(false);
+            let min_frame_deadline = Instant::now() + Duration::from_millis(350);
+            while self.progress().captured_frames == 0
+                && !self.failure_log.has_error()
+                && Instant::now() < min_frame_deadline
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let _ = self.runtime.set_recording_paused(false);
         // Stop video runtime FIRST so the 1-frame lookahead tail receives its live audio PCM slice
         // before SyncedAudioCapture shuts down.
         let _ = self.runtime.stop_recording(Duration::from_secs(5));

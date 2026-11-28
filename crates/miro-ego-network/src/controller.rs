@@ -987,19 +987,13 @@ impl AuthoritativeNetworkController {
             }
         }
 
-        if let Ok(networks) = self.core.backend.scan_wifi() {
-            if !networks.is_empty()
-                && !networks
-                    .iter()
-                    .any(|n| n.ssid.as_deref() == Some(wifi.ssid.as_str()))
-            {
-                return Ok(serde_json::json!({
-                    "action": "skipped",
-                    "reason": "ssid_not_visible",
-                }));
-            }
-        }
-
+        // Do NOT gate on `scan_wifi()` while `wlan0` is operating in AP mode: on single-radio
+        // SDIO Wi-Fi (`aic8800_fdrv` on RDK X5), `nmcli device wifi list --rescan auto` cannot
+        // off-channel scan while broadcasting AP beacons and returns a non-empty list containing
+        // only the local rescue AP BSS (`MiroEgo-XXXXXXXX`), which would permanently trap the
+        // device in `"ssid_not_visible"`. Since `ap_station_count() == 0` is verified above,
+        // directly activating `lkg_profile` lets `wpa_supplicant` perform a real multi-channel
+        // scan and restores the rescue AP immediately below if the upstream router is absent.
         let spec = ProfileSpec::WifiClient {
             ssid: wifi.ssid.clone(),
             security: wifi.security,
@@ -2405,6 +2399,7 @@ mod tests {
         fail_rescue_activation: bool,
         ap_stations: usize,
         fail_station_dump: bool,
+        ap_only_wifi_list: bool,
         calls: Vec<Vec<String>>,
     }
 
@@ -2426,6 +2421,7 @@ mod tests {
                     fail_rescue_activation: false,
                     ap_stations: 0,
                     fail_station_dump: false,
+                    ap_only_wifi_list: false,
                     calls: Vec::new(),
                 }),
             })
@@ -2575,9 +2571,18 @@ mod tests {
             }
 
             if args.contains(&"wifi") && args.contains(&"list") {
+                let is_ap = st
+                    .active_wlan_profile
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("miro-ego-hotspot-"));
+                let stdout = if st.ap_only_wifi_list && is_ap {
+                    "MiroEgo-5B8C4012:WPA2:0\n".to_owned()
+                } else {
+                    "LabWiFi:WPA2:76\n".to_owned()
+                };
                 return Ok(CommandOutput {
                     exit_code: 0,
-                    stdout: "LabWiFi:WPA2:76\n".to_owned(),
+                    stdout,
                     stderr: String::new(),
                 });
             }
@@ -3437,7 +3442,9 @@ mod tests {
         );
         assert_eq!(ctrl_rescue.watchdog_mode().unwrap(), WatchdogMode::Defer);
 
-        // 5. When 0 stations are connected and router recovers, try_rescue_reconnect reconnects & clears Defer!
+        // 5. When 0 stations are connected and router recovers, try_rescue_reconnect reconnects & clears Defer
+        //    EVEN when single-radio AP mode only lists its own `MiroEgo-*` SSID prior to station switch!
+        mock_rescue.inner.lock().unwrap().ap_only_wifi_list = true;
         mock_rescue.inner.lock().unwrap().fail_client_activation = false;
         let reconnected = ctrl_rescue.try_rescue_reconnect().unwrap();
         assert_eq!(reconnected["action"], "reconnected");

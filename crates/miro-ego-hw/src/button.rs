@@ -1645,7 +1645,7 @@ impl CaptureToggleClient for LocalHttpCaptureClient {
             })?;
 
         match device_state {
-            "recording" => {
+            "recording" | "paused" => {
                 let (stop_code, _) = self.http_json(
                     "POST",
                     "/capture/stop",
@@ -2053,7 +2053,7 @@ mod tests {
         let step_srv = Arc::clone(&step);
 
         let srv = std::thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..6 {
                 let (mut sock, _) = listener.accept().unwrap();
                 let mut buf = [0u8; 2048];
                 let n = sock.read(&mut buf).unwrap();
@@ -2083,11 +2083,22 @@ mod tests {
                             body.len()
                         )
                     }
-                    _ => {
+                    3 => {
                         assert!(req.starts_with("POST /api/v1/capture/stop "));
                         assert!(req.contains("Authorization: Bearer test-bearer-token\r\n"));
                         assert!(req.contains("X-CSRF-Token: test-csrf-token\r\n"));
                         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_owned()
+                    }
+                    4 => {
+                        let body = r#"{"schema":"miro-ego.capture-status.v1","snapshot":{"device_state":"paused"}}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                    _ => {
+                        assert!(req.starts_with("POST /api/v1/capture/stop "));
+                        "HTTP/1.1 202 Accepted\r\nContent-Length: 2\r\n\r\n{}".to_owned()
                     }
                 };
                 sock.write_all(resp.as_bytes()).unwrap();
@@ -2105,6 +2116,11 @@ mod tests {
         assert_eq!(
             client.toggle_capture().unwrap(),
             CaptureToggleAction::Stopped
+        );
+        assert_eq!(
+            client.toggle_capture().unwrap(),
+            CaptureToggleAction::Stopped,
+            "pressing physical button while paused must stop and seal capture"
         );
         srv.join().unwrap();
 

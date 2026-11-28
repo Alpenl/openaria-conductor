@@ -2277,9 +2277,13 @@ impl CaptureCoordinator {
                     let elapsed_seconds = if progress.elapsed_seconds > 0.0 {
                         progress.elapsed_seconds
                     } else {
-                        monotonic_ns()
-                            .unwrap_or(ctx.started_monotonic_ns)
-                            .saturating_sub(ctx.started_monotonic_ns) as f64
+                        let now_ns = monotonic_ns().unwrap_or(ctx.started_monotonic_ns);
+                        now_ns
+                            .max(ctx.started_monotonic_ns)
+                            .saturating_sub(ctx.started_monotonic_ns)
+                            .saturating_sub(
+                                ctx.effective_paused_ns(now_ns.max(ctx.started_monotonic_ns)),
+                            ) as f64
                             / 1_000_000_000.0
                     };
                     let verification = if stage == "verifying" {
