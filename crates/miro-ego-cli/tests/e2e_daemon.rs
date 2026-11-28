@@ -1877,6 +1877,15 @@ async fn e2e_capture_pause_and_resume_preserves_continuity_and_supports_stop_fro
     let pause_again_doc: Value = serde_json::from_slice(&pause_again_body).unwrap();
     assert_eq!(pause_again_doc["snapshot"]["device_state"], "paused");
 
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let (_, _, settle_paused_body) =
+        http_request(addr, Method::GET, "/api/v1/capture/status", &[], None).await;
+    let settle_paused_doc: Value = serde_json::from_slice(&settle_paused_body).unwrap();
+    let paused_frames_1 = settle_paused_doc["snapshot"]["active_recording"]["recording_state"]
+        ["progress"]["captured_frames"]
+        .as_u64()
+        .unwrap();
+
     tokio::time::sleep(Duration::from_millis(160)).await;
 
     let (status_paused_code, _, status_paused_body) =
@@ -1888,9 +1897,17 @@ async fn e2e_capture_pause_and_resume_preserves_continuity_and_supports_stop_fro
         ["progress"]["elapsed_seconds"]
         .as_f64()
         .unwrap();
+    let paused_frames_2 = status_paused_doc["snapshot"]["active_recording"]["recording_state"]
+        ["progress"]["captured_frames"]
+        .as_u64()
+        .unwrap();
     assert!(
         (paused_elapsed_2 - paused_elapsed_1).abs() < 0.02,
         "elapsed_seconds must stay frozen while paused ({paused_elapsed_1} vs {paused_elapsed_2})"
+    );
+    assert_eq!(
+        paused_frames_2, paused_frames_1,
+        "captured_frames must stay frozen while paused"
     );
 
     let (ready_code, _, ready_body) =

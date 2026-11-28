@@ -86,6 +86,7 @@ impl ShmEncoderCaptureBackend {
 
 struct ShmActiveHandle {
     stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
     abort_flag: Arc<AtomicBool>,
     failure_log: Arc<CaptureFailureLog>,
     frames_count: Arc<AtomicU64>,
@@ -130,6 +131,16 @@ impl ActiveCaptureHandle for ShmActiveHandle {
 
     fn take_failure(&self) -> Option<(String, String)> {
         self.failure_log.take()
+    }
+
+    fn pause(&self) -> StorageResult<()> {
+        self.paused_flag.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn resume(&self) -> StorageResult<()> {
+        self.paused_flag.store(false, Ordering::Release);
+        Ok(())
     }
 
     fn finish(mut self: Box<Self>, _reason: StopReason) -> StorageResult<CapturedSessionArtifacts> {
@@ -222,12 +233,14 @@ impl CaptureBackend for ShmEncoderCaptureBackend {
         })?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let paused_flag = Arc::new(AtomicBool::new(false));
         let abort_flag = Arc::new(AtomicBool::new(false));
         let failure_log = Arc::new(CaptureFailureLog::new());
         let frames_count = Arc::new(AtomicU64::new(0));
         let bytes_written = Arc::new(AtomicU64::new(0));
 
         let stop_worker = Arc::clone(&stop_flag);
+        let paused_worker = Arc::clone(&paused_flag);
         let abort_worker = Arc::clone(&abort_flag);
         let failure_worker = Arc::clone(&failure_log);
         let frames_worker = Arc::clone(&frames_count);
@@ -248,6 +261,13 @@ impl CaptureBackend for ShmEncoderCaptureBackend {
                 while !abort_worker.load(Ordering::Acquire)
                     && (!stop_worker.load(Ordering::Acquire) || seq < min_frames)
                 {
+                    if paused_worker.load(Ordering::Acquire)
+                        && !stop_worker.load(Ordering::Acquire)
+                        && seq >= min_frames
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
                     let frame_ns = monotonic_ns().unwrap_or(started_ns.saturating_add(seq + 1));
                     let written = match encoder.submit_frame(seq, frame_ns, SYNTHETIC_JPEG_FRAME) {
                         Ok(n) => n,
@@ -350,6 +370,7 @@ impl CaptureBackend for ShmEncoderCaptureBackend {
 
         Ok(Box::new(ShmActiveHandle {
             stop_flag,
+            paused_flag,
             abort_flag,
             failure_log,
             frames_count,

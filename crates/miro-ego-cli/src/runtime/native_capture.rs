@@ -168,6 +168,26 @@ impl ActiveCaptureHandle for NetworkLockedActiveHandle {
         self.inner.as_ref().and_then(|h| h.take_failure())
     }
 
+    fn pause(&self) -> StorageResult<()> {
+        match &self.inner {
+            Some(h) => h.pause(),
+            None => Err(StorageError::service_unavailable(
+                "capture_handle_missing",
+                "active capture handle already consumed",
+            )),
+        }
+    }
+
+    fn resume(&self) -> StorageResult<()> {
+        match &self.inner {
+            Some(h) => h.resume(),
+            None => Err(StorageError::service_unavailable(
+                "capture_handle_missing",
+                "active capture handle already consumed",
+            )),
+        }
+    }
+
     fn finish(mut self: Box<Self>, reason: StopReason) -> StorageResult<CapturedSessionArtifacts> {
         let res = match self.inner.take() {
             Some(h) => h.finish(reason),
@@ -632,10 +652,13 @@ impl ActiveCaptureHandle for NativeActiveHandle {
             }
         }
 
-        let duration_seconds = (stopped_monotonic_ns.saturating_sub(self.started_monotonic_ns)
-            as f64
-            / 1_000_000_000.0)
-            .max(0.001);
+        let duration_seconds = if sealed.duration_ticks > 0 && sealed.timescale > 0 {
+            (sealed.duration_ticks as f64) / f64::from(sealed.timescale)
+        } else {
+            (stopped_monotonic_ns.saturating_sub(self.started_monotonic_ns) as f64
+                / 1_000_000_000.0)
+                .max(0.001)
+        };
 
         let take_summary = {
             let mut take = self.active_take.lock().map_err(|_| {

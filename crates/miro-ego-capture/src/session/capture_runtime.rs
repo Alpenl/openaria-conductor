@@ -1688,6 +1688,12 @@ fn run_record_loop(
             if let RecordWork::Frame(item) = work {
                 if let Some(synced) = &recording.synced {
                     let _ = synced.imu_queue.drain_up_to(item.frame.host_monotonic_ns);
+                    if let Some(audio) = &synced.audio
+                        && let Some(s_cur) =
+                            audio.map_raw_ns_to_sample(item.frame.host_monotonic_raw_ns)
+                    {
+                        audio.drop_samples_before(s_cur);
+                    }
                 }
                 let _ = finish_recording_frame(&shared);
             }
@@ -1767,6 +1773,9 @@ fn run_record_loop(
                             .as_ref()
                             .and_then(|a| a.map_raw_ns_to_sample(item.frame.host_monotonic_raw_ns))
                             .unwrap_or(0);
+                        if let Some(audio) = &synced.audio {
+                            audio.drop_samples_before(s0);
+                        }
                         let _ = synced.imu_queue.drain_up_to(item.frame.host_monotonic_ns);
                         synced_pending = Some(PendingSyncedFrame {
                             item,
