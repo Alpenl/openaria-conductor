@@ -148,14 +148,16 @@ where
         }
     });
 
-    // Task 4: Background network status poller feeding live `/api/v1/network/events` SSE subscribers.
+    // Task 4: Background network status poller feeding live `/api/v1/network/events` SSE subscribers
+    // and refreshing `NativeCaptureBackend`'s non-blocking network observation cache.
+    let net_native_cam = backend.native_capture().cloned();
     let net_poll_task = backend.network_probe_client().map(|probe_client| {
         let net_buf = backend.network_event_buffer();
         let dev_id = backend.config.device_config.device.device_id.clone();
         let listen_port = backend.config.device_config.listen.port;
         let mdns_scheme = backend.config.mdns_scheme();
         tokio::spawn(async move {
-            let mut next_delay = DEFAULT_NETWORK_IDLE_POLL_INTERVAL;
+            let mut next_delay = Duration::from_millis(10);
             let mut had_live_status = false;
             loop {
                 tokio::select! {
@@ -166,6 +168,9 @@ where
                         match polled {
                             Ok(Ok(st)) => {
                                 had_live_status = true;
+                                if let Some(ref native) = net_native_cam {
+                                    native.refresh_cached_network_status(Some(&st));
+                                }
                                 let tx_active = st.transaction.current.is_some();
                                 let val = controller_status_to_openapi(
                                     &st,
@@ -181,6 +186,9 @@ where
                                 };
                             }
                             _ => {
+                                if let Some(ref native) = net_native_cam {
+                                    native.refresh_cached_network_status(None);
+                                }
                                 if had_live_status {
                                     had_live_status = false;
                                     let val = degraded_network_status_with_scheme(

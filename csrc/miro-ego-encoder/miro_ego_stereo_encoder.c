@@ -43,7 +43,7 @@
 
 #define STDIN_FRAME_MAGIC 0x464f474du /* "MGOF" little-endian */
 #define MAX_FRAME_BYTES (32u * 1024u * 1024u)
-#define SHM_POLL_INTERVAL_MS 100
+#define SHM_POLL_INTERVAL_MS 20
 
 static FILE *event_stream = NULL;
 static volatile sig_atomic_t g_stop_requested = 0;

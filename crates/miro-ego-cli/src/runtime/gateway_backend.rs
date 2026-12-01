@@ -1298,21 +1298,35 @@ impl GatewayBackend for ProductionGatewayBackend {
 
     async fn network_status(&self) -> ApiResult<Value> {
         let client = self.network_probe_client.clone();
+        let native_capture = self.native_capture.clone();
         let device_id = self.config.device_config.device.device_id.clone();
         let port = self.config.device_config.listen.port;
         let scheme = self.config.mdns_scheme();
         let status_json = run_blocking(move || {
             let val = match client {
                 Some(ref c) => match c.status() {
-                    Ok(st) => controller_status_to_openapi(&st, &device_id, port, scheme),
-                    Err(_) => degraded_network_status_with_scheme(
-                        &device_id,
-                        port,
-                        scheme,
-                        "controller_unavailable",
-                    ),
+                    Ok(st) => {
+                        if let Some(ref native) = native_capture {
+                            native.refresh_cached_network_status(Some(&st));
+                        }
+                        controller_status_to_openapi(&st, &device_id, port, scheme)
+                    }
+                    Err(_) => {
+                        if let Some(ref native) = native_capture {
+                            native.refresh_cached_network_status(None);
+                        }
+                        degraded_network_status_with_scheme(
+                            &device_id,
+                            port,
+                            scheme,
+                            "controller_unavailable",
+                        )
+                    }
                 },
                 None => {
+                    if let Some(ref native) = native_capture {
+                        native.refresh_cached_network_status(None);
+                    }
                     degraded_network_status_with_scheme(&device_id, port, scheme, "not_enabled")
                 }
             };

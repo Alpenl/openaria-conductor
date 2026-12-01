@@ -136,6 +136,60 @@ fn derive_connection_method_from_observed(st: &ControllerStatus) -> &'static str
     }
 }
 
+fn project_network_observation(st: Option<&ControllerStatus>) -> (String, Value) {
+    match st {
+        Some(st) => {
+            let method = derive_connection_method_from_observed(st).to_owned();
+            let mut ap_json = serde_json::to_value(&st.observed.ap).unwrap_or_else(|_| {
+                json!({
+                    "state": "unavailable",
+                    "interface": Value::Null,
+                    "addresses": [],
+                    "peer_or_ssid": Value::Null,
+                })
+            });
+            if ap_json.get("peer_or_ssid").is_some_and(Value::is_null) {
+                if let Some(ref ssid) = st.rescue_ssid {
+                    if let Some(obj) = ap_json.as_object_mut() {
+                        obj.insert("peer_or_ssid".to_owned(), Value::String(ssid.clone()));
+                    }
+                }
+            }
+            let net = json!({
+                "ap": ap_json,
+                "wifi_client": st.observed.wifi_client,
+                "wired": st.observed.wired,
+                "default_route": st.observed.default_route,
+            });
+            (method, net)
+        }
+        None => (
+            "offline".to_owned(),
+            json!({
+                "ap": {
+                    "state": "unavailable",
+                    "interface": Value::Null,
+                    "addresses": [],
+                    "peer_or_ssid": Value::Null,
+                },
+                "wifi_client": {
+                    "state": "unavailable",
+                    "interface": Value::Null,
+                    "addresses": [],
+                    "peer_or_ssid": Value::Null,
+                },
+                "wired": {
+                    "state": "unavailable",
+                    "interface": Value::Null,
+                    "addresses": [],
+                    "peer_or_ssid": Value::Null,
+                },
+                "default_route": "none",
+            }),
+        ),
+    }
+}
+
 /// Wrapper around any [`CaptureBackend`] that holds a shared `flock` (`LOCK_SH`) on
 /// `<run_dir>/network-operation.lock` for the entire lifetime of an active capture handle,
 /// preventing `AuthoritativeNetworkController` and `miro-ego-wifi-watchdog` (`LOCK_EX | LOCK_NB`)
@@ -284,8 +338,9 @@ pub struct NativeCaptureBackend {
     imu_device: Option<PathBuf>,
     imu_preview: Arc<ImuPreview>,
     imu_xu_unavailable: Arc<AtomicBool>,
+    focus_unsupported: AtomicBool,
     active_imu: ActiveImuSlot,
-    network_client: Option<NetworkRpcClient>,
+    cached_network: Mutex<(String, Value)>,
     connect_lock: Mutex<()>,
     stream: Mutex<Option<Arc<NativeCameraStream>>>,
     runtime: Mutex<Option<Arc<Runtime>>>,
@@ -317,14 +372,21 @@ impl NativeCaptureBackend {
             StorageError::service_unavailable("preview_init_failed", err.message)
         })?);
         let preview_stop = Arc::new(AtomicBool::new(false));
+        let initial_net = project_network_observation(
+            network_client
+                .as_ref()
+                .and_then(|client| client.status().ok())
+                .as_ref(),
+        );
         let backend = Self {
             config,
             encoder_bin,
             imu_device,
             imu_preview: Arc::new(ImuPreview::default()),
             imu_xu_unavailable: Arc::new(AtomicBool::new(false)),
+            focus_unsupported: AtomicBool::new(false),
             active_imu: Arc::new(Mutex::new(None)),
-            network_client,
+            cached_network: Mutex::new(initial_net),
             connect_lock: Mutex::new(()),
             stream: Mutex::new(None),
             runtime: Mutex::new(None),
@@ -336,6 +398,15 @@ impl NativeCaptureBackend {
         // Best-effort camera open at startup so daemon still boots even if camera is unplugged.
         let _ = backend.try_connect_camera();
         Ok(backend)
+    }
+
+    /// Update the non-blocking in-memory network observation projection from background pollers
+    /// so `runtime_observation()` never blocks capture start/pause/resume/stop on `nmcli` RPCs.
+    pub fn refresh_cached_network_status(&self, status: Option<&ControllerStatus>) {
+        let projected = project_network_observation(status);
+        if let Ok(mut guard) = self.cached_network.lock() {
+            *guard = projected;
+        }
     }
 
     /// Attempt to open (or recover an exited preview worker on) the V4L2 camera stream.
@@ -414,6 +485,7 @@ impl NativeCaptureBackend {
             .map_err(|err| StorageError::camera_not_connected(err.message))?;
 
         self.start_preview_forwarder();
+        self.focus_unsupported.store(false, Ordering::Release);
         {
             let mut stream_guard = self.stream.lock().map_err(|_| {
                 StorageError::service_unavailable("camera_poisoned", "camera mutex poisoned")
@@ -813,6 +885,8 @@ impl CaptureBackend for NativeCaptureBackend {
         let status = stream
             .focus_status()
             .map_err(|err| map_camera_focus_error(err.code, err.message))?;
+        self.focus_unsupported
+            .store(status.is_none(), Ordering::Release);
         Ok(status.map(|f| CameraFocusStatus {
             schema: CAMERA_FOCUS_SCHEMA.to_owned(),
             value: u32::try_from(f.value).unwrap_or(0),
@@ -1147,7 +1221,7 @@ impl CaptureBackend for NativeCaptureBackend {
 
     fn runtime_observation(&self) -> RuntimeObservation {
         let connected = self.is_preview_worker_running();
-        let focus = if connected {
+        let focus = if connected && !self.focus_unsupported.load(Ordering::Acquire) {
             self.camera_focus().ok().flatten()
         } else {
             None
@@ -1156,61 +1230,11 @@ impl CaptureBackend for NativeCaptureBackend {
             .map(|t| t.clamp(-40.0, 125.0))
             .unwrap_or(0.0);
 
-        let (connection_method, network) = match self
-            .network_client
-            .as_ref()
-            .and_then(|client| client.status().ok())
-        {
-            Some(st) => {
-                let method = derive_connection_method_from_observed(&st).to_owned();
-                let mut ap_json = serde_json::to_value(&st.observed.ap).unwrap_or_else(|_| {
-                    json!({
-                        "state": "unavailable",
-                        "interface": Value::Null,
-                        "addresses": [],
-                        "peer_or_ssid": Value::Null,
-                    })
-                });
-                if ap_json.get("peer_or_ssid").is_some_and(Value::is_null) {
-                    if let Some(ref ssid) = st.rescue_ssid {
-                        if let Some(obj) = ap_json.as_object_mut() {
-                            obj.insert("peer_or_ssid".to_owned(), Value::String(ssid.clone()));
-                        }
-                    }
-                }
-                let net = json!({
-                    "ap": ap_json,
-                    "wifi_client": st.observed.wifi_client,
-                    "wired": st.observed.wired,
-                    "default_route": st.observed.default_route,
-                });
-                (method, net)
-            }
-            None => (
-                "offline".to_owned(),
-                json!({
-                    "ap": {
-                        "state": "unavailable",
-                        "interface": Value::Null,
-                        "addresses": [],
-                        "peer_or_ssid": Value::Null,
-                    },
-                    "wifi_client": {
-                        "state": "unavailable",
-                        "interface": Value::Null,
-                        "addresses": [],
-                        "peer_or_ssid": Value::Null,
-                    },
-                    "wired": {
-                        "state": "unavailable",
-                        "interface": Value::Null,
-                        "addresses": [],
-                        "peer_or_ssid": Value::Null,
-                    },
-                    "default_route": "none",
-                }),
-            ),
-        };
+        let (connection_method, network) = self
+            .cached_network
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| project_network_observation(None));
 
         let active_imu_entry = self.active_imu.lock().ok().and_then(|g| g.clone());
         let live_imu = match active_imu_entry {

@@ -36,9 +36,9 @@ extern int32_t hb_mem_flush_buf_with_vaddr(uint64_t virt_addr, uint64_t size)
 #endif
 
 #define DECODER_INPUT_TIMEOUT_MS 200
-#define DECODER_OUTPUT_TIMEOUT_MS 200
+#define DECODER_OUTPUT_TIMEOUT_MS 15
 #define ENCODER_INPUT_TIMEOUT_MS 200
-#define ENCODER_OUTPUT_TIMEOUT_MS 200
+#define ENCODER_OUTPUT_TIMEOUT_MS 15
 #define DRAIN_TIMEOUT_NS 5000000000ULL /* 5s ceiling on a stuck JPU/VPU drain */
 #define DEFAULT_INPUT_STALL_TIMEOUT_MS 5000 /* 5s continuous input backpressure ceiling */
 #define INPUT_RETRY_MIN_BACKOFF_NS 2000000ULL /* 2ms sleep floor when SDK returns immediately */
@@ -1133,13 +1133,20 @@ static void *encoder_output_thread(void *argument)
     int draining = 0;
     unsigned long long drain_started_ns = 0ULL;
     for (;;) {
+        if (atomic_load(&pipeline->split_done) != 0 &&
+            (atomic_load(&pipeline->failed) != 0 ||
+             atomic_load(&pipeline->encoded[eye->eye]) >= atomic_load(&pipeline->fed[eye->eye]))) {
+            break;
+        }
         const unsigned long long call_started_ns = monotonic_time_ns();
         media_codec_buffer_t buffer;
         media_codec_output_buffer_info_t info;
         memset(&buffer, 0, sizeof(buffer));
         memset(&info, 0, sizeof(info));
+        const int enc_timeout_ms =
+            atomic_load(&pipeline->split_done) != 0 ? 5 : ENCODER_OUTPUT_TIMEOUT_MS;
         int ret = hb_mm_mc_dequeue_output_buffer(&eye->codec, &buffer, &info,
-                                                 ENCODER_OUTPUT_TIMEOUT_MS);
+                                                 enc_timeout_ms);
         if (ret != 0) {
             if (!is_transient_dequeue_timeout(ret)) {
                 if (atomic_load(&pipeline->failed) == 0) {
@@ -1198,6 +1205,10 @@ static void *encoder_output_thread(void *argument)
             break;
         }
         atomic_fetch_add(&pipeline->encoded[eye->eye], 1ULL);
+        if (atomic_load(&pipeline->split_done) != 0 &&
+            atomic_load(&pipeline->encoded[eye->eye]) >= atomic_load(&pipeline->fed[eye->eye])) {
+            break;
+        }
     }
     miro_ego_packet_queue_close(&eye->packets);
     return NULL;
@@ -1269,13 +1280,19 @@ static void *split_thread_main(void *argument)
         if (atomic_load(&pipeline->failed) != 0) {
             break;
         }
+        if (atomic_load(&pipeline->stopping) != 0 &&
+            atomic_load(&pipeline->decoded) >= atomic_load(&pipeline->submitted)) {
+            break;
+        }
         const unsigned long long call_started_ns = monotonic_time_ns();
         media_codec_buffer_t frame;
         media_codec_output_buffer_info_t info;
         memset(&frame, 0, sizeof(frame));
         memset(&info, 0, sizeof(info));
+        const int dec_timeout_ms =
+            atomic_load(&pipeline->stopping) != 0 ? 5 : DECODER_OUTPUT_TIMEOUT_MS;
         int ret = hb_mm_mc_dequeue_output_buffer(&pipeline->decoder, &frame, &info,
-                                                 DECODER_OUTPUT_TIMEOUT_MS);
+                                                 dec_timeout_ms);
         if (ret != 0) {
             if (atomic_load(&pipeline->failed) != 0) {
                 break;
@@ -1357,6 +1374,10 @@ static void *split_thread_main(void *argument)
         }
         hb_mm_mc_queue_output_buffer(&pipeline->decoder, &frame, 0);
         if (atomic_load(&pipeline->failed) != 0) {
+            break;
+        }
+        if (atomic_load(&pipeline->stopping) != 0 &&
+            atomic_load(&pipeline->decoded) >= atomic_load(&pipeline->submitted)) {
             break;
         }
     }

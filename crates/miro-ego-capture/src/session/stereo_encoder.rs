@@ -1590,7 +1590,7 @@ fn wait_child_and_clear_pgid(
         if Instant::now() >= deadline {
             return Ok(None);
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(1));
     }
 }
 
