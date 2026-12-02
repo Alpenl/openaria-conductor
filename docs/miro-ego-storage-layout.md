@@ -37,7 +37,7 @@ The 20 GiB ext4 root filesystem is treated as an **immutable-capacity appliance 
   - `/var/lib/miro-ego/` — small bounded appliance state (`0750 miro-ego:miro-ego`), no unbounded journals or recordings.
   - `/var/lib/miro-ego-network/` — bounded authoritative NetworkManager transaction state (`0750 root:root`).
   - `/var/lib/miro-ego-wifi-watchdog/` — strictly two fixed-size epoch timestamp files (`last-recovery-epoch`, `last-automatic-reboot-epoch`, `< 64 bytes` combined).
-  - `/run/miro-ego/` (`0750 root:miro-ego`) and `/run/miro-ego-wifi-watchdog/` (`0700 root:root`) — volatile `tmpfs` (RAM-backed) locks, sockets, clock sync state, and bounded fallback watchdog diagnostics.
+  - `/run/miro-ego/` (`2750 root:miro-ego`) and `/run/miro-ego-wifi-watchdog/` (`0700 root:root`) — volatile `tmpfs` (RAM-backed) locks, sockets, clock sync state, and bounded fallback watchdog diagnostics.
 
 ### System-Disk Growth Budget
 
@@ -113,7 +113,7 @@ Unix dot-prefixes hide `.miro-ego` on macOS and Linux, but Windows Explorer igno
 - **SSH admin account**: `MiroEgo` (provisioned atomically by `/usr/local/sbin/miro-ego-device-login`; existing user passwords are preserved across upgrades).
 - **Rescue hotspot SSID**: `MiroEgo-XXXXXXXX`.
 - **mDNS discovery**: `_miro-ego._tcp` (`Miro-Ego on %h`, TXT `api=/api/v1/device`, port `8080`).
-- **Runtime locks** (created by `miro-ego.tmpfiles` in `/run/miro-ego` (`0750 root:miro-ego`), lock files `0660 root:miro-ego`, never unlinked):
+- **Runtime locks** (created by `miro-ego.tmpfiles` in `/run/miro-ego` (`2750 root:miro-ego`), lock files `0660 root:miro-ego`, never unlinked):
   - `/run/miro-ego/maintenance.lock`: Shared lock during capture, recovery, and session deletion; exclusive non-blocking lock required by `miro-ego-idle-fstrim` (defers with exit `75` if busy), `miro-ego-deploy`, and `miro-ego-wifi-watchdog` (acquired right before disruptive driver reload or automatic reboot, never during passive probes).
   - `/run/miro-ego/network-operation.lock`: Serializes authoritative network transactions in `miro-ego-network.service` against `miro-ego-wifi-watchdog` disruptive driver reloads and reboots.
 
