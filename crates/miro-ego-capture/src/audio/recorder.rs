@@ -727,6 +727,9 @@ fn start_and_capture(
                     }
                 }
                 ReadOutcome::Again => {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
                     let _ = pcm.wait(READ_WAIT_TIMEOUT_MS).map_err(|error| {
                         AudioError::new(
                             error.code,
@@ -1358,6 +1361,59 @@ mod tests {
         let first_sample = i16::from_le_bytes([slice[0], slice[1]]);
         assert_eq!(first_sample, (s0 & 0x7fff) as i16);
     }
+
+    #[test]
+    fn synced_audio_bridge_bulk_copy_handles_ring_wraparound_and_padding() {
+        let mut bridge = SyncedAudioBridge::new(100, 2); // capacity = 100 * 2 * 2 * 2 = 800 bytes = 200 frames
+        let encode_frames = |start: u64, count: u64| -> Vec<u8> {
+            let mut buf = Vec::with_capacity((count * 4) as usize);
+            for f in start..start + count {
+                let l = (f as i16).wrapping_mul(3);
+                let r = (f as i16).wrapping_mul(-5);
+                buf.extend_from_slice(&l.to_le_bytes());
+                buf.extend_from_slice(&r.to_le_bytes());
+            }
+            buf
+        };
+
+        // Push 160 frames, drop 100, then push 120 more -> forces VecDeque head/tail wraparound.
+        let batch1 = encode_frames(0, 160);
+        bridge.push_pcm_bytes(&batch1, 160);
+        bridge.drop_before(100);
+        let batch2 = encode_frames(160, 120);
+        bridge.push_pcm_bytes(&batch2, 120);
+
+        let (front, back) = bridge.pcm.as_slices();
+        assert!(
+            !front.is_empty() && !back.is_empty(),
+            "test requires non-empty front and back VecDeque slices to exercise wraparound"
+        );
+
+        // 1. Slice entirely in front half.
+        let s_front = bridge.slice_pcm(100, 130, false).unwrap();
+        assert_eq!(s_front, encode_frames(100, 30));
+
+        // 2. Slice spanning across front -> back boundary.
+        let s_cross = bridge.slice_pcm(110, 260, false).unwrap();
+        assert_eq!(s_cross, encode_frames(110, 150));
+
+        // 3. Slice entirely in back half.
+        let s_back = bridge.slice_pcm(230, 280, false).unwrap();
+        assert_eq!(s_back, encode_frames(230, 50));
+
+        // 4. Missing future samples return None when allow_tail_pad == false, and zero-pad when true.
+        assert!(bridge.slice_pcm(270, 290, false).is_none());
+        let s_tail = bridge.slice_pcm(270, 290, true).unwrap();
+        let mut expected_tail = encode_frames(270, 10);
+        expected_tail.extend_from_slice(&[0_u8; 10 * 4]);
+        assert_eq!(s_tail, expected_tail);
+
+        // 5. Leading samples before base_sample are zero-padded.
+        let s_lead = bridge.slice_pcm(95, 110, false).unwrap();
+        let mut expected_lead = vec![0_u8; 5 * 4];
+        expected_lead.extend_from_slice(&encode_frames(100, 10));
+        assert_eq!(s_lead, expected_lead);
+    }
 }
 
 /// Summary metrics emitted when [`SyncedAudioCapture`] stops.
@@ -1376,13 +1432,14 @@ pub struct SyncedAudioSummary {
 }
 
 const SYNC_AUDIO_PERIOD_FRAMES: u64 = 512;
+const SYNC_AUDIO_WAIT_TIMEOUT_MS: u32 = 5;
 const SYNC_CLOCK_WINDOW: usize = 64;
 const SYNC_PCM_MAX_SECONDS: u64 = 12;
 
 struct SyncedAudioBridge {
     sample_rate_hz: u32,
     channels: u16,
-    pcm: std::collections::VecDeque<i16>,
+    pcm: std::collections::VecDeque<u8>,
     base_sample: u64,
     total_samples: u64,
     clock_points: std::collections::VecDeque<(u64, u64)>,
@@ -1401,7 +1458,7 @@ impl SyncedAudioBridge {
             sample_rate_hz,
             channels,
             pcm: std::collections::VecDeque::with_capacity(
-                (u64::from(sample_rate_hz) * u64::from(channels) * 2) as usize,
+                (u64::from(sample_rate_hz) * u64::from(channels) * BYTES_PER_SAMPLE * 2) as usize,
             ),
             base_sample: 0,
             total_samples: 0,
@@ -1416,24 +1473,30 @@ impl SyncedAudioBridge {
         }
     }
 
+    #[inline]
+    fn bytes_per_frame(&self) -> usize {
+        usize::from(self.channels) * BYTES_PER_SAMPLE as usize
+    }
+
     fn effective_rate_hz(&self) -> f64 {
         self.slope_samples_per_ns * 1_000_000_000.0
     }
 
     fn push_pcm_bytes(&mut self, bytes: &[u8], frames: u64) {
-        for chunk in bytes.chunks_exact(2) {
-            self.pcm.push_back(i16::from_le_bytes([chunk[0], chunk[1]]));
-        }
+        let valid_bytes = bytes.len() & !1;
+        self.pcm.extend(&bytes[..valid_bytes]);
         self.total_samples = self.total_samples.saturating_add(frames);
         let max_frames = u64::from(self.sample_rate_hz) * SYNC_PCM_MAX_SECONDS;
         if self.total_samples.saturating_sub(self.base_sample) > max_frames {
             let evict_frames = self.total_samples - self.base_sample - max_frames;
-            let evict_i16 = (evict_frames * u64::from(self.channels)) as usize;
-            let to_drain = evict_i16.min(self.pcm.len());
+            let bpf = self.bytes_per_frame();
+            let evict_bytes = (evict_frames as usize).saturating_mul(bpf);
+            let aligned_avail = (self.pcm.len() / bpf) * bpf;
+            let to_drain = evict_bytes.min(aligned_avail);
             self.pcm.drain(..to_drain);
             self.base_sample = self
                 .base_sample
-                .saturating_add(u64::try_from(to_drain / usize::from(self.channels)).unwrap_or(0));
+                .saturating_add(u64::try_from(to_drain / bpf).unwrap_or(0));
         }
     }
 
@@ -1514,10 +1577,12 @@ impl SyncedAudioBridge {
         }
         let target = sample.min(self.total_samples);
         let frames = target - self.base_sample;
-        let count_i16 = (frames * u64::from(self.channels)) as usize;
-        let to_drain = count_i16.min(self.pcm.len());
+        let bpf = self.bytes_per_frame();
+        let count_bytes = (frames as usize).saturating_mul(bpf);
+        let aligned_avail = (self.pcm.len() / bpf) * bpf;
+        let to_drain = count_bytes.min(aligned_avail);
         self.pcm.drain(..to_drain);
-        self.base_sample += u64::try_from(to_drain / usize::from(self.channels)).unwrap_or(0);
+        self.base_sample += u64::try_from(to_drain / bpf).unwrap_or(0);
     }
 
     fn slice_pcm(
@@ -1533,21 +1598,31 @@ impl SyncedAudioBridge {
             return None;
         }
         let frames_needed = end_sample - start_sample;
-        let ch = usize::from(self.channels);
-        let mut out = vec![0_u8; frames_needed as usize * ch * 2];
+        let bpf = self.bytes_per_frame();
+        let mut out = vec![0_u8; frames_needed as usize * bpf];
         let copy_start = start_sample.max(self.base_sample);
         let copy_end = end_sample.min(self.total_samples);
         if copy_end > copy_start {
-            let dst_frame_off = (copy_start - start_sample) as usize;
-            let src_frame_off = (copy_start - self.base_sample) as usize;
-            let n_frames = (copy_end - copy_start) as usize;
-            for f in 0..n_frames {
-                for c in 0..ch {
-                    let s_val = self.pcm[(src_frame_off + f) * ch + c];
-                    let bytes = s_val.to_le_bytes();
-                    let dst_idx = ((dst_frame_off + f) * ch + c) * 2;
-                    out[dst_idx] = bytes[0];
-                    out[dst_idx + 1] = bytes[1];
+            let dst_byte_off = (copy_start - start_sample) as usize * bpf;
+            let src_byte_off = (copy_start - self.base_sample) as usize * bpf;
+            let requested_bytes = (copy_end - copy_start) as usize * bpf;
+            let avail_bytes = self.pcm.len().saturating_sub(src_byte_off);
+            let n_bytes = requested_bytes.min(avail_bytes);
+            if n_bytes > 0 {
+                let (front, back) = self.pcm.as_slices();
+                if src_byte_off < front.len() {
+                    let first = n_bytes.min(front.len() - src_byte_off);
+                    out[dst_byte_off..dst_byte_off + first]
+                        .copy_from_slice(&front[src_byte_off..src_byte_off + first]);
+                    let rest = n_bytes - first;
+                    if rest > 0 {
+                        out[dst_byte_off + first..dst_byte_off + n_bytes]
+                            .copy_from_slice(&back[..rest]);
+                    }
+                } else {
+                    let back_off = src_byte_off - front.len();
+                    out[dst_byte_off..dst_byte_off + n_bytes]
+                        .copy_from_slice(&back[back_off..back_off + n_bytes]);
                 }
             }
         }
@@ -1641,7 +1716,10 @@ impl SyncedAudioCapture {
                                 }
                             }
                             ReadOutcome::Frames(_) | ReadOutcome::Again => {
-                                let _ = pcm.wait(READ_WAIT_TIMEOUT_MS)?;
+                                if stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                let _ = pcm.wait(SYNC_AUDIO_WAIT_TIMEOUT_MS)?;
                             }
                         }
                     }

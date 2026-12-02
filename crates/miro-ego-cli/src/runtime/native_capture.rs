@@ -14,16 +14,17 @@ use miro_ego_capture::session::active_take::ActiveTakeWriter;
 use miro_ego_capture::session::capture_runtime::{
     FailureSink, RecordingTarget, Runtime, SyncedCaptureConfig, SyncedImuQueue,
 };
-use miro_ego_capture::session::recording::{RecordingSegmentPlanner, RecordingSink};
+use miro_ego_capture::session::recording::RecordingSegmentPlanner;
 use miro_ego_capture::session::shm_ring::ShmRingConfig;
 use miro_ego_capture::session::stereo_encoder::{
-    EncoderAbortHandle, EncoderConfig, EncoderProcess, EncoderTransport, min_shm_slot_capacity,
+    EncoderAbortHandle, EncoderConfig, EncoderProcess, EncoderTransport, PersistentSessionConfig,
+    WarmEncoderConfig, WarmEncoderManager, min_shm_slot_capacity,
 };
 use miro_ego_core::CoreError;
 use miro_ego_core::config::DeviceConfig;
 use miro_ego_core::locks::{FlockGuard, LockMode, acquire_network_operation_lock};
 use miro_ego_core::sys::clock::monotonic_ns;
-use miro_ego_hw::thermal::read_soc_temperature_c;
+use miro_ego_hw::thermal::read_soc_temperature_c_cached;
 use miro_ego_network::{ControllerStatus, NetworkRpcClient, ObservedDefaultRoute};
 use miro_ego_storage::coordinator::{CAMERA_FOCUS_SCHEMA, DropEventRecord, SyncedFmp4Artifacts};
 use miro_ego_storage::{
@@ -32,7 +33,6 @@ use miro_ego_storage::{
     CapturedSessionArtifacts, RuntimeObservation, StopReason, StorageError, StorageResult,
 };
 use serde_json::{Value, json};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -329,16 +329,91 @@ impl CaptureBackend for NetworkLockCaptureBackend {
 
 type ActiveImuSlot = Arc<Mutex<Option<(String, Arc<ImuCollector>)>>>;
 
+/// Zero-copy owner wrapper allowing `Bytes::from_owner` to hand an `Arc<[u8]>` MJPEG frame
+/// directly to `MjpegPreviewHub` without copying ~300 KiB per frame at 30 fps.
+#[repr(transparent)]
+struct SharedJpegOwner(Arc<[u8]>);
+
+impl AsRef<[u8]> for SharedJpegOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+fn shared_jpeg_to_bytes(jpeg: Arc<[u8]>) -> Bytes {
+    Bytes::from_owner(SharedJpegOwner(jpeg))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CachedCameraFocus {
+    Unknown,
+    Unsupported,
+    Supported(CameraFocusStatus),
+}
+
+struct FocusCache {
+    state: Mutex<CachedCameraFocus>,
+    generation: AtomicU64,
+}
+
+impl FocusCache {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(CachedCameraFocus::Unknown),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    fn invalidate(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = CachedCameraFocus::Unknown;
+        }
+    }
+
+    fn get_cached(&self) -> Option<Option<CameraFocusStatus>> {
+        let guard = self.state.lock().ok()?;
+        match &*guard {
+            CachedCameraFocus::Unknown => None,
+            CachedCameraFocus::Unsupported => Some(None),
+            CachedCameraFocus::Supported(status) => Some(Some(status.clone())),
+        }
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn store_if_generation(&self, expected_gen: u64, status: Option<CameraFocusStatus>) {
+        if let Ok(mut guard) = self.state.lock() {
+            if self.generation.load(Ordering::Acquire) == expected_gen {
+                *guard = match status {
+                    Some(s) => CachedCameraFocus::Supported(s),
+                    None => CachedCameraFocus::Unsupported,
+                };
+            }
+        }
+    }
+
+    fn update_supported(&self, status: CameraFocusStatus) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = CachedCameraFocus::Supported(status);
+        }
+    }
+}
+
 /// Real on-device hardware capture backend wiring `miro-ego-capture` (`NativeCameraStream`,
-/// `Runtime`, `EncoderProcess` over `MEGO_SHM` v1, `RecordingSink`, optional IMU & ALSA audio)
-/// to `miro-ego-storage::CaptureCoordinator`.
+/// `Runtime`, persistent `WarmEncoderManager` / `EncoderProcess` over `MEGO_SHM` v1, optional IMU
+/// & ALSA audio) to `miro-ego-storage::CaptureCoordinator`.
 pub struct NativeCaptureBackend {
     config: DeviceConfig,
     encoder_bin: PathBuf,
+    warm_encoder: Option<WarmEncoderManager>,
     imu_device: Option<PathBuf>,
     imu_preview: Arc<ImuPreview>,
     imu_xu_unavailable: Arc<AtomicBool>,
-    focus_unsupported: AtomicBool,
+    focus_cache: FocusCache,
     active_imu: ActiveImuSlot,
     cached_network: Mutex<(String, Value)>,
     connect_lock: Mutex<()>,
@@ -378,13 +453,36 @@ impl NativeCaptureBackend {
                 .and_then(|client| client.status().ok())
                 .as_ref(),
         );
+        let effective_fps = (f64::from(config.camera.fps)
+            / f64::from(config.camera.frame_decimation.max(1)))
+        .max(1.0)
+        .round() as u64;
+        let warm_encoder = WarmEncoderConfig::from_recording_encoding(
+            encoder_bin.clone(),
+            u64::from(config.camera.width),
+            u64::from(config.camera.height),
+            effective_fps,
+            &config.recording,
+        )
+        .ok()
+        .and_then(|mut warm_cfg| {
+            warm_cfg.shm_config.slot_capacity =
+                warm_cfg.shm_config.slot_capacity.max(4 * 1024 * 1024);
+            WarmEncoderManager::new(warm_cfg).ok()
+        });
+        if let Some(ref manager) = warm_encoder {
+            // Non-blocking background prewarm of persistent encoder + Hobot codecs; holds zero
+            // `/data` file descriptors while idle (SafeSwap invariant).
+            let _ = manager.spawn_prewarm();
+        }
         let backend = Self {
             config,
             encoder_bin,
+            warm_encoder,
             imu_device,
             imu_preview: Arc::new(ImuPreview::default()),
             imu_xu_unavailable: Arc::new(AtomicBool::new(false)),
-            focus_unsupported: AtomicBool::new(false),
+            focus_cache: FocusCache::new(),
             active_imu: Arc::new(Mutex::new(None)),
             cached_network: Mutex::new(initial_net),
             connect_lock: Mutex::new(()),
@@ -430,6 +528,7 @@ impl NativeCaptureBackend {
                     return Ok(());
                 }
                 if rt.start_preview().is_ok() {
+                    self.focus_cache.invalidate();
                     self.start_preview_forwarder();
                     if self.active_imu.lock().ok().is_some_and(|g| g.is_none()) {
                         start_idle_imu_preview_worker(
@@ -449,6 +548,7 @@ impl NativeCaptureBackend {
             if let Some(old) = old_stream {
                 let _ = old.close();
             }
+            self.focus_cache.invalidate();
             self.imu_preview.stop();
         }
 
@@ -485,7 +585,7 @@ impl NativeCaptureBackend {
             .map_err(|err| StorageError::camera_not_connected(err.message))?;
 
         self.start_preview_forwarder();
-        self.focus_unsupported.store(false, Ordering::Release);
+        self.focus_cache.invalidate();
         {
             let mut stream_guard = self.stream.lock().map_err(|_| {
                 StorageError::service_unavailable("camera_poisoned", "camera mutex poisoned")
@@ -534,7 +634,7 @@ impl NativeCaptureBackend {
                 while !stop.load(Ordering::Acquire) {
                     match subscriber.recv_latest(&stop, Duration::from_millis(200)) {
                         Ok(Some(snapshot)) => {
-                            let _ = hub.publish(Bytes::copy_from_slice(&snapshot.jpeg));
+                            let _ = hub.publish(shared_jpeg_to_bytes(snapshot.jpeg));
                         }
                         Ok(None) => {}
                         Err(_) => thread::sleep(Duration::from_millis(50)),
@@ -547,6 +647,7 @@ impl NativeCaptureBackend {
     }
 
     pub fn shutdown(&self) {
+        self.focus_cache.invalidate();
         self.imu_preview.stop();
         if let Ok(mut guard) = self.active_imu.lock() {
             *guard = None;
@@ -567,6 +668,9 @@ impl NativeCaptureBackend {
                 let _ = stream.close();
             }
         }
+        if let Some(ref manager) = self.warm_encoder {
+            manager.shutdown();
+        }
     }
 }
 
@@ -577,15 +681,15 @@ impl Drop for NativeCaptureBackend {
 }
 
 struct NativeActiveHandle {
-    staging_dir: PathBuf,
     runtime: Arc<Runtime>,
     active_take: Arc<Mutex<ActiveTakeWriter>>,
-    sink: Arc<Mutex<RecordingSink>>,
     encoder: Arc<Mutex<EncoderProcess>>,
     encoder_abort: EncoderAbortHandle,
     failure_log: Arc<CaptureFailureLog>,
     synced_audio: Option<Arc<SyncedAudioCapture>>,
     imu_queue: Arc<SyncedImuQueue>,
+    frames_written: Arc<AtomicU64>,
+    bytes_written: Arc<AtomicU64>,
     audio_requested_mode: String,
     audio_not_recorded_reason: String,
     audio_sample_rate_hz: u32,
@@ -627,9 +731,6 @@ impl NativeActiveHandle {
         if let Ok(mut enc) = self.encoder.lock() {
             enc.abort();
         }
-        if let Ok(mut sink) = self.sink.lock() {
-            sink.close();
-        }
         self.release_active_imu_and_resume_preview();
     }
 }
@@ -645,18 +746,14 @@ impl ActiveCaptureHandle for NativeActiveHandle {
         let now_ns = monotonic_ns().unwrap_or(self.started_monotonic_ns);
         let elapsed_seconds =
             now_ns.saturating_sub(self.started_monotonic_ns) as f64 / 1_000_000_000.0;
-        let frames = self
-            .active_take
-            .lock()
-            .map(|t| t.snapshot().frames_written)
-            .unwrap_or(0);
-        let disk_bytes = fs::metadata(self.staging_dir.join("session.mp4"))
-            .map(|m| m.len())
-            .unwrap_or(0);
+        // Lock-free atomic progress: never perform exFAT `fs::metadata("session.mp4")`
+        // or block on encoder/take mutexes while CoordinatorState is locked.
+        let frames = self.frames_written.load(Ordering::Acquire);
+        let bytes_written = self.bytes_written.load(Ordering::Acquire);
         CaptureProgressSnapshot {
             elapsed_seconds,
             captured_frames: frames,
-            bytes_written: disk_bytes,
+            bytes_written,
         }
     }
 
@@ -680,14 +777,15 @@ impl ActiveCaptureHandle for NativeActiveHandle {
         // Guarantee at least one recorded frame on immediate `Start -> Stop` or `Start -> 0-frame
         // Pause -> Stop` (matching `ShmActiveHandle`'s `min_frames = 1` contract) so the stereo
         // encoder always opens and seals a valid `session.mp4`.
-        if self.progress().captured_frames == 0 && !self.failure_log.has_error() {
+        // Read frame count directly from the atomic counter (zero exFAT stat syscalls).
+        if self.frames_written.load(Ordering::Acquire) == 0 && !self.failure_log.has_error() {
             let _ = self.runtime.set_recording_paused(false);
             let min_frame_deadline = Instant::now() + Duration::from_millis(350);
-            while self.progress().captured_frames == 0
+            while self.frames_written.load(Ordering::Acquire) == 0
                 && !self.failure_log.has_error()
                 && Instant::now() < min_frame_deadline
             {
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(2));
             }
         }
         let _ = self.runtime.set_recording_paused(false);
@@ -695,15 +793,15 @@ impl ActiveCaptureHandle for NativeActiveHandle {
         // before SyncedAudioCapture shuts down.
         let _ = self.runtime.stop_recording(Duration::from_secs(5));
         let stopped_monotonic_ns = monotonic_ns().unwrap_or(self.started_monotonic_ns);
-        let audio_stop_result = self.synced_audio.take().map(|audio| audio.stop());
 
         if let Some((code, msg)) = self.failure_log.take() {
             self.encoder_abort.abort();
+            if let Some(audio) = self.synced_audio.take() {
+                audio.request_stop();
+                let _ = audio.stop();
+            }
             if let Ok(mut enc) = self.encoder.lock() {
                 enc.abort();
-            }
-            if let Ok(mut sink) = self.sink.lock() {
-                sink.close();
             }
             self.completed = true;
             self.release_active_imu_and_resume_preview();
@@ -713,7 +811,30 @@ impl ActiveCaptureHandle for NativeActiveHandle {
             ));
         }
 
-        let media_outcome = {
+        // Signal encoder EOF IMMEDIATELY before ALSA teardown and IMU preview resumption so C
+        // codec drain + tail/mfra fdatasync overlap with audio/IMU cleanup.
+        let eof_signal_res = self
+            .encoder
+            .lock()
+            .map_err(|_| {
+                StorageError::service_unavailable("encoder_poisoned", "encoder mutex poisoned")
+            })
+            .and_then(|mut enc| {
+                enc.signal_eof().map_err(|err| {
+                    StorageError::service_unavailable(
+                        "encoder_finish_failed",
+                        format!("{}: {}", err.code, err.message),
+                    )
+                })
+            });
+
+        // Overlap ALSA teardown and idle IMU preview resumption (USB EP0 is already fenced by
+        // `runtime.stop_recording()`) with C encoder drain/sealing.
+        let audio_stop_result = self.synced_audio.take().map(|audio| audio.stop());
+        self.release_active_imu_and_resume_preview();
+        eof_signal_res?;
+
+        let media_outcome_res = {
             let mut enc = self.encoder.lock().map_err(|_| {
                 StorageError::service_unavailable("encoder_poisoned", "encoder mutex poisoned")
             })?;
@@ -722,8 +843,13 @@ impl ActiveCaptureHandle for NativeActiveHandle {
                     "encoder_finish_failed",
                     format!("{}: {}", err.code, err.message),
                 )
-            })?
+            })
         };
+        // All active hardware/encoder resources are now cleanly settled (whether finish_media
+        // succeeded or failed/shutdown_hard'd); mark completed so Drop never signals abort onto
+        // an idle persistent warm worker.
+        self.completed = true;
+        let media_outcome = media_outcome_res?;
         let mut sealed = media_outcome.sealed.ok_or_else(|| {
             StorageError::integrity(
                 "encoder_sealed_missing",
@@ -731,16 +857,7 @@ impl ActiveCaptureHandle for NativeActiveHandle {
             )
         })?;
         sealed.timescale = self.audio_sample_rate_hz;
-
-        if let Ok(mut sink) = self.sink.lock() {
-            sink.close();
-        }
-        for empty_legacy in ["frames.ndjson", "imu.ndjson"] {
-            let p = self.staging_dir.join(empty_legacy);
-            if fs::metadata(&p).is_ok_and(|m| m.len() == 0) {
-                let _ = fs::remove_file(&p);
-            }
-        }
+        self.bytes_written.store(sealed.bytes, Ordering::Release);
 
         let duration_seconds = if sealed.duration_ticks > 0 && sealed.timescale > 0 {
             (sealed.duration_ticks as f64) / f64::from(sealed.timescale)
@@ -827,7 +944,6 @@ impl ActiveCaptureHandle for NativeActiveHandle {
         let media_sha = sealed.sha256.clone();
 
         self.completed = true;
-        self.release_active_imu_and_resume_preview();
 
         let placeholder_artifact = CapturedArtifact {
             role: "media.session".to_owned(),
@@ -873,21 +989,25 @@ impl CaptureBackend for NativeCaptureBackend {
 
     fn camera_focus(&self) -> StorageResult<Option<CameraFocusStatus>> {
         if !self.is_camera_connected() {
+            self.focus_cache.invalidate();
             return Err(StorageError::camera_not_connected(
                 "camera is not connected",
             ));
         }
+        if let Some(cached) = self.focus_cache.get_cached() {
+            return Ok(cached);
+        }
         let Some(stream) = self.stream.lock().ok().and_then(|g| g.clone()) else {
+            self.focus_cache.invalidate();
             return Err(StorageError::camera_not_connected(
                 "camera is not connected",
             ));
         };
+        let generation = self.focus_cache.current_generation();
         let status = stream
             .focus_status()
             .map_err(|err| map_camera_focus_error(err.code, err.message))?;
-        self.focus_unsupported
-            .store(status.is_none(), Ordering::Release);
-        Ok(status.map(|f| CameraFocusStatus {
+        let mapped = status.map(|f| CameraFocusStatus {
             schema: CAMERA_FOCUS_SCHEMA.to_owned(),
             value: u32::try_from(f.value).unwrap_or(0),
             minimum: u32::try_from(f.minimum).unwrap_or(0),
@@ -896,16 +1016,21 @@ impl CaptureBackend for NativeCaptureBackend {
             default: u32::try_from(f.default_value).unwrap_or(0),
             auto_supported: f.auto_supported,
             auto_enabled: f.auto_enabled,
-        }))
+        });
+        self.focus_cache
+            .store_if_generation(generation, mapped.clone());
+        Ok(mapped)
     }
 
     fn set_camera_focus(&self, req: &CameraFocusSetRequest) -> StorageResult<CameraFocusStatus> {
         if !self.is_camera_connected() {
+            self.focus_cache.invalidate();
             return Err(StorageError::camera_not_connected(
                 "camera is not connected",
             ));
         }
         let Some(stream) = self.stream.lock().ok().and_then(|g| g.clone()) else {
+            self.focus_cache.invalidate();
             return Err(StorageError::camera_not_connected(
                 "camera is not connected",
             ));
@@ -913,10 +1038,14 @@ impl CaptureBackend for NativeCaptureBackend {
         let val = req.value.map(i32::try_from).transpose().map_err(|_| {
             StorageError::unprocessable("invalid_camera_focus", "focus out of range")
         })?;
-        let updated = stream
-            .set_focus(val, req.auto_enabled)
-            .map_err(|err| map_camera_focus_error(err.code, err.message))?;
-        Ok(CameraFocusStatus {
+        let updated = match stream.set_focus(val, req.auto_enabled) {
+            Ok(updated) => updated,
+            Err(err) => {
+                self.focus_cache.invalidate();
+                return Err(map_camera_focus_error(err.code, err.message));
+            }
+        };
+        let status = CameraFocusStatus {
             schema: CAMERA_FOCUS_SCHEMA.to_owned(),
             value: u32::try_from(updated.value).unwrap_or(0),
             minimum: u32::try_from(updated.minimum).unwrap_or(0),
@@ -925,7 +1054,9 @@ impl CaptureBackend for NativeCaptureBackend {
             default: u32::try_from(updated.default_value).unwrap_or(0),
             auto_supported: updated.auto_supported,
             auto_enabled: updated.auto_enabled,
-        })
+        };
+        self.focus_cache.update_supported(status.clone());
+        Ok(status)
     }
 
     fn begin_capture(
@@ -940,40 +1071,7 @@ impl CaptureBackend for NativeCaptureBackend {
             .and_then(|g| g.clone())
             .ok_or_else(|| StorageError::camera_not_connected("capture runtime unavailable"))?;
 
-        // Stop idle IMU preview BEFORE opening the recording IMU collector so preview never
-        // steals packets or contends on the UVC Extension Unit control channel.
-        self.imu_preview.stop();
-
-        struct ImuPreviewRestoreGuard<'a> {
-            imu_preview: &'a ImuPreview,
-            imu_device: Option<&'a Path>,
-            imu_xu_unavailable: &'a AtomicBool,
-            active_imu: &'a ActiveImuSlot,
-            armed: bool,
-        }
-        impl Drop for ImuPreviewRestoreGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    if let Ok(mut guard) = self.active_imu.lock() {
-                        *guard = None;
-                    }
-                    start_idle_imu_preview_worker(
-                        self.imu_preview,
-                        self.imu_device,
-                        self.imu_xu_unavailable,
-                    );
-                }
-            }
-        }
-        let mut imu_restore_guard = ImuPreviewRestoreGuard {
-            imu_preview: &self.imu_preview,
-            imu_device: self.imu_device.as_deref(),
-            imu_xu_unavailable: &self.imu_xu_unavailable,
-            active_imu: &self.active_imu,
-            armed: true,
-        };
-
-        let imu = match self.imu_device.as_deref() {
+        let imu_device_str = match self.imu_device.as_deref() {
             Some(dev_path) => {
                 let Some(dev_str) = dev_path.to_str() else {
                     return Err(StorageError::invalid_input(
@@ -981,25 +1079,7 @@ impl CaptureBackend for NativeCaptureBackend {
                         "IMU device path is not valid UTF-8",
                     ));
                 };
-                match ImuCollector::open(dev_str, None, 1, None) {
-                    Ok(collector) => Some(Arc::new(collector)),
-                    Err(err) if err.is_xu_not_found() || err.is_xu_unavailable() => {
-                        self.imu_xu_unavailable.store(true, Ordering::Release);
-                        eprintln!(
-                            "miro-ego: IMU XU unavailable on {} ({}: {}); proceeding without IMU",
-                            dev_path.display(),
-                            err.code,
-                            err.message
-                        );
-                        None
-                    }
-                    Err(err) => {
-                        return Err(StorageError::service_unavailable(
-                            "imu_open_failed",
-                            format!("{}: {}", err.code, err.message),
-                        ));
-                    }
-                }
+                Some((dev_path, dev_str))
             }
             None => None,
         };
@@ -1022,14 +1102,167 @@ impl CaptureBackend for NativeCaptureBackend {
         } else {
             "disabled".to_owned()
         };
-        let (synced_audio, audio_not_recorded_reason) = if audio_enabled {
-            if !audio::available() {
-                eprintln!(
-                    "miro-ego: audio enabled in config ({}) but ALSA capture is unavailable; recording without audio",
-                    self.config.audio.device
+        let optimistic_audio_tracks = if audio_enabled && audio::available() {
+            1_u8
+        } else {
+            0_u8
+        };
+
+        let min_slot_cap = min_shm_slot_capacity(
+            u64::from(self.config.camera.width),
+            u64::from(self.config.camera.height),
+        )
+        .map_err(|err| StorageError::invalid_input("encoder_config_invalid", err.message))?;
+        let slot_capacity = u32::try_from(min_slot_cap)
+            .map_err(|_| {
+                StorageError::invalid_input(
+                    "encoder_config_invalid",
+                    "SHM slot capacity exceeds u32::MAX",
+                )
+            })?
+            .max(4 * 1024 * 1024);
+        let shm_cfg = ShmRingConfig {
+            slot_capacity,
+            ..ShmRingConfig::default()
+        };
+
+        struct ImuPreviewRestoreGuard<'a> {
+            imu_preview: &'a ImuPreview,
+            imu_device: Option<&'a Path>,
+            imu_xu_unavailable: &'a AtomicBool,
+            active_imu: &'a ActiveImuSlot,
+            armed: bool,
+        }
+        impl Drop for ImuPreviewRestoreGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    if let Ok(mut guard) = self.active_imu.lock() {
+                        *guard = None;
+                    }
+                    start_idle_imu_preview_worker(
+                        self.imu_preview,
+                        self.imu_device,
+                        self.imu_xu_unavailable,
+                    );
+                }
+            }
+        }
+        // Arm before `thread::scope` so all scoped setup threads always join BEFORE
+        // `ImuPreviewRestoreGuard::drop` can restart idle preview on any error path.
+        let mut imu_restore_guard = ImuPreviewRestoreGuard {
+            imu_preview: &self.imu_preview,
+            imu_device: self.imu_device.as_deref(),
+            imu_xu_unavailable: &self.imu_xu_unavailable,
+            active_imu: &self.active_imu,
+            armed: true,
+        };
+
+        let acquire_encoder = |audio_tracks: u8| -> StorageResult<Arc<Mutex<EncoderProcess>>> {
+            if let Some(ref manager) = self.warm_encoder {
+                let session_cfg = PersistentSessionConfig::from_recording_encoding(
+                    req.staging_dir.clone(),
+                    "session.mp4",
+                    u64::from(self.config.camera.width),
+                    u64::from(self.config.camera.height),
+                    effective_fps.round() as u64,
+                    fragment_frames,
+                    timescale,
+                    audio_tracks,
+                    &req.encoding,
                 );
-                (None, "audio_open_failed".to_owned())
-            } else {
+                return manager.acquire_session(&session_cfg).map_err(|err| {
+                    if matches!(
+                        err.code.as_str(),
+                        "invalid_argument" | "invalid_configuration"
+                    ) {
+                        StorageError::invalid_input("encoder_config_invalid", err.message)
+                    } else {
+                        StorageError::service_unavailable("encoder_start_failed", err.message)
+                    }
+                });
+            }
+
+            let mut encoder = EncoderProcess::with_transport(
+                EncoderConfig {
+                    out_dir: &req.staging_dir,
+                    executable: &self.encoder_bin,
+                    width: u64::from(self.config.camera.width),
+                    height: u64::from(self.config.camera.height),
+                    fps: effective_fps.round() as u64,
+                    bitrate_kbps: u64::from(req.encoding.bitrate_kbps),
+                    segment_frames: fragment_frames,
+                    path_prefix: "",
+                },
+                EncoderTransport::ShmRing(shm_cfg),
+            )
+            .map_err(|err| StorageError::service_unavailable("encoder_init_failed", err.message))?;
+
+            if let Err(err) = encoder.configure(&req.encoding.encoder_arguments()) {
+                encoder.abort();
+                return Err(StorageError::invalid_input(
+                    "encoder_config_invalid",
+                    err.message,
+                ));
+            }
+            if let Err(err) =
+                encoder.set_fmp4_options("session.mp4", fragment_frames, timescale, audio_tracks)
+            {
+                encoder.abort();
+                return Err(StorageError::invalid_input(
+                    "encoder_config_invalid",
+                    err.message,
+                ));
+            }
+            if let Err(err) = encoder.start() {
+                encoder.abort();
+                return Err(StorageError::service_unavailable(
+                    "encoder_start_failed",
+                    err.message,
+                ));
+            }
+            Ok(Arc::new(Mutex::new(encoder)))
+        };
+
+        // Run IMU preview stop + collector open, ALSA SyncedAudioCapture startup, and
+        // persistent warm encoder acquisition (or one-shot fallback) concurrently.
+        let (imu_res, audio_outcome, encoder_res) = thread::scope(|scope| {
+            let imu_handle = scope.spawn(|| {
+                // Stop idle IMU preview BEFORE opening the recording IMU collector so preview
+                // never steals packets or contends on the UVC Extension Unit control channel.
+                self.imu_preview.stop();
+                match imu_device_str {
+                    Some((dev_path, dev_str)) => match ImuCollector::open(dev_str, None, 1, None) {
+                        Ok(collector) => Ok(Some(Arc::new(collector))),
+                        Err(err) if err.is_xu_not_found() || err.is_xu_unavailable() => {
+                            self.imu_xu_unavailable.store(true, Ordering::Release);
+                            eprintln!(
+                                "miro-ego: IMU XU unavailable on {} ({}: {}); proceeding without IMU",
+                                dev_path.display(),
+                                err.code,
+                                err.message
+                            );
+                            Ok(None)
+                        }
+                        Err(err) => Err(StorageError::service_unavailable(
+                            "imu_open_failed",
+                            format!("{}: {}", err.code, err.message),
+                        )),
+                    },
+                    None => Ok(None),
+                }
+            });
+
+            let audio_handle = scope.spawn(|| -> (Option<Arc<SyncedAudioCapture>>, String) {
+                if !audio_enabled {
+                    return (None, "device_default_disabled".to_owned());
+                }
+                if !audio::available() {
+                    eprintln!(
+                        "miro-ego: audio enabled in config ({}) but ALSA capture is unavailable; recording without audio",
+                        self.config.audio.device
+                    );
+                    return (None, "audio_open_failed".to_owned());
+                }
                 match SyncedAudioCapture::new(
                     &self.config.audio.device,
                     timescale,
@@ -1056,83 +1289,75 @@ impl CaptureBackend for NativeCaptureBackend {
                         (None, "audio_open_failed".to_owned())
                     }
                 }
-            }
-        } else {
-            (None, "device_default_disabled".to_owned())
-        };
-        let audio_tracks = if synced_audio.is_some() { 1_u8 } else { 0_u8 };
+            });
 
-        let min_slot_cap = min_shm_slot_capacity(
-            u64::from(self.config.camera.width),
-            u64::from(self.config.camera.height),
-        )
-        .map_err(|err| StorageError::invalid_input("encoder_config_invalid", err.message))?;
-        let slot_capacity = u32::try_from(min_slot_cap)
-            .map_err(|_| {
-                StorageError::invalid_input(
-                    "encoder_config_invalid",
-                    "SHM slot capacity exceeds u32::MAX",
-                )
-            })?
-            .max(4 * 1024 * 1024);
-        let shm_cfg = ShmRingConfig {
-            slot_capacity,
-            ..ShmRingConfig::default()
-        };
-        let mut encoder = EncoderProcess::with_transport(
-            EncoderConfig {
-                out_dir: &req.staging_dir,
-                executable: &self.encoder_bin,
-                width: u64::from(self.config.camera.width),
-                height: u64::from(self.config.camera.height),
-                fps: effective_fps.round() as u64,
-                bitrate_kbps: u64::from(req.encoding.bitrate_kbps),
-                segment_frames: fragment_frames,
-                path_prefix: "",
-            },
-            EncoderTransport::ShmRing(shm_cfg),
-        )
-        .map_err(|err| StorageError::service_unavailable("encoder_init_failed", err.message))?;
+            let enc_res = acquire_encoder(optimistic_audio_tracks);
+            let imu_res = imu_handle.join().unwrap_or_else(|_| {
+                Err(StorageError::service_unavailable(
+                    "imu_open_failed",
+                    "IMU startup thread panicked",
+                ))
+            });
+            let audio_res = audio_handle
+                .join()
+                .unwrap_or_else(|_| (None, "audio_open_failed".to_owned()));
+            (imu_res, audio_res, enc_res)
+        });
 
-        if let Err(err) = encoder.configure(&req.encoding.encoder_arguments()) {
-            encoder.abort();
-            return Err(StorageError::invalid_input(
-                "encoder_config_invalid",
-                err.message,
-            ));
-        }
-        if let Err(err) =
-            encoder.set_fmp4_options("session.mp4", fragment_frames, timescale, audio_tracks)
-        {
-            encoder.abort();
-            return Err(StorageError::invalid_input(
-                "encoder_config_invalid",
-                err.message,
-            ));
-        }
-        if let Err(err) = encoder.start() {
-            encoder.abort();
-            return Err(StorageError::service_unavailable(
-                "encoder_start_failed",
-                err.message,
-            ));
-        }
-
-        let mut sink = match RecordingSink::create(&req.staging_dir, &req.session_id) {
-            Ok(s) => s,
+        let (synced_audio, audio_not_recorded_reason) = audio_outcome;
+        let imu = match imu_res {
+            Ok(imu) => imu,
             Err(err) => {
-                encoder.abort();
-                return Err(StorageError::service_unavailable(
-                    "sink_create_failed",
-                    err.message,
-                ));
+                if let Ok(enc_arc) = encoder_res {
+                    if let Ok(mut enc) = enc_arc.lock() {
+                        enc.abort();
+                    }
+                }
+                if let Some(audio) = synced_audio {
+                    let _ = audio.stop();
+                }
+                return Err(err);
             }
         };
+        let mut encoder = match encoder_res {
+            Ok(enc) => enc,
+            Err(err) => {
+                if let Some(audio) = synced_audio {
+                    let _ = audio.stop();
+                }
+                return Err(err);
+            }
+        };
+
+        let actual_audio_tracks = if synced_audio.is_some() { 1_u8 } else { 0_u8 };
+        if actual_audio_tracks != optimistic_audio_tracks {
+            // Rare fallback: ALSA audio failed to start after we optimistically started the
+            // encoder with an audio track; abort the optimistic session and release the lock
+            // before re-acquiring with 0 audio tracks.
+            if let Ok(mut enc) = encoder.lock() {
+                enc.abort();
+            }
+            drop(encoder);
+            encoder = match acquire_encoder(actual_audio_tracks) {
+                Ok(enc) => enc,
+                Err(err) => {
+                    if let Some(audio) = synced_audio {
+                        let _ = audio.stop();
+                    }
+                    return Err(err);
+                }
+            };
+        }
+
         let active_take = match ActiveTakeWriter::new(&req.session_id) {
             Ok(t) => t,
             Err(err) => {
-                encoder.abort();
-                sink.close();
+                if let Ok(mut enc) = encoder.lock() {
+                    enc.abort();
+                }
+                if let Some(audio) = synced_audio {
+                    let _ = audio.stop();
+                }
                 return Err(StorageError::service_unavailable(
                     "take_create_failed",
                     err.message,
@@ -1142,24 +1367,36 @@ impl CaptureBackend for NativeCaptureBackend {
         let segment_planner = match RecordingSegmentPlanner::new(fragment_frames) {
             Ok(p) => p,
             Err(err) => {
-                encoder.abort();
-                sink.close();
+                if let Ok(mut enc) = encoder.lock() {
+                    enc.abort();
+                }
+                if let Some(audio) = synced_audio {
+                    let _ = audio.stop();
+                }
                 return Err(StorageError::invalid_input("segment_invalid", err.message));
             }
         };
 
-        let encoder_abort = encoder.abort_handle();
+        let (encoder_abort, bytes_written) = {
+            let enc = encoder.lock().map_err(|_| {
+                StorageError::service_unavailable("encoder_poisoned", "encoder mutex poisoned")
+            })?;
+            (enc.abort_handle(), enc.bytes_written_counter())
+        };
         let active_take = Arc::new(Mutex::new(active_take));
-        let sink = Arc::new(Mutex::new(sink));
-        let encoder = Arc::new(Mutex::new(encoder));
         let segment_planner = Arc::new(Mutex::new(segment_planner));
         let failure_log = Arc::new(CaptureFailureLog::new());
         let imu_queue = Arc::new(SyncedImuQueue::new());
+        let frames_written = Arc::new(AtomicU64::new(0));
         let synced_cfg = SyncedCaptureConfig {
             audio: synced_audio.clone(),
             imu_queue: Arc::clone(&imu_queue),
             timescale,
             fps: effective_fps.round() as u32,
+            frames_written: Some(Arc::clone(&frames_written)),
+            // `EncoderProcess::bytes_written_counter()` is updated directly by the encoder
+            // event thread on every fragment/sealed event without polling per frame.
+            bytes_written: None,
         };
 
         if let Some(ref collector) = imu {
@@ -1169,15 +1406,15 @@ impl CaptureBackend for NativeCaptureBackend {
         }
 
         let handle = Box::new(NativeActiveHandle {
-            staging_dir: req.staging_dir.clone(),
             runtime: Arc::clone(&runtime),
             active_take: Arc::clone(&active_take),
-            sink: Arc::clone(&sink),
             encoder: Arc::clone(&encoder),
             encoder_abort,
             failure_log: Arc::clone(&failure_log),
             synced_audio,
             imu_queue,
+            frames_written,
+            bytes_written,
             audio_requested_mode,
             audio_not_recorded_reason,
             audio_sample_rate_hz: timescale,
@@ -1200,7 +1437,7 @@ impl CaptureBackend for NativeCaptureBackend {
         runtime
             .start_recording(RecordingTarget {
                 active_take,
-                sink,
+                sink: None,
                 encoder,
                 segment_planner,
                 recording_start_monotonic_ns: req.started_monotonic_ns,
@@ -1221,12 +1458,12 @@ impl CaptureBackend for NativeCaptureBackend {
 
     fn runtime_observation(&self) -> RuntimeObservation {
         let connected = self.is_preview_worker_running();
-        let focus = if connected && !self.focus_unsupported.load(Ordering::Acquire) {
+        let focus = if connected {
             self.camera_focus().ok().flatten()
         } else {
             None
         };
-        let temperature_celsius = read_soc_temperature_c()
+        let temperature_celsius = read_soc_temperature_c_cached()
             .map(|t| t.clamp(-40.0, 125.0))
             .unwrap_or(0.0);
 
@@ -1258,5 +1495,164 @@ impl CaptureBackend for NativeCaptureBackend {
             camera_connected: connected,
             camera_focus: focus,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_focus(value: u32) -> CameraFocusStatus {
+        CameraFocusStatus {
+            schema: CAMERA_FOCUS_SCHEMA.to_owned(),
+            value,
+            minimum: 0,
+            maximum: 1000,
+            step: 5,
+            default: 100,
+            auto_supported: true,
+            auto_enabled: Some(false),
+        }
+    }
+
+    #[test]
+    fn zero_copy_preview_bytes_shares_backing_arc_and_releases_on_drop() {
+        let backing: Arc<[u8]> = Arc::from(vec![0xff_u8, 0xd8, 0xaa, 0xbb, 0xff, 0xd9]);
+        let ptr = backing.as_ptr();
+        let weak = Arc::downgrade(&backing);
+
+        let bytes = shared_jpeg_to_bytes(backing);
+        assert_eq!(bytes.as_ptr(), ptr);
+        assert_eq!(bytes.as_ref(), &[0xff, 0xd8, 0xaa, 0xbb, 0xff, 0xd9]);
+
+        let slice = bytes.slice(2..4);
+        assert_eq!(slice.as_ref(), &[0xaa, 0xbb]);
+        drop(bytes);
+        assert!(weak.upgrade().is_some());
+
+        drop(slice);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn focus_cache_handles_supported_unsupported_invalidation_and_generation_guard() {
+        let cache = FocusCache::new();
+        assert_eq!(cache.get_cached(), None);
+
+        // Initial probe populates supported state.
+        let gen0 = cache.current_generation();
+        cache.store_if_generation(gen0, Some(sample_focus(250)));
+        assert_eq!(cache.get_cached(), Some(Some(sample_focus(250))));
+
+        // Invalidation clears cache and bumps generation so a stale probe cannot overwrite it.
+        let stale_gen = cache.current_generation();
+        cache.invalidate();
+        assert_eq!(cache.get_cached(), None);
+        cache.store_if_generation(stale_gen, Some(sample_focus(111)));
+        assert_eq!(cache.get_cached(), None);
+
+        // set_camera_focus updates cache and bumps generation.
+        let probe_gen = cache.current_generation();
+        cache.update_supported(sample_focus(400));
+        assert_eq!(cache.get_cached(), Some(Some(sample_focus(400))));
+        // Stale probe from before update_supported must NOT clobber 400.
+        cache.store_if_generation(probe_gen, Some(sample_focus(250)));
+        assert_eq!(cache.get_cached(), Some(Some(sample_focus(400))));
+
+        // Unsupported probe caches Ok(None).
+        cache.invalidate();
+        let gen_unsup = cache.current_generation();
+        cache.store_if_generation(gen_unsup, None);
+        assert_eq!(cache.get_cached(), Some(None));
+    }
+
+    #[test]
+    fn native_backend_prewarms_persistent_encoder_and_shuts_down_cleanly() {
+        use miro_ego_core::config::{
+            AudioConfig, CameraConfig, DEVICE_CONFIG_SCHEMA, DeviceIdentity, ListenConfig,
+            RecordingEncoding, SecurityConfig, StorageConfig,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-native-warm-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let encoder_script = dir.join("mock-persistent-encoder.sh");
+        std::fs::write(
+            &encoder_script,
+            "#!/bin/sh\n\
+             printf '{\"event\":\"ready\"}\\n'\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *shutdown*) exit 0 ;;\n\
+               esac\n\
+             done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&encoder_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = DeviceConfig {
+            schema: DEVICE_CONFIG_SCHEMA.to_owned(),
+            listen: ListenConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 8080,
+            },
+            camera: CameraConfig {
+                device: dir.join("nonexistent-video0"),
+                width: 64,
+                height: 32,
+                fps: 30,
+                frame_decimation: 1,
+                exposure_time_absolute: None,
+                calibration_file: None,
+            },
+            storage: StorageConfig {
+                mountpoint: dir.join("data"),
+                minimum_available_bytes: 1024 * 1024,
+                minimum_available_inodes: 16,
+            },
+            state_root: dir.join("state"),
+            device: DeviceIdentity {
+                device_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+                device_label: "Miro-Ego-Test".to_owned(),
+                hardware_fingerprint: format!("sha256:{}", "a".repeat(64)),
+            },
+            security: SecurityConfig::Lab {
+                isolated_network: true,
+            },
+            audio: AudioConfig {
+                enabled: false,
+                ..AudioConfig::default()
+            },
+            recording: RecordingEncoding {
+                gop_frames: 3,
+                ..RecordingEncoding::default()
+            },
+            segment_seconds: 1.0,
+        };
+
+        let hub = Arc::new(MjpegPreviewHub::new(30));
+        let backend = NativeCaptureBackend::open(cfg, encoder_script, None, hub).unwrap();
+        let manager = backend
+            .warm_encoder
+            .as_ref()
+            .expect("warm encoder manager must be configured");
+        manager.prewarm().unwrap();
+        assert!(manager.is_warm());
+
+        let obs = backend.runtime_observation();
+        assert!(!obs.camera_connected);
+        assert!(obs.camera_focus.is_none());
+
+        backend.shutdown();
+        assert!(!manager.is_warm());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
