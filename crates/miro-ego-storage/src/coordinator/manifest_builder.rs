@@ -22,9 +22,12 @@ use miro_ego_core::artifact_verify::{
 use miro_ego_core::config::VideoCodec;
 use miro_ego_core::ids::new_uuid_v7;
 use miro_ego_core::paths::DataVolumePaths;
-use miro_ego_core::sys::fs::{fsync_directory, read_bounded_json, write_bytes_atomic};
+use miro_ego_core::sys::fs::{
+    fsync_directory, is_exfat_or_msdos, open_directory_safe, read_bounded_json, write_bytes_atomic,
+};
 use serde_json::{Value, json};
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
 pub(super) struct SealedPublishOutput {
@@ -538,7 +541,6 @@ impl CaptureCoordinator {
         write_bytes_atomic(&manifest_path, &manifest_bytes, 0o640, true).map_err(|err| {
             StorageError::io("manifest_write_failed", "write sealed manifest.json", err)
         })?;
-        let _ = fsync_directory(staging_root);
 
         let relative_dir =
             match publish_staging_directory(self.volume.paths(), staging_root, &ctx.started_at) {
@@ -559,7 +561,12 @@ impl CaptureCoordinator {
             if combined_logs.is_empty() {
                 let _ = fs::remove_dir(final_root.join("logs"));
             }
-            let _ = fsync_directory(&final_root);
+            // `manifest.json` and the `publish_staging_directory` rename were already durably
+            // synced, and `BinarySessionCatalog` sweeps any leftover control markers on reconcile.
+            // Keep per-dir `fsync` on POSIX filesystems while avoiding a full-FS `syncfs` on exFAT.
+            if !dir_is_exfat_or_msdos(&final_root) {
+                let _ = fsync_directory(&final_root);
+            }
 
             verify_device_session_artifacts(
                 &final_root,
@@ -838,7 +845,9 @@ fn clean_leftover_not_recorded_audio_files(
     if !has_declared_audio_log {
         let q_name = format!("{session_id}.not-recorded-audio");
         if quarantine_session_directory(paths, &audio_dir, &q_name).is_ok() {
-            let _ = fsync_directory(staging_root);
+            if !dir_is_exfat_or_msdos(staging_root) {
+                let _ = fsync_directory(staging_root);
+            }
             return;
         }
     }
@@ -869,5 +878,14 @@ fn clean_leftover_not_recorded_audio_files(
         }
     }
     let _ = fs::remove_dir(&audio_dir);
-    let _ = fsync_directory(staging_root);
+    if !dir_is_exfat_or_msdos(staging_root) {
+        let _ = fsync_directory(staging_root);
+    }
+}
+
+fn dir_is_exfat_or_msdos(path: &Path) -> bool {
+    open_directory_safe(path)
+        .ok()
+        .and_then(|dir| is_exfat_or_msdos(dir.as_raw_fd()).ok())
+        .unwrap_or(false)
 }

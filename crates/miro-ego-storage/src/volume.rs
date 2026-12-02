@@ -765,6 +765,25 @@ impl ExfatVolumeManager {
         }
     }
 
+    fn validate_capacity(&self, cap: &FsCapacity) -> StorageResult<()> {
+        if self.policy.require_mountpoint && !cap.mounted {
+            return Err(StorageError::Unavailable {
+                message: "recording volume is not mounted".to_owned(),
+            });
+        }
+        if self.policy.require_exfat && !cap.is_exfat {
+            return Err(StorageError::VolumeInvalid {
+                message: "recording volume must be formatted as exFAT".to_owned(),
+            });
+        }
+        if cap.read_only || !cap.writable {
+            return Err(StorageError::Unavailable {
+                message: "recording volume is read-only or not writable".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// Inspect raw capacity with fail-closed mount, exFAT, and read-only enforcement.
     pub fn inspect_capacity_checked(&self) -> StorageResult<FsCapacity> {
         let mountpoint = self.paths.mountpoint();
@@ -784,22 +803,43 @@ impl ExfatVolumeManager {
                 message: format!("failed to probe recording volume: {err}"),
             })?;
 
-        if self.policy.require_mountpoint && !cap.mounted {
-            return Err(StorageError::Unavailable {
-                message: "recording volume is not mounted".to_owned(),
-            });
-        }
-        if self.policy.require_exfat && !cap.is_exfat {
-            return Err(StorageError::VolumeInvalid {
-                message: "recording volume must be formatted as exFAT".to_owned(),
-            });
-        }
-        if cap.read_only || !cap.writable {
-            return Err(StorageError::Unavailable {
-                message: "recording volume is read-only or not writable".to_owned(),
-            });
-        }
+        self.validate_capacity(&cap)?;
         Ok(cap)
+    }
+
+    /// Inspect volume metadata and raw capacity in a single volume probe so callers such as
+    /// `GET /api/v1/device` can reuse `FsCapacity` for reserve checks without probing `/data` again.
+    pub fn inspect_volume_and_capacity(
+        &self,
+    ) -> StorageResult<(VolumeInfo, FsCapacity, Option<VolumeMetadata>)> {
+        let cap = self.inspect_capacity_checked()?;
+        let meta = self.read_metadata().ok();
+        let label = meta
+            .as_ref()
+            .map(|m| m.label.clone())
+            .unwrap_or_else(|| self.policy.expected_label.clone());
+        let uuid = meta
+            .as_ref()
+            .and_then(|m| m.uuid.clone())
+            .or_else(|| self.policy.expected_uuid.clone())
+            .or_else(|| meta.as_ref().map(|m| m.volume_id.clone()))
+            .unwrap_or_default();
+        let partuuid = meta
+            .as_ref()
+            .and_then(|m| m.partuuid.clone())
+            .or_else(|| self.policy.expected_partuuid.clone())
+            .unwrap_or_default();
+
+        let info = VolumeInfo {
+            label,
+            mountpoint: self.paths.mountpoint().to_path_buf(),
+            uuid,
+            partuuid,
+            is_exfat: cap.is_exfat,
+            total_bytes: cap.total_bytes,
+            available_bytes: cap.available_bytes,
+        };
+        Ok((info, cap, meta))
     }
 
     /// Admit the recording volume, verifying mountpoint, exFAT policy, writability,
@@ -914,23 +954,71 @@ impl ExfatVolumeManager {
     ///
     /// Never falls back to system disk when `/data` is unmounted, read-only, or full.
     pub fn check_reserve(&self) -> StorageResult<ReserveStatus> {
-        let system_budget = self.probe_system_budget();
+        let sys_stats = self.probe_system_stats();
+        let cap = self.inspect_capacity_checked();
+        Ok(self.evaluate_reserve(cap.as_ref(), sys_stats))
+    }
 
-        let cap = match self.inspect_capacity_checked() {
+    /// Check storage reserve thresholds using a previously probed [`FsCapacity`],
+    /// avoiding a duplicate `probe_volume()` syscall on `/data` while still probing
+    /// the optional system disk at most once.
+    pub fn check_reserve_for_capacity(&self, cap: &FsCapacity) -> StorageResult<ReserveStatus> {
+        let sys_stats = self.probe_system_stats();
+        let validated = self.validate_capacity(cap).map(|()| cap);
+        Ok(self.evaluate_reserve(validated.as_deref(), sys_stats))
+    }
+
+    /// Check storage reserve thresholds using a freshly admitted [`VolumeAdmission`],
+    /// reusing its probed `/data` capacity so start-capture probes `/data` and the system
+    /// disk once each.
+    pub fn check_reserve_with_admission(
+        &self,
+        admission: &VolumeAdmission,
+    ) -> StorageResult<ReserveStatus> {
+        let cap = FsCapacity {
+            total_bytes: admission.total_bytes,
+            available_bytes: admission.available_bytes,
+            available_inodes: admission.available_inodes,
+            read_only: !admission.writable,
+            writable: admission.writable,
+            is_exfat: admission.is_exfat,
+            device_id: admission.device_id,
+            mount_identity: admission.mount_identity.clone(),
+            mounted: true,
+        };
+        self.check_reserve_for_capacity(&cap)
+    }
+
+    fn evaluate_reserve(
+        &self,
+        cap_result: Result<&FsCapacity, &StorageError>,
+        sys_stats: Result<Option<(u64, u64)>, io::Error>,
+    ) -> ReserveStatus {
+        let system_budget = sys_stats
+            .as_ref()
+            .ok()
+            .copied()
+            .flatten()
+            .map(|(avail, _)| CaptureStorageBudget {
+                available_bytes: avail,
+                required_bytes: SYSTEM_RESERVE_BYTES,
+            });
+
+        let cap = match cap_result {
             Ok(cap) => cap,
             Err(err) => {
-                return Ok(ReserveStatus {
+                return ReserveStatus {
                     ok: false,
                     code: err.code().to_owned(),
                     message: err.to_string(),
                     recording: None,
-                    system: system_budget.as_ref().ok().copied().flatten(),
+                    system: system_budget,
                     available_bytes: 0,
                     required_bytes: self.policy.minimum_available_bytes,
                     available_inodes: 0,
                     required_inodes: self.policy.minimum_available_inodes,
                     writable: false,
-                });
+                };
             }
         };
 
@@ -939,44 +1027,46 @@ impl ExfatVolumeManager {
             required_bytes: self.policy.minimum_available_bytes,
         });
 
-        let system = match system_budget {
-            Ok(budget) => {
-                if let Some((sys_avail, sys_inodes)) = self.probe_system_raw()? {
-                    if sys_avail < SYSTEM_RESERVE_BYTES {
-                        return Ok(ReserveStatus {
-                            ok: false,
-                            code: "insufficient_space".to_owned(),
-                            message: "system state disk available space is below 256 MiB reserve"
-                                .to_owned(),
-                            recording: recording_budget,
-                            system: budget,
-                            available_bytes: cap.available_bytes,
-                            required_bytes: self.policy.minimum_available_bytes,
-                            available_inodes: cap.available_inodes,
-                            required_inodes: self.policy.minimum_available_inodes,
-                            writable: cap.writable,
-                        });
-                    }
-                    if sys_inodes < SYSTEM_RESERVE_INODES {
-                        return Ok(ReserveStatus {
-                            ok: false,
-                            code: "insufficient_inodes".to_owned(),
-                            message: "system state disk available inodes are below reserve"
-                                .to_owned(),
-                            recording: recording_budget,
-                            system: budget,
-                            available_bytes: cap.available_bytes,
-                            required_bytes: self.policy.minimum_available_bytes,
-                            available_inodes: cap.available_inodes,
-                            required_inodes: self.policy.minimum_available_inodes,
-                            writable: cap.writable,
-                        });
-                    }
+        let system = match sys_stats {
+            Ok(Some((sys_avail, sys_inodes))) => {
+                let budget = Some(CaptureStorageBudget {
+                    available_bytes: sys_avail,
+                    required_bytes: SYSTEM_RESERVE_BYTES,
+                });
+                if sys_avail < SYSTEM_RESERVE_BYTES {
+                    return ReserveStatus {
+                        ok: false,
+                        code: "insufficient_space".to_owned(),
+                        message: "system state disk available space is below 256 MiB reserve"
+                            .to_owned(),
+                        recording: recording_budget,
+                        system: budget,
+                        available_bytes: cap.available_bytes,
+                        required_bytes: self.policy.minimum_available_bytes,
+                        available_inodes: cap.available_inodes,
+                        required_inodes: self.policy.minimum_available_inodes,
+                        writable: cap.writable,
+                    };
+                }
+                if sys_inodes < SYSTEM_RESERVE_INODES {
+                    return ReserveStatus {
+                        ok: false,
+                        code: "insufficient_inodes".to_owned(),
+                        message: "system state disk available inodes are below reserve".to_owned(),
+                        recording: recording_budget,
+                        system: budget,
+                        available_bytes: cap.available_bytes,
+                        required_bytes: self.policy.minimum_available_bytes,
+                        available_inodes: cap.available_inodes,
+                        required_inodes: self.policy.minimum_available_inodes,
+                        writable: cap.writable,
+                    };
                 }
                 budget
             }
+            Ok(None) => None,
             Err(err) => {
-                return Ok(ReserveStatus {
+                return ReserveStatus {
                     ok: false,
                     code: "storage_unavailable".to_owned(),
                     message: format!("unable to inspect system state disk: {err}"),
@@ -987,12 +1077,12 @@ impl ExfatVolumeManager {
                     available_inodes: cap.available_inodes,
                     required_inodes: self.policy.minimum_available_inodes,
                     writable: cap.writable,
-                });
+                };
             }
         };
 
         if cap.available_bytes < self.policy.minimum_available_bytes {
-            return Ok(ReserveStatus {
+            return ReserveStatus {
                 ok: false,
                 code: "insufficient_space".to_owned(),
                 message: format!(
@@ -1006,11 +1096,11 @@ impl ExfatVolumeManager {
                 available_inodes: cap.available_inodes,
                 required_inodes: self.policy.minimum_available_inodes,
                 writable: cap.writable,
-            });
+            };
         }
 
         if cap.available_inodes < self.policy.minimum_available_inodes {
-            return Ok(ReserveStatus {
+            return ReserveStatus {
                 ok: false,
                 code: "insufficient_inodes".to_owned(),
                 message: format!(
@@ -1024,10 +1114,10 @@ impl ExfatVolumeManager {
                 available_inodes: cap.available_inodes,
                 required_inodes: self.policy.minimum_available_inodes,
                 writable: cap.writable,
-            });
+            };
         }
 
-        Ok(ReserveStatus {
+        ReserveStatus {
             ok: true,
             code: "ready".to_owned(),
             message: "recording volume is ready".to_owned(),
@@ -1038,31 +1128,15 @@ impl ExfatVolumeManager {
             available_inodes: cap.available_inodes,
             required_inodes: self.policy.minimum_available_inodes,
             writable: cap.writable,
-        })
+        }
     }
 
-    fn probe_system_raw(&self) -> StorageResult<Option<(u64, u64)>> {
+    fn probe_system_stats(&self) -> Result<Option<(u64, u64)>, io::Error> {
         let Some(state_root) = &self.policy.system_state_root else {
             return Ok(None);
         };
-        let stats =
-            self.probe
-                .probe_system(state_root)
-                .map_err(|err| StorageError::Unavailable {
-                    message: format!("failed to probe system state disk: {err}"),
-                })?;
+        let stats = self.probe.probe_system(state_root)?;
         Ok(Some(stats))
-    }
-
-    fn probe_system_budget(&self) -> Result<Option<CaptureStorageBudget>, io::Error> {
-        let Some(state_root) = &self.policy.system_state_root else {
-            return Ok(None);
-        };
-        let (avail, _) = self.probe.probe_system(state_root)?;
-        Ok(Some(CaptureStorageBudget {
-            available_bytes: avail,
-            required_bytes: SYSTEM_RESERVE_BYTES,
-        }))
     }
 }
 
@@ -1080,33 +1154,7 @@ impl VolumeManager for ExfatVolumeManager {
     }
 
     fn inspect_volume(&self) -> StorageResult<VolumeInfo> {
-        let cap = self.inspect_capacity_checked()?;
-        let meta = self.read_metadata().ok();
-        let label = meta
-            .as_ref()
-            .map(|m| m.label.clone())
-            .unwrap_or_else(|| self.policy.expected_label.clone());
-        let uuid = meta
-            .as_ref()
-            .and_then(|m| m.uuid.clone())
-            .or_else(|| self.policy.expected_uuid.clone())
-            .or_else(|| meta.as_ref().map(|m| m.volume_id.clone()))
-            .unwrap_or_default();
-        let partuuid = meta
-            .as_ref()
-            .and_then(|m| m.partuuid.clone())
-            .or_else(|| self.policy.expected_partuuid.clone())
-            .unwrap_or_default();
-
-        Ok(VolumeInfo {
-            label,
-            mountpoint: self.paths.mountpoint().to_path_buf(),
-            uuid,
-            partuuid,
-            is_exfat: cap.is_exfat,
-            total_bytes: cap.total_bytes,
-            available_bytes: cap.available_bytes,
-        })
+        Ok(self.inspect_volume_and_capacity()?.0)
     }
 
     fn ensure_layout(&self) -> StorageResult<bool> {
@@ -1223,4 +1271,141 @@ fn validate_volume_metadata(meta: &VolumeMetadata, policy: &VolumePolicy) -> Sto
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    static VOL_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct CountingProbe {
+        cap: Mutex<FsCapacity>,
+        sys: Mutex<(u64, u64)>,
+        volume_probes: AtomicUsize,
+        system_probes: AtomicUsize,
+    }
+
+    impl CountingProbe {
+        fn new(root: &Path, avail_bytes: u64) -> Self {
+            let meta = fs::metadata(root).unwrap();
+            Self {
+                cap: Mutex::new(FsCapacity {
+                    total_bytes: avail_bytes.saturating_mul(2),
+                    available_bytes: avail_bytes,
+                    available_inodes: 100_000,
+                    read_only: false,
+                    writable: true,
+                    is_exfat: true,
+                    device_id: meta.dev(),
+                    mount_identity: format!("mount:unit:{}", meta.dev()),
+                    mounted: true,
+                }),
+                sys: Mutex::new((4 * 1024 * 1024 * 1024, 50_000)),
+                volume_probes: AtomicUsize::new(0),
+                system_probes: AtomicUsize::new(0),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.volume_probes.store(0, Ordering::SeqCst);
+            self.system_probes.store(0, Ordering::SeqCst);
+        }
+
+        fn counts(&self) -> (usize, usize) {
+            (
+                self.volume_probes.load(Ordering::SeqCst),
+                self.system_probes.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    impl VolumeProbe for CountingProbe {
+        fn probe_volume(&self, _mountpoint: &Path) -> io::Result<FsCapacity> {
+            self.volume_probes.fetch_add(1, Ordering::SeqCst);
+            Ok(self.cap.lock().unwrap().clone())
+        }
+
+        fn probe_system(&self, _state_root: &Path) -> io::Result<(u64, u64)> {
+            self.system_probes.fetch_add(1, Ordering::SeqCst);
+            Ok(*self.sys.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn check_reserve_and_capacity_helpers_probe_each_filesystem_at_most_once() {
+        let seq = VOL_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("miro-ego-vol-unit-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let paths = DataVolumePaths::new(&root);
+        let mut policy = VolumePolicy::production(2 * 1024 * 1024 * 1024, 1024);
+        policy.system_state_root = Some(root.clone());
+        let probe = Arc::new(CountingProbe::new(&root, 16 * 1024 * 1024 * 1024));
+        let mgr = ExfatVolumeManager::with_probe(
+            paths,
+            policy,
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        );
+        let _ = mgr.ensure_layout().unwrap();
+
+        // 1. check_reserve() must probe volume ONCE and system disk ONCE (not twice!).
+        probe.reset_counts();
+        let reserve = mgr.check_reserve().unwrap();
+        assert!(reserve.ok);
+        assert_eq!(reserve.code, "ready");
+        assert!(reserve.system.is_some());
+        assert_eq!(probe.counts(), (1, 1));
+
+        // 2. inspect_volume_and_capacity() + check_reserve_for_capacity() probes /data ONCE total.
+        probe.reset_counts();
+        let (info, cap, meta) = mgr.inspect_volume_and_capacity().unwrap();
+        assert!(meta.is_some());
+        assert_eq!(info.available_bytes, cap.available_bytes);
+        assert_eq!(probe.counts(), (1, 0));
+
+        let reserve_from_cap = mgr.check_reserve_for_capacity(&cap).unwrap();
+        assert!(reserve_from_cap.ok);
+        assert_eq!(probe.counts(), (1, 1));
+
+        // 3. admit() + check_reserve_with_admission() probes /data ONCE and system ONCE total.
+        probe.reset_counts();
+        let admission = mgr.admit(None).unwrap();
+        assert_eq!(probe.counts(), (1, 0));
+        let reserve_from_adm = mgr.check_reserve_with_admission(&admission).unwrap();
+        assert!(reserve_from_adm.ok);
+        assert_eq!(probe.counts(), (1, 1));
+
+        // 4. check_reserve_for_capacity() enforces policy failures without re-probing /data.
+        probe.reset_counts();
+        let mut low_cap = cap.clone();
+        low_cap.available_bytes = 100;
+        let low = mgr.check_reserve_for_capacity(&low_cap).unwrap();
+        assert!(!low.ok);
+        assert_eq!(low.code, "insufficient_space");
+        assert_eq!(probe.counts(), (0, 1));
+
+        probe.reset_counts();
+        let mut unmounted_cap = cap.clone();
+        unmounted_cap.mounted = false;
+        let unmounted = mgr.check_reserve_for_capacity(&unmounted_cap).unwrap();
+        assert!(!unmounted.ok);
+        assert_eq!(unmounted.code, "storage_unavailable");
+        assert!(unmounted.recording.is_none());
+        assert!(unmounted.system.is_some());
+        assert_eq!(probe.counts(), (0, 1));
+
+        // 5. System disk below reserve fails cleanly with a single system probe.
+        *probe.sys.lock().unwrap() = (64 * 1024 * 1024, 50_000);
+        probe.reset_counts();
+        let sys_low = mgr.check_reserve_with_admission(&admission).unwrap();
+        assert!(!sys_low.ok);
+        assert_eq!(sys_low.code, "insufficient_space");
+        assert_eq!(probe.counts(), (0, 1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

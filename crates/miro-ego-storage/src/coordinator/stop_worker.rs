@@ -87,17 +87,16 @@ impl CaptureCoordinator {
             ));
         }
 
-        let volume_writable_hint = self.volume.is_mounted_and_writable();
         let req_hash = request_fingerprint(&req)?;
         let mut inflight_guard = None;
         if let Some(key) = idempotency_key {
             validate_idempotency_key(key)?;
-            if let Some(cached) = self.receipts.lookup_idempotency(
+            if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                 principal_id,
                 "stop_capture",
                 key,
                 &req_hash,
-                volume_writable_hint,
+                || self.volume.is_mounted_and_writable(),
             )? {
                 let snap: Option<CaptureStatusSnapshot> =
                     serde_json::from_value(cached).map_err(|e| StorageError::Catalog {
@@ -123,12 +122,12 @@ impl CaptureCoordinator {
                     });
                 }
                 InFlightRegistration::Leader(leader) => {
-                    if let Some(cached) = self.receipts.lookup_idempotency(
+                    if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                         principal_id,
                         "stop_capture",
                         key,
                         &req_hash,
-                        volume_writable_hint,
+                        || self.volume.is_mounted_and_writable(),
                     )? {
                         let snap: Option<CaptureStatusSnapshot> =
                             serde_json::from_value(cached.clone()).map_err(|e| {
@@ -191,17 +190,16 @@ impl CaptureCoordinator {
             return self.stop_capture_for_principal(req, idempotency_key, principal_id);
         }
 
-        let volume_writable_hint = self.volume.is_mounted_and_writable();
         let req_hash = request_fingerprint(&req)?;
         let mut inflight_guard = None;
         if let Some(key) = idempotency_key {
             validate_idempotency_key(key)?;
-            if let Some(cached) = self.receipts.lookup_idempotency(
+            if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                 principal_id,
                 "stop_capture",
                 key,
                 &req_hash,
-                volume_writable_hint,
+                || self.volume.is_mounted_and_writable(),
             )? {
                 let snap: Option<CaptureStatusSnapshot> =
                     serde_json::from_value(cached).map_err(|e| StorageError::Catalog {
@@ -227,12 +225,12 @@ impl CaptureCoordinator {
                     });
                 }
                 InFlightRegistration::Leader(leader) => {
-                    if let Some(cached) = self.receipts.lookup_idempotency(
+                    if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                         principal_id,
                         "stop_capture",
                         key,
                         &req_hash,
-                        volume_writable_hint,
+                        || self.volume.is_mounted_and_writable(),
                     )? {
                         let snap: Option<CaptureStatusSnapshot> =
                             serde_json::from_value(cached.clone()).map_err(|e| {

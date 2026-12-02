@@ -12,8 +12,8 @@ use miro_ego_core::config::{RecordingEncoding, VideoCodec};
 use miro_ego_core::ids::{is_valid_uuid_v4, is_valid_uuid_v7, new_uuid_v4, new_uuid_v7};
 use miro_ego_core::paths::DataVolumePaths;
 use miro_ego_core::sys::fs::{
-    fstat, fsync_directory, open_directory_safe, open_readonly_safe, pread_retry,
-    read_bounded_json_value, renameat2_noreplace, write_bytes_atomic,
+    fstat, fsync_directory, is_exfat_or_msdos, open_directory_safe, open_readonly_safe,
+    pread_retry, read_bounded_json_value, renameat2_noreplace, write_bytes_atomic,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -545,7 +545,6 @@ impl StagingRecoveryManager {
                 err,
             )
         })?;
-        let _ = fsync_directory(partial_path);
 
         // Quarantine any unrecoverable tail / temporary / unpaired files while keeping
         // control markers (`capture.json`, `recording.json`, `audio/checkpoint.*`) intact
@@ -629,7 +628,9 @@ impl StagingRecoveryManager {
         } else {
             remove_control_markers_with_logs(&final_root, &[])?;
         }
-        let _ = fsync_directory(&final_root);
+        if !dir_is_exfat_or_msdos(&final_root) {
+            let _ = fsync_directory(&final_root);
+        }
 
         Ok(RecoveryItemOutcome::Recovered {
             partial_name: partial_name.to_owned(),
@@ -862,7 +863,6 @@ impl StagingRecoveryManager {
                 err,
             )
         })?;
-        let _ = fsync_directory(partial_path);
 
         let (moved_strays, _tail_dir) =
             quarantine_fmp4_stray_files(&self.paths.quarantine_dir(), partial_path, partial_name)?;
@@ -923,7 +923,9 @@ impl StagingRecoveryManager {
         } else {
             remove_control_markers_with_logs(&final_root, &[])?;
         }
-        let _ = fsync_directory(&final_root);
+        if !dir_is_exfat_or_msdos(&final_root) {
+            let _ = fsync_directory(&final_root);
+        }
 
         Ok(RecoveryItemOutcome::Recovered {
             partial_name: partial_name.to_owned(),
@@ -966,6 +968,7 @@ pub fn publish_staging_directory(
     let root_dev = fstat(root_dir.as_raw_fd())
         .map_err(|err| StorageError::io("recordings_stat", "fstat recordings directory", err))?
         .st_dev;
+    let on_exfat = is_exfat_or_msdos(root_dir.as_raw_fd()).unwrap_or(false);
 
     let (day_name, base_name, always_suffix) = match readable_date_time_from_rfc3339(started_at) {
         Some((day, time)) => (day, time, false),
@@ -987,7 +990,9 @@ pub fn publish_staging_directory(
     } else {
         fs::create_dir(&day_path)
             .map_err(|err| StorageError::io("date_dir_create", "create recording date dir", err))?;
-        let _ = fsync_directory(&recordings_root);
+        if !on_exfat {
+            let _ = fsync_directory(&recordings_root);
+        }
     }
 
     let old_c = path_cstring(partial_root)?;
@@ -1001,8 +1006,15 @@ pub fn publish_staging_directory(
         let new_c = path_cstring(&target_path)?;
         match renameat2_noreplace(&old_c, &new_c) {
             Ok(()) => {
-                let _ = fsync_directory(&day_path);
-                let _ = fsync_directory(&recordings_root);
+                sync_dir_pair_with(
+                    on_exfat,
+                    || {
+                        let _ = fsync_directory(&day_path);
+                    },
+                    || {
+                        let _ = fsync_directory(&recordings_root);
+                    },
+                );
                 return Ok(format!("{day_name}/{target_name}"));
             }
             Err(err) if matches!(err.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY)) => {
@@ -1015,8 +1027,15 @@ pub fn publish_staging_directory(
                 fs::rename(partial_root, &target_path).map_err(|rename_err| {
                     StorageError::io("publish_rename_failed", "publish session dir", rename_err)
                 })?;
-                let _ = fsync_directory(&day_path);
-                let _ = fsync_directory(&recordings_root);
+                sync_dir_pair_with(
+                    on_exfat,
+                    || {
+                        let _ = fsync_directory(&day_path);
+                    },
+                    || {
+                        let _ = fsync_directory(&recordings_root);
+                    },
+                );
                 return Ok(format!("{day_name}/{target_name}"));
             }
             Err(err) => {
@@ -2057,8 +2076,7 @@ fn quarantine_unrecoverable_tail_files(
         })?;
         moved += 1;
     }
-    let _ = fsync_directory(&tail_dir);
-    let _ = fsync_directory(quarantine_root);
+    fsync_dir_pair(&tail_dir, quarantine_root);
     Ok((moved, Some(tail_dir)))
 }
 
@@ -2102,8 +2120,7 @@ fn quarantine_post_admit_audio_checkpoints(
             moved += 1;
         }
     }
-    let _ = fsync_directory(&tail_dir);
-    let _ = fsync_directory(quarantine_root);
+    fsync_dir_pair(&tail_dir, quarantine_root);
     moved
 }
 
@@ -3745,7 +3762,51 @@ fn quarantine_fmp4_stray_files(
             let _ = fs::remove_dir(&d);
         }
     }
-    let _ = fsync_directory(&tail_dir);
-    let _ = fsync_directory(quarantine_root);
+    fsync_dir_pair(&tail_dir, quarantine_root);
     Ok((moved, Some(tail_dir)))
+}
+
+fn dir_is_exfat_or_msdos(path: &Path) -> bool {
+    open_directory_safe(path)
+        .ok()
+        .and_then(|dir| is_exfat_or_msdos(dir.as_raw_fd()).ok())
+        .unwrap_or(false)
+}
+
+fn sync_dir_pair_with(on_exfat: bool, mut sync_first: impl FnMut(), mut sync_second: impl FnMut()) {
+    sync_first();
+    if !on_exfat {
+        sync_second();
+    }
+}
+
+fn fsync_dir_pair(first: &Path, second: &Path) {
+    let on_exfat = dir_is_exfat_or_msdos(first);
+    sync_dir_pair_with(
+        on_exfat,
+        || {
+            let _ = fsync_directory(first);
+        },
+        || {
+            let _ = fsync_directory(second);
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_dir_pair_with_runs_single_sync_on_exfat_and_both_on_posix() {
+        let mut first_calls = 0_usize;
+        let mut second_calls = 0_usize;
+        sync_dir_pair_with(true, || first_calls += 1, || second_calls += 1);
+        assert_eq!(first_calls, 1);
+        assert_eq!(second_calls, 0);
+
+        sync_dir_pair_with(false, || first_calls += 1, || second_calls += 1);
+        assert_eq!(first_calls, 2);
+        assert_eq!(second_calls, 1);
+    }
 }

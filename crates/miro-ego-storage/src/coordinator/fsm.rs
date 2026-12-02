@@ -24,15 +24,19 @@ use crate::audit::AuditLogger;
 use crate::catalog::BinarySessionCatalog;
 use crate::recovery::quarantine_session_directory;
 use crate::util::{VolumeHandleLease, now_rfc3339_utc, sha256_hex, sweep_stale_atomic_temps};
-use crate::volume::{ExfatVolumeManager, VolumeAdmission};
+use crate::volume::{ExfatVolumeManager, ReserveStatus, VolumeAdmission};
 use crate::{StorageError, StorageResult, VolumeManager};
 use miro_ego_core::CoreError;
 use miro_ego_core::ids::{is_valid_uuid_v7, new_uuid_v4, new_uuid_v7};
 use miro_ego_core::locks::{FlockGuard, LockMode, acquire_maintenance_lock};
 use miro_ego_core::sys::clock::monotonic_ns;
-use miro_ego_core::sys::fs::{read_bounded_bytes, read_bounded_json, write_bytes_atomic};
+use miro_ego_core::sys::fs::{
+    fsync_directory, is_exfat_or_msdos, open_directory_safe, read_bounded_bytes, read_bounded_json,
+    write_bytes_atomic,
+};
 use serde_json::{Value, json};
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -518,6 +522,16 @@ impl CaptureCoordinator {
 
     /// Evaluate read-only capture admission readiness (`miro-ego.capture-readiness.v1`).
     pub fn capture_readiness(&self) -> StorageResult<CaptureReadiness> {
+        let reserve = self.volume.check_reserve()?;
+        self.capture_readiness_with_reserve(reserve)
+    }
+
+    /// Evaluate read-only capture admission readiness using a pre-computed [`ReserveStatus`],
+    /// avoiding duplicate volume/system probes when the caller already inspected `/data`.
+    pub fn capture_readiness_with_reserve(
+        &self,
+        reserve: ReserveStatus,
+    ) -> StorageResult<CaptureReadiness> {
         let (phase, volume_released, busy_ops) = {
             let guard = self
                 .state
@@ -526,7 +540,6 @@ impl CaptureCoordinator {
             (guard.phase, guard.volume_released, guard.is_busy_for_ops())
         };
 
-        let reserve = self.volume.check_reserve()?;
         let camera_connected = self.backend.is_camera_connected();
 
         let (code, message) = if phase == CapturePhase::Recovering {
@@ -627,17 +640,16 @@ impl CaptureCoordinator {
             ));
         }
 
-        let volume_writable = self.volume.is_mounted_and_writable();
         let req_hash = request_fingerprint(&req)?;
         let mut inflight_guard = None;
         if let Some(key) = idempotency_key {
             validate_idempotency_key(key)?;
-            if let Some(cached) = self.receipts.lookup_idempotency(
+            if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                 principal_id,
                 "set_camera_focus",
                 key,
                 &req_hash,
-                volume_writable,
+                || self.volume.is_mounted_and_writable(),
             )? {
                 let status: CameraFocusStatus =
                     serde_json::from_value(cached).map_err(|err| StorageError::Catalog {
@@ -663,12 +675,12 @@ impl CaptureCoordinator {
                     });
                 }
                 InFlightRegistration::Leader(leader) => {
-                    if let Some(cached) = self.receipts.lookup_idempotency(
+                    if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                         principal_id,
                         "set_camera_focus",
                         key,
                         &req_hash,
-                        volume_writable,
+                        || self.volume.is_mounted_and_writable(),
                     )? {
                         let status: CameraFocusStatus = serde_json::from_value(cached.clone())
                             .map_err(|err| StorageError::Catalog {
@@ -862,17 +874,16 @@ impl CaptureCoordinator {
         principal_id: &str,
     ) -> StorageResult<IdempotentOutcome<CaptureStatusSnapshot>> {
         validate_start_request(&req)?;
-        let volume_writable_hint = self.volume.is_mounted_and_writable();
         let req_hash = request_fingerprint(&req)?;
         let mut inflight_guard = None;
         if let Some(key) = idempotency_key {
             validate_idempotency_key(key)?;
-            if let Some(cached) = self.receipts.lookup_idempotency(
+            if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                 principal_id,
                 "start_capture",
                 key,
                 &req_hash,
-                volume_writable_hint,
+                || self.volume.is_mounted_and_writable(),
             )? {
                 let snap: CaptureStatusSnapshot =
                     serde_json::from_value(cached).map_err(|e| StorageError::Catalog {
@@ -898,12 +909,12 @@ impl CaptureCoordinator {
                     });
                 }
                 InFlightRegistration::Leader(leader) => {
-                    if let Some(cached) = self.receipts.lookup_idempotency(
+                    if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                         principal_id,
                         "start_capture",
                         key,
                         &req_hash,
-                        volume_writable_hint,
+                        || self.volume.is_mounted_and_writable(),
                     )? {
                         let snap: CaptureStatusSnapshot = serde_json::from_value(cached.clone())
                             .map_err(|e| StorageError::Catalog {
@@ -1038,7 +1049,7 @@ impl CaptureCoordinator {
                 "requested volume_id does not match admitted recording volume",
             ));
         }
-        let reserve = self.volume.check_reserve()?;
+        let reserve = self.volume.check_reserve_with_admission(&admission)?;
         if !reserve.ok {
             let reserve_code = match reserve.code.as_str() {
                 "insufficient_space" => "insufficient_space",
@@ -1190,7 +1201,7 @@ impl CaptureCoordinator {
                     &staging_dir.join("logs/clock-calibration.json"),
                     &clk_bytes,
                     0o640,
-                    true,
+                    false,
                 )
                 .map_err(|err| {
                     StorageError::io(
@@ -1213,7 +1224,7 @@ impl CaptureCoordinator {
                     &staging_dir.join("logs/camera-calibration.json"),
                     cal_bytes,
                     0o640,
-                    true,
+                    false,
                 )
                 .map_err(|err| {
                     StorageError::io(
@@ -1287,7 +1298,7 @@ impl CaptureCoordinator {
                 }
             })?;
             bytes.push(b'\n');
-            write_bytes_atomic(&staging_dir.join("capture.json"), &bytes, 0o640, true).map_err(
+            write_bytes_atomic(&staging_dir.join("capture.json"), &bytes, 0o640, false).map_err(
                 |err| StorageError::io("capture_marker_write_failed", "write capture.json", err),
             )
         })();
@@ -1336,11 +1347,35 @@ impl CaptureCoordinator {
                 }
             })?;
             bytes.push(b'\n');
-            write_bytes_atomic(&staging_dir.join("recording.json"), &bytes, 0o640, true).map_err(
+            write_bytes_atomic(&staging_dir.join("recording.json"), &bytes, 0o640, false).map_err(
                 |err| {
                     StorageError::io("recording_marker_write_failed", "write recording.json", err)
                 },
-            )
+            )?;
+            // Single batched directory sync for all startup staging writes (`logs/*`, `capture.json`,
+            // `recording.json`) before launching the capture backend; avoids 4-5 consecutive `syncfs`
+            // calls on exFAT while preserving per-directory `fsync` on non-exFAT filesystems.
+            let dir = open_directory_safe(&staging_dir).map_err(|err| {
+                StorageError::io(
+                    "staging_sync_failed",
+                    "open staging directory for sync",
+                    err,
+                )
+            })?;
+            let on_exfat = is_exfat_or_msdos(dir.as_raw_fd()).unwrap_or(false);
+            drop(dir);
+            if !on_exfat && !staged_extra_logs.is_empty() {
+                fsync_directory(&staging_dir.join("logs")).map_err(|err| {
+                    StorageError::io(
+                        "staging_logs_sync_failed",
+                        "fsync staging logs directory",
+                        err,
+                    )
+                })?;
+            }
+            fsync_directory(&staging_dir).map_err(|err| {
+                StorageError::io("staging_sync_failed", "fsync staging directory", err)
+            })
         })();
         if let Err(storage_err) = recording_marker_res {
             cleanup_empty_staging_attempt(&staging_dir);
@@ -1487,7 +1522,10 @@ impl CaptureCoordinator {
                 }
             })?;
             bytes.push(b'\n');
-            write_bytes_atomic(&staging_dir.join("recording.json"), &bytes, 0o640, true).map_err(
+            // `capture.json` and initial `recording.json` were already durably directory-synced
+            // before `begin_capture()`; atomically refresh `recording.json` (`file.sync_all()` +
+            // `rename()`) without a second `fsync_directory` / `syncfs(/data)` mid-startup.
+            write_bytes_atomic(&staging_dir.join("recording.json"), &bytes, 0o640, false).map_err(
                 |err| {
                     StorageError::io(
                         "recording_marker_write_failed",
@@ -1639,17 +1677,16 @@ impl CaptureCoordinator {
         let req_hash = request_fingerprint(&serde_json::json!({
             "schema": if target_paused { CAPTURE_PAUSE_SCHEMA } else { CAPTURE_RESUME_SCHEMA }
         }))?;
-        let volume_writable_hint = self.volume.is_mounted_and_writable();
 
         let mut inflight_guard = None;
         if let Some(key) = idempotency_key {
             validate_idempotency_key(key)?;
-            if let Some(cached) = self.receipts.lookup_idempotency(
+            if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                 principal_id,
                 op_name,
                 key,
                 &req_hash,
-                volume_writable_hint,
+                || self.volume.is_mounted_and_writable(),
             )? {
                 let snap: CaptureStatusSnapshot =
                     serde_json::from_value(cached).map_err(|e| StorageError::Catalog {
@@ -1675,12 +1712,12 @@ impl CaptureCoordinator {
                     });
                 }
                 InFlightRegistration::Leader(leader) => {
-                    if let Some(cached) = self.receipts.lookup_idempotency(
+                    if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                         principal_id,
                         op_name,
                         key,
                         &req_hash,
-                        volume_writable_hint,
+                        || self.volume.is_mounted_and_writable(),
                     )? {
                         let snap: CaptureStatusSnapshot = serde_json::from_value(cached.clone())
                             .map_err(|e| StorageError::Catalog {
@@ -1830,7 +1867,7 @@ impl CaptureCoordinator {
                 key,
                 &req_hash,
                 json_val.clone(),
-                volume_writable_hint,
+                self.volume.is_mounted_and_writable(),
             );
             if let Some(leader) = inflight_guard {
                 leader.succeed(json_val);
@@ -1966,6 +2003,8 @@ impl CaptureCoordinator {
         {
             handle.abort();
         }
+        self.receipts
+            .flush_if_dirty(self.volume.is_mounted_and_writable());
         Ok(())
     }
 
@@ -2389,5 +2428,294 @@ pub(super) fn cleanup_empty_staging_attempt(staging_dir: &Path) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::types::{
+        CapturedAudioOutcome, CapturedSessionArtifacts, CapturedVideoSegment, ClockSyncSnapshot,
+        ClockSyncSource, RuntimeObservation,
+    };
+    use crate::volume::{FsCapacity, VolumePolicy, VolumeProbe};
+    use miro_ego_core::paths::DataVolumePaths;
+    use std::io;
+    use std::os::unix::fs::MetadataExt;
+
+    static FSM_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct CountingVolumeProbe {
+        cap: Mutex<FsCapacity>,
+        volume_probes: AtomicUsize,
+        system_probes: AtomicUsize,
+    }
+
+    impl CountingVolumeProbe {
+        fn new(root: &Path) -> Self {
+            let meta = fs::metadata(root).unwrap();
+            Self {
+                cap: Mutex::new(FsCapacity {
+                    total_bytes: 32 * 1024 * 1024 * 1024,
+                    available_bytes: 20 * 1024 * 1024 * 1024,
+                    available_inodes: 100_000,
+                    read_only: false,
+                    writable: true,
+                    is_exfat: true,
+                    device_id: meta.dev(),
+                    mount_identity: format!("mount:fsm:{}", meta.dev()),
+                    mounted: true,
+                }),
+                volume_probes: AtomicUsize::new(0),
+                system_probes: AtomicUsize::new(0),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.volume_probes.store(0, Ordering::SeqCst);
+            self.system_probes.store(0, Ordering::SeqCst);
+        }
+
+        fn counts(&self) -> (usize, usize) {
+            (
+                self.volume_probes.load(Ordering::SeqCst),
+                self.system_probes.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    impl VolumeProbe for CountingVolumeProbe {
+        fn probe_volume(&self, _mountpoint: &Path) -> io::Result<FsCapacity> {
+            self.volume_probes.fetch_add(1, Ordering::SeqCst);
+            Ok(self.cap.lock().unwrap().clone())
+        }
+
+        fn probe_system(&self, _state_root: &Path) -> io::Result<(u64, u64)> {
+            self.system_probes.fetch_add(1, Ordering::SeqCst);
+            Ok((4 * 1024 * 1024 * 1024, 50_000))
+        }
+    }
+
+    struct StaticClockProbe;
+    impl ClockSyncProbe for StaticClockProbe {
+        fn snapshot(&self) -> ClockSyncSnapshot {
+            ClockSyncSnapshot {
+                boot_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+                source: ClockSyncSource::Ntp,
+                unix_time_ms: 1_764_200_000_000,
+                monotonic_ns: 1_000_000_000,
+                synchronized_at_ms: Some(1_764_200_000_000),
+            }
+        }
+    }
+
+    struct StubCaptureHandle {
+        staging_dir: PathBuf,
+    }
+
+    impl ActiveCaptureHandle for StubCaptureHandle {
+        fn progress(&self) -> CaptureProgressSnapshot {
+            CaptureProgressSnapshot {
+                elapsed_seconds: 0.5,
+                captured_frames: 15,
+                bytes_written: 1024,
+            }
+        }
+
+        fn finish(self: Box<Self>, _reason: StopReason) -> StorageResult<CapturedSessionArtifacts> {
+            let left_bytes = b"stub-left-mp4".to_vec();
+            let right_bytes = b"stub-right-mp4".to_vec();
+            let frames_bytes = b"{\"frame\":0}\n".to_vec();
+            let imu_bytes = b"{\"seq\":0}\n".to_vec();
+            fs::write(self.staging_dir.join("video/left_00000.mp4"), &left_bytes).unwrap();
+            fs::write(self.staging_dir.join("video/right_00000.mp4"), &right_bytes).unwrap();
+            fs::write(self.staging_dir.join("frames.ndjson"), &frames_bytes).unwrap();
+            fs::write(self.staging_dir.join("imu.ndjson"), &imu_bytes).unwrap();
+            Ok(CapturedSessionArtifacts {
+                duration_seconds: 0.5,
+                effective_fps: 30.0,
+                frames_count: 1,
+                imu_sample_count: 1,
+                dropped_frames: 0,
+                drop_events: Vec::new(),
+                segments: vec![CapturedVideoSegment {
+                    index: 0,
+                    start_frame: 0,
+                    end_frame: 1,
+                    start_time_seconds: 0.0,
+                    end_time_seconds: 0.5,
+                    left_path: "video/left_00000.mp4".to_owned(),
+                    left_bytes: left_bytes.len() as u64,
+                    left_sha256: Some(sha256_hex(&left_bytes)),
+                    right_path: "video/right_00000.mp4".to_owned(),
+                    right_bytes: right_bytes.len() as u64,
+                    right_sha256: Some(sha256_hex(&right_bytes)),
+                }],
+                frames_artifact: CapturedArtifact {
+                    role: "frames.index".to_owned(),
+                    path: "frames.ndjson".to_owned(),
+                    media_type: "application/x-ndjson".to_owned(),
+                    bytes: frames_bytes.len() as u64,
+                    sha256: Some(sha256_hex(&frames_bytes)),
+                },
+                imu_artifact: CapturedArtifact {
+                    role: "imu.samples".to_owned(),
+                    path: "imu.ndjson".to_owned(),
+                    media_type: "application/x-ndjson".to_owned(),
+                    bytes: imu_bytes.len() as u64,
+                    sha256: Some(sha256_hex(&imu_bytes)),
+                },
+                audio: CapturedAudioOutcome::NotRecorded {
+                    requested_mode: "disabled".to_owned(),
+                    reason: "user_disabled".to_owned(),
+                },
+                logs: Vec::new(),
+                synced_fmp4: None,
+            })
+        }
+
+        fn abort(self: Box<Self>) {}
+    }
+
+    struct StubCaptureBackend;
+    impl CaptureBackend for StubCaptureBackend {
+        fn is_camera_connected(&self) -> bool {
+            true
+        }
+        fn camera_focus(&self) -> StorageResult<Option<CameraFocusStatus>> {
+            Ok(None)
+        }
+        fn set_camera_focus(
+            &self,
+            _req: &CameraFocusSetRequest,
+        ) -> StorageResult<CameraFocusStatus> {
+            Err(StorageError::unsupported("camera_focus_unsupported", "n/a"))
+        }
+        fn begin_capture(
+            &self,
+            req: &BackendStartRequest,
+        ) -> StorageResult<Box<dyn ActiveCaptureHandle>> {
+            Ok(Box::new(StubCaptureHandle {
+                staging_dir: req.staging_dir.clone(),
+            }))
+        }
+        fn runtime_observation(&self) -> RuntimeObservation {
+            RuntimeObservation::default_with_camera(true, None)
+        }
+    }
+
+    #[test]
+    fn start_capture_probes_once_batches_staging_writes_and_persists_hot_idempotency_to_wal() {
+        let seq = FSM_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("miro-ego-fsm-unit-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let paths = DataVolumePaths::new(&root);
+        let mut policy = VolumePolicy::production(1024 * 1024 * 1024, 100);
+        policy.system_state_root = Some(root.clone());
+        let probe = Arc::new(CountingVolumeProbe::new(&root));
+        let vol = Arc::new(ExfatVolumeManager::with_probe(
+            paths.clone(),
+            policy,
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        ));
+        let _ = vol.ensure_layout().unwrap();
+        let cat = Arc::new(BinarySessionCatalog::open(paths.clone()).unwrap());
+        let backend: Arc<dyn CaptureBackend> = Arc::new(StubCaptureBackend);
+        let coord = CaptureCoordinator::new(
+            CoordinatorConfig::default(),
+            Arc::clone(&vol),
+            Arc::clone(&cat),
+            Arc::clone(&backend),
+        )
+        .with_clock_probe(Arc::new(StaticClockProbe));
+
+        // 1. start_capture with Idempotency-Key must probe /data ONCE and system ONCE.
+        probe.reset_counts();
+        let start_req = CaptureStartRequest::new_production();
+        let started = coord
+            .start_capture_for_principal(start_req.clone(), Some("k-start-1"), "op-1")
+            .unwrap();
+        assert!(!started.replayed);
+        assert_eq!(probe.counts(), (1, 1));
+
+        // Verify batched staging files exist and post-begin recording.json updated.
+        let sid = started
+            .value
+            .snapshot
+            .active_recording
+            .as_ref()
+            .unwrap()
+            .recording_state
+            .session_id
+            .clone();
+        let staging_dir = paths.staging_dir().join(format!("{sid}.partial"));
+        assert!(staging_dir.join("capture.json").is_file());
+        assert!(staging_dir.join("recording.json").is_file());
+        assert!(staging_dir.join("logs/clock-calibration.json").is_file());
+        let rec_doc: RecordingState =
+            read_bounded_json(&staging_dir.join("recording.json"), 64 * 1024, 16).unwrap();
+        assert!(rec_doc.state_revision >= 2);
+
+        // set_safe_swap(None) short-circuited and store_idempotency wrote to WAL only.
+        let json_path = paths.receipts_dir().join("coordinator-receipts.json");
+        let wal_path = paths.receipts_dir().join("coordinator-receipts.wal");
+        assert!(!json_path.exists());
+        assert!(wal_path.is_file());
+
+        // 2. Idempotent start replay requires ZERO volume/system probes.
+        probe.reset_counts();
+        let replayed = coord
+            .start_capture_for_principal(start_req.clone(), Some("k-start-1"), "op-1")
+            .unwrap();
+        assert!(replayed.replayed);
+        assert_eq!(probe.counts(), (0, 0));
+
+        // 3. Pause & Resume with Idempotency-Key append to WAL without creating JSON snapshot.
+        let paused = coord
+            .pause_capture_for_principal(Some("k-pause-1"), "op-1")
+            .unwrap();
+        assert_eq!(paused.value.snapshot.device_state, "paused");
+        let resumed = coord
+            .resume_capture_for_principal(Some("k-resume-1"), "op-1")
+            .unwrap();
+        assert_eq!(resumed.value.snapshot.device_state, "recording");
+        assert!(!json_path.exists());
+        assert!(wal_path.is_file());
+
+        // 4. capture_readiness_with_reserve reuses pre-probed capacity cleanly.
+        let _ = coord
+            .stop_capture(crate::coordinator::types::CaptureStopRequest::user(), None)
+            .unwrap();
+        probe.reset_counts();
+        let (_info, cap, _meta) = vol.inspect_volume_and_capacity().unwrap();
+        let reserve = vol.check_reserve_for_capacity(&cap).unwrap();
+        let readiness = coord.capture_readiness_with_reserve(reserve).unwrap();
+        assert!(readiness.allowed);
+        assert_eq!(probe.counts(), (1, 1));
+
+        // 5. Graceful close compacts WAL into coordinator-receipts.json and removes WAL.
+        coord.close().unwrap();
+        assert!(json_path.is_file());
+        assert!(!wal_path.exists());
+
+        // 6. Fresh coordinator after restart replays start/pause/resume receipts from disk.
+        let coord2 = CaptureCoordinator::new(CoordinatorConfig::default(), vol, cat, backend);
+        let replay_start = coord2
+            .start_capture_for_principal(start_req, Some("k-start-1"), "op-1")
+            .unwrap();
+        assert!(replay_start.replayed);
+        let replay_pause = coord2
+            .pause_capture_for_principal(Some("k-pause-1"), "op-1")
+            .unwrap();
+        assert!(replay_pause.replayed);
+        let replay_resume = coord2
+            .resume_capture_for_principal(Some("k-resume-1"), "op-1")
+            .unwrap();
+        assert!(replay_resume.replayed);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
