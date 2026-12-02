@@ -4,6 +4,7 @@
 use crate::error::{ApiError, ApiResult};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::Stream;
+use std::fmt::Write as _;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,17 +73,63 @@ impl MjpegPreviewHub {
     }
 }
 
-/// Format one multipart MJPEG part with `miro-ego-preview` boundary.
-pub fn encode_mjpeg_part(jpeg: &[u8]) -> Bytes {
-    let header = format!(
-        "--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-        jpeg.len()
+const MJPEG_PART_TRAILER: Bytes = Bytes::from_static(b"\r\n");
+
+/// Format only the multipart MJPEG part header for a JPEG payload of `jpeg_len` bytes.
+pub fn encode_mjpeg_part_header(jpeg_len: usize) -> Bytes {
+    let mut buf = BytesMut::with_capacity(96);
+    let _ = write!(
+        buf,
+        "--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {jpeg_len}\r\n\r\n"
     );
+    buf.freeze()
+}
+
+/// Format one multipart MJPEG part as 3 zero-copy `Bytes` chunks (`header`, `jpeg`, `"\r\n"`),
+/// avoiding per-viewer payload allocation and `memcpy` while preserving exact wire bytes.
+pub fn encode_mjpeg_part_chunks(jpeg: &Bytes) -> [Bytes; 3] {
+    [
+        encode_mjpeg_part_header(jpeg.len()),
+        jpeg.clone(),
+        MJPEG_PART_TRAILER.clone(),
+    ]
+}
+
+/// Format one multipart MJPEG part with `miro-ego-preview` boundary into a single contiguous buffer.
+pub fn encode_mjpeg_part(jpeg: &[u8]) -> Bytes {
+    let header = encode_mjpeg_part_header(jpeg.len());
     let mut buf = BytesMut::with_capacity(header.len() + jpeg.len() + 2);
-    buf.put_slice(header.as_bytes());
+    buf.put_slice(&header);
     buf.put_slice(jpeg);
     buf.put_slice(b"\r\n");
     buf.freeze()
+}
+
+fn advance_mjpeg_pace_deadline(
+    next_allowed: tokio::time::Instant,
+    min_period: Duration,
+    now: tokio::time::Instant,
+) -> tokio::time::Instant {
+    (next_allowed + min_period).max(now)
+}
+
+async fn send_mjpeg_frame_chunks(
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    jpeg: &Bytes,
+) -> bool {
+    for chunk in encode_mjpeg_part_chunks(jpeg) {
+        tokio::select! {
+            biased;
+            _ = crate::sse::wait_for_shutdown(shutdown_rx) => return false,
+            res = tx.send(Ok(chunk)) => {
+                if res.is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Build an async zero-copy MJPEG `multipart/x-mixed-replace` stream.
@@ -101,22 +148,16 @@ pub fn mjpeg_stream_body(
         .unwrap_or_else(|| hub.max_fps());
     let min_period = Duration::from_secs_f64(1.0 / f64::from(effective_fps));
     let mut rx = hub.subscribe();
-    let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    // 12 slots holds 4 frames x 3 zero-copy chunks (`header`, `jpeg`, `"\r\n"`).
+    let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(12);
 
     tokio::spawn(async move {
         let _permit = permit;
         let mut last_seq = initial_frame.sequence;
-        let initial_part = encode_mjpeg_part(&initial_frame.jpeg);
-        tokio::select! {
-            biased;
-            _ = crate::sse::wait_for_shutdown(&mut shutdown_rx) => return,
-            res = tx.send(Ok(initial_part)) => {
-                if res.is_err() {
-                    return;
-                }
-            }
-        }
         let mut next_allowed = tokio::time::Instant::now() + min_period;
+        if !send_mjpeg_frame_chunks(&tx, &mut shutdown_rx, initial_frame.jpeg.as_ref()).await {
+            return;
+        }
 
         loop {
             tokio::select! {
@@ -144,16 +185,13 @@ pub fn mjpeg_stream_body(
                         continue;
                     }
                     last_seq = frame.sequence;
-                    next_allowed = tokio::time::Instant::now() + min_period;
-                    let part = encode_mjpeg_part(&frame.jpeg);
-                    tokio::select! {
-                        biased;
-                        _ = crate::sse::wait_for_shutdown(&mut shutdown_rx) => return,
-                        res = tx.send(Ok(part)) => {
-                            if res.is_err() {
-                                return;
-                            }
-                        }
+                    next_allowed = advance_mjpeg_pace_deadline(
+                        next_allowed,
+                        min_period,
+                        tokio::time::Instant::now(),
+                    );
+                    if !send_mjpeg_frame_chunks(&tx, &mut shutdown_rx, frame.jpeg.as_ref()).await {
+                        return;
                     }
                 }
             }
@@ -518,5 +556,85 @@ mod tests {
         assert_eq!(next1, Bytes::from_static(b"IDR-RESYNC"));
         let next2 = stream.next().await.unwrap().unwrap();
         assert_eq!(next2, Bytes::from_static(b"P-AFTER-RESYNC"));
+    }
+
+    #[tokio::test]
+    async fn mjpeg_stream_body_preserves_wire_bytes_and_reuses_zero_copy_jpeg_pointer() {
+        let hub = Arc::new(MjpegPreviewHub::new(60));
+        let mut raw1 = vec![0xab_u8; 4096];
+        raw1[0] = 0xff;
+        raw1[1] = 0xd8;
+        raw1[4094] = 0xff;
+        raw1[4095] = 0xd9;
+        let expected1 = encode_mjpeg_part(&raw1);
+        let bytes1 = Bytes::from(raw1);
+        let ptr1 = bytes1.as_ptr();
+        let len1 = bytes1.len();
+
+        hub.publish(bytes1).unwrap();
+        let initial = hub.latest().unwrap();
+
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.acquire_owned().await.unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let body = mjpeg_stream_body(Arc::clone(&hub), Some(60), initial, permit, shutdown_rx);
+        let mut stream = body.into_data_stream();
+
+        // Initial frame must arrive as 3 zero-copy chunks with identical wire bytes.
+        let h1 = stream.next().await.unwrap().unwrap();
+        let p1 = stream.next().await.unwrap().unwrap();
+        let t1 = stream.next().await.unwrap().unwrap();
+        assert_eq!(p1.as_ptr(), ptr1, "initial JPEG chunk must be zero-copy");
+        assert_eq!(p1.len(), len1);
+        assert_eq!(t1.as_ref(), b"\r\n");
+        let mut wire1 = Vec::new();
+        wire1.extend_from_slice(&h1);
+        wire1.extend_from_slice(&p1);
+        wire1.extend_from_slice(&t1);
+        assert_eq!(wire1.as_slice(), expected1.as_ref());
+
+        // Subsequent live frame also reuses backing Bytes pointer with zero allocation/copy.
+        let mut raw2 = vec![0xcd_u8; 8192];
+        raw2[0] = 0xff;
+        raw2[1] = 0xd8;
+        raw2[8190] = 0xff;
+        raw2[8191] = 0xd9;
+        let expected2 = encode_mjpeg_part(&raw2);
+        let bytes2 = Bytes::from(raw2);
+        let ptr2 = bytes2.as_ptr();
+        let len2 = bytes2.len();
+        hub.publish(bytes2).unwrap();
+
+        let h2 = stream.next().await.unwrap().unwrap();
+        let p2 = stream.next().await.unwrap().unwrap();
+        let t2 = stream.next().await.unwrap().unwrap();
+        assert_eq!(p2.as_ptr(), ptr2, "live JPEG chunk must be zero-copy");
+        assert_eq!(p2.len(), len2);
+        assert_eq!(t2.as_ref(), b"\r\n");
+        let mut wire2 = Vec::new();
+        wire2.extend_from_slice(&h2);
+        wire2.extend_from_slice(&p2);
+        wire2.extend_from_slice(&t2);
+        assert_eq!(wire2.as_slice(), expected2.as_ref());
+
+        let _ = shutdown_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn mjpeg_pace_deadline_avoids_jitter_drift_and_clamps_on_lag() {
+        let t0 = tokio::time::Instant::now();
+        let period = Duration::from_millis(33);
+        let prev = t0 + period;
+
+        // Timer wakes 2ms late: next deadline advances by exact `period` without +2ms drift.
+        let slightly_late = prev + Duration::from_millis(2);
+        assert_eq!(
+            advance_mjpeg_pace_deadline(prev, period, slightly_late),
+            prev + period
+        );
+
+        // Long pause/lag: next deadline clamps to `now` instead of accumulating backlog.
+        let lagged = prev + Duration::from_millis(500);
+        assert_eq!(advance_mjpeg_pace_deadline(prev, period, lagged), lagged);
     }
 }

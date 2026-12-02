@@ -783,8 +783,11 @@ typedef struct {
     int shutdown;
     int busy;
     int req_pending;
+    int cancel_create;
     miro_ego_pipeline_config_t req_cfg;
+    miro_ego_pipeline_config_t active_cfg;
     miro_ego_warm_codecs_t *warm;
+    miro_ego_warm_codecs_t *retire;
 } warm_pool_t;
 
 static void sanitize_codec_cfg(miro_ego_pipeline_config_t *dst,
@@ -797,32 +800,79 @@ static void sanitize_codec_cfg(miro_ego_pipeline_config_t *dst,
     dst->output_file = NULL;
 }
 
+static int codec_cfg_matches(const miro_ego_pipeline_config_t *a,
+                             const miro_ego_pipeline_config_t *b)
+{
+    const int a_intra = a->intra_period > 0 ? a->intra_period : a->fps;
+    const int b_intra = b->intra_period > 0 ? b->intra_period : b->fps;
+    return a->sbs_width == b->sbs_width &&
+           a->height == b->height &&
+           a->fps == b->fps &&
+           a->bitrate_kbps == b->bitrate_kbps &&
+           a->hevc == b->hevc &&
+           a->rate_control == b->rate_control &&
+           a_intra == b_intra &&
+           a->min_qp == b->min_qp &&
+           a->max_qp == b->max_qp &&
+           a->intra_qp == b->intra_qp &&
+           a->initial_qp == b->initial_qp &&
+           a->vbv_ms == b->vbv_ms;
+}
+
 static void *warm_pool_thread_main(void *arg)
 {
     warm_pool_t *pool = (warm_pool_t *)arg;
     for (;;) {
         pthread_mutex_lock(&pool->lock);
-        while (!pool->req_pending && !pool->shutdown) {
+        while (!pool->req_pending && pool->retire == NULL && !pool->shutdown) {
             pthread_cond_wait(&pool->cond, &pool->lock);
         }
         if (pool->shutdown) {
             pthread_mutex_unlock(&pool->lock);
             break;
         }
-        miro_ego_pipeline_config_t local_cfg = pool->req_cfg;
-        pool->req_pending = 0;
+        miro_ego_warm_codecs_t *to_retire = pool->retire;
+        pool->retire = NULL;
+        miro_ego_warm_codecs_t *old_warm = NULL;
+        int do_create = 0;
+        miro_ego_pipeline_config_t local_cfg;
+        memset(&local_cfg, 0, sizeof(local_cfg));
+        if (pool->req_pending) {
+            local_cfg = pool->req_cfg;
+            pool->active_cfg = local_cfg;
+            pool->req_pending = 0;
+            pool->cancel_create = 0;
+            do_create = 1;
+            old_warm = pool->warm;
+            pool->warm = NULL;
+        }
         pool->busy = 1;
-        miro_ego_warm_codecs_t *old_warm = pool->warm;
-        pool->warm = NULL;
         pthread_mutex_unlock(&pool->lock);
 
+        /* Preserve strict 1x peak ION/CMA footprint: destroy ALL spent/old codecs
+         * FIRST and only THEN initialize fresh standby codecs for the next session. */
+        if (to_retire != NULL) {
+            miro_ego_warm_codecs_destroy(to_retire);
+        }
         if (old_warm != NULL) {
             miro_ego_warm_codecs_destroy(old_warm);
         }
+
         miro_ego_warm_codecs_t *fresh = NULL;
-        char err[256] = {0};
-        if (miro_ego_warm_codecs_create(&local_cfg, &fresh, err, sizeof(err)) != 0) {
-            fresh = NULL;
+        if (do_create) {
+            int skip_create = 0;
+            pthread_mutex_lock(&pool->lock);
+            if (pool->shutdown || pool->cancel_create) {
+                skip_create = 1;
+                pool->cancel_create = 0;
+            }
+            pthread_mutex_unlock(&pool->lock);
+            if (!skip_create) {
+                char err[256] = {0};
+                if (miro_ego_warm_codecs_create(&local_cfg, &fresh, err, sizeof(err)) != 0) {
+                    fresh = NULL;
+                }
+            }
         }
 
         pthread_mutex_lock(&pool->lock);
@@ -833,7 +883,17 @@ static void *warm_pool_thread_main(void *arg)
             miro_ego_warm_codecs_destroy(fresh);
             break;
         }
-        pool->warm = fresh;
+        if (fresh != NULL) {
+            miro_ego_warm_codecs_t *prev = pool->warm;
+            pool->warm = fresh;
+            pool->busy = 0;
+            pthread_cond_broadcast(&pool->cond);
+            pthread_mutex_unlock(&pool->lock);
+            if (prev != NULL) {
+                miro_ego_warm_codecs_destroy(prev);
+            }
+            continue;
+        }
         pool->busy = 0;
         pthread_cond_broadcast(&pool->cond);
         pthread_mutex_unlock(&pool->lock);
@@ -884,46 +944,46 @@ static int warm_pool_init(warm_pool_t *pool, const miro_ego_pipeline_config_t *i
     return 0;
 }
 
-static void warm_pool_request_rewarm(warm_pool_t *pool, const miro_ego_pipeline_config_t *cfg)
+static void warm_pool_retire_and_rewarm(warm_pool_t *pool,
+                                        miro_ego_warm_codecs_t *spent,
+                                        const miro_ego_pipeline_config_t *cfg)
 {
+    miro_ego_warm_codecs_t *stale_retire = NULL;
     pthread_mutex_lock(&pool->lock);
-    if (!pool->shutdown) {
+    if (pool->shutdown) {
+        pthread_mutex_unlock(&pool->lock);
+        miro_ego_warm_codecs_destroy(spent);
+        return;
+    }
+    stale_retire = pool->retire;
+    pool->retire = spent;
+    pool->cancel_create = 0;
+    if (cfg != NULL) {
         sanitize_codec_cfg(&pool->req_cfg, cfg);
         pool->req_pending = 1;
-        pthread_cond_signal(&pool->cond);
     }
+    pthread_cond_signal(&pool->cond);
     pthread_mutex_unlock(&pool->lock);
+    if (stale_retire != NULL) {
+        miro_ego_warm_codecs_destroy(stale_retire);
+    }
 }
 
 static miro_ego_warm_codecs_t *warm_pool_take_for_config(warm_pool_t *pool,
                                                          const miro_ego_pipeline_config_t *want)
 {
     pthread_mutex_lock(&pool->lock);
-    /* Wait for any in-flight background codec creation so hb_mm_mc calls never
-     * overlap concurrently across threads. If a pending re-warm has not started
-     * yet and targets different params than `want`, cancel it to skip wasted work. */
-    if (pool->req_pending && !pool->busy) {
-        const int want_intra = want->intra_period > 0 ? want->intra_period : want->fps;
-        const int req_intra = pool->req_cfg.intra_period > 0 ? pool->req_cfg.intra_period
-                                                             : pool->req_cfg.fps;
-        const int same_params =
-            pool->req_cfg.sbs_width == want->sbs_width &&
-            pool->req_cfg.height == want->height &&
-            pool->req_cfg.fps == want->fps &&
-            pool->req_cfg.bitrate_kbps == want->bitrate_kbps &&
-            pool->req_cfg.hevc == want->hevc &&
-            pool->req_cfg.rate_control == want->rate_control &&
-            req_intra == want_intra &&
-            pool->req_cfg.min_qp == want->min_qp &&
-            pool->req_cfg.max_qp == want->max_qp &&
-            pool->req_cfg.intra_qp == want->intra_qp &&
-            pool->req_cfg.initial_qp == want->initial_qp &&
-            pool->req_cfg.vbv_ms == want->vbv_ms;
-        if (!same_params) {
-            pool->req_pending = 0;
-        }
+    /* Wait for any in-flight background codec teardown/creation so hb_mm_mc calls
+     * never overlap concurrently across threads and peak ION/CMA stays strictly 1x.
+     * If a pending or in-flight re-warm targets different params than `want`, cancel
+     * creation so the background thread finishes retiring spent codecs immediately. */
+    if (pool->req_pending && !pool->busy && !codec_cfg_matches(&pool->req_cfg, want)) {
+        pool->req_pending = 0;
     }
-    while (pool->busy || pool->req_pending) {
+    if (pool->busy && !codec_cfg_matches(&pool->active_cfg, want)) {
+        pool->cancel_create = 1;
+    }
+    while (pool->busy || pool->req_pending || pool->retire != NULL) {
         pthread_cond_wait(&pool->cond, &pool->lock);
     }
     miro_ego_warm_codecs_t *warm = pool->warm;
@@ -937,11 +997,16 @@ static void warm_pool_destroy(warm_pool_t *pool)
     if (pool->thread_started) {
         pthread_mutex_lock(&pool->lock);
         pool->req_pending = 0;
+        pool->cancel_create = 1;
         pool->shutdown = 1;
         pthread_cond_broadcast(&pool->cond);
         pthread_mutex_unlock(&pool->lock);
         pthread_join(pool->thread, NULL);
         pool->thread_started = 0;
+    }
+    if (pool->retire != NULL) {
+        miro_ego_warm_codecs_destroy(pool->retire);
+        pool->retire = NULL;
     }
     if (pool->warm != NULL) {
         miro_ego_warm_codecs_destroy(pool->warm);
@@ -1181,35 +1246,43 @@ static int run_persistent_mode(const miro_ego_pipeline_config_t *base_config,
                              input_reason[0] != '\0' ? input_reason : failure_code);
         }
 
-        /* Drain codecs, overlap codec_stop with tail+mfra fdatasync, close out_fd,
-         * sync out_dir, and emit on_sealed. After this returns, zero /data FDs remain. */
-        const int finished = miro_ego_pipeline_finish(pipeline);
+        /* Drain codecs, flush tail+mfra, close out_fd, sync out_dir, and emit on_sealed.
+         * Detach spent Hobot codecs instead of stopping them synchronously so `done` is
+         * emitted immediately once zero /data FDs remain, moving 3-way codec_stop()
+         * teardown + re-warm off the Stop -> Idle critical path. */
+        miro_ego_warm_codecs_t *spent_codecs = NULL;
+        const int finished = miro_ego_pipeline_finish_detach_codecs(pipeline, &spent_codecs);
         miro_ego_pipeline_stats_t stats;
         miro_ego_pipeline_stats(pipeline, &stats);
-        const char *pipeline_error = miro_ego_pipeline_error(pipeline);
+        char pipeline_error_copy[256] = {0};
+        snprintf(pipeline_error_copy, sizeof(pipeline_error_copy), "%s",
+                 miro_ego_pipeline_error(pipeline));
         const unsigned long long dropped = (unsigned long long)miro_ego_shm_ring_dropped(shm_ring);
+
+        atomic_store_explicit(&g_active_pipeline, NULL, memory_order_release);
+        miro_ego_pipeline_close(pipeline);
 
         if (failure_code == NULL && finished != 0) {
             failure_code = "pipeline_failed";
         }
         if (failure_code != NULL && !error_emitted) {
             emit_error_event(failure_code,
-                             pipeline_error[0] != '\0' ? pipeline_error : failure_code);
+                             pipeline_error_copy[0] != '\0' ? pipeline_error_copy : failure_code);
         }
 
-        /* Emit `done` BEFORE background codec re-warm so Stop -> Idle stays completely
-         * off the JPU/VPU re-initialization critical path. */
+        /* Emit `done` IMMEDIATELY (0 /data FDs open) BEFORE background codec_stop()
+         * teardown and fresh codec re-warm. */
         emit_stats("done", &stats, dropped);
 
-        atomic_store_explicit(&g_active_pipeline, NULL, memory_order_release);
-        miro_ego_pipeline_close(pipeline);
-
         if (shutdown_after_session || g_stop_requested) {
+            miro_ego_warm_codecs_destroy(spent_codecs);
+            spent_codecs = NULL;
             break;
         }
-        /* Pre-warm fresh JPU/VPU codecs in background for the next session
-         * (guarantees clean IDR on frame 0 and zero stale VPU state across sessions). */
-        warm_pool_request_rewarm(&warm_pool, &cmd.cfg);
+        /* Hand spent codecs to warm_pool so warm_pool_thread_main destroys old codecs
+         * FIRST and THEN creates fresh codecs (strict 1x peak ION/CMA footprint). */
+        warm_pool_retire_and_rewarm(&warm_pool, spent_codecs, &cmd.cfg);
+        spent_codecs = NULL;
     }
 
     free(line);

@@ -150,6 +150,14 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
 /* Drains the codecs, writes mfra + moov duration patch, hashes, and seals session.mp4. */
 int miro_ego_pipeline_finish(miro_ego_pipeline_t *pipeline);
 
+/* Same as miro_ego_pipeline_finish(), except when `out_spent_codecs != NULL`,
+ * detaches the pipeline's spent Hobot codecs into `*out_spent_codecs` after all
+ * codec-using threads join instead of stopping/releasing them synchronously.
+ * Callers can then emit `done` immediately once `out_fd` is closed (zero /data FDs)
+ * and destroy `*out_spent_codecs` asynchronously before creating fresh codecs. */
+int miro_ego_pipeline_finish_detach_codecs(miro_ego_pipeline_t *pipeline,
+                                           miro_ego_warm_codecs_t **out_spent_codecs);
+
 /* Immediately aborts an active pipeline without sealing output (skips tail/mfra/sync). */
 void miro_ego_pipeline_abort(miro_ego_pipeline_t *pipeline, const char *reason);
 

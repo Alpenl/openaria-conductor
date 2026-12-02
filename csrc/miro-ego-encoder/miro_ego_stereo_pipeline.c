@@ -94,8 +94,10 @@ struct miro_ego_warm_codecs {
     codec_key_t key;
     media_codec_context_t decoder;
     int decoder_started;
+    atomic_int decoder_used;
     media_codec_context_t encoders[MIRO_EGO_EYES];
     int encoder_started[MIRO_EGO_EYES];
+    atomic_int encoder_used[MIRO_EGO_EYES];
 };
 
 typedef struct {
@@ -124,8 +126,7 @@ struct miro_ego_pipeline {
     void *split_ctx;
     int split_ops_initialized;
 
-    /* Reusable 256 KiB page-aligned buffer & incremental streaming SHA-256 for O(1) seal. */
-    void *seal_io_buf;
+    /* Incremental streaming SHA-256 for O(1) seal. */
     miro_ego_sha256_ctx_t stream_sha;
     uint64_t stream_sha_bytes;
     int stream_sha_init;
@@ -250,11 +251,19 @@ static int codec_start(media_codec_context_t *context)
     return 0;
 }
 
-static void codec_stop(media_codec_context_t *context)
+static void codec_stop(media_codec_context_t *context, int had_frames)
 {
-    hb_mm_mc_pause(context);
-    hb_mm_mc_stop(context);
-    hb_mm_mc_release(context);
+    if (context == NULL) {
+        return;
+    }
+    /* Skip hb_mm_mc_pause() on a 0-frame started codec (e.g. idle shutdown,
+     * abort_session before frame 0, or audio_tracks fallback re-acquire) so
+     * libmultimedia never stalls or errors pausing a codec with no frames. */
+    if (had_frames) {
+        (void)hb_mm_mc_pause(context);
+    }
+    (void)hb_mm_mc_stop(context);
+    (void)hb_mm_mc_release(context);
 }
 
 static void configure_decoder(media_codec_context_t *context,
@@ -508,12 +517,12 @@ void miro_ego_warm_codecs_destroy(miro_ego_warm_codecs_t *warm)
     }
     for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
         if (warm->encoder_started[eye]) {
-            codec_stop(&warm->encoders[eye]);
+            codec_stop(&warm->encoders[eye], atomic_load(&warm->encoder_used[eye]) != 0);
             warm->encoder_started[eye] = 0;
         }
     }
     if (warm->decoder_started) {
-        codec_stop(&warm->decoder);
+        codec_stop(&warm->decoder, atomic_load(&warm->decoder_used) != 0);
         warm->decoder_started = 0;
     }
     free(warm);
@@ -1334,6 +1343,11 @@ static void *encoder_output_thread(void *argument)
         int ret = hb_mm_mc_dequeue_output_buffer(eye->codec, &buffer, &info,
                                                  enc_timeout_ms);
         if (ret != 0) {
+            if (atomic_load(&pipeline->split_done) != 0 &&
+                (atomic_load(&pipeline->failed) != 0 ||
+                 atomic_load(&pipeline->encoded[eye->eye]) >= atomic_load(&pipeline->fed[eye->eye]))) {
+                break;
+            }
             if (!is_transient_dequeue_timeout(ret)) {
                 if (atomic_load(&pipeline->failed) == 0) {
                     fail(pipeline, "encoder_output_dequeue_failed: eye=%s ret=%d",
@@ -1483,6 +1497,10 @@ static void *split_thread_main(void *argument)
             if (atomic_load(&pipeline->failed) != 0) {
                 break;
             }
+            if (atomic_load(&pipeline->stopping) != 0 &&
+                atomic_load(&pipeline->decoded) >= atomic_load(&pipeline->submitted)) {
+                break;
+            }
             if (!is_transient_dequeue_timeout(ret)) {
                 fail(pipeline, "decoder_output_dequeue_failed: ret=%d", ret);
                 break;
@@ -1555,6 +1573,9 @@ static void *split_thread_main(void *argument)
                 fail(pipeline, "encoder_input_queue_failed: eye=%s ret=%d",
                      EYE_NAMES[eye], ret);
                 break;
+            }
+            if (pipeline->codecs != NULL) {
+                atomic_store(&pipeline->codecs->encoder_used[eye], 1);
             }
             atomic_fetch_add(&pipeline->fed[eye], 1ULL);
         }
@@ -1635,14 +1656,6 @@ int miro_ego_pipeline_open_with_warm(const miro_ego_pipeline_config_t *config,
                    : "session.mp4");
     if (pipeline->out_dir_owned == NULL || pipeline->path_prefix_owned == NULL ||
         pipeline->output_file_owned == NULL) {
-        if (error != NULL && error_len > 0) {
-            snprintf(error, error_len, "out_of_memory");
-        }
-        goto open_failed;
-    }
-    if (posix_memalign(&pipeline->seal_io_buf, MIRO_EGO_SHA256_IO_ALIGN,
-                       MIRO_EGO_SHA256_IO_BUF_SIZE) != 0 ||
-        pipeline->seal_io_buf == NULL) {
         if (error != NULL && error_len > 0) {
             snprintf(error, error_len, "out_of_memory");
         }
@@ -1909,6 +1922,9 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
         fail(pipeline, "decoder_input_queue_failed: ret=%d bytes=%zu", ret, length);
         return -1;
     }
+    if (pipeline->codecs != NULL) {
+        atomic_store(&pipeline->codecs->decoder_used, 1);
+    }
     atomic_fetch_add(&pipeline->submitted, 1ULL);
     return 0;
 }
@@ -1919,17 +1935,24 @@ int miro_ego_pipeline_submit(miro_ego_pipeline_t *pipeline, const unsigned char 
     return miro_ego_pipeline_submit_bundle(pipeline, jpeg, length, NULL, timeout_ms);
 }
 
-static void release_pipeline_codecs(miro_ego_pipeline_t *pipeline)
+static miro_ego_warm_codecs_t *detach_pipeline_codecs(miro_ego_pipeline_t *pipeline)
 {
-    if (pipeline->codecs != NULL) {
-        miro_ego_warm_codecs_destroy(pipeline->codecs);
-        pipeline->codecs = NULL;
-    }
+    miro_ego_warm_codecs_t *codecs = pipeline->codecs;
+    pipeline->codecs = NULL;
     pipeline->decoder = NULL;
     pipeline->decoder_started = 0;
     for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
         pipeline->eyes[eye].codec = NULL;
         pipeline->eyes[eye].codec_started = 0;
+    }
+    return codecs;
+}
+
+static void release_pipeline_codecs(miro_ego_pipeline_t *pipeline)
+{
+    miro_ego_warm_codecs_t *codecs = detach_pipeline_codecs(pipeline);
+    if (codecs != NULL) {
+        miro_ego_warm_codecs_destroy(codecs);
     }
 }
 
@@ -1947,8 +1970,12 @@ void miro_ego_pipeline_abort(miro_ego_pipeline_t *pipeline, const char *reason)
     }
 }
 
-int miro_ego_pipeline_finish(miro_ego_pipeline_t *pipeline)
+int miro_ego_pipeline_finish_detach_codecs(miro_ego_pipeline_t *pipeline,
+                                           miro_ego_warm_codecs_t **out_spent_codecs)
 {
+    if (out_spent_codecs != NULL) {
+        *out_spent_codecs = NULL;
+    }
     if (pipeline == NULL) {
         return -1;
     }
@@ -1981,10 +2008,16 @@ int miro_ego_pipeline_finish(miro_ego_pipeline_t *pipeline)
             }
             pthread_mutex_unlock(&pipeline->sync_lock);
         }
-        /* Overlap 3-way Hobot codec_stop() teardown (JPU + Left/Right VPU) with
-         * combiner_thread / writer_thread tail+mfra disk flush & dir sync.
-         * All codec-touching threads have joined and no submit() calls remain. */
-        release_pipeline_codecs(pipeline);
+        /* All codec-touching threads (split_thread + eyes[0..1].thread) have joined
+         * and no submit() calls remain. Either detach spent codecs so persistent mode
+         * can emit `done` immediately once out_fd closes and run codec_stop() on the
+         * warm_pool background thread, or overlap synchronous codec_stop() with disk
+         * tail+mfra flush in one-shot mode. */
+        if (out_spent_codecs != NULL) {
+            *out_spent_codecs = detach_pipeline_codecs(pipeline);
+        } else {
+            release_pipeline_codecs(pipeline);
+        }
         if (pipeline->combiner_started) {
             pthread_join(pipeline->combiner_thread, NULL);
             pipeline->combiner_started = 0;
@@ -2008,6 +2041,11 @@ int miro_ego_pipeline_finish(miro_ego_pipeline_t *pipeline)
     }
     pthread_mutex_unlock(&pipeline->finish_lock);
     return atomic_load(&pipeline->failed) == 0 ? 0 : -1;
+}
+
+int miro_ego_pipeline_finish(miro_ego_pipeline_t *pipeline)
+{
+    return miro_ego_pipeline_finish_detach_codecs(pipeline, NULL);
 }
 
 void miro_ego_pipeline_close(miro_ego_pipeline_t *pipeline)
@@ -2058,7 +2096,6 @@ void miro_ego_pipeline_close(miro_ego_pipeline_t *pipeline)
     if (pipeline->finish_lock_initialized) {
         pthread_mutex_destroy(&pipeline->finish_lock);
     }
-    free(pipeline->seal_io_buf);
     free(pipeline->out_dir_owned);
     free(pipeline->path_prefix_owned);
     free(pipeline->output_file_owned);

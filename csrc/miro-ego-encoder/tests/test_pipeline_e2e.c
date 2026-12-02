@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -1270,6 +1271,455 @@ static void test_cli_persistent_multisession_param_change_and_abort(void)
     cleanup_dir(root_dir);
 }
 
+static unsigned long long test_monotonic_ms(void)
+{
+    struct timespec ts = {0};
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (unsigned long long)ts.tv_sec * 1000ULL + (unsigned long long)(ts.tv_nsec / 1000000L);
+}
+
+typedef struct {
+    unsigned long long init;
+    unsigned long long release;
+    unsigned long long active;
+    unsigned long long peak;
+    unsigned long long zero_frame_pause;
+} mock_stats_snapshot_t;
+
+static void read_mock_stats_file(const char *path, mock_stats_snapshot_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    FILE *fp = fopen(path, "r");
+    assert(fp != NULL);
+    int matched = fscanf(fp, "init=%llu release=%llu active=%llu peak=%llu zero_frame_pause=%llu",
+                         &out->init, &out->release, &out->active, &out->peak,
+                         &out->zero_frame_pause);
+    fclose(fp);
+    assert(matched == 5);
+}
+
+static void test_zero_frame_teardown_and_detached_codec_finish(void)
+{
+    char dir1[] = "/tmp/miro_ego_zframe1_XXXXXX";
+    char dir2[] = "/tmp/miro_ego_zframe2_XXXXXX";
+    assert(mkdtemp(dir1) != NULL && mkdtemp(dir2) != NULL);
+
+    mock_hobot_config_t mock = {
+        .sbs_width = 64,
+        .height = 32,
+        .intra_period = 3,
+        .emit_stdout_noise = 0,
+        .max_active_codecs = 3,
+        .reject_zero_frame_pause = 1,
+    };
+    mock_hobot_reset(&mock);
+
+    miro_ego_pipeline_config_t cfg = {
+        .sbs_width = 64,
+        .height = 32,
+        .fps = 30,
+        .bitrate_kbps = 4096,
+        .hevc = 0,
+        .rate_control = 0,
+        .intra_period = 3,
+        .min_qp = 18,
+        .max_qp = 40,
+        .intra_qp = 22,
+        .initial_qp = 24,
+        .vbv_ms = 2000,
+        .fragment_frames = 3,
+        .timescale = 48000,
+        .audio_tracks = 0,
+        .out_dir = NULL,
+        .output_file = "session.mp4",
+    };
+
+    /* 1. Idle 0-frame warm codec create -> destroy never pauses a 0-frame codec. */
+    miro_ego_warm_codecs_t *warm = NULL;
+    char err[256] = {0};
+    assert(miro_ego_warm_codecs_create(&cfg, &warm, err, sizeof(err)) == 0);
+    assert(mock_hobot_codec_active_count() == 3ULL);
+    assert(mock_hobot_codec_peak_count() == 3ULL);
+    miro_ego_warm_codecs_destroy(warm);
+    warm = NULL;
+    assert(mock_hobot_codec_active_count() == 0ULL);
+    assert(mock_hobot_codec_release_count() == 3ULL);
+    assert(mock_hobot_zero_frame_pause_count() == 0ULL);
+
+    /* 2. 0-frame open_with_warm -> abort -> finish_detach_codecs -> close -> destroy. */
+    assert(miro_ego_warm_codecs_create(&cfg, &warm, err, sizeof(err)) == 0);
+    cfg.out_dir = dir1;
+    miro_ego_pipeline_t *pipeline = NULL;
+    int warm_hit = 0;
+    assert(miro_ego_pipeline_open_with_warm(&cfg, &warm, &warm_hit,
+                                            NULL, NULL, NULL,
+                                            &pipeline, err, sizeof(err)) == 0);
+    assert(warm == NULL && warm_hit == 1);
+    miro_ego_pipeline_abort(pipeline, "abort_before_frame_0");
+    miro_ego_warm_codecs_t *spent = NULL;
+    assert(miro_ego_pipeline_finish_detach_codecs(pipeline, &spent) == -1);
+    assert(spent != NULL);
+    /* Codecs were detached, NOT synchronously stopped yet; zero FDs open under dir1. */
+    assert(mock_hobot_codec_active_count() == 3ULL);
+    assert(mock_hobot_codec_release_count() == 3ULL);
+    assert_no_open_fds_under(getpid(), dir1);
+    miro_ego_pipeline_close(pipeline);
+    assert(mock_hobot_codec_active_count() == 3ULL);
+    miro_ego_warm_codecs_destroy(spent);
+    spent = NULL;
+    assert(mock_hobot_codec_active_count() == 0ULL);
+    assert(mock_hobot_codec_release_count() == 6ULL);
+    assert(mock_hobot_zero_frame_pause_count() == 0ULL);
+
+    /* 3. Active 3-frame session with finish_detach_codecs: sealed & 0 FDs before codec_stop. */
+    cfg.out_dir = dir2;
+    frag_collector_t col = {0};
+    assert(miro_ego_pipeline_open(&cfg, collect_fragment, collect_sealed, &col,
+                                  &pipeline, err, sizeof(err)) == 0);
+    uint8_t fake_jpeg[64];
+    memset(fake_jpeg, 0xd8, sizeof(fake_jpeg));
+    for (int i = 0; i < 3; i += 1) {
+        fake_jpeg[0] = (uint8_t)i;
+        assert(miro_ego_pipeline_submit(pipeline, fake_jpeg, sizeof(fake_jpeg), 500) == 0);
+    }
+    assert(miro_ego_pipeline_finish_detach_codecs(pipeline, &spent) == 0);
+    assert(spent != NULL);
+    assert(col.sealed_count == 1);
+    assert_no_open_fds_under(getpid(), dir2);
+    assert(mock_hobot_codec_active_count() == 3ULL);
+    assert(mock_hobot_codec_release_count() == 6ULL);
+    miro_ego_pipeline_close(pipeline);
+    assert(mock_hobot_codec_active_count() == 3ULL);
+    miro_ego_warm_codecs_destroy(spent);
+    assert(mock_hobot_codec_active_count() == 0ULL);
+    assert(mock_hobot_codec_release_count() == 9ULL);
+    assert(mock_hobot_codec_peak_count() == 3ULL);
+    assert(mock_hobot_zero_frame_pause_count() == 0ULL);
+
+    cleanup_dir(dir1);
+    cleanup_dir(dir2);
+}
+
+static void test_cli_persistent_deferred_teardown_zero_frame_and_1x_peak(void)
+{
+    char root_dir[] = "/tmp/miro_ego_persist_defer_XXXXXX";
+    assert(mkdtemp(root_dir) != NULL);
+
+    /* Sub-test A: idle boot -> immediate 0-frame shutdown */
+    {
+        char stats_idle[512];
+        snprintf(stats_idle, sizeof(stats_idle), "%s/idle_stats.txt", root_dir);
+
+        int shm_fd = memfd_create("miro-ego-idle-shm", 0);
+        int kick_fd = eventfd(0, EFD_NONBLOCK);
+        int done_fd = eventfd(0, EFD_NONBLOCK);
+        assert(shm_fd >= 0 && kick_fd >= 0 && done_fd >= 0);
+
+        miro_ego_shm_ring_t producer;
+        char err[128] = {0};
+        assert(miro_ego_shm_ring_init_fd(&producer, shm_fd, kick_fd, done_fd,
+                                         4u, 16384u, err, sizeof(err)) == 0);
+
+        int in_pipe[2], out_pipe[2], err_pipe[2];
+        assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0 && pipe(err_pipe) == 0);
+
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            close(in_pipe[1]);
+            close(out_pipe[0]);
+            close(err_pipe[0]);
+            dup2(in_pipe[0], STDIN_FILENO);
+            dup2(out_pipe[1], STDOUT_FILENO);
+            dup2(err_pipe[1], STDERR_FILENO);
+            close(in_pipe[0]);
+            close(out_pipe[1]);
+            close(err_pipe[1]);
+
+            setenv("MIRO_EGO_MOCK_MAX_ACTIVE_CODECS", "3", 1);
+            setenv("MIRO_EGO_MOCK_REJECT_ZERO_FRAME_PAUSE", "1", 1);
+            setenv("MIRO_EGO_MOCK_STATS_PATH", stats_idle, 1);
+
+            char shm_s[16], kick_s[16], done_s[16];
+            snprintf(shm_s, sizeof(shm_s), "%d", shm_fd);
+            snprintf(kick_s, sizeof(kick_s), "%d", kick_fd);
+            snprintf(done_s, sizeof(done_s), "%d", done_fd);
+
+            execl("./tests/build/miro-ego-encoder-mock", "miro-ego-encoder-mock",
+                  "--persistent",
+                  "--width", "64",
+                  "--height", "32",
+                  "--fps", "30",
+                  "--bitrate-kbps", "4096",
+                  "--codec", "h264",
+                  "--rc-mode", "cbr",
+                  "--intra-period", "3",
+                  "--fragment-frames", "3",
+                  "--shm-fd", shm_s,
+                  "--kick-fd", kick_s,
+                  "--done-fd", done_s,
+                  (char *)NULL);
+            _exit(127);
+        }
+
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+        FILE *out_fp = fdopen(out_pipe[0], "r");
+        assert(out_fp != NULL);
+        char line[1024];
+        assert(fgets(line, sizeof(line), out_fp) != NULL);
+        assert(strstr(line, "\"event\":\"ready\"") != NULL);
+        assert_no_open_fds_under(pid, root_dir);
+
+        write_ctrl_line(in_pipe[1], "{\"cmd\":\"shutdown\"}\n");
+        close(in_pipe[1]);
+        fclose(out_fp);
+        close(err_pipe[0]);
+
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+        mock_stats_snapshot_t st;
+        read_mock_stats_file(stats_idle, &st);
+        assert(st.init == 3ULL && st.release == 3ULL);
+        assert(st.active == 0ULL && st.peak == 3ULL);
+        assert(st.zero_frame_pause == 0ULL);
+
+        miro_ego_shm_ring_detach(&producer);
+        close(shm_fd);
+        close(kick_fd);
+        close(done_fd);
+    }
+
+    /* Sub-test B: slow codec_stop (3 * 80ms = 240ms) + slow init (3 * 30ms = 90ms) verifies:
+     *   (a) 0-frame start->abort and 0-frame start->shutdown clean teardown
+     *   (b) `done` emitted BEFORE background codec_stop() + rewarm completes (< 200ms vs 330ms)
+     *   (c) strict 1x peak codec instances (old destroyed BEFORE new created, max_active=3)
+     *   (d) /proc/<pid>/fd has zero /data handles right at `done` */
+    char dir1[512], dir2[512], dir3[512], dir4[512], stats_path[512];
+    snprintf(dir1, sizeof(dir1), "%s/s1_zero_abort", root_dir);
+    snprintf(dir2, sizeof(dir2), "%s/s2_deferred", root_dir);
+    snprintf(dir3, sizeof(dir3), "%s/s3_hevc_back2back", root_dir);
+    snprintf(dir4, sizeof(dir4), "%s/s4_zero_shutdown", root_dir);
+    snprintf(stats_path, sizeof(stats_path), "%s/defer_stats.txt", root_dir);
+
+    int shm_fd = memfd_create("miro-ego-defer-shm", 0);
+    int kick_fd = eventfd(0, EFD_NONBLOCK);
+    int done_fd = eventfd(0, EFD_NONBLOCK);
+    assert(shm_fd >= 0 && kick_fd >= 0 && done_fd >= 0);
+
+    miro_ego_shm_ring_t producer;
+    char err[128] = {0};
+    assert(miro_ego_shm_ring_init_fd(&producer, shm_fd, kick_fd, done_fd,
+                                     8u, 16384u, err, sizeof(err)) == 0);
+
+    int in_pipe[2], out_pipe[2], err_pipe[2];
+    assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0 && pipe(err_pipe) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+
+        setenv("MIRO_EGO_MOCK_STOP_DELAY_MS", "80", 1);
+        setenv("MIRO_EGO_MOCK_INIT_DELAY_MS", "30", 1);
+        setenv("MIRO_EGO_MOCK_MAX_ACTIVE_CODECS", "3", 1);
+        setenv("MIRO_EGO_MOCK_REJECT_ZERO_FRAME_PAUSE", "1", 1);
+        setenv("MIRO_EGO_MOCK_STATS_PATH", stats_path, 1);
+
+        char shm_s[16], kick_s[16], done_s[16];
+        snprintf(shm_s, sizeof(shm_s), "%d", shm_fd);
+        snprintf(kick_s, sizeof(kick_s), "%d", kick_fd);
+        snprintf(done_s, sizeof(done_s), "%d", done_fd);
+
+        execl("./tests/build/miro-ego-encoder-mock", "miro-ego-encoder-mock",
+              "--persistent",
+              "--width", "64",
+              "--height", "32",
+              "--fps", "30",
+              "--bitrate-kbps", "4096",
+              "--codec", "h264",
+              "--rc-mode", "cbr",
+              "--intra-period", "3",
+              "--fragment-frames", "3",
+              "--timescale", "48000",
+              "--audio-tracks", "0",
+              "--shm-fd", shm_s,
+              "--kick-fd", kick_s,
+              "--done-fd", done_s,
+              (char *)NULL);
+        _exit(127);
+    }
+
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+
+    FILE *out_fp = fdopen(out_pipe[0], "r");
+    assert(out_fp != NULL);
+    char line[2048];
+    char cmd[1024];
+
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"ready\"") != NULL);
+    assert_no_open_fds_under(pid, root_dir);
+
+    /* 1. 0-frame start_session -> immediate abort_session (simulates early abort or
+     *    audio_tracks 1->0 re-acquire): done arrives before 240ms codec_stop completes! */
+    snprintf(cmd, sizeof(cmd),
+             "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"session.mp4\","
+             "\"audio_tracks\":1,\"fragment_frames\":3}\n",
+             dir1);
+    write_ctrl_line(in_pipe[1], cmd);
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+    assert(strstr(line, "\"warm_hit\":true") != NULL);
+
+    unsigned long long t0 = test_monotonic_ms();
+    write_ctrl_line(in_pipe[1], "{\"cmd\":\"abort_session\"}\n");
+    int saw_err = 0, saw_done = 0;
+    while (fgets(line, sizeof(line), out_fp) != NULL) {
+        if (strstr(line, "\"event\":\"error\"") != NULL) {
+            saw_err += 1;
+        } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+            saw_done += 1;
+            break;
+        }
+    }
+    unsigned long long abort_elapsed_ms = test_monotonic_ms() - t0;
+    assert(saw_err == 1 && saw_done == 1);
+    assert(abort_elapsed_ms < 200ULL);
+    assert_no_open_fds_under(pid, root_dir);
+
+    /* 2. Normal 3-frame session (audio_tracks=0 re-acquire): `done` MUST arrive BEFORE the
+     *    3 * 80ms = 240ms codec_stop() teardown finishes, with zero /data FDs at `done`! */
+    assert(miro_ego_shm_ring_reset(&producer) == MIRO_EGO_SHM_OK);
+    snprintf(cmd, sizeof(cmd),
+             "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"session.mp4\","
+             "\"audio_tracks\":0,\"fragment_frames\":3}\n",
+             dir2);
+    write_ctrl_line(in_pipe[1], cmd);
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+    assert(strstr(line, "\"warm_hit\":true") != NULL);
+
+    uint8_t jpeg[128];
+    memset(jpeg, 0xaa, sizeof(jpeg));
+    for (uint64_t seq = 0; seq < 3u; seq += 1u) {
+        jpeg[0] = (uint8_t)seq;
+        assert(miro_ego_shm_ring_push(&producer, jpeg, sizeof(jpeg),
+                                      seq, seq * 33333000ULL, 0u, 5000) == MIRO_EGO_SHM_OK);
+    }
+    t0 = test_monotonic_ms();
+    assert(miro_ego_shm_ring_set_eof(&producer) == MIRO_EGO_SHM_OK);
+
+    int sealed = 0;
+    saw_done = 0;
+    while (fgets(line, sizeof(line), out_fp) != NULL) {
+        if (strstr(line, "\"event\":\"sealed\"") != NULL) {
+            char sha[MIRO_EGO_SHA256_HEX_LEN];
+            extract_json_str(line, "sha256", sha, sizeof(sha));
+            unsigned long long bytes = extract_json_u64(line, "bytes");
+            char mp4[600];
+            snprintf(mp4, sizeof(mp4), "%s/session.mp4", dir2);
+            verify_file_sha256(mp4, bytes, sha);
+            sealed += 1;
+        } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+            assert(extract_json_u64(line, "muxed_frames") == 3ULL);
+            saw_done += 1;
+            break;
+        }
+    }
+    unsigned long long stop_elapsed_ms = test_monotonic_ms() - t0;
+    assert(sealed == 1 && saw_done == 1);
+    assert(stop_elapsed_ms < 200ULL);
+    assert_no_open_fds_under(pid, root_dir);
+
+    /* 3. Immediately trigger a back-to-back HEVC session while Session 2's H.264 codecs are
+     *    still tearing down in background: warm_pool cancels wasted H.264 create, finishes
+     *    destroying old codecs FIRST (strict 1x peak <= 3), then creates HEVC codecs. */
+    assert(miro_ego_shm_ring_reset(&producer) == MIRO_EGO_SHM_OK);
+    snprintf(cmd, sizeof(cmd),
+             "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"session.mp4\","
+             "\"codec\":\"hevc\",\"bitrate_kbps\":8192,\"intra_period\":3,"
+             "\"fragment_frames\":3,\"audio_tracks\":0}\n",
+             dir3);
+    write_ctrl_line(in_pipe[1], cmd);
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+    assert(strstr(line, "\"warm_hit\":false") != NULL);
+
+    for (uint64_t seq = 0; seq < 3u; seq += 1u) {
+        jpeg[0] = (uint8_t)(seq + 10u);
+        assert(miro_ego_shm_ring_push(&producer, jpeg, sizeof(jpeg),
+                                      seq, seq * 33333000ULL, 0u, 5000) == MIRO_EGO_SHM_OK);
+    }
+    assert(miro_ego_shm_ring_set_eof(&producer) == MIRO_EGO_SHM_OK);
+    sealed = saw_done = 0;
+    while (fgets(line, sizeof(line), out_fp) != NULL) {
+        if (strstr(line, "\"event\":\"sealed\"") != NULL) {
+            sealed += 1;
+        } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+            saw_done += 1;
+            break;
+        }
+    }
+    assert(sealed == 1 && saw_done == 1);
+    assert_no_open_fds_under(pid, root_dir);
+
+    /* 4. 0-frame start_session -> immediate shutdown: clean exit 0, zero leaks, 1x peak. */
+    assert(miro_ego_shm_ring_reset(&producer) == MIRO_EGO_SHM_OK);
+    snprintf(cmd, sizeof(cmd),
+             "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"session.mp4\","
+             "\"codec\":\"hevc\",\"bitrate_kbps\":8192,\"intra_period\":3,"
+             "\"fragment_frames\":3,\"audio_tracks\":0}\n",
+             dir4);
+    write_ctrl_line(in_pipe[1], cmd);
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+    assert(strstr(line, "\"warm_hit\":true") != NULL);
+
+    write_ctrl_line(in_pipe[1], "{\"cmd\":\"shutdown\"}\n");
+    saw_done = 0;
+    while (fgets(line, sizeof(line), out_fp) != NULL) {
+        if (strstr(line, "\"event\":\"done\"") != NULL) {
+            saw_done += 1;
+        }
+    }
+    assert(saw_done == 1);
+    close(in_pipe[1]);
+    fclose(out_fp);
+    close(err_pipe[0]);
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    mock_stats_snapshot_t st;
+    read_mock_stats_file(stats_path, &st);
+    assert(st.peak == 3ULL);
+    assert(st.active == 0ULL);
+    assert(st.init == st.release);
+    assert(st.init >= 12ULL);
+    assert(st.zero_frame_pause == 0ULL);
+
+    miro_ego_shm_ring_detach(&producer);
+    close(shm_fd);
+    close(kick_fd);
+    close(done_fd);
+    cleanup_dir(root_dir);
+}
+
 int main(void)
 {
     test_pipeline_multi_fragment(0, 0, NULL);
@@ -1289,9 +1739,11 @@ int main(void)
     test_pipeline_vbr_config_and_transient_backpressure();
     test_pipeline_failure_modes();
     test_warm_codecs_handoff_and_mismatch_reconfig();
+    test_zero_frame_teardown_and_detached_codec_finish();
     test_cli_shm_end_to_end();
     test_cli_stdin_fallback();
     test_cli_persistent_multisession_param_change_and_abort();
-    printf("test_pipeline_e2e: PASS (fMP4 H.264/HEVC 3/4-track + tail+mfra merge + codec overlap + warm-standby persistent + CLI SHM/stdin E2E)\n");
+    test_cli_persistent_deferred_teardown_zero_frame_and_1x_peak();
+    printf("test_pipeline_e2e: PASS (fMP4 H.264/HEVC 3/4-track + tail+mfra merge + deferred codec teardown + 0-frame safety + 1x peak + CLI SHM/stdin/persistent E2E)\n");
     return 0;
 }

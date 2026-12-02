@@ -72,6 +72,8 @@ pub enum EncoderEvent {
     Error { code: String, message: String },
 }
 
+pub const PERSISTENT_UNSUPPORTED_CODE: &str = "persistent_unsupported";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderProcessError {
     pub code: String,
@@ -84,6 +86,10 @@ impl EncoderProcessError {
             code: code.into(),
             message: message.into(),
         }
+    }
+
+    pub fn is_persistent_unsupported(&self) -> bool {
+        self.code == PERSISTENT_UNSUPPORTED_CODE
     }
 }
 
@@ -374,6 +380,7 @@ pub struct EncoderProcess {
     shm_slot_capacity: u32,
     shared: Arc<SharedProcess>,
     child: Option<Child>,
+    exit_status: Option<std::process::ExitStatus>,
     control_stdin: Option<ChildStdin>,
     active_transport: Option<ActiveTransport>,
     reader: Option<JoinHandle<()>>,
@@ -591,6 +598,7 @@ impl EncoderProcess {
             shm_slot_capacity,
             shared: Arc::new(SharedProcess::new(false)),
             child: None,
+            exit_status: None,
             control_stdin: None,
             active_transport: None,
             reader: None,
@@ -649,6 +657,7 @@ impl EncoderProcess {
             shm_slot_capacity: config.shm_config.slot_capacity,
             shared: Arc::new(SharedProcess::new(true)),
             child: None,
+            exit_status: None,
             control_stdin: None,
             active_transport: None,
             reader: None,
@@ -778,7 +787,8 @@ impl EncoderProcess {
         let mut pgid_guard = self.shared.live_pgid.lock().ok();
         match child.try_wait() {
             Ok(None) => true,
-            Ok(Some(_)) => {
+            Ok(Some(status)) => {
+                self.exit_status = Some(status);
                 if let Some(guard) = pgid_guard.as_mut() {
                     **guard = None;
                 }
@@ -786,6 +796,74 @@ impl EncoderProcess {
             }
             Err(_) => false,
         }
+    }
+
+    fn was_ready(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .map(|state| state.ready)
+            .unwrap_or(false)
+    }
+
+    /// Reap a persistent encoder that closed stdout or exited before emitting `{"event":"ready"}`
+    /// without prematurely SIGKILLing it, so an older binary's exit status 2 / usage error for
+    /// `--persistent` is accurately classified as [`PERSISTENT_UNSUPPORTED_CODE`].
+    fn finish_persistent_pre_ready_exit(&mut self) -> Option<EncoderProcessError> {
+        if !self.persistent || self.was_ready() {
+            return None;
+        }
+        let _ = self.control_stdin.take();
+        let status = if let Some(status) = self.exit_status {
+            let _ = self.child.take();
+            Some(status)
+        } else if let Some(mut child) = self.child.take() {
+            match wait_child_and_clear_pgid(&mut child, &self.shared, ABORT_WAIT_TIMEOUT) {
+                Ok(Some(status)) => {
+                    self.exit_status = Some(status);
+                    Some(status)
+                }
+                Ok(None) | Err(_) => {
+                    self.child = Some(child);
+                    self.shutdown_hard();
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let _ = self.active_transport.take();
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.wake_done_fd = None;
+        }
+        let _ = self.join_readers();
+        self.session_active = false;
+        self.eof_signaled = false;
+
+        let (has_protocol_failure, stderr_text) = self
+            .shared
+            .state
+            .lock()
+            .ok()
+            .map(|state| (state.failure.is_some(), state.stderr_snippet()))
+            .unwrap_or((false, None));
+        if has_protocol_failure {
+            return None;
+        }
+        let exit_code = status.and_then(|st| st.code());
+        if is_persistent_unsupported_exit(exit_code, stderr_text.as_deref()) {
+            let detail = match exit_code {
+                Some(code) => {
+                    format!("encoder rejected --persistent mode before ready (exit status {code})")
+                }
+                None => "encoder rejected --persistent mode before ready".to_owned(),
+            };
+            return Some(EncoderProcessError::new(
+                PERSISTENT_UNSUPPORTED_CODE,
+                self.with_stderr(detail),
+            ));
+        }
+        None
     }
 
     /// Spawn the encoder child process and event/stderr reader threads without blocking on
@@ -804,6 +882,7 @@ impl EncoderProcess {
         self.submitted = 0;
         self.session_active = false;
         self.eof_signaled = false;
+        self.exit_status = None;
         self.shared.aborted.store(false, Ordering::Release);
         self.shared
             .shutdown_requested
@@ -1011,7 +1090,13 @@ impl EncoderProcess {
                 EncoderProcessError::new("encoder_failed", "encoder process mutex is poisoned")
             })?;
             if state.closed {
+                let was_ready = state.ready;
                 drop(state);
+                if !was_ready {
+                    if let Some(err) = self.finish_persistent_pre_ready_exit() {
+                        return Err(err);
+                    }
+                }
                 self.shutdown_hard();
                 return Err(EncoderProcessError::new(
                     "encoder_unexpected_eof",
@@ -1062,7 +1147,13 @@ impl EncoderProcess {
                 EncoderProcessError::new("encoder_failed", "encoder process mutex is poisoned")
             })?;
             if state.closed {
+                let was_ready = state.ready;
                 drop(state);
+                if !was_ready {
+                    if let Some(err) = self.finish_persistent_pre_ready_exit() {
+                        return Err(err);
+                    }
+                }
                 self.shutdown_hard();
                 return Err(EncoderProcessError::new(
                     "encoder_unexpected_eof",
@@ -1974,6 +2065,11 @@ impl EncoderProcess {
         if !state.ready {
             let closed = state.closed;
             drop(state);
+            if self.persistent && closed {
+                if let Some(err) = self.finish_persistent_pre_ready_exit() {
+                    return Err(err);
+                }
+            }
             if self.persistent {
                 self.shutdown_hard();
             } else {
@@ -2030,6 +2126,7 @@ impl Drop for EncoderProcess {
 pub struct WarmEncoderManager {
     config: WarmEncoderConfig,
     worker: Mutex<Option<Arc<Mutex<EncoderProcess>>>>,
+    persistent_unsupported: AtomicBool,
 }
 
 impl WarmEncoderManager {
@@ -2038,24 +2135,62 @@ impl WarmEncoderManager {
         Ok(Self {
             config,
             worker: Mutex::new(None),
+            persistent_unsupported: AtomicBool::new(false),
         })
+    }
+
+    /// Returns `true` once the configured encoder binary has rejected `--persistent` (exit status
+    /// 2 / usage error before `ready`), signaling callers to use one-shot mode instead.
+    pub fn is_persistent_unsupported(&self) -> bool {
+        self.persistent_unsupported.load(Ordering::Acquire)
+    }
+
+    fn persistent_unsupported_error(&self) -> EncoderProcessError {
+        EncoderProcessError::new(
+            PERSISTENT_UNSUPPORTED_CODE,
+            format!(
+                "encoder binary {} does not support --persistent mode",
+                self.config.executable.display()
+            ),
+        )
     }
 
     /// Spawn the persistent encoder worker in the background without blocking on `ready`.
     /// Subsequent [`WarmEncoderManager::acquire_session`] calls wait only for any remaining boot
     /// time (instant when already warm).
     pub fn spawn_prewarm(&self) -> Result<(), EncoderProcessError> {
+        if self.is_persistent_unsupported() {
+            return Err(self.persistent_unsupported_error());
+        }
         let mut slot = self.worker.lock().map_err(|_| {
             EncoderProcessError::new("encoder_failed", "warm encoder manager mutex is poisoned")
         })?;
+        if self.is_persistent_unsupported() {
+            return Err(self.persistent_unsupported_error());
+        }
         if let Some(existing) = slot.as_ref() {
-            if existing.lock().is_ok_and(|mut enc| enc.is_alive()) {
+            let existing = Arc::clone(existing);
+            let mut unsupported_err = None;
+            let alive = if let Ok(mut enc) = existing.lock() {
+                if enc.is_alive() {
+                    true
+                } else {
+                    if !enc.was_ready() {
+                        unsupported_err = enc.finish_persistent_pre_ready_exit();
+                    }
+                    enc.shutdown();
+                    false
+                }
+            } else {
+                false
+            };
+            if alive {
                 return Ok(());
             }
-            if let Some(dead) = slot.take() {
-                if let Ok(mut enc) = dead.lock() {
-                    enc.shutdown();
-                }
+            *slot = None;
+            if let Some(err) = unsupported_err {
+                self.persistent_unsupported.store(true, Ordering::Release);
+                return Err(err);
             }
         }
         let mut enc = EncoderProcess::new_persistent(self.config.clone())?;
@@ -2066,20 +2201,49 @@ impl WarmEncoderManager {
 
     /// Ensure a persistent encoder worker is spawned and ready (blocking until `{"event":"ready"}`).
     pub fn prewarm(&self) -> Result<(), EncoderProcessError> {
+        if self.is_persistent_unsupported() {
+            return Err(self.persistent_unsupported_error());
+        }
         let mut slot = self.worker.lock().map_err(|_| {
             EncoderProcessError::new("encoder_failed", "warm encoder manager mutex is poisoned")
         })?;
+        if self.is_persistent_unsupported() {
+            return Err(self.persistent_unsupported_error());
+        }
         if let Some(existing) = slot.as_ref() {
+            let existing = Arc::clone(existing);
+            let mut unsupported_err = None;
             if let Ok(mut enc) = existing.lock() {
-                if enc.is_alive() && enc.wait_ready().is_ok() {
-                    return Ok(());
+                if enc.is_alive() {
+                    match enc.wait_ready() {
+                        Ok(()) => return Ok(()),
+                        Err(err) if err.is_persistent_unsupported() => {
+                            unsupported_err = Some(err);
+                        }
+                        Err(_) => {
+                            enc.shutdown();
+                        }
+                    }
+                } else {
+                    if !enc.was_ready() {
+                        unsupported_err = enc.finish_persistent_pre_ready_exit();
+                    }
+                    enc.shutdown();
                 }
-                enc.shutdown();
             }
             *slot = None;
+            if let Some(err) = unsupported_err {
+                self.persistent_unsupported.store(true, Ordering::Release);
+                return Err(err);
+            }
         }
         let mut enc = EncoderProcess::new_persistent(self.config.clone())?;
-        enc.start()?;
+        if let Err(err) = enc.start() {
+            if err.is_persistent_unsupported() {
+                self.persistent_unsupported.store(true, Ordering::Release);
+            }
+            return Err(err);
+        }
         *slot = Some(Arc::new(Mutex::new(enc)));
         Ok(())
     }
@@ -2091,15 +2255,22 @@ impl WarmEncoderManager {
         &self,
         session: &PersistentSessionConfig,
     ) -> Result<Arc<Mutex<EncoderProcess>>, EncoderProcessError> {
+        if self.is_persistent_unsupported() {
+            return Err(self.persistent_unsupported_error());
+        }
         validate_persistent_session_config(session)?;
         let required_slot_cap = min_shm_slot_capacity(session.width, session.height)?;
 
         let mut slot = self.worker.lock().map_err(|_| {
             EncoderProcessError::new("encoder_failed", "warm encoder manager mutex is poisoned")
         })?;
+        if self.is_persistent_unsupported() {
+            return Err(self.persistent_unsupported_error());
+        }
 
         if let Some(existing) = slot.as_ref() {
             let existing = Arc::clone(existing);
+            let mut unsupported_err = None;
             let reused = match existing.lock() {
                 Ok(mut enc) => {
                     if enc.session_active {
@@ -2108,9 +2279,19 @@ impl WarmEncoderManager {
                             "persistent encoder session already active",
                         ));
                     }
-                    if (enc.shm_slot_capacity as usize) >= required_slot_cap && enc.is_alive() {
+                    if !enc.is_alive() {
+                        if !enc.was_ready() {
+                            unsupported_err = enc.finish_persistent_pre_ready_exit();
+                        }
+                        enc.shutdown();
+                        false
+                    } else if (enc.shm_slot_capacity as usize) >= required_slot_cap {
                         match enc.start_session(session) {
                             Ok(_warm_hit) => true,
+                            Err(err) if err.is_persistent_unsupported() => {
+                                unsupported_err = Some(err);
+                                false
+                            }
                             Err(err)
                                 if matches!(
                                     err.code.as_str(),
@@ -2135,6 +2316,10 @@ impl WarmEncoderManager {
                 return Ok(existing);
             }
             *slot = None;
+            if let Some(err) = unsupported_err {
+                self.persistent_unsupported.store(true, Ordering::Release);
+                return Err(err);
+            }
         }
 
         // Lazy first spawn or automatic crash recovery: build a fresh persistent worker matching
@@ -2159,8 +2344,18 @@ impl WarmEncoderManager {
             spawn_cfg.shm_config.slot_capacity.max(scaled.slot_capacity);
 
         let mut enc = EncoderProcess::new_persistent(spawn_cfg)?;
-        enc.start()?;
-        enc.start_session(session)?;
+        if let Err(err) = enc.start() {
+            if err.is_persistent_unsupported() {
+                self.persistent_unsupported.store(true, Ordering::Release);
+            }
+            return Err(err);
+        }
+        if let Err(err) = enc.start_session(session) {
+            if err.is_persistent_unsupported() {
+                self.persistent_unsupported.store(true, Ordering::Release);
+            }
+            return Err(err);
+        }
         let arc = Arc::new(Mutex::new(enc));
         *slot = Some(Arc::clone(&arc));
         Ok(arc)
@@ -2188,6 +2383,26 @@ impl Drop for WarmEncoderManager {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn is_persistent_unsupported_exit(exit_code: Option<i32>, stderr: Option<&str>) -> bool {
+    if exit_code == Some(2) {
+        return true;
+    }
+    if exit_code.is_some_and(|code| code != 0) {
+        if let Some(text) = stderr {
+            let lower = text.to_ascii_lowercase();
+            let mentions_usage = lower.contains("usage:");
+            let mentions_persistent = lower.contains("--persistent")
+                && (lower.contains("unknown")
+                    || lower.contains("unrecognized")
+                    || lower.contains("unsupported")
+                    || lower.contains("invalid")
+                    || lower.contains("unexpected"));
+            return mentions_usage || mentions_persistent;
+        }
+    }
+    false
 }
 
 fn validate_warm_encoder_config(config: &WarmEncoderConfig) -> Result<(), EncoderProcessError> {
@@ -4149,6 +4364,169 @@ done
 
         manager.shutdown();
         assert!(!manager.is_warm());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn warm_encoder_manager_detects_persistent_unsupported_and_allows_oneshot_fallback() {
+        use miro_ego_core::config::{EncodingPreset, RecordingEncoding};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-persist-unsup-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let spawn_log = root.join("spawns.log");
+        let helper = root.join("legacy-oneshot-encoder.sh");
+        let sha = "c".repeat(64);
+        std::fs::write(
+            &helper,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> "{spawn_log}"
+SHM=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --persistent)
+      echo "usage: miro-ego-encoder --out-dir DIR [--shm-fd FD --kick-fd FD --done-fd FD]" >&2
+      exit 2
+      ;;
+    --shm-fd)
+      SHM="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+printf '{{"event":"ready"}}\n'
+while true; do
+  FLAG_BYTE=$(dd if="/proc/self/fd/$SHM" bs=1 skip=20 count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
+  if [ "${{FLAG_BYTE:-0}}" -ge 1 ]; then
+    break
+  fi
+  sleep 0.005
+done
+printf '{{"event":"fragment","index":0,"start_frame":0,"end_frame":1,"duration_ticks":1600,"frag_offset":64,"frag_bytes":2048}}\n'
+printf '{{"event":"sealed","path":"session.mp4","bytes":4096,"sha256":"{sha}","frames":1,"duration_ticks":1600,"moof_count":1,"has_audio":false}}\n'
+printf '{{"event":"done","frames":1}}\n'
+exit 0
+"#,
+                spawn_log = spawn_log.display(),
+                sha = sha,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let encoding = RecordingEncoding::from_preset(EncodingPreset::Standard);
+        let mut warm_cfg = super::WarmEncoderConfig::from_recording_encoding(
+            helper.clone(),
+            64,
+            32,
+            30,
+            &encoding,
+        )
+        .unwrap();
+        warm_cfg.shm_config = ShmRingConfig {
+            slot_count: 4,
+            slot_capacity: 2 * 1024 * 1024,
+        };
+        let session_cfg = super::PersistentSessionConfig::from_recording_encoding(
+            root.join("s1"),
+            "session.mp4",
+            64,
+            32,
+            30,
+            30,
+            48_000,
+            0,
+            &encoding,
+        );
+
+        // Path A: spawn_prewarm() + acquire_session() detects exit 2 before ready on the
+        // prewarmed child without spawning a redundant second --persistent child.
+        let manager = super::WarmEncoderManager::new(warm_cfg.clone()).unwrap();
+        manager.spawn_prewarm().unwrap();
+        let err = match manager.acquire_session(&session_cfg) {
+            Ok(_) => panic!("expected persistent_unsupported error"),
+            Err(err) => err,
+        };
+        assert!(err.is_persistent_unsupported(), "unexpected error: {err:?}");
+        assert!(manager.is_persistent_unsupported());
+        assert!(!manager.is_warm());
+
+        // Subsequent acquire_session() short-circuits immediately without respawning.
+        let err2 = match manager.acquire_session(&session_cfg) {
+            Ok(_) => panic!("expected cached persistent_unsupported error"),
+            Err(err) => err,
+        };
+        assert!(err2.is_persistent_unsupported());
+        let persistent_spawns = std::fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("--persistent"))
+            .count();
+        assert_eq!(
+            persistent_spawns, 1,
+            "legacy binary must only be probed with --persistent once"
+        );
+
+        // One-shot fallback via spawn_async() + wait_ready() succeeds against the same binary.
+        let mut oneshot = EncoderProcess::with_transport(
+            EncoderConfig {
+                out_dir: &root.join("oneshot"),
+                executable: &helper,
+                width: 64,
+                height: 32,
+                fps: 30,
+                bitrate_kbps: u64::from(encoding.bitrate_kbps),
+                segment_frames: 30,
+                path_prefix: "",
+            },
+            EncoderTransport::ShmRing(warm_cfg.shm_config),
+        )
+        .unwrap();
+        oneshot.configure(&encoding.encoder_arguments()).unwrap();
+        oneshot
+            .set_fmp4_options("session.mp4", 30, 48_000, 0)
+            .unwrap();
+        oneshot.spawn_async().unwrap();
+        oneshot.wait_ready().unwrap();
+        assert!(!oneshot.is_persistent());
+        oneshot.submit_frame(0, 1_000, &[0xAA; 64]).unwrap();
+        oneshot.signal_eof().unwrap();
+        let outcome = oneshot.finish_media(Duration::from_secs(3)).unwrap();
+        assert_eq!(outcome.sealed.as_ref().unwrap().bytes, 4096);
+
+        // Path B: a persistent-capable binary that fails with a structured JSON error (exit 3)
+        // must NOT be misclassified as persistent_unsupported.
+        let failing_persistent = root.join("failing-persistent-encoder.sh");
+        std::fs::write(
+            &failing_persistent,
+            "#!/bin/sh\nprintf '{\"event\":\"error\",\"code\":\"pipeline_open_failed\",\"message\":\"jpu_unavailable\"}\\n'\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&failing_persistent, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let mut failing_cfg = warm_cfg;
+        failing_cfg.executable = failing_persistent;
+        let manager_fail = super::WarmEncoderManager::new(failing_cfg).unwrap();
+        let fail_err = match manager_fail.acquire_session(&session_cfg) {
+            Ok(_) => panic!("expected pipeline_open_failed"),
+            Err(err) => err,
+        };
+        assert_eq!(fail_err.code, "pipeline_open_failed");
+        assert!(!fail_err.is_persistent_unsupported());
+        assert!(!manager_fail.is_persistent_unsupported());
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }

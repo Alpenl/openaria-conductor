@@ -21,7 +21,7 @@ use miro_ego_capture::session::stereo_encoder::{
     WarmEncoderConfig, WarmEncoderManager, min_shm_slot_capacity,
 };
 use miro_ego_core::CoreError;
-use miro_ego_core::config::DeviceConfig;
+use miro_ego_core::config::{DeviceConfig, RecordingEncoding};
 use miro_ego_core::locks::{FlockGuard, LockMode, acquire_network_operation_lock};
 use miro_ego_core::sys::clock::monotonic_ns;
 use miro_ego_hw::thermal::read_soc_temperature_c_cached;
@@ -646,6 +646,102 @@ impl NativeCaptureBackend {
         }
     }
 
+    /// Acquire an encoder process for a single capture session: uses the persistent
+    /// [`WarmEncoderManager`] by default whenever supported, automatically falling back to
+    /// one-shot `spawn_async()` / `wait_ready()` if the encoder binary rejects `--persistent`.
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_encoder_for_session(
+        &self,
+        staging_dir: &Path,
+        effective_fps: u64,
+        fragment_frames: u64,
+        timescale: u32,
+        audio_tracks: u8,
+        encoding: &RecordingEncoding,
+        shm_cfg: ShmRingConfig,
+    ) -> StorageResult<Arc<Mutex<EncoderProcess>>> {
+        if let Some(ref manager) = self.warm_encoder {
+            if !manager.is_persistent_unsupported() {
+                let session_cfg = PersistentSessionConfig::from_recording_encoding(
+                    staging_dir.to_path_buf(),
+                    "session.mp4",
+                    u64::from(self.config.camera.width),
+                    u64::from(self.config.camera.height),
+                    effective_fps,
+                    fragment_frames,
+                    timescale,
+                    audio_tracks,
+                    encoding,
+                );
+                match manager.acquire_session(&session_cfg) {
+                    Ok(encoder) => return Ok(encoder),
+                    Err(err) if err.is_persistent_unsupported() => {
+                        eprintln!(
+                            "miro-ego: encoder binary {} does not support --persistent ({}); falling back to one-shot mode",
+                            self.encoder_bin.display(),
+                            err.message
+                        );
+                    }
+                    Err(err) => {
+                        if matches!(
+                            err.code.as_str(),
+                            "invalid_argument" | "invalid_configuration"
+                        ) {
+                            return Err(StorageError::invalid_input(
+                                "encoder_config_invalid",
+                                err.message,
+                            ));
+                        }
+                        return Err(StorageError::service_unavailable(
+                            "encoder_start_failed",
+                            err.message,
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut encoder = EncoderProcess::with_transport(
+            EncoderConfig {
+                out_dir: staging_dir,
+                executable: &self.encoder_bin,
+                width: u64::from(self.config.camera.width),
+                height: u64::from(self.config.camera.height),
+                fps: effective_fps,
+                bitrate_kbps: u64::from(encoding.bitrate_kbps),
+                segment_frames: fragment_frames,
+                path_prefix: "",
+            },
+            EncoderTransport::ShmRing(shm_cfg),
+        )
+        .map_err(|err| StorageError::service_unavailable("encoder_init_failed", err.message))?;
+
+        if let Err(err) = encoder.configure(&encoding.encoder_arguments()) {
+            encoder.abort();
+            return Err(StorageError::invalid_input(
+                "encoder_config_invalid",
+                err.message,
+            ));
+        }
+        if let Err(err) =
+            encoder.set_fmp4_options("session.mp4", fragment_frames, timescale, audio_tracks)
+        {
+            encoder.abort();
+            return Err(StorageError::invalid_input(
+                "encoder_config_invalid",
+                err.message,
+            ));
+        }
+        if let Err(err) = encoder.spawn_async().and_then(|()| encoder.wait_ready()) {
+            encoder.abort();
+            return Err(StorageError::service_unavailable(
+                "encoder_start_failed",
+                err.message,
+            ));
+        }
+        Ok(Arc::new(Mutex::new(encoder)))
+    }
+
     pub fn shutdown(&self) {
         self.focus_cache.invalidate();
         self.imu_preview.stop();
@@ -725,7 +821,7 @@ impl NativeActiveHandle {
         }
         self.encoder_abort.abort();
         let _ = self.runtime.stop_recording(Duration::from_secs(2));
-        if let Some(ref audio) = self.synced_audio {
+        if let Some(audio) = self.synced_audio.take() {
             let _ = audio.stop();
         }
         if let Ok(mut enc) = self.encoder.lock() {
@@ -733,47 +829,12 @@ impl NativeActiveHandle {
         }
         self.release_active_imu_and_resume_preview();
     }
-}
 
-impl Drop for NativeActiveHandle {
-    fn drop(&mut self) {
-        self.abort_resources();
-    }
-}
-
-impl ActiveCaptureHandle for NativeActiveHandle {
-    fn progress(&self) -> CaptureProgressSnapshot {
-        let now_ns = monotonic_ns().unwrap_or(self.started_monotonic_ns);
-        let elapsed_seconds =
-            now_ns.saturating_sub(self.started_monotonic_ns) as f64 / 1_000_000_000.0;
-        // Lock-free atomic progress: never perform exFAT `fs::metadata("session.mp4")`
-        // or block on encoder/take mutexes while CoordinatorState is locked.
-        let frames = self.frames_written.load(Ordering::Acquire);
-        let bytes_written = self.bytes_written.load(Ordering::Acquire);
-        CaptureProgressSnapshot {
-            elapsed_seconds,
-            captured_frames: frames,
-            bytes_written,
-        }
-    }
-
-    fn pause(&self) -> StorageResult<()> {
-        self.runtime.set_recording_paused(true).map_err(|err| {
-            StorageError::service_unavailable("capture_runtime_unavailable", err.message)
-        })
-    }
-
-    fn resume(&self) -> StorageResult<()> {
-        self.runtime.set_recording_paused(false).map_err(|err| {
-            StorageError::service_unavailable("capture_runtime_unavailable", err.message)
-        })
-    }
-
-    fn take_failure(&self) -> Option<(String, String)> {
-        self.failure_log.take()
-    }
-
-    fn finish(mut self: Box<Self>, _reason: StopReason) -> StorageResult<CapturedSessionArtifacts> {
+    fn finish_with_stop_timeout(
+        &mut self,
+        _reason: StopReason,
+        stop_timeout: Duration,
+    ) -> StorageResult<CapturedSessionArtifacts> {
         // Guarantee at least one recorded frame on immediate `Start -> Stop` or `Start -> 0-frame
         // Pause -> Stop` (matching `ShmActiveHandle`'s `min_frames = 1` contract) so the stereo
         // encoder always opens and seals a valid `session.mp4`.
@@ -791,13 +852,18 @@ impl ActiveCaptureHandle for NativeActiveHandle {
         let _ = self.runtime.set_recording_paused(false);
         // Stop video runtime FIRST so the 1-frame lookahead tail receives its live audio PCM slice
         // before SyncedAudioCapture shuts down.
-        let _ = self.runtime.stop_recording(Duration::from_secs(5));
+        let stop_res = self.runtime.stop_recording(stop_timeout);
         let stopped_monotonic_ns = monotonic_ns().unwrap_or(self.started_monotonic_ns);
 
         if let Some((code, msg)) = self.failure_log.take() {
-            self.encoder_abort.abort();
-            if let Some(audio) = self.synced_audio.take() {
+            if let Some(ref audio) = self.synced_audio {
                 audio.request_stop();
+            }
+            self.encoder_abort.abort();
+            if stop_res.is_err() {
+                let _ = self.runtime.stop_recording(Duration::from_secs(2));
+            }
+            if let Some(audio) = self.synced_audio.take() {
                 let _ = audio.stop();
             }
             if let Ok(mut enc) = self.encoder.lock() {
@@ -808,6 +874,29 @@ impl ActiveCaptureHandle for NativeActiveHandle {
             return Err(StorageError::service_unavailable(
                 "capture_failed",
                 format!("{code}: {msg}"),
+            ));
+        }
+
+        if let Err(stop_err) = stop_res {
+            // Never call `signal_eof()` while `capture-record` may still be writing SHM frames:
+            // lock-free abort wakes any blocked SHM push, retry stop to reap the worker, stop
+            // audio cleanly, abort the encoder, and return the stop error.
+            if let Some(ref audio) = self.synced_audio {
+                audio.request_stop();
+            }
+            self.encoder_abort.abort();
+            let _ = self.runtime.stop_recording(Duration::from_secs(2));
+            if let Some(audio) = self.synced_audio.take() {
+                let _ = audio.stop();
+            }
+            if let Ok(mut enc) = self.encoder.lock() {
+                enc.abort();
+            }
+            self.completed = true;
+            self.release_active_imu_and_resume_preview();
+            return Err(StorageError::service_unavailable(
+                "capture_stop_failed",
+                format!("{}: {}", stop_err.code, stop_err.message),
             ));
         }
 
@@ -973,6 +1062,49 @@ impl ActiveCaptureHandle for NativeActiveHandle {
             duration_seconds,
             effective_fps: self.effective_fps,
         })
+    }
+}
+
+impl Drop for NativeActiveHandle {
+    fn drop(&mut self) {
+        self.abort_resources();
+    }
+}
+
+impl ActiveCaptureHandle for NativeActiveHandle {
+    fn progress(&self) -> CaptureProgressSnapshot {
+        let now_ns = monotonic_ns().unwrap_or(self.started_monotonic_ns);
+        let elapsed_seconds =
+            now_ns.saturating_sub(self.started_monotonic_ns) as f64 / 1_000_000_000.0;
+        // Lock-free atomic progress: never perform exFAT `fs::metadata("session.mp4")`
+        // or block on encoder/take mutexes while CoordinatorState is locked.
+        let frames = self.frames_written.load(Ordering::Acquire);
+        let bytes_written = self.bytes_written.load(Ordering::Acquire);
+        CaptureProgressSnapshot {
+            elapsed_seconds,
+            captured_frames: frames,
+            bytes_written,
+        }
+    }
+
+    fn pause(&self) -> StorageResult<()> {
+        self.runtime.set_recording_paused(true).map_err(|err| {
+            StorageError::service_unavailable("capture_runtime_unavailable", err.message)
+        })
+    }
+
+    fn resume(&self) -> StorageResult<()> {
+        self.runtime.set_recording_paused(false).map_err(|err| {
+            StorageError::service_unavailable("capture_runtime_unavailable", err.message)
+        })
+    }
+
+    fn take_failure(&self) -> Option<(String, String)> {
+        self.failure_log.take()
+    }
+
+    fn finish(mut self: Box<Self>, reason: StopReason) -> StorageResult<CapturedSessionArtifacts> {
+        self.finish_with_stop_timeout(reason, Duration::from_secs(5))
     }
 
     fn abort(mut self: Box<Self>) {
@@ -1158,69 +1290,15 @@ impl CaptureBackend for NativeCaptureBackend {
         };
 
         let acquire_encoder = |audio_tracks: u8| -> StorageResult<Arc<Mutex<EncoderProcess>>> {
-            if let Some(ref manager) = self.warm_encoder {
-                let session_cfg = PersistentSessionConfig::from_recording_encoding(
-                    req.staging_dir.clone(),
-                    "session.mp4",
-                    u64::from(self.config.camera.width),
-                    u64::from(self.config.camera.height),
-                    effective_fps.round() as u64,
-                    fragment_frames,
-                    timescale,
-                    audio_tracks,
-                    &req.encoding,
-                );
-                return manager.acquire_session(&session_cfg).map_err(|err| {
-                    if matches!(
-                        err.code.as_str(),
-                        "invalid_argument" | "invalid_configuration"
-                    ) {
-                        StorageError::invalid_input("encoder_config_invalid", err.message)
-                    } else {
-                        StorageError::service_unavailable("encoder_start_failed", err.message)
-                    }
-                });
-            }
-
-            let mut encoder = EncoderProcess::with_transport(
-                EncoderConfig {
-                    out_dir: &req.staging_dir,
-                    executable: &self.encoder_bin,
-                    width: u64::from(self.config.camera.width),
-                    height: u64::from(self.config.camera.height),
-                    fps: effective_fps.round() as u64,
-                    bitrate_kbps: u64::from(req.encoding.bitrate_kbps),
-                    segment_frames: fragment_frames,
-                    path_prefix: "",
-                },
-                EncoderTransport::ShmRing(shm_cfg),
+            self.acquire_encoder_for_session(
+                &req.staging_dir,
+                effective_fps.round() as u64,
+                fragment_frames,
+                timescale,
+                audio_tracks,
+                &req.encoding,
+                shm_cfg,
             )
-            .map_err(|err| StorageError::service_unavailable("encoder_init_failed", err.message))?;
-
-            if let Err(err) = encoder.configure(&req.encoding.encoder_arguments()) {
-                encoder.abort();
-                return Err(StorageError::invalid_input(
-                    "encoder_config_invalid",
-                    err.message,
-                ));
-            }
-            if let Err(err) =
-                encoder.set_fmp4_options("session.mp4", fragment_frames, timescale, audio_tracks)
-            {
-                encoder.abort();
-                return Err(StorageError::invalid_input(
-                    "encoder_config_invalid",
-                    err.message,
-                ));
-            }
-            if let Err(err) = encoder.start() {
-                encoder.abort();
-                return Err(StorageError::service_unavailable(
-                    "encoder_start_failed",
-                    err.message,
-                ));
-            }
-            Ok(Arc::new(Mutex::new(encoder)))
         };
 
         // Run IMU preview stop + collector open, ALSA SyncedAudioCapture startup, and
@@ -1653,6 +1731,297 @@ mod tests {
 
         backend.shutdown();
         assert!(!manager.is_warm());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_backend_falls_back_to_oneshot_when_persistent_unsupported() {
+        use miro_ego_core::config::{
+            AudioConfig, CameraConfig, DEVICE_CONFIG_SCHEMA, DeviceIdentity, ListenConfig,
+            SecurityConfig, StorageConfig,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-native-fallback-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spawn_log = dir.join("spawns.log");
+        let encoder_script = dir.join("legacy-encoder.sh");
+        let sha = "b".repeat(64);
+        std::fs::write(
+            &encoder_script,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> "{spawn_log}"
+SHM=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --persistent)
+      echo "usage: miro-ego-encoder --out-dir DIR ..." >&2
+      exit 2
+      ;;
+    --shm-fd)
+      SHM="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+printf '{{"event":"ready"}}\n'
+while true; do
+  FLAG_BYTE=$(dd if="/proc/self/fd/$SHM" bs=1 skip=20 count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
+  if [ "${{FLAG_BYTE:-0}}" -ge 1 ]; then
+    break
+  fi
+  sleep 0.005
+done
+printf '{{"event":"fragment","index":0,"start_frame":0,"end_frame":1,"duration_ticks":1600,"frag_offset":64,"frag_bytes":2048}}\n'
+printf '{{"event":"sealed","path":"session.mp4","bytes":4096,"sha256":"{sha}","frames":1,"duration_ticks":1600,"moof_count":1,"has_audio":false}}\n'
+printf '{{"event":"done","frames":1}}\n'
+exit 0
+"#,
+                spawn_log = spawn_log.display(),
+                sha = sha,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&encoder_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let encoding = RecordingEncoding {
+            gop_frames: 3,
+            ..RecordingEncoding::default()
+        };
+        let cfg = DeviceConfig {
+            schema: DEVICE_CONFIG_SCHEMA.to_owned(),
+            listen: ListenConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 8080,
+            },
+            camera: CameraConfig {
+                device: dir.join("nonexistent-video0"),
+                width: 64,
+                height: 32,
+                fps: 30,
+                frame_decimation: 1,
+                exposure_time_absolute: None,
+                calibration_file: None,
+            },
+            storage: StorageConfig {
+                mountpoint: dir.join("data"),
+                minimum_available_bytes: 1024 * 1024,
+                minimum_available_inodes: 16,
+            },
+            state_root: dir.join("state"),
+            device: DeviceIdentity {
+                device_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+                device_label: "Miro-Ego-Test".to_owned(),
+                hardware_fingerprint: format!("sha256:{}", "a".repeat(64)),
+            },
+            security: SecurityConfig::Lab {
+                isolated_network: true,
+            },
+            audio: AudioConfig {
+                enabled: false,
+                ..AudioConfig::default()
+            },
+            recording: encoding.clone(),
+            segment_seconds: 1.0,
+        };
+
+        let hub = Arc::new(MjpegPreviewHub::new(30));
+        let backend = NativeCaptureBackend::open(cfg, encoder_script, None, hub).unwrap();
+        let shm_cfg = ShmRingConfig {
+            slot_count: 4,
+            slot_capacity: 2 * 1024 * 1024,
+        };
+
+        // Two consecutive sessions both succeed via automatic one-shot fallback.
+        for idx in 1..=2 {
+            let staging = dir.join(format!("session-{idx}"));
+            std::fs::create_dir_all(&staging).unwrap();
+            let enc_arc = backend
+                .acquire_encoder_for_session(&staging, 30, 3, 48_000, 0, &encoding, shm_cfg)
+                .unwrap();
+            let mut enc = enc_arc.lock().unwrap();
+            assert!(!enc.is_persistent(), "expected one-shot fallback encoder");
+            enc.submit_frame(0, 1_000, &[0xAA; 64]).unwrap();
+            enc.signal_eof().unwrap();
+            let outcome = enc.finish_media(Duration::from_secs(3)).unwrap();
+            assert_eq!(outcome.sealed.as_ref().unwrap().bytes, 4096);
+        }
+
+        assert!(
+            backend
+                .warm_encoder
+                .as_ref()
+                .expect("warm encoder present")
+                .is_persistent_unsupported()
+        );
+        let log_contents = std::fs::read_to_string(&spawn_log).unwrap();
+        let persistent_attempts = log_contents
+            .lines()
+            .filter(|line| line.contains("--persistent"))
+            .count();
+        let oneshot_attempts = log_contents
+            .lines()
+            .filter(|line| !line.contains("--persistent"))
+            .count();
+        assert_eq!(persistent_attempts, 1);
+        assert_eq!(oneshot_attempts, 2);
+
+        backend.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_active_handle_finish_aborts_encoder_instead_of_signaling_eof_on_stop_error() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-stop-err-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let eof_marker = dir.join("saw_eof.txt");
+        let abort_marker = dir.join("saw_abort.txt");
+        let encoder_script = dir.join("mock-stop-err-encoder.sh");
+        std::fs::write(
+            &encoder_script,
+            format!(
+                r#"#!/usr/bin/env bash
+SHM=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --shm-fd) SHM="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '{{"event":"ready"}}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *'"cmd":"start_session"'*)
+      printf '{{"event":"session_ready","warm_hit":true}}\n'
+      while true; do
+        if read -t 0.01 -r mid 2>/dev/null; then
+          case "$mid" in
+            *'"cmd":"abort_session"'*)
+              echo "aborted" > "{abort_marker}"
+              printf '{{"event":"error","code":"session_aborted","message":"aborted"}}\n'
+              printf '{{"event":"done","frames":0}}\n'
+              break
+              ;;
+            *'"cmd":"shutdown"'*)
+              exit 0
+              ;;
+          esac
+        fi
+        FLAG_BYTE=$(dd if="/proc/self/fd/$SHM" bs=1 skip=20 count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
+        if [ "${{FLAG_BYTE:-0}}" -ge 1 ]; then
+          echo "eof" > "{eof_marker}"
+          printf '{{"event":"done","frames":0}}\n'
+          break
+        fi
+      done
+      ;;
+    *'"cmd":"shutdown"'*)
+      exit 0
+      ;;
+  esac
+done
+"#,
+                abort_marker = abort_marker.display(),
+                eof_marker = eof_marker.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&encoder_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let encoding = RecordingEncoding {
+            gop_frames: 3,
+            ..RecordingEncoding::default()
+        };
+        let mut warm_cfg =
+            WarmEncoderConfig::from_recording_encoding(encoder_script, 64, 32, 30, &encoding)
+                .unwrap();
+        warm_cfg.shm_config = ShmRingConfig {
+            slot_count: 4,
+            slot_capacity: 2 * 1024 * 1024,
+        };
+        let manager = WarmEncoderManager::new(warm_cfg).unwrap();
+        let session_cfg = PersistentSessionConfig::from_recording_encoding(
+            dir.join("session"),
+            "session.mp4",
+            64,
+            32,
+            30,
+            3,
+            48_000,
+            0,
+            &encoding,
+        );
+        let encoder = manager.acquire_session(&session_cfg).unwrap();
+        let (encoder_abort, bytes_written) = {
+            let enc = encoder.lock().unwrap();
+            (enc.abort_handle(), enc.bytes_written_counter())
+        };
+
+        let stream = Arc::new(NativeCameraStream::test_idle(8));
+        let preview_buf = Arc::new(LatestBuffer::new(30).unwrap());
+        let runtime = Arc::new(
+            Runtime::new(stream, preview_buf, 1, Duration::from_millis(100), None).unwrap(),
+        );
+        let mut handle = Box::new(NativeActiveHandle {
+            runtime,
+            active_take: Arc::new(Mutex::new(ActiveTakeWriter::new("test-stop-err").unwrap())),
+            encoder: Arc::clone(&encoder),
+            encoder_abort,
+            failure_log: Arc::new(CaptureFailureLog::new()),
+            synced_audio: None,
+            imu_queue: Arc::new(SyncedImuQueue::new()),
+            frames_written: Arc::new(AtomicU64::new(1)),
+            bytes_written,
+            audio_requested_mode: "disabled".to_owned(),
+            audio_not_recorded_reason: "device_default_disabled".to_owned(),
+            audio_sample_rate_hz: 48_000,
+            audio_channels: 2,
+            imu_preview: Arc::new(ImuPreview::default()),
+            imu_device: None,
+            imu_xu_unavailable: Arc::new(AtomicBool::new(false)),
+            active_imu: Arc::new(Mutex::new(None)),
+            started_monotonic_ns: monotonic_ns().unwrap_or(1),
+            effective_fps: 30.0,
+            completed: false,
+        });
+
+        // Passing Duration::ZERO forces `runtime.stop_recording()` to return Err.
+        let err = handle
+            .finish_with_stop_timeout(StopReason::User, Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(err.code(), "capture_stop_failed");
+        assert!(
+            abort_marker.is_file(),
+            "encoder must be aborted cleanly when stop_recording fails"
+        );
+        assert!(
+            !eof_marker.exists(),
+            "signal_eof must NOT be called when stop_recording fails"
+        );
+
+        manager.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

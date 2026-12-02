@@ -19,6 +19,10 @@ typedef struct {
     int permanent_input_timeout;
     int force_decoder_output_error;
     int force_encoder_output_error;
+    int stop_delay_ms;
+    int init_delay_ms;
+    int max_active_codecs;
+    int reject_zero_frame_pause;
 } mock_hobot_config_t;
 
 void mock_hobot_reset(const mock_hobot_config_t *cfg);
@@ -27,5 +31,8 @@ unsigned long long mock_hobot_jpu_timeout_injections(void);
 unsigned long long mock_hobot_vpu_timeout_injections(void);
 unsigned long long mock_hobot_codec_init_count(void);
 unsigned long long mock_hobot_codec_release_count(void);
+unsigned long long mock_hobot_codec_active_count(void);
+unsigned long long mock_hobot_codec_peak_count(void);
+unsigned long long mock_hobot_zero_frame_pause_count(void);
 
 #endif /* MIRO_EGO_MOCK_HOBOT_SDK_H */

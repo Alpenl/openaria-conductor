@@ -645,9 +645,12 @@ impl Stream {
         stop_result
     }
 
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn test_idle(queue_capacity: usize) -> Self {
-        let (producer, consumer) = bounded::channel(queue_capacity);
+        let (producer, consumer) =
+            bounded::weighted_channel(queue_capacity, 128 * 1024 * 1024, |frame: &Frame| {
+                frame.raw_side_by_side.len() + frame.left.len() + frame.right.len()
+            });
         let (control_sender, _control_receiver) = mpsc::channel();
         Self {
             lifecycle: Mutex::new(Lifecycle {
@@ -762,7 +765,7 @@ fn run_producer(
         };
 
         // Validate complete MJPEG SOI..EOI framing before splitting or forwarding downstream.
-        if jpeg::ranges(&raw_side_by_side).is_empty() {
+        if !jpeg::has_complete_frame(&raw_side_by_side) {
             notify_corrupt_drop(corrupt_counter, drop_callback, 1, host_monotonic_ns);
             pending_corrupt_drops = pending_corrupt_drops.saturating_add(1);
             consecutive_bad_frames = consecutive_bad_frames.saturating_add(1);
