@@ -31,11 +31,12 @@ use miro_ego_core::ids::{is_valid_uuid_v7, new_uuid_v4, new_uuid_v7};
 use miro_ego_core::locks::{FlockGuard, LockMode, acquire_maintenance_lock};
 use miro_ego_core::sys::clock::monotonic_ns;
 use miro_ego_core::sys::fs::{
-    fsync_directory, is_exfat_or_msdos, open_directory_safe, read_bounded_bytes, read_bounded_json,
-    write_bytes_atomic,
+    fsync_directory, is_exfat_or_msdos, open_create_exclusive, open_directory_safe,
+    read_bounded_bytes, read_bounded_json, write_bytes_atomic,
 };
 use serde_json::{Value, json};
 use std::fs;
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -1036,7 +1037,7 @@ impl CaptureCoordinator {
         });
         let admission = self
             .volume
-            .admit(prev_binding)
+            .admit_cached(prev_binding)
             .map_err(map_start_volume_error)?;
         self.receipts
             .bind_volume(Some(&admission.volume_id), admission.writable);
@@ -1076,7 +1077,7 @@ impl CaptureCoordinator {
             .staging_dir()
             .join(format!("{session_id}.partial"));
 
-        let (authority_epoch, take_id, take_sequence, continuation_of) = {
+        let (authority_epoch, starting_rev, take_id, take_sequence, continuation_of) = {
             let mut guard = self
                 .state
                 .lock()
@@ -1144,6 +1145,7 @@ impl CaptureCoordinator {
             self.phase_cv.notify_all();
             (
                 guard.authority_epoch.clone(),
+                guard.source_revision,
                 take_id,
                 take_sequence,
                 continuation_of,
@@ -1171,6 +1173,28 @@ impl CaptureCoordinator {
             return Err(storage_err);
         }
 
+        let staging_on_exfat = match open_directory_safe(&staging_dir) {
+            Ok(dir) => is_exfat_or_msdos(dir.as_raw_fd()).unwrap_or(false),
+            Err(err) => {
+                cleanup_empty_staging_attempt(&staging_dir);
+                let storage_err = StorageError::io(
+                    "staging_sync_failed",
+                    "open staging directory for sync",
+                    err,
+                );
+                self.fail_start_attempt(
+                    &session_id,
+                    &take_id,
+                    &display_name,
+                    &admission,
+                    storage_err.code(),
+                    &storage_err.to_string(),
+                );
+                drop(local_starting_lock);
+                return Err(storage_err);
+            }
+        };
+
         // Persist provenance log artifacts (`logs/clock-calibration.json`, `logs/camera-calibration.json`)
         // when configured.
         let mut staged_extra_logs: Vec<CapturedArtifact> = Vec::new();
@@ -1197,11 +1221,10 @@ impl CaptureCoordinator {
                     })?;
                 clk_bytes.push(b'\n');
                 let clk_sha = sha256_hex(&clk_bytes);
-                write_bytes_atomic(
+                write_new_staging_startup_file(
                     &staging_dir.join("logs/clock-calibration.json"),
                     &clk_bytes,
-                    0o640,
-                    false,
+                    staging_on_exfat,
                 )
                 .map_err(|err| {
                     StorageError::io(
@@ -1220,11 +1243,10 @@ impl CaptureCoordinator {
             }
             if let Some(ref cal_bytes) = external_calibration_bytes {
                 let cal_sha = sha256_hex(cal_bytes);
-                write_bytes_atomic(
+                write_new_staging_startup_file(
                     &staging_dir.join("logs/camera-calibration.json"),
                     cal_bytes,
-                    0o640,
-                    false,
+                    staging_on_exfat,
                 )
                 .map_err(|err| {
                     StorageError::io(
@@ -1298,9 +1320,14 @@ impl CaptureCoordinator {
                 }
             })?;
             bytes.push(b'\n');
-            write_bytes_atomic(&staging_dir.join("capture.json"), &bytes, 0o640, false).map_err(
-                |err| StorageError::io("capture_marker_write_failed", "write capture.json", err),
+            write_new_staging_startup_file(
+                &staging_dir.join("capture.json"),
+                &bytes,
+                staging_on_exfat,
             )
+            .map_err(|err| {
+                StorageError::io("capture_marker_write_failed", "write capture.json", err)
+            })
         })();
         if let Err(storage_err) = capture_marker_res {
             cleanup_empty_staging_attempt(&staging_dir);
@@ -1316,11 +1343,15 @@ impl CaptureCoordinator {
             return Err(storage_err);
         }
 
+        // Write `recording.json` ONCE before `begin_capture()` with the target `Recording`
+        // revision (`starting_rev + 1`) and batch it under the single pre-capture directory sync
+        // below, avoiding a second atomic temp+fsync+rename right after `begin_capture()`.
+        let recording_rev = starting_rev.saturating_add(1);
         let initial_rec_state = RecordingState {
             schema: RECORDING_STATE_SCHEMA.to_owned(),
             state: "recording".to_owned(),
             authority_epoch: authority_epoch.clone(),
-            state_revision: 1,
+            state_revision: recording_rev,
             updated_at: started_at.clone(),
             session_id: session_id.clone(),
             take_id: take_id.clone(),
@@ -1347,24 +1378,19 @@ impl CaptureCoordinator {
                 }
             })?;
             bytes.push(b'\n');
-            write_bytes_atomic(&staging_dir.join("recording.json"), &bytes, 0o640, false).map_err(
-                |err| {
-                    StorageError::io("recording_marker_write_failed", "write recording.json", err)
-                },
-            )?;
-            // Single batched directory sync for all startup staging writes (`logs/*`, `capture.json`,
-            // `recording.json`) before launching the capture backend; avoids 4-5 consecutive `syncfs`
-            // calls on exFAT while preserving per-directory `fsync` on non-exFAT filesystems.
-            let dir = open_directory_safe(&staging_dir).map_err(|err| {
-                StorageError::io(
-                    "staging_sync_failed",
-                    "open staging directory for sync",
-                    err,
-                )
+            write_new_staging_startup_file(
+                &staging_dir.join("recording.json"),
+                &bytes,
+                staging_on_exfat,
+            )
+            .map_err(|err| {
+                StorageError::io("recording_marker_write_failed", "write recording.json", err)
             })?;
-            let on_exfat = is_exfat_or_msdos(dir.as_raw_fd()).unwrap_or(false);
-            drop(dir);
-            if !on_exfat && !staged_extra_logs.is_empty() {
+            // Single batched directory sync for all startup staging writes (`logs/*`, `capture.json`,
+            // `recording.json`) before launching the capture backend; on exFAT this single `syncfs`
+            // flushes both file data and directory entries in one barrier, while on POSIX each file
+            // was already `sync_all()`'d above and we sync both `logs/` (if present) and `staging_dir`.
+            if !staging_on_exfat && !staged_extra_logs.is_empty() {
                 fsync_directory(&staging_dir.join("logs")).map_err(|err| {
                     StorageError::io(
                         "staging_logs_sync_failed",
@@ -1473,83 +1499,9 @@ impl CaptureCoordinator {
             }
         };
 
-        // Persist `recording.json` while STILL in `CapturePhase::Starting` before transitioning
-        // `Starting -> Recording` so concurrent `stopCapture` never races marker persistence.
-        let started_progress = handle.progress();
-        let next_rev = {
-            let guard = self
-                .state
-                .lock()
-                .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
-            guard.source_revision.saturating_add(1)
-        };
-        let started_elapsed = if started_progress.elapsed_seconds > 0.0 {
-            started_progress.elapsed_seconds
-        } else {
-            monotonic_ns()
-                .unwrap_or(started_monotonic_ns)
-                .saturating_sub(started_monotonic_ns) as f64
-                / 1_000_000_000.0
-        };
-        let started_rec_state = RecordingState {
-            schema: RECORDING_STATE_SCHEMA.to_owned(),
-            state: "recording".to_owned(),
-            authority_epoch: authority_epoch.clone(),
-            state_revision: next_rev,
-            updated_at: now_rfc3339_utc(),
-            session_id: session_id.clone(),
-            take_id: take_id.clone(),
-            display_name: display_name.clone(),
-            device: self.config.device_identity(),
-            storage: RecordingStateStorage {
-                volume_id: admission.volume_id.clone(),
-                status: "mounted".to_owned(),
-                writable: admission.writable,
-                remaining_bytes: Some(admission.available_bytes),
-            },
-            progress: RecordingStateProgress {
-                elapsed_seconds: started_elapsed.max(0.0),
-                captured_frames: started_progress.captured_frames,
-                bytes_written: started_progress.bytes_written,
-                verification: None,
-            },
-            diagnostics: Vec::new(),
-        };
-        let post_begin_marker_res: StorageResult<()> = (|| {
-            let mut bytes = serde_json::to_vec_pretty(&started_rec_state).map_err(|err| {
-                StorageError::Catalog {
-                    message: format!("serialize recording.json failed: {err}"),
-                }
-            })?;
-            bytes.push(b'\n');
-            // `capture.json` and initial `recording.json` were already durably directory-synced
-            // before `begin_capture()`; atomically refresh `recording.json` (`file.sync_all()` +
-            // `rename()`) without a second `fsync_directory` / `syncfs(/data)` mid-startup.
-            write_bytes_atomic(&staging_dir.join("recording.json"), &bytes, 0o640, false).map_err(
-                |err| {
-                    StorageError::io(
-                        "recording_marker_write_failed",
-                        "persist recording.json after start",
-                        err,
-                    )
-                },
-            )
-        })();
-        if let Err(storage_err) = post_begin_marker_res {
-            handle.abort();
-            cleanup_empty_staging_attempt(&staging_dir);
-            self.fail_start_attempt(
-                &session_id,
-                &take_id,
-                &display_name,
-                &admission,
-                storage_err.code(),
-                &storage_err.to_string(),
-            );
-            drop(local_starting_lock);
-            return Err(storage_err);
-        }
-
+        // `capture.json`, `recording.json`, and `logs/*` were already durably synced before
+        // `begin_capture()`; transition `Starting -> Recording` directly without a duplicate
+        // `recording.json` atomic write + `fsync`.
         let runtime_json = self.backend.runtime_observation().to_openapi_runtime_json();
         let (status_snapshot, rev) = {
             let mut guard = self
@@ -2106,6 +2058,9 @@ impl CaptureCoordinator {
         error_message: &str,
         media_lost: bool,
     ) -> CaptureStatusSnapshot {
+        if media_lost {
+            self.volume.invalidate_admission_cache();
+        }
         let volume_writable = !media_lost && self.volume.is_mounted_and_writable();
         if volume_writable && terminal_state != "recoverable" && ctx.staging_dir.exists() {
             let base_name = ctx
@@ -2390,6 +2345,25 @@ impl CaptureCoordinator {
     }
 }
 
+fn write_new_staging_startup_file(
+    path: &Path,
+    payload: &[u8],
+    on_exfat: bool,
+) -> std::io::Result<()> {
+    if on_exfat {
+        // Freshly created `<session_id>.partial/` directory: write directly and flush all startup
+        // files' data + metadata + directory entries in the single batched `fsync_directory`
+        // (`syncfs(/data)`) immediately before `begin_capture()`.
+        let mut file = open_create_exclusive(path, 0o640)?;
+        file.write_all(payload)?;
+        Ok(())
+    } else {
+        // POSIX `fsync_directory` does not flush regular-file data pages, so flush data via
+        // atomic temp + `file.sync_all()` + rename (deferring dir fsync to the batch sync).
+        write_bytes_atomic(path, payload, 0o640, false)
+    }
+}
+
 /// Safely clean up an aborted pre-recording staging directory without invoking `fs::remove_dir_all`
 /// on populated recording directories.
 pub(super) fn cleanup_empty_staging_attempt(staging_dir: &Path) {
@@ -2449,6 +2423,7 @@ mod tests {
         cap: Mutex<FsCapacity>,
         volume_probes: AtomicUsize,
         system_probes: AtomicUsize,
+        physical_probes: AtomicUsize,
     }
 
     impl CountingVolumeProbe {
@@ -2468,12 +2443,14 @@ mod tests {
                 }),
                 volume_probes: AtomicUsize::new(0),
                 system_probes: AtomicUsize::new(0),
+                physical_probes: AtomicUsize::new(0),
             }
         }
 
         fn reset_counts(&self) {
             self.volume_probes.store(0, Ordering::SeqCst);
             self.system_probes.store(0, Ordering::SeqCst);
+            self.physical_probes.store(0, Ordering::SeqCst);
         }
 
         fn counts(&self) -> (usize, usize) {
@@ -2481,6 +2458,10 @@ mod tests {
                 self.volume_probes.load(Ordering::SeqCst),
                 self.system_probes.load(Ordering::SeqCst),
             )
+        }
+
+        fn physical_probe_count(&self) -> usize {
+            self.physical_probes.load(Ordering::SeqCst)
         }
     }
 
@@ -2493,6 +2474,15 @@ mod tests {
         fn probe_system(&self, _state_root: &Path) -> io::Result<(u64, u64)> {
             self.system_probes.fetch_add(1, Ordering::SeqCst);
             Ok((4 * 1024 * 1024 * 1024, 50_000))
+        }
+
+        fn probe_physical_identity(
+            &self,
+            _mountpoint: &Path,
+            _device_id: u64,
+        ) -> crate::volume::PhysicalVolumeIdentity {
+            self.physical_probes.fetch_add(1, Ordering::SeqCst);
+            crate::volume::PhysicalVolumeIdentity::default()
         }
     }
 
@@ -2715,6 +2705,160 @@ mod tests {
             .resume_capture_for_principal(Some("k-resume-1"), "op-1")
             .unwrap();
         assert!(replay_resume.replayed);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct RecordingMarkerSpyBackend {
+        pre_begin_recording_ino_and_bytes: Mutex<Option<(u64, Vec<u8>)>>,
+    }
+
+    impl RecordingMarkerSpyBackend {
+        fn new() -> Self {
+            Self {
+                pre_begin_recording_ino_and_bytes: Mutex::new(None),
+            }
+        }
+    }
+
+    impl CaptureBackend for RecordingMarkerSpyBackend {
+        fn is_camera_connected(&self) -> bool {
+            true
+        }
+        fn camera_focus(&self) -> StorageResult<Option<CameraFocusStatus>> {
+            Ok(None)
+        }
+        fn set_camera_focus(
+            &self,
+            _req: &CameraFocusSetRequest,
+        ) -> StorageResult<CameraFocusStatus> {
+            Err(StorageError::unsupported("camera_focus_unsupported", "n/a"))
+        }
+        fn begin_capture(
+            &self,
+            req: &BackendStartRequest,
+        ) -> StorageResult<Box<dyn ActiveCaptureHandle>> {
+            let rec_path = req.staging_dir.join("recording.json");
+            let ino = fs::metadata(&rec_path).unwrap().ino();
+            let raw = fs::read(&rec_path).unwrap();
+            *self.pre_begin_recording_ino_and_bytes.lock().unwrap() = Some((ino, raw));
+            Ok(Box::new(StubCaptureHandle {
+                staging_dir: req.staging_dir.clone(),
+            }))
+        }
+        fn runtime_observation(&self) -> RuntimeObservation {
+            RuntimeObservation::default_with_camera(true, None)
+        }
+    }
+
+    #[test]
+    fn start_capture_writes_recording_json_once_and_reuses_cached_volume_admission() {
+        let seq = FSM_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-fsm-dedup-unit-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let paths = DataVolumePaths::new(&root);
+        let mut policy = VolumePolicy::production(1024 * 1024 * 1024, 100);
+        policy.system_state_root = Some(root.clone());
+        let probe = Arc::new(CountingVolumeProbe::new(&root));
+        let vol = Arc::new(ExfatVolumeManager::with_probe(
+            paths.clone(),
+            policy,
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        ));
+        let _ = vol.ensure_layout().unwrap();
+        let cat = Arc::new(BinarySessionCatalog::open(paths.clone()).unwrap());
+        let spy = Arc::new(RecordingMarkerSpyBackend::new());
+        let backend: Arc<dyn CaptureBackend> = Arc::clone(&spy) as Arc<dyn CaptureBackend>;
+        let coord = CaptureCoordinator::new(
+            CoordinatorConfig::default(),
+            Arc::clone(&vol),
+            Arc::clone(&cat),
+            Arc::clone(&backend),
+        )
+        .with_clock_probe(Arc::new(StaticClockProbe));
+
+        // 1. Steady-state start_capture hits cached admission (0 physical identity probes)
+        //    and writes recording.json ONCE before begin_capture() with ZERO post-begin rewrite.
+        probe.reset_counts();
+        let started = coord
+            .start_capture_for_principal(CaptureStartRequest::new_production(), None, "op-1")
+            .unwrap();
+        assert_eq!(probe.counts(), (1, 1));
+        assert_eq!(
+            probe.physical_probe_count(),
+            0,
+            "steady-state start_capture must reuse cached volume admission"
+        );
+
+        let sid = started
+            .value
+            .snapshot
+            .active_recording
+            .as_ref()
+            .unwrap()
+            .recording_state
+            .session_id
+            .clone();
+        let rec_path = paths
+            .staging_dir()
+            .join(format!("{sid}.partial"))
+            .join("recording.json");
+        let (pre_ino, pre_bytes) = spy
+            .pre_begin_recording_ino_and_bytes
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("recording.json must already exist when begin_capture runs");
+        let post_ino = fs::metadata(&rec_path).unwrap().ino();
+        let post_bytes = fs::read(&rec_path).unwrap();
+        assert_eq!(
+            post_ino, pre_ino,
+            "recording.json must NOT be atomically rewritten after begin_capture()"
+        );
+        assert_eq!(post_bytes, pre_bytes);
+        let rec_doc: RecordingState = serde_json::from_slice(&post_bytes).unwrap();
+        assert_eq!(rec_doc.state, "recording");
+        assert_eq!(rec_doc.state_revision, started.value.source_revision);
+
+        // 2. SafeSwap stop invalidates cached volume admission; refreshing re-runs full validation.
+        let _ = coord
+            .stop_capture(
+                crate::coordinator::types::CaptureStopRequest::safe_swap(),
+                None,
+            )
+            .unwrap();
+        probe.reset_counts();
+        let _ = coord.refresh_volume_admission().unwrap();
+        assert_eq!(probe.physical_probe_count(), 1);
+
+        // 3. Subsequent start_capture hits fresh cache again (0 physical probes).
+        probe.reset_counts();
+        let _ = coord
+            .start_capture_for_principal(CaptureStartRequest::new_production(), None, "op-1")
+            .unwrap();
+        assert_eq!(probe.physical_probe_count(), 0);
+        let _ = coord
+            .stop_capture(crate::coordinator::types::CaptureStopRequest::user(), None)
+            .unwrap();
+
+        // 4. write_new_staging_startup_file direct (exFAT) vs atomic (POSIX) behavior.
+        let direct_path = root.join("startup-exfat.json");
+        write_new_staging_startup_file(&direct_path, b"{\"x\":1}\n", true).unwrap();
+        assert_eq!(fs::read(&direct_path).unwrap(), b"{\"x\":1}\n");
+        assert_eq!(
+            write_new_staging_startup_file(&direct_path, b"{\"x\":2}\n", true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        let posix_path = root.join("startup-posix.json");
+        write_new_staging_startup_file(&posix_path, b"{\"y\":2}\n", false).unwrap();
+        assert_eq!(fs::read(&posix_path).unwrap(), b"{\"y\":2}\n");
 
         let _ = fs::remove_dir_all(&root);
     }

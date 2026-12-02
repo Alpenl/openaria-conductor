@@ -537,8 +537,7 @@ impl StagingRecoveryManager {
             }
         }
 
-        let manifest_path = partial_path.join("manifest.json");
-        write_bytes_atomic(&manifest_path, &manifest_bytes, 0o640, true).map_err(|err| {
+        write_manifest_for_publish(partial_path, &manifest_bytes).map_err(|err| {
             StorageError::io(
                 "recovery_manifest_write",
                 "write recovered manifest.json",
@@ -855,8 +854,7 @@ impl StagingRecoveryManager {
             }
         }
 
-        let manifest_path = partial_path.join("manifest.json");
-        write_bytes_atomic(&manifest_path, &manifest_bytes, 0o640, true).map_err(|err| {
+        write_manifest_for_publish(partial_path, &manifest_bytes).map_err(|err| {
             StorageError::io(
                 "recovery_manifest_write",
                 "write recovered manifest.json",
@@ -3773,6 +3771,38 @@ fn dir_is_exfat_or_msdos(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Atomically write `manifest.json` inside `staging_root` immediately prior to
+/// [`publish_staging_directory`].
+///
+/// Always flushes `manifest.json` file contents via `file.sync_all()` before rename.
+/// On POSIX filesystems (`ext4`/`tmpfs`), also syncs `staging_root` (`sync_dir = true`).
+/// On exFAT/FAT, sets `sync_dir = false` because [`publish_staging_directory`] immediately
+/// renames `staging_root -> final_root` and calls `fsync_directory` (`syncfs(/data)`),
+/// durably committing BOTH `manifest.json`'s directory entry and the published directory
+/// in a single `syncfs(/data)` instead of two. Power loss before publish leaves staging
+/// recoverable by [`StagingRecoveryManager`]; power loss after publish has both durable.
+pub(crate) fn write_manifest_for_publish(
+    staging_root: &Path,
+    manifest_bytes: &[u8],
+) -> io::Result<()> {
+    let on_exfat = dir_is_exfat_or_msdos(staging_root);
+    write_manifest_for_publish_with(staging_root, manifest_bytes, on_exfat, write_bytes_atomic)
+}
+
+fn write_manifest_for_publish_with<W>(
+    staging_root: &Path,
+    manifest_bytes: &[u8],
+    on_exfat: bool,
+    write_atomic: W,
+) -> io::Result<()>
+where
+    W: FnOnce(&Path, &[u8], u32, bool) -> io::Result<()>,
+{
+    let manifest_path = staging_root.join("manifest.json");
+    let sync_dir = !on_exfat;
+    write_atomic(&manifest_path, manifest_bytes, 0o640, sync_dir)
+}
+
 fn sync_dir_pair_with(on_exfat: bool, mut sync_first: impl FnMut(), mut sync_second: impl FnMut()) {
     sync_first();
     if !on_exfat {
@@ -3808,5 +3838,134 @@ mod tests {
         sync_dir_pair_with(false, || first_calls += 1, || second_calls += 1);
         assert_eq!(first_calls, 2);
         assert_eq!(second_calls, 1);
+    }
+
+    #[test]
+    fn write_manifest_for_publish_skips_dir_sync_only_on_exfat_and_preserves_staging_recovery() {
+        let dir =
+            std::env::temp_dir().join(format!("miro-ego-rec-manifest-sync-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut recorded_calls: Vec<(PathBuf, u32, bool, usize)> = Vec::new();
+        write_manifest_for_publish_with(&dir, b"{\"ok\":true}\n", true, |p, bytes, mode, sync| {
+            recorded_calls.push((p.to_path_buf(), mode, sync, bytes.len()));
+            write_bytes_atomic(p, bytes, mode, sync)
+        })
+        .unwrap();
+        assert_eq!(recorded_calls.len(), 1);
+        assert_eq!(recorded_calls[0].0, dir.join("manifest.json"));
+        assert_eq!(recorded_calls[0].1, 0o640);
+        assert!(
+            !recorded_calls[0].2,
+            "exFAT manifest write before publish must set sync_dir=false"
+        );
+        assert_eq!(
+            fs::read(dir.join("manifest.json")).unwrap(),
+            b"{\"ok\":true}\n"
+        );
+
+        write_manifest_for_publish_with(&dir, b"{\"ok\":2}\n", false, |p, bytes, mode, sync| {
+            recorded_calls.push((p.to_path_buf(), mode, sync, bytes.len()));
+            write_bytes_atomic(p, bytes, mode, sync)
+        })
+        .unwrap();
+        assert_eq!(recorded_calls.len(), 2);
+        assert!(
+            recorded_calls[1].2,
+            "POSIX manifest write before publish must keep sync_dir=true"
+        );
+        assert_eq!(
+            fs::read(dir.join("manifest.json")).unwrap(),
+            b"{\"ok\":2}\n"
+        );
+
+        // Crash-safety check: if power fails AFTER `write_manifest_for_publish(..., on_exfat=true)`
+        // and BEFORE `publish_staging_directory()`, the partial directory remains under `staging/`
+        // and `StagingRecoveryManager` recovers it cleanly (overwriting any pre-publish manifest).
+        let paths = DataVolumePaths::new(&dir);
+        fs::create_dir_all(paths.recordings_dir()).unwrap();
+        fs::create_dir_all(paths.staging_dir()).unwrap();
+        fs::create_dir_all(paths.quarantine_dir()).unwrap();
+        fs::create_dir_all(paths.index_dir()).unwrap();
+        let sid = new_uuid_v7();
+        let partial = paths.staging_dir().join(format!("{sid}.partial"));
+        fs::create_dir_all(partial.join("video")).unwrap();
+        fs::write(
+            partial.join("capture.json"),
+            serde_json::to_vec_pretty(&json!({
+                "session_id": sid,
+                "take_id": new_uuid_v7(),
+                "take_sequence": 1,
+                "volume_id": new_uuid_v4(),
+                "capture_mode": "production",
+                "display_name": "Crash Before Publish",
+                "started_at": "2026-12-02T10:00:00Z",
+                "timezone": "UTC",
+                "segment_frames": 30,
+                "audio_requested_mode": "disabled",
+                "camera": { "width": 3840, "height": 1080, "sensor_fps": 30.0, "frame_decimation": 1 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let make_valid_mp4 = |tag: &[u8]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&16_u32.to_be_bytes());
+            out.extend_from_slice(b"ftyp");
+            out.extend_from_slice(b"isom\0\0\x02\0");
+            let mdat_size = (8 + tag.len()) as u32;
+            out.extend_from_slice(&mdat_size.to_be_bytes());
+            out.extend_from_slice(b"mdat");
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&16_u32.to_be_bytes());
+            out.extend_from_slice(b"moov");
+            out.extend_from_slice(&8_u32.to_be_bytes());
+            out.extend_from_slice(b"mvhd");
+            out
+        };
+        fs::write(
+            partial.join("video/left_00000.mp4"),
+            make_valid_mp4(b"left-frame-payload"),
+        )
+        .unwrap();
+        fs::write(
+            partial.join("video/right_00000.mp4"),
+            make_valid_mp4(b"right-frame-payload"),
+        )
+        .unwrap();
+        fs::write(
+            partial.join("frames.ndjson"),
+            b"{\"frame_index\":0,\"timestamp_ns\":1000,\"session_time_seconds\":0.0}\n",
+        )
+        .unwrap();
+        fs::write(
+            partial.join("imu.ndjson"),
+            b"{\"sequence\":0,\"host_monotonic_ns\":1000,\"accelerometer\":[0,0,1],\"gyroscope\":[0,0,0]}\n",
+        )
+        .unwrap();
+        // Simulate manifest.json written with sync_dir=false right before power loss pre-publish.
+        write_manifest_for_publish_with(&partial, b"{\"stale\":true}\n", true, write_bytes_atomic)
+            .unwrap();
+        assert!(partial.join("manifest.json").is_file());
+
+        let mgr = StagingRecoveryManager::new(paths.clone(), RecoveryDefaults::default(), None);
+        let report = mgr.recover_staging().unwrap();
+        assert_eq!(report.recovered, 1);
+        assert_eq!(report.quarantined, 0);
+        assert!(!partial.exists());
+        let published_manifest = paths
+            .recordings_dir()
+            .join("2026-12-02/10-00-00/manifest.json");
+        assert!(published_manifest.is_file());
+        let parsed: Value =
+            serde_json::from_slice(&fs::read(&published_manifest).unwrap()).unwrap();
+        assert_eq!(
+            parsed.get("session_id").and_then(Value::as_str),
+            Some(sid.as_str())
+        );
+        assert_eq!(parsed.get("sealed").and_then(Value::as_bool), Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

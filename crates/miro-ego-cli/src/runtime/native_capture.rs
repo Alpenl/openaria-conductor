@@ -6,7 +6,9 @@ use super::rfc3339_now_utc;
 use bytes::Bytes;
 use miro_ego_api::MjpegPreviewHub;
 use miro_ego_capture::audio::{self, SyncedAudioCapture};
-use miro_ego_capture::hardware::imu::{Collector as ImuCollector, ImuObservation};
+use miro_ego_capture::hardware::imu::{
+    Collector as ImuCollector, ImuObservation, invalidate_xu_cache as invalidate_imu_xu_cache,
+};
 use miro_ego_capture::hardware::imu_preview::{self, Preview as ImuPreview};
 use miro_ego_capture::hardware::native_camera::{Stream as NativeCameraStream, StreamConfig};
 use miro_ego_capture::hardware::preview::LatestBuffer;
@@ -550,6 +552,7 @@ impl NativeCaptureBackend {
             }
             self.focus_cache.invalidate();
             self.imu_preview.stop();
+            invalidate_imu_xu_cache(self.imu_device.as_deref().and_then(Path::to_str));
         }
 
         let device_str = self.config.camera.device.to_string_lossy().into_owned();
@@ -586,6 +589,7 @@ impl NativeCaptureBackend {
 
         self.start_preview_forwarder();
         self.focus_cache.invalidate();
+        invalidate_imu_xu_cache(self.imu_device.as_deref().and_then(Path::to_str));
         {
             let mut stream_guard = self.stream.lock().map_err(|_| {
                 StorageError::service_unavailable("camera_poisoned", "camera mutex poisoned")
@@ -662,6 +666,10 @@ impl NativeCaptureBackend {
     ) -> StorageResult<Arc<Mutex<EncoderProcess>>> {
         if let Some(ref manager) = self.warm_encoder {
             if !manager.is_persistent_unsupported() {
+                // Note for Round-3 merge: once `@r3-encoder-ion`'s `with_sync_dir(false)` lands in
+                // `stereo_encoder.rs`, append `.with_sync_dir(false)` here (and `set_sync_dir(false)`
+                // on the one-shot fallback below) so coordinator-managed seals eliminate the encoder's
+                // redundant exFAT `syncfs(/data)` while preserving `fdatasync(session.mp4)`.
                 let session_cfg = PersistentSessionConfig::from_recording_encoding(
                     staging_dir.to_path_buf(),
                     "session.mp4",
@@ -745,6 +753,7 @@ impl NativeCaptureBackend {
     pub fn shutdown(&self) {
         self.focus_cache.invalidate();
         self.imu_preview.stop();
+        invalidate_imu_xu_cache(self.imu_device.as_deref().and_then(Path::to_str));
         if let Ok(mut guard) = self.active_imu.lock() {
             *guard = None;
         }
@@ -1301,6 +1310,15 @@ impl CaptureBackend for NativeCaptureBackend {
             )
         };
 
+        // Reap any lingering `capture-imu` / `record` workers from a prior async failure
+        // synchronously BEFORE `thread::scope` touches USB EP0 (`ImuCollector::open`) or acquires
+        // a new encoder session (`<10 us` empty lock check on the healthy path).
+        runtime
+            .prepare_recording(Duration::from_secs(2))
+            .map_err(|err| {
+                StorageError::service_unavailable("capture_prepare_failed", err.message)
+            })?;
+
         // Run IMU preview stop + collector open, ALSA SyncedAudioCapture startup, and
         // persistent warm encoder acquisition (or one-shot fallback) concurrently.
         let (imu_res, audio_outcome, encoder_res) = thread::scope(|scope| {
@@ -1507,11 +1525,6 @@ impl CaptureBackend for NativeCaptureBackend {
         });
         imu_restore_guard.armed = false;
 
-        runtime
-            .prepare_recording(Duration::from_secs(2))
-            .map_err(|err| {
-                StorageError::service_unavailable("capture_prepare_failed", err.message)
-            })?;
         runtime
             .start_recording(RecordingTarget {
                 active_take,

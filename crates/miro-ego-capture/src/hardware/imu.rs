@@ -1,13 +1,14 @@
 use miro_ego_core::sys::clock;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::fd::RawFd;
 use std::os::raw::c_ulong;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 const UVC_GET_CUR: u8 = 0x81;
@@ -146,6 +147,7 @@ pub struct Collector {
     io: Mutex<IoState>,
     latest_observation: Mutex<Option<ImuObservation>>,
     stop: AtomicBool,
+    stop_gate: (Mutex<bool>, Condvar),
 }
 
 struct IoState {
@@ -179,17 +181,35 @@ impl Collector {
                 "UVC XU selector must be non-zero",
             ));
         }
-        let unit = match unit {
+        let (fp, unit, from_cache) = match unit {
             Some(0) => {
                 return Err(ImuError::new(
                     "invalid_argument",
                     "UVC XU unit must be non-zero",
                 ));
             }
-            Some(value) => value,
-            None => discover_uvc_xu_unit(device)?,
+            Some(value) => (None, value, false),
+            None => {
+                let fp = probe_video_node_fingerprint(device);
+                if let Some(ref cur_fp) = fp
+                    && let Some(cached_unit) = xu_discovery_cache().lookup(device, cur_fp)
+                {
+                    (fp, cached_unit, true)
+                } else {
+                    let discovered = discover_uvc_xu_unit(device)?;
+                    (fp, discovered, false)
+                }
+            }
         };
-        let fd = open_device(device)?;
+        let fd = match open_device(device) {
+            Ok(fd) => fd,
+            Err(error) => {
+                if from_cache {
+                    invalidate_xu_cache(Some(device));
+                }
+                return Err(error);
+            }
+        };
         let mut io = IoState::new(
             Some(fd),
             unit,
@@ -198,12 +218,42 @@ impl Collector {
         );
         if let Err(error) = io.verify_packet_length() {
             io.close();
+            if from_cache {
+                invalidate_xu_cache(Some(device));
+                let fresh_unit = discover_uvc_xu_unit(device)?;
+                if fresh_unit != unit {
+                    let retry_fd = open_device(device)?;
+                    let mut retry_io = IoState::new(
+                        Some(retry_fd),
+                        fresh_unit,
+                        selector,
+                        stale_poll_interval.unwrap_or(DEFAULT_STALE_POLL),
+                    );
+                    if let Err(retry_err) = retry_io.verify_packet_length() {
+                        retry_io.close();
+                        return Err(retry_err);
+                    }
+                    if let Some(cur_fp) = probe_video_node_fingerprint(device) {
+                        xu_discovery_cache().insert(device, cur_fp, fresh_unit);
+                    }
+                    return Ok(Self {
+                        io: Mutex::new(retry_io),
+                        latest_observation: Mutex::new(None),
+                        stop: AtomicBool::new(false),
+                        stop_gate: (Mutex::new(false), Condvar::new()),
+                    });
+                }
+            }
             return Err(error);
+        }
+        if !from_cache && let Some(cur_fp) = fp {
+            xu_discovery_cache().insert(device, cur_fp, unit);
         }
         Ok(Self {
             io: Mutex::new(io),
             latest_observation: Mutex::new(None),
             stop: AtomicBool::new(false),
+            stop_gate: (Mutex::new(false), Condvar::new()),
         })
     }
 
@@ -223,7 +273,7 @@ impl Collector {
                 io.close();
                 return Err(ImuError::new("invalid_state", "IMU source is closed"));
             }
-            let result = io.read(timeout, &self.stop);
+            let result = io.read(timeout, &self.stop, &self.stop_gate);
             match &result {
                 Ok(observation) => {
                     if let Ok(mut latest) = self.latest_observation.lock() {
@@ -253,6 +303,16 @@ impl Collector {
 
     pub fn close(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        match self.stop_gate.0.lock() {
+            Ok(mut stopped) => {
+                *stopped = true;
+                self.stop_gate.1.notify_all();
+            }
+            Err(poisoned) => {
+                *poisoned.into_inner() = true;
+                self.stop_gate.1.notify_all();
+            }
+        }
         fence(Ordering::SeqCst);
         if let Ok(mut io) = self.io.try_lock() {
             io.close();
@@ -277,6 +337,7 @@ impl Collector {
             )),
             latest_observation: Mutex::new(None),
             stop: AtomicBool::new(false),
+            stop_gate: (Mutex::new(false), Condvar::new()),
         }
     }
 }
@@ -284,6 +345,16 @@ impl Collector {
 impl Drop for Collector {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        match self.stop_gate.0.lock() {
+            Ok(mut stopped) => {
+                *stopped = true;
+                self.stop_gate.1.notify_all();
+            }
+            Err(poisoned) => {
+                *poisoned.into_inner() = true;
+                self.stop_gate.1.notify_all();
+            }
+        }
         if let Ok(io) = self.io.get_mut() {
             io.close();
         }
@@ -330,8 +401,13 @@ impl IoState {
         Ok(())
     }
 
-    fn read(&mut self, timeout: Duration, stop: &AtomicBool) -> Result<ImuObservation, ImuError> {
-        let packet_read = self.read_fresh_packet(timeout, stop)?;
+    fn read(
+        &mut self,
+        timeout: Duration,
+        stop: &AtomicBool,
+        stop_gate: &(Mutex<bool>, Condvar),
+    ) -> Result<ImuObservation, ImuError> {
+        let packet_read = self.read_fresh_packet(timeout, stop, stop_gate)?;
         self.observe_packet(packet_read)
     }
 
@@ -427,6 +503,7 @@ impl IoState {
         &mut self,
         timeout: Duration,
         stop: &AtomicBool,
+        stop_gate: &(Mutex<bool>, Condvar),
     ) -> Result<PacketRead, ImuError> {
         let deadline = monotonic_ns()?.saturating_add(duration_ns(timeout)?);
         loop {
@@ -464,7 +541,7 @@ impl IoState {
                 ));
             }
             let remaining = Duration::from_nanos(deadline - host_read_end_ns);
-            std::thread::sleep(self.stale_poll_interval.min(remaining));
+            wait_interruptible(stop, stop_gate, self.stale_poll_interval.min(remaining));
         }
     }
 
@@ -617,6 +694,121 @@ fn uvc_ioctl_ctrl_query() -> c_ulong {
         | ((std::mem::size_of::<UvcXuControlQuery>() as u64) << IOC_SIZESHIFT)
         | ((b'u' as u64) << IOC_TYPESHIFT)
         | (0x21 << IOC_NRSHIFT)) as c_ulong
+}
+
+fn wait_interruptible(stop: &AtomicBool, stop_gate: &(Mutex<bool>, Condvar), duration: Duration) {
+    if duration.is_zero() || stop.load(Ordering::Acquire) {
+        return;
+    }
+    let stopped = match stop_gate.0.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let _ = stop_gate.1.wait_timeout_while(stopped, duration, |closed| {
+        !*closed && !stop.load(Ordering::Acquire)
+    });
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VideoNodeFingerprint {
+    dev_rdev: u64,
+    sysfs_device_link: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachedXuEntry {
+    fingerprint: VideoNodeFingerprint,
+    unit: u8,
+}
+
+#[derive(Default)]
+struct XuDiscoveryCache {
+    entries: Mutex<HashMap<String, CachedXuEntry>>,
+}
+
+impl XuDiscoveryCache {
+    fn lookup(&self, device: &str, current_fp: &VideoNodeFingerprint) -> Option<u8> {
+        let guard = match self.entries.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .get(device)
+            .filter(|entry| &entry.fingerprint == current_fp)
+            .map(|entry| entry.unit)
+    }
+
+    fn insert(&self, device: &str, fingerprint: VideoNodeFingerprint, unit: u8) {
+        let mut guard = match self.entries.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(device.to_owned(), CachedXuEntry { fingerprint, unit });
+    }
+
+    fn invalidate(&self, device: Option<&str>) {
+        let mut guard = match self.entries.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match device {
+            Some(dev) => {
+                guard.remove(dev);
+            }
+            None => {
+                guard.clear();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn resolve_with<FP, D>(
+        &self,
+        device: &str,
+        probe_fp: FP,
+        discover: D,
+    ) -> Result<(u8, bool), ImuError>
+    where
+        FP: FnOnce(&str) -> Option<VideoNodeFingerprint>,
+        D: FnOnce(&str) -> Result<u8, ImuError>,
+    {
+        let fp = probe_fp(device);
+        if let Some(ref cur_fp) = fp
+            && let Some(unit) = self.lookup(device, cur_fp)
+        {
+            return Ok((unit, true));
+        }
+        let unit = discover(device)?;
+        if let Some(cur_fp) = fp {
+            self.insert(device, cur_fp, unit);
+        }
+        Ok((unit, false))
+    }
+}
+
+fn xu_discovery_cache() -> &'static XuDiscoveryCache {
+    static CACHE: OnceLock<XuDiscoveryCache> = OnceLock::new();
+    CACHE.get_or_init(XuDiscoveryCache::default)
+}
+
+/// Invalidate cached UVC Extension Unit discovery entries (for a single device path or all).
+pub fn invalidate_xu_cache(device: Option<&str>) {
+    xu_discovery_cache().invalidate(device);
+}
+
+fn probe_video_node_fingerprint(device: &str) -> Option<VideoNodeFingerprint> {
+    let meta = fs::metadata(device).ok()?;
+    let name = resolve_video_node_name(Path::new(device))?;
+    let sysfs_device = Path::new("/sys")
+        .join("class")
+        .join("video4linux")
+        .join(&name)
+        .join("device");
+    let sysfs_device_link = fs::read_link(&sysfs_device).ok()?;
+    Some(VideoNodeFingerprint {
+        dev_rdev: meta.rdev(),
+        sysfs_device_link,
+    })
 }
 
 fn resolve_video_node_name(device: &Path) -> Option<String> {
@@ -1138,6 +1330,7 @@ mod tests {
             io: Mutex::new(io),
             latest_observation: Mutex::new(Some(obs.clone())),
             stop: AtomicBool::new(false),
+            stop_gate: (Mutex::new(false), std::sync::Condvar::new()),
         };
         let _io_guard = collector.io.lock().unwrap();
         let started = Instant::now();
@@ -1283,6 +1476,7 @@ mod tests {
             io: Mutex::new(IoState::new(None, 3, 1, Duration::from_millis(1))),
             latest_observation: Mutex::new(None),
             stop: AtomicBool::new(false),
+            stop_gate: (Mutex::new(false), std::sync::Condvar::new()),
         };
         let mut pipe_fds = [-1_i32; 2];
         assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
@@ -1300,5 +1494,133 @@ mod tests {
         let err = collector.read(Duration::from_millis(1)).unwrap_err();
         assert_eq!(err.code, "invalid_state");
         assert_eq!(collector.io.lock().unwrap().fd, None);
+    }
+
+    #[test]
+    fn xu_discovery_cache_hits_and_invalidates_on_fingerprint_change_or_explicit_clear() {
+        use super::{VideoNodeFingerprint, XuDiscoveryCache};
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = XuDiscoveryCache::default();
+        let discover_calls = AtomicUsize::new(0);
+        let fp1 = VideoNodeFingerprint {
+            dev_rdev: 0x5100,
+            sysfs_device_link: PathBuf::from("../../../1-1.2:1.0"),
+        };
+
+        // First call misses cache and invokes discoverer.
+        let (u1, hit1) = cache
+            .resolve_with(
+                "/dev/video0",
+                |_| Some(fp1.clone()),
+                |_| {
+                    discover_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(3)
+                },
+            )
+            .unwrap();
+        assert_eq!((u1, hit1), (3, false));
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 1);
+
+        // Second call with identical fingerprint hits cache without re-scanning sysfs.
+        let (u2, hit2) = cache
+            .resolve_with(
+                "/dev/video0",
+                |_| Some(fp1.clone()),
+                |_| {
+                    discover_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(9)
+                },
+            )
+            .unwrap();
+        assert_eq!((u2, hit2), (3, true));
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 1);
+
+        // Changing USB sysfs link (replug to another port / different camera) invalidates cache.
+        let fp2 = VideoNodeFingerprint {
+            dev_rdev: 0x5100,
+            sysfs_device_link: PathBuf::from("../../../1-1.4:1.0"),
+        };
+        let (u3, hit3) = cache
+            .resolve_with(
+                "/dev/video0",
+                |_| Some(fp2.clone()),
+                |_| {
+                    discover_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(5)
+                },
+            )
+            .unwrap();
+        assert_eq!((u3, hit3), (5, false));
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 2);
+
+        // Changing st_rdev also misses cache.
+        let fp3 = VideoNodeFingerprint {
+            dev_rdev: 0x5101,
+            sysfs_device_link: PathBuf::from("../../../1-1.4:1.0"),
+        };
+        let (u4, hit4) = cache
+            .resolve_with(
+                "/dev/video0",
+                |_| Some(fp3.clone()),
+                |_| {
+                    discover_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(6)
+                },
+            )
+            .unwrap();
+        assert_eq!((u4, hit4), (6, false));
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 3);
+
+        // Explicit invalidation forces rediscovery even when fingerprint matches.
+        cache.invalidate(Some("/dev/video0"));
+        let (u5, hit5) = cache
+            .resolve_with(
+                "/dev/video0",
+                |_| Some(fp3.clone()),
+                |_| {
+                    discover_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(7)
+                },
+            )
+            .unwrap();
+        assert_eq!((u5, hit5), (7, false));
+        assert_eq!(discover_calls.load(Ordering::SeqCst), 4);
+
+        // Errors from discoverer are never cached.
+        cache.invalidate(None);
+        let err = cache
+            .resolve_with(
+                "/dev/video0",
+                |_| Some(fp3.clone()),
+                |_| Err(super::ImuError::new("xu_not_found", "absent")),
+            )
+            .unwrap_err();
+        assert!(err.is_xu_not_found());
+        assert_eq!(cache.lookup("/dev/video0", &fp3), None);
+    }
+
+    #[test]
+    fn collector_close_wakes_interruptible_stale_poll_wait_immediately() {
+        use std::sync::Arc;
+        let collector = Arc::new(Collector::test_with_fd(None));
+        let waiter_collector = Arc::clone(&collector);
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            super::wait_interruptible(
+                &waiter_collector.stop,
+                &waiter_collector.stop_gate,
+                Duration::from_secs(5),
+            );
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        collector.close();
+        handle.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "Collector::close() must wake stale-poll wait promptly, took {:?}",
+            started.elapsed()
+        );
     }
 }

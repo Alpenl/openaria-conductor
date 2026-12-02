@@ -535,6 +535,65 @@ fn inspect_mountinfo(mountpoint: &Path, st_dev: u64, st_ino: u64) -> (bool, Stri
     computed
 }
 
+fn clear_mountinfo_cache() {
+    if let Ok(mut guard) = mountinfo_cache().lock() {
+        *guard = None;
+    } else if let Err(poisoned) = mountinfo_cache().lock() {
+        *poisoned.into_inner() = None;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VolumeMetaFileSig {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedVolumeAdmission {
+    mount_dev_id: u64,
+    mount_root_ino: u64,
+    mount_identity: String,
+    meta_sig: VolumeMetaFileSig,
+    volume_id: String,
+    label: String,
+    uuid: String,
+    partuuid: String,
+}
+
+fn stat_volume_metadata_sig(
+    meta_path: &Path,
+    expected_dev: u64,
+) -> StorageResult<VolumeMetaFileSig> {
+    let meta_stat = fs::symlink_metadata(meta_path).map_err(|err| StorageError::VolumeInvalid {
+        message: format!("volume metadata unreadable or missing: {err}"),
+    })?;
+    if meta_stat.file_type().is_symlink() || !meta_stat.is_file() {
+        return Err(StorageError::VolumeInvalid {
+            message: "volume metadata must be a non-symlink regular file".to_owned(),
+        });
+    }
+    if meta_stat.dev() != expected_dev {
+        return Err(StorageError::VolumeInvalid {
+            message: "volume metadata crosses filesystem boundary".to_owned(),
+        });
+    }
+    Ok(VolumeMetaFileSig {
+        dev: meta_stat.dev(),
+        ino: meta_stat.ino(),
+        len: meta_stat.len(),
+        mtime: meta_stat.mtime(),
+        mtime_nsec: meta_stat.mtime_nsec(),
+        ctime: meta_stat.ctime(),
+        ctime_nsec: meta_stat.ctime_nsec(),
+    })
+}
+
 /// Concrete exFAT-only `MIRO-EGO` volume manager and reserve monitor.
 #[derive(Clone)]
 pub struct ExfatVolumeManager {
@@ -543,6 +602,7 @@ pub struct ExfatVolumeManager {
     probe: Arc<dyn VolumeProbe>,
     released: Arc<AtomicBool>,
     open_handles: Arc<AtomicUsize>,
+    cached_admission: Arc<Mutex<Option<CachedVolumeAdmission>>>,
 }
 
 impl std::fmt::Debug for ExfatVolumeManager {
@@ -572,11 +632,23 @@ impl ExfatVolumeManager {
             probe,
             released: Arc::new(AtomicBool::new(false)),
             open_handles: Arc::new(AtomicUsize::new(0)),
+            cached_admission: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn policy(&self) -> &VolumePolicy {
         &self.policy
+    }
+
+    /// Invalidate any cached volume admission and mountinfo snapshot so the next
+    /// [`Self::admit_cached`] call performs full physical-identity, `volume.json`, and
+    /// canonical-directory verification.
+    pub fn invalidate_admission_cache(&self) {
+        match self.cached_admission.lock() {
+            Ok(mut guard) => *guard = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+        clear_mountinfo_cache();
     }
 
     /// Whether the volume has been logically released for `SafeSwap` handoff.
@@ -587,6 +659,7 @@ impl ExfatVolumeManager {
     /// Mark or clear the `SafeSwap` volume-released state across all handles to this manager.
     pub fn set_volume_released(&self, released: bool) {
         self.released.store(released, Ordering::SeqCst);
+        self.invalidate_admission_cache();
     }
 
     /// Shared atomic flag tracking whether the volume is logically released for `SafeSwap`.
@@ -732,6 +805,7 @@ impl ExfatVolumeManager {
                     write_bytes_atomic(&meta_path, &bytes, 0o640, true).map_err(|e| {
                         StorageError::io("volume_metadata_write_failed", "write volume.json", e)
                     })?;
+                    self.invalidate_admission_cache();
                 }
                 Ok((existing, false))
             }
@@ -755,6 +829,7 @@ impl ExfatVolumeManager {
                 write_bytes_atomic(&meta_path, &bytes, 0o640, true).map_err(|e| {
                     StorageError::io("volume_metadata_write_failed", "write volume.json", e)
                 })?;
+                self.invalidate_admission_cache();
                 Ok((created, true))
             }
             Err(err) => Err(StorageError::io(
@@ -786,25 +861,43 @@ impl ExfatVolumeManager {
 
     /// Inspect raw capacity with fail-closed mount, exFAT, and read-only enforcement.
     pub fn inspect_capacity_checked(&self) -> StorageResult<FsCapacity> {
+        self.inspect_capacity_checked_with_ino().map(|(cap, _)| cap)
+    }
+
+    fn inspect_capacity_checked_with_ino(&self) -> StorageResult<(FsCapacity, u64)> {
         let mountpoint = self.paths.mountpoint();
-        let lstat = fs::symlink_metadata(mountpoint).map_err(|err| StorageError::Unavailable {
-            message: format!("recording volume mountpoint unavailable: {err}"),
-        })?;
+        let lstat = match fs::symlink_metadata(mountpoint) {
+            Ok(meta) => meta,
+            Err(err) => {
+                self.invalidate_admission_cache();
+                return Err(StorageError::Unavailable {
+                    message: format!("recording volume mountpoint unavailable: {err}"),
+                });
+            }
+        };
         if lstat.file_type().is_symlink() || !lstat.is_dir() {
+            self.invalidate_admission_cache();
             return Err(StorageError::VolumeInvalid {
                 message: "recording volume mountpoint must be a non-symlink directory".to_owned(),
             });
         }
+        let root_ino = lstat.ino();
 
-        let cap = self
-            .probe
-            .probe_volume(mountpoint)
-            .map_err(|err| StorageError::Unavailable {
-                message: format!("failed to probe recording volume: {err}"),
-            })?;
+        let cap = match self.probe.probe_volume(mountpoint) {
+            Ok(cap) => cap,
+            Err(err) => {
+                self.invalidate_admission_cache();
+                return Err(StorageError::Unavailable {
+                    message: format!("failed to probe recording volume: {err}"),
+                });
+            }
+        };
 
-        self.validate_capacity(&cap)?;
-        Ok(cap)
+        if let Err(err) = self.validate_capacity(&cap) {
+            self.invalidate_admission_cache();
+            return Err(err);
+        }
+        Ok((cap, root_ino))
     }
 
     /// Inspect volume metadata and raw capacity in a single volume probe so callers such as
@@ -848,106 +941,182 @@ impl ExfatVolumeManager {
         &self,
         previous_binding: Option<(&str, u64, &str, &str)>,
     ) -> StorageResult<VolumeAdmission> {
-        let cap = self.inspect_capacity_checked()?;
-        let phys = self.verify_physical_identity(cap.device_id)?;
+        let (cap, root_ino) = self.inspect_capacity_checked_with_ino()?;
+        self.admit_with_capacity(cap, root_ino, previous_binding)
+    }
 
-        let meta_path = self.paths.volume_metadata_file();
-        let meta_stat =
-            fs::symlink_metadata(&meta_path).map_err(|err| StorageError::VolumeInvalid {
-                message: format!("volume metadata unreadable or missing: {err}"),
-            })?;
-        if meta_stat.file_type().is_symlink() || !meta_stat.is_file() {
-            return Err(StorageError::VolumeInvalid {
-                message: "volume metadata must be a non-symlink regular file".to_owned(),
-            });
+    /// Steady-state fast-path admission for `start_capture`: verifies live mountpoint, exFAT
+    /// policy, writability, and fresh capacity via a single `probe_volume()` call and reuses the
+    /// previously validated physical identity, `volume.json` payload, and canonical-directory
+    /// check when `(device_id, root_ino, mount_identity)` and `volume.json`'s `lstat` signature
+    /// match and the volume is not released for `SafeSwap`.
+    ///
+    /// Automatically invalidates and falls back to full validation on any mount/inode/identity
+    /// change, `volume.json` mutation, `SafeSwap` release, or volume error (100% fail-closed).
+    pub fn admit_cached(
+        &self,
+        previous_binding: Option<(&str, u64, &str, &str)>,
+    ) -> StorageResult<VolumeAdmission> {
+        let (cap, root_ino) = self.inspect_capacity_checked_with_ino()?;
+        if self.is_volume_released() {
+            self.invalidate_admission_cache();
+            return self.admit_with_capacity(cap, root_ino, previous_binding);
         }
-        if meta_stat.dev() != cap.device_id {
-            return Err(StorageError::VolumeInvalid {
-                message: "volume metadata crosses filesystem boundary".to_owned(),
-            });
-        }
-        let meta = self.read_metadata()?;
-
-        // Verify all canonical subdirectories (`recordings/`, `logs/`, `updates/`, `.miro-ego/*`)
-        // do not escape the recording volume via symlinks or cross-device mounts.
-        let canonical_dirs = [
-            self.paths.recordings_dir(),
-            self.paths.logs_dir(),
-            self.paths.updates_dir(),
-            self.paths.hidden_meta_dir(),
-            self.paths.index_dir(),
-            self.paths.staging_dir(),
-            self.paths.quarantine_dir(),
-            self.paths.audit_dir(),
-            self.paths.receipts_dir(),
-            self.paths.telemetry_dir(),
-        ];
-        for dir in &canonical_dirs {
-            match fs::symlink_metadata(dir) {
-                Ok(dir_meta) => {
-                    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-                        return Err(StorageError::VolumeInvalid {
-                            message: format!(
-                                "canonical volume directory must not be a symlink or file: {}",
-                                dir.display()
-                            ),
-                        });
-                    }
-                    if dir_meta.dev() != cap.device_id {
-                        return Err(StorageError::VolumeInvalid {
-                            message: format!(
-                                "canonical volume directory crosses filesystem boundary: {}",
-                                dir.display()
-                            ),
-                        });
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(StorageError::io(
-                        "volume_dir_stat_failed",
-                        format!("stat canonical volume directory {}", dir.display()),
-                        err,
-                    ));
-                }
-            }
-        }
-
-        let generation_id = match previous_binding {
-            Some((prev_vol_id, prev_dev, prev_mount_id, prev_gen))
-                if prev_vol_id == meta.volume_id
-                    && prev_dev == cap.device_id
-                    && prev_mount_id == cap.mount_identity
-                    && is_valid_uuid_v4(prev_gen) =>
-            {
-                prev_gen.to_owned()
-            }
-            _ => new_uuid_v4(),
+        let cached_opt = match self.cached_admission.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
         };
+        if let Some(cached) = cached_opt
+            && cached.mount_dev_id == cap.device_id
+            && cached.mount_root_ino == root_ino
+            && cached.mount_identity == cap.mount_identity
+            && let Ok(meta_sig) =
+                stat_volume_metadata_sig(&self.paths.volume_metadata_file(), cap.device_id)
+            && meta_sig == cached.meta_sig
+        {
+            let generation_id = resolve_generation_id(
+                previous_binding,
+                &cached.volume_id,
+                cap.device_id,
+                &cap.mount_identity,
+            );
+            return Ok(VolumeAdmission {
+                mountpoint: self.paths.mountpoint().to_path_buf(),
+                volume_id: cached.volume_id,
+                generation_id,
+                label: cached.label,
+                uuid: cached.uuid,
+                partuuid: cached.partuuid,
+                device_id: cap.device_id,
+                mount_identity: cap.mount_identity,
+                is_exfat: cap.is_exfat,
+                total_bytes: cap.total_bytes,
+                available_bytes: cap.available_bytes,
+                available_inodes: cap.available_inodes,
+                writable: cap.writable,
+            });
+        }
+        self.invalidate_admission_cache();
+        self.admit_with_capacity(cap, root_ino, previous_binding)
+    }
 
-        Ok(VolumeAdmission {
-            mountpoint: self.paths.mountpoint().to_path_buf(),
-            volume_id: meta.volume_id,
-            generation_id,
-            label: meta.label,
-            uuid: meta
-                .uuid
-                .or(phys.uuid)
-                .or_else(|| self.policy.expected_uuid.clone())
-                .unwrap_or_default(),
-            partuuid: meta
-                .partuuid
-                .or(phys.partuuid)
-                .or_else(|| self.policy.expected_partuuid.clone())
-                .unwrap_or_default(),
-            device_id: cap.device_id,
-            mount_identity: cap.mount_identity,
-            is_exfat: cap.is_exfat,
-            total_bytes: cap.total_bytes,
-            available_bytes: cap.available_bytes,
-            available_inodes: cap.available_inodes,
-            writable: cap.writable,
-        })
+    fn admit_with_capacity(
+        &self,
+        cap: FsCapacity,
+        root_ino: u64,
+        previous_binding: Option<(&str, u64, &str, &str)>,
+    ) -> StorageResult<VolumeAdmission> {
+        let full_res: StorageResult<(VolumeAdmission, VolumeMetaFileSig)> = (|| {
+            let phys = self.verify_physical_identity(cap.device_id)?;
+            let meta_path = self.paths.volume_metadata_file();
+            let meta_sig = stat_volume_metadata_sig(&meta_path, cap.device_id)?;
+            let meta = self.read_metadata()?;
+
+            // Verify all canonical subdirectories (`recordings/`, `logs/`, `updates/`, `.miro-ego/*`)
+            // do not escape the recording volume via symlinks or cross-device mounts.
+            let canonical_dirs = [
+                self.paths.recordings_dir(),
+                self.paths.logs_dir(),
+                self.paths.updates_dir(),
+                self.paths.hidden_meta_dir(),
+                self.paths.index_dir(),
+                self.paths.staging_dir(),
+                self.paths.quarantine_dir(),
+                self.paths.audit_dir(),
+                self.paths.receipts_dir(),
+                self.paths.telemetry_dir(),
+            ];
+            for dir in &canonical_dirs {
+                match fs::symlink_metadata(dir) {
+                    Ok(dir_meta) => {
+                        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                            return Err(StorageError::VolumeInvalid {
+                                message: format!(
+                                    "canonical volume directory must not be a symlink or file: {}",
+                                    dir.display()
+                                ),
+                            });
+                        }
+                        if dir_meta.dev() != cap.device_id {
+                            return Err(StorageError::VolumeInvalid {
+                                message: format!(
+                                    "canonical volume directory crosses filesystem boundary: {}",
+                                    dir.display()
+                                ),
+                            });
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(StorageError::io(
+                            "volume_dir_stat_failed",
+                            format!("stat canonical volume directory {}", dir.display()),
+                            err,
+                        ));
+                    }
+                }
+            }
+
+            let generation_id = resolve_generation_id(
+                previous_binding,
+                &meta.volume_id,
+                cap.device_id,
+                &cap.mount_identity,
+            );
+
+            Ok((
+                VolumeAdmission {
+                    mountpoint: self.paths.mountpoint().to_path_buf(),
+                    volume_id: meta.volume_id,
+                    generation_id,
+                    label: meta.label,
+                    uuid: meta
+                        .uuid
+                        .or(phys.uuid)
+                        .or_else(|| self.policy.expected_uuid.clone())
+                        .unwrap_or_default(),
+                    partuuid: meta
+                        .partuuid
+                        .or(phys.partuuid)
+                        .or_else(|| self.policy.expected_partuuid.clone())
+                        .unwrap_or_default(),
+                    device_id: cap.device_id,
+                    mount_identity: cap.mount_identity,
+                    is_exfat: cap.is_exfat,
+                    total_bytes: cap.total_bytes,
+                    available_bytes: cap.available_bytes,
+                    available_inodes: cap.available_inodes,
+                    writable: cap.writable,
+                },
+                meta_sig,
+            ))
+        })();
+
+        match full_res {
+            Ok((admission, meta_sig)) => {
+                if !self.is_volume_released() {
+                    let entry = CachedVolumeAdmission {
+                        mount_dev_id: admission.device_id,
+                        mount_root_ino: root_ino,
+                        mount_identity: admission.mount_identity.clone(),
+                        meta_sig,
+                        volume_id: admission.volume_id.clone(),
+                        label: admission.label.clone(),
+                        uuid: admission.uuid.clone(),
+                        partuuid: admission.partuuid.clone(),
+                    };
+                    match self.cached_admission.lock() {
+                        Ok(mut guard) => *guard = Some(entry),
+                        Err(poisoned) => *poisoned.into_inner() = Some(entry),
+                    }
+                }
+                Ok(admission)
+            }
+            Err(err) => {
+                self.invalidate_admission_cache();
+                Err(err)
+            }
+        }
     }
 
     /// Check storage reserve thresholds on `/data` (and optional system disk).
@@ -1158,6 +1327,7 @@ impl VolumeManager for ExfatVolumeManager {
     }
 
     fn ensure_layout(&self) -> StorageResult<bool> {
+        self.invalidate_admission_cache();
         let cap = self.inspect_capacity_checked()?;
         let _ = self.verify_physical_identity(cap.device_id)?;
         let dirs = [
@@ -1217,6 +1387,25 @@ impl VolumeManager for ExfatVolumeManager {
             })?;
         let _ = fsync_directory(self.paths.mountpoint());
         Ok(hidden_applied)
+    }
+}
+
+fn resolve_generation_id(
+    previous_binding: Option<(&str, u64, &str, &str)>,
+    volume_id: &str,
+    device_id: u64,
+    mount_identity: &str,
+) -> String {
+    match previous_binding {
+        Some((prev_vol_id, prev_dev, prev_mount_id, prev_gen))
+            if prev_vol_id == volume_id
+                && prev_dev == device_id
+                && prev_mount_id == mount_identity
+                && is_valid_uuid_v4(prev_gen) =>
+        {
+            prev_gen.to_owned()
+        }
+        _ => new_uuid_v4(),
     }
 }
 
@@ -1283,8 +1472,10 @@ mod tests {
     struct CountingProbe {
         cap: Mutex<FsCapacity>,
         sys: Mutex<(u64, u64)>,
+        phys: Mutex<PhysicalVolumeIdentity>,
         volume_probes: AtomicUsize,
         system_probes: AtomicUsize,
+        physical_probes: AtomicUsize,
     }
 
     impl CountingProbe {
@@ -1303,14 +1494,17 @@ mod tests {
                     mounted: true,
                 }),
                 sys: Mutex::new((4 * 1024 * 1024 * 1024, 50_000)),
+                phys: Mutex::new(PhysicalVolumeIdentity::default()),
                 volume_probes: AtomicUsize::new(0),
                 system_probes: AtomicUsize::new(0),
+                physical_probes: AtomicUsize::new(0),
             }
         }
 
         fn reset_counts(&self) {
             self.volume_probes.store(0, Ordering::SeqCst);
             self.system_probes.store(0, Ordering::SeqCst);
+            self.physical_probes.store(0, Ordering::SeqCst);
         }
 
         fn counts(&self) -> (usize, usize) {
@@ -1318,6 +1512,10 @@ mod tests {
                 self.volume_probes.load(Ordering::SeqCst),
                 self.system_probes.load(Ordering::SeqCst),
             )
+        }
+
+        fn physical_probe_count(&self) -> usize {
+            self.physical_probes.load(Ordering::SeqCst)
         }
     }
 
@@ -1330,6 +1528,15 @@ mod tests {
         fn probe_system(&self, _state_root: &Path) -> io::Result<(u64, u64)> {
             self.system_probes.fetch_add(1, Ordering::SeqCst);
             Ok(*self.sys.lock().unwrap())
+        }
+
+        fn probe_physical_identity(
+            &self,
+            _mountpoint: &Path,
+            _device_id: u64,
+        ) -> PhysicalVolumeIdentity {
+            self.physical_probes.fetch_add(1, Ordering::SeqCst);
+            self.phys.lock().unwrap().clone()
         }
     }
 
@@ -1405,6 +1612,126 @@ mod tests {
         assert!(!sys_low.ok);
         assert_eq!(sys_low.code, "insufficient_space");
         assert_eq!(probe.counts(), (0, 1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn admit_cached_reuses_validated_mount_and_invalidates_on_mount_change_ro_safeswap_or_meta_edit()
+     {
+        let seq = VOL_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-vol-cache-unit-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let paths = DataVolumePaths::new(&root);
+        let mut policy = VolumePolicy::production(2 * 1024 * 1024 * 1024, 1024);
+        policy.system_state_root = None;
+        let probe = Arc::new(CountingProbe::new(&root, 16 * 1024 * 1024 * 1024));
+        let mgr = ExfatVolumeManager::with_probe(
+            paths.clone(),
+            policy,
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        );
+        let _ = mgr.ensure_layout().unwrap();
+
+        // 1. Initial full admit populates cache (1 volume probe, 1 physical identity probe).
+        probe.reset_counts();
+        let adm1 = mgr.admit(None).unwrap();
+        assert_eq!(probe.counts(), (1, 0));
+        assert_eq!(probe.physical_probe_count(), 1);
+
+        // 2. Steady-state admit_cached hits cache: 1 live volume probe, 0 physical identity probes,
+        //    preserves generation_id for matching binding, and reflects fresh available_bytes.
+        probe.reset_counts();
+        probe.cap.lock().unwrap().available_bytes = 12 * 1024 * 1024 * 1024;
+        let binding = (
+            adm1.volume_id.as_str(),
+            adm1.device_id,
+            adm1.mount_identity.as_str(),
+            adm1.generation_id.as_str(),
+        );
+        let adm2 = mgr.admit_cached(Some(binding)).unwrap();
+        assert_eq!(probe.counts(), (1, 0));
+        assert_eq!(probe.physical_probe_count(), 0);
+        assert_eq!(adm2.volume_id, adm1.volume_id);
+        assert_eq!(adm2.generation_id, adm1.generation_id);
+        assert_eq!(adm2.available_bytes, 12 * 1024 * 1024 * 1024);
+
+        // 3. Mount identity change (remount) invalidates cache and forces full re-validation
+        //    with a fresh generation_id, STILL probing volume only once!
+        probe.reset_counts();
+        probe.cap.lock().unwrap().mount_identity = "mount:remounted:999".to_owned();
+        let adm3 = mgr.admit_cached(Some(binding)).unwrap();
+        assert_eq!(probe.counts(), (1, 0));
+        assert_eq!(probe.physical_probe_count(), 1);
+        assert_ne!(adm3.generation_id, adm1.generation_id);
+
+        // 4. SafeSwap release invalidates cache immediately even on the same mount identity.
+        mgr.set_volume_released(true);
+        mgr.set_volume_released(false);
+        probe.reset_counts();
+        let binding3 = (
+            adm3.volume_id.as_str(),
+            adm3.device_id,
+            adm3.mount_identity.as_str(),
+            adm3.generation_id.as_str(),
+        );
+        let adm4 = mgr.admit_cached(Some(binding3)).unwrap();
+        assert_eq!(probe.counts(), (1, 0));
+        assert_eq!(probe.physical_probe_count(), 1);
+        assert_eq!(adm4.generation_id, adm3.generation_id);
+
+        // 5. Read-only flip fails closed immediately and invalidates cache.
+        probe.reset_counts();
+        {
+            let mut cap = probe.cap.lock().unwrap();
+            cap.read_only = true;
+            cap.writable = false;
+        }
+        assert_eq!(
+            mgr.admit_cached(Some(binding3)).unwrap_err().code(),
+            "storage_unavailable"
+        );
+        {
+            let mut cap = probe.cap.lock().unwrap();
+            cap.read_only = false;
+            cap.writable = true;
+        }
+        probe.reset_counts();
+        let _ = mgr.admit_cached(Some(binding3)).unwrap();
+        assert_eq!(
+            probe.physical_probe_count(),
+            1,
+            "cache must be cleared after RO error"
+        );
+
+        // 6. Unmount fails closed immediately and invalidates cache.
+        probe.cap.lock().unwrap().mounted = false;
+        assert_eq!(
+            mgr.admit_cached(Some(binding3)).unwrap_err().code(),
+            "storage_unavailable"
+        );
+        probe.cap.lock().unwrap().mounted = true;
+        probe.reset_counts();
+        let _ = mgr.admit_cached(Some(binding3)).unwrap();
+        assert_eq!(
+            probe.physical_probe_count(),
+            1,
+            "cache must be cleared after unmount"
+        );
+
+        // 7. Corrupting volume.json invalidates cache and fails closed with volume_invalid.
+        fs::write(paths.volume_metadata_file(), b"{broken").unwrap();
+        probe.reset_counts();
+        assert_eq!(
+            mgr.admit_cached(Some(binding3)).unwrap_err().code(),
+            "volume_invalid"
+        );
+        assert_eq!(probe.physical_probe_count(), 1);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -13,6 +13,7 @@ use crate::catalog::{
 use crate::recovery::{
     build_manifest_encoding_json, cleanup_empty_date_parent, is_transient_storage_error,
     publish_staging_directory, quarantine_session_directory, remove_control_markers_with_logs,
+    write_manifest_for_publish,
 };
 use crate::util::{now_rfc3339_utc, sha256_hex};
 use crate::{StorageError, StorageResult};
@@ -23,7 +24,7 @@ use miro_ego_core::config::VideoCodec;
 use miro_ego_core::ids::new_uuid_v7;
 use miro_ego_core::paths::DataVolumePaths;
 use miro_ego_core::sys::fs::{
-    fsync_directory, is_exfat_or_msdos, open_directory_safe, read_bounded_json, write_bytes_atomic,
+    fsync_directory, is_exfat_or_msdos, open_directory_safe, read_bounded_json,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -534,8 +535,13 @@ impl CaptureCoordinator {
         // `verify_device_session_artifacts` pass on `&final_root` right after atomic publish and
         // control-marker cleanup (quarantining `&final_root` on any mismatch) rather than
         // re-parsing and re-statting every artifact twice.
+        //
+        // On exFAT, `write_manifest_for_publish` flushes `manifest.json` file contents via
+        // `file.sync_all()` with `sync_dir = false` because `publish_staging_directory`
+        // immediately renames `staging -> final` and calls `fsync_directory` (`syncfs(/data)`),
+        // durably committing both in a single `syncfs(/data)`.
         let manifest_path = staging_root.join("manifest.json");
-        write_bytes_atomic(&manifest_path, &manifest_bytes, 0o640, true).map_err(|err| {
+        write_manifest_for_publish(staging_root, &manifest_bytes).map_err(|err| {
             StorageError::io("manifest_write_failed", "write sealed manifest.json", err)
         })?;
 

@@ -1304,14 +1304,7 @@ impl BinarySessionCatalog {
     fn append_wal_mutation(&self, op: &WalMutation, base_revision_seq: u64) -> StorageResult<()> {
         let wal_path = self.paths.catalog_wal_file();
         let frame = encode_wal_frame(op)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(0o640)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&wal_path)
-            .map_err(|err| StorageError::io("catalog_wal_open", "open catalog.wal", err))?;
+        let (mut file, wal_created) = open_or_create_catalog_wal(&wal_path)?;
         let st = fstat(file.as_raw_fd())
             .map_err(|err| StorageError::io("catalog_wal_stat", "fstat catalog.wal", err))?;
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
@@ -1355,22 +1348,28 @@ impl BinarySessionCatalog {
             }
             file.write_all(&frame)
                 .map_err(|err| StorageError::io("catalog_wal_write", "append wal frame", err))?;
-            if cur_len == 0 {
-                file.sync_all().map_err(|err| {
-                    StorageError::io("catalog_wal_sync", "fsync new catalog.wal", err)
-                })?;
-                fsync_directory(&self.paths.index_dir()).map_err(|err| {
-                    StorageError::io(
-                        "catalog_wal_dir_sync",
-                        "fsync index dir after creating catalog.wal",
-                        err,
-                    )
-                })?;
-            } else {
-                file.sync_data().map_err(|err| {
-                    StorageError::io("catalog_wal_sync", "fdatasync catalog.wal", err)
-                })?;
-            }
+            sync_wal_append_with(
+                needs_wal_dir_sync(wal_created, cur_len),
+                || {
+                    file.sync_all().map_err(|err| {
+                        StorageError::io("catalog_wal_sync", "fsync new catalog.wal", err)
+                    })
+                },
+                || {
+                    file.sync_data().map_err(|err| {
+                        StorageError::io("catalog_wal_sync", "fdatasync catalog.wal", err)
+                    })
+                },
+                || {
+                    fsync_directory(&self.paths.index_dir()).map_err(|err| {
+                        StorageError::io(
+                            "catalog_wal_dir_sync",
+                            "fsync index dir after creating catalog.wal",
+                            err,
+                        )
+                    })
+                },
+            )?;
             Ok(())
         })();
         if let Err(err) = write_res {
@@ -1397,10 +1396,14 @@ impl BinarySessionCatalog {
                 StorageError::io("catalog_dir_create_failed", "create catalog index dir", err)
             })?;
         }
-        write_bytes_atomic(&self.paths.catalog_file(), bytes, 0o640, true).map_err(|err| {
-            StorageError::io("catalog_write_failed", "write catalog.bin atomically", err)
-        })?;
-        match fs::remove_file(self.paths.catalog_wal_file()) {
+        let wal_path = self.paths.catalog_wal_file();
+        let wal_exists = fs::symlink_metadata(&wal_path).is_ok();
+        let on_exfat = catalog_dir_is_exfat_or_msdos(&index_dir);
+        let sync_snapshot_dir = compact_snapshot_sync_dir(on_exfat, wal_exists);
+        write_bytes_atomic(&self.paths.catalog_file(), bytes, 0o640, sync_snapshot_dir).map_err(
+            |err| StorageError::io("catalog_write_failed", "write catalog.bin atomically", err),
+        )?;
+        match fs::remove_file(&wal_path) {
             Ok(()) => {
                 fsync_directory(&index_dir).map_err(|err| {
                     StorageError::io(
@@ -1410,8 +1413,21 @@ impl BinarySessionCatalog {
                     )
                 })?;
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if !sync_snapshot_dir {
+                    fsync_directory(&index_dir).map_err(|sync_err| {
+                        StorageError::io(
+                            "catalog_snapshot_dir_sync",
+                            "fsync index dir after writing catalog.bin",
+                            sync_err,
+                        )
+                    })?;
+                }
+            }
             Err(err) => {
+                if !sync_snapshot_dir {
+                    let _ = fsync_directory(&index_dir);
+                }
                 return Err(StorageError::io(
                     "catalog_wal_remove_failed",
                     "remove compacted catalog.wal",
@@ -1526,6 +1542,79 @@ impl BinarySessionCatalog {
         *guard = staged;
         Ok(count)
     }
+}
+
+fn open_or_create_catalog_wal(wal_path: &Path) -> StorageResult<(File, bool)> {
+    let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    match OpenOptions::new()
+        .read(true)
+        .append(true)
+        .custom_flags(flags)
+        .open(wal_path)
+    {
+        Ok(file) => Ok((file, false)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => match OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .mode(0o640)
+            .custom_flags(flags)
+            .open(wal_path)
+        {
+            Ok(file) => Ok((file, true)),
+            Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .custom_flags(flags)
+                    .open(wal_path)
+                    .map_err(|open_err| {
+                        StorageError::io("catalog_wal_open", "open catalog.wal", open_err)
+                    })?;
+                Ok((file, false))
+            }
+            Err(create_err) => Err(StorageError::io(
+                "catalog_wal_open",
+                "create catalog.wal",
+                create_err,
+            )),
+        },
+        Err(err) => Err(StorageError::io(
+            "catalog_wal_open",
+            "open catalog.wal",
+            err,
+        )),
+    }
+}
+
+fn needs_wal_dir_sync(wal_created: bool, cur_len: u64) -> bool {
+    wal_created || cur_len == 0
+}
+
+fn sync_wal_append_with(
+    needs_dir_sync: bool,
+    sync_all: impl FnOnce() -> StorageResult<()>,
+    sync_data: impl FnOnce() -> StorageResult<()>,
+    sync_dir: impl FnOnce() -> StorageResult<()>,
+) -> StorageResult<()> {
+    if needs_dir_sync {
+        sync_all()?;
+        sync_dir()?;
+    } else {
+        sync_data()?;
+    }
+    Ok(())
+}
+
+fn compact_snapshot_sync_dir(on_exfat: bool, wal_exists: bool) -> bool {
+    !(on_exfat && wal_exists)
+}
+
+fn catalog_dir_is_exfat_or_msdos(path: &Path) -> bool {
+    open_directory_safe(path)
+        .ok()
+        .and_then(|dir| is_exfat_or_msdos(dir.as_raw_fd()).ok())
+        .unwrap_or(false)
 }
 
 fn is_persist_ignorable_on_rebuild(err: &StorageError) -> bool {
@@ -4093,4 +4182,153 @@ fn validate_v1_video_imu_frames_audio(obj: &Map<String, Value>) -> StorageResult
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static CAT_UNIT_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn sample_indexed_session(rel: &str, started_at: &str) -> IndexedSession {
+        let sid = miro_ego_core::ids::new_uuid_v7();
+        let tid = miro_ego_core::ids::new_uuid_v7();
+        IndexedSession {
+            session_id: sid,
+            take_id: tid,
+            take_sequence: 1,
+            continuation_of: None,
+            display_name: "Unit Catalog Session".to_owned(),
+            device: SessionDeviceIdentity {
+                device_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+                device_label: "Miro-Ego-Test".to_owned(),
+            },
+            relative_dir: rel.to_owned(),
+            started_at: started_at.to_owned(),
+            ended_at: started_at.to_owned(),
+            duration_seconds: 1.0,
+            total_bytes: 1024,
+            manifest_sha256: "a".repeat(64),
+            state: SessionState::Sealed,
+            recovered_prefix: false,
+            verification: None,
+        }
+    }
+
+    #[test]
+    fn wal_sync_skips_dir_fsync_when_wal_already_exists_and_compact_coalesces_exfat_syncfs() {
+        // 1. New WAL creation (wal_created=true, cur_len=0) runs sync_all + sync_dir.
+        assert!(needs_wal_dir_sync(true, 0));
+        assert!(needs_wal_dir_sync(false, 0));
+        assert!(!needs_wal_dir_sync(false, 128));
+
+        let (mut all_n, mut data_n, mut dir_n) = (0_usize, 0_usize, 0_usize);
+        sync_wal_append_with(
+            needs_wal_dir_sync(true, 0),
+            || {
+                all_n += 1;
+                Ok(())
+            },
+            || {
+                data_n += 1;
+                Ok(())
+            },
+            || {
+                dir_n += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((all_n, data_n, dir_n), (1, 0, 1));
+
+        // 2. Existing 0-byte WAL (e.g. truncated after a prior failed create) also runs
+        //    sync_all + sync_dir when writing the WAL v2 header to a potentially unsynced entry.
+        sync_wal_append_with(
+            needs_wal_dir_sync(false, 0),
+            || {
+                all_n += 1;
+                Ok(())
+            },
+            || {
+                data_n += 1;
+                Ok(())
+            },
+            || {
+                dir_n += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((all_n, data_n, dir_n), (2, 0, 2));
+
+        // 3. Steady-state existing non-empty WAL append runs ONLY sync_data (zero sync_all,
+        //    zero dir fsync / syncfs).
+        sync_wal_append_with(
+            needs_wal_dir_sync(false, 128),
+            || {
+                all_n += 1;
+                Ok(())
+            },
+            || {
+                data_n += 1;
+                Ok(())
+            },
+            || {
+                dir_n += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!((all_n, data_n, dir_n), (2, 1, 2));
+
+        // 3. Snapshot compaction skips intermediate snapshot dir-sync ONLY on exFAT when WAL exists.
+        assert!(!compact_snapshot_sync_dir(true, true));
+        assert!(compact_snapshot_sync_dir(true, false));
+        assert!(compact_snapshot_sync_dir(false, true));
+        assert!(compact_snapshot_sync_dir(false, false));
+
+        // 4. open_or_create_catalog_wal accurately reports newly-created vs pre-existing WAL
+        //    across steady-state appends and post-compaction recreation.
+        let seq = CAT_UNIT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-cat-wal-unit-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let paths = DataVolumePaths::new(&root);
+        fs::create_dir_all(paths.recordings_dir()).unwrap();
+        fs::create_dir_all(paths.index_dir()).unwrap();
+
+        let wal_path = paths.catalog_wal_file();
+        let (_f1, created1) = open_or_create_catalog_wal(&wal_path).unwrap();
+        assert!(created1, "first open must create catalog.wal");
+        let (_f2, created2) = open_or_create_catalog_wal(&wal_path).unwrap();
+        assert!(!created2, "subsequent open must reuse existing catalog.wal");
+        let _ = fs::remove_file(&wal_path);
+
+        // 5. End-to-end admit + reopen + compact round-trip through BinarySessionCatalog.
+        let cat = BinarySessionCatalog::open(paths.clone()).unwrap();
+        assert!(!wal_path.exists());
+        let s1 = sample_indexed_session("2026-12-02/10-00-00", "2026-12-02T10:00:00Z");
+        let s2 = sample_indexed_session("2026-12-02/10-01-00", "2026-12-02T10:01:00Z");
+        cat.admit_indexed_session(s1.clone()).unwrap();
+        assert!(wal_path.is_file());
+        let wal_len_after_1 = fs::metadata(&wal_path).unwrap().len();
+        cat.admit_indexed_session(s2.clone()).unwrap();
+        let wal_len_after_2 = fs::metadata(&wal_path).unwrap().len();
+        assert!(wal_len_after_2 > wal_len_after_1);
+
+        let ro = BinarySessionCatalog::open_read_only(paths.clone()).unwrap();
+        assert!(ro.get_indexed_session(&s1.session_id).unwrap().is_some());
+        assert!(ro.get_indexed_session(&s2.session_id).unwrap().is_some());
+
+        cat.compact().unwrap();
+        assert!(!wal_path.exists());
+        let ro2 = BinarySessionCatalog::open_read_only(paths).unwrap();
+        assert!(ro2.get_indexed_session(&s1.session_id).unwrap().is_some());
+        assert!(ro2.get_indexed_session(&s2.session_id).unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

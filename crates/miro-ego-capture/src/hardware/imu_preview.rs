@@ -23,6 +23,7 @@ struct State {
     stop: bool,
     latest: Option<(Instant, ImuObservation)>,
     last_consumer_read: Option<Instant>,
+    active_collector: Option<Arc<Collector>>,
 }
 
 fn poll_interval_for_state(state: &State, now: Instant) -> Duration {
@@ -54,6 +55,7 @@ impl Preview {
             state.stop = false;
             state.latest = None;
             state.last_consumer_read = None;
+            state.active_collector = None;
         }
         let shared = Arc::clone(&self.state);
         if let Ok(handle) = thread::Builder::new()
@@ -69,26 +71,51 @@ impl Preview {
                         config.selector,
                         Some(config.stale_poll_interval),
                     ) {
-                        while !stopped(&shared) {
-                            match collector.read(config.timeout.min(Duration::from_millis(200))) {
-                                Ok(observation) => {
-                                    if let Ok(mut state) = shared.0.lock() {
-                                        let now = Instant::now();
-                                        if !state.stop {
-                                            state.latest = Some((now, observation));
+                        let collector = Arc::new(collector);
+                        let registered = if let Ok(mut state) = shared.0.lock() {
+                            if state.stop {
+                                false
+                            } else {
+                                state.active_collector = Some(Arc::clone(&collector));
+                                true
+                            }
+                        } else {
+                            false
+                        };
+                        if registered {
+                            while !stopped(&shared) {
+                                match collector.read(config.timeout.min(Duration::from_millis(200)))
+                                {
+                                    Ok(observation) => {
+                                        if let Ok(mut state) = shared.0.lock() {
+                                            let now = Instant::now();
+                                            if !state.stop {
+                                                state.latest = Some((now, observation));
+                                            }
+                                            // Poll at 50 Hz while a UI/API consumer is reading and back
+                                            // off to 2 Hz when idle so USB EP0 control traffic stays minimal.
+                                            let wait_for = poll_interval_for_state(&state, now);
+                                            let _ =
+                                                shared.1.wait_timeout_while(state, wait_for, |s| {
+                                                    !(s.stop
+                                                        || (wait_for == IDLE_POLL_INTERVAL
+                                                            && poll_interval_for_state(
+                                                                s,
+                                                                Instant::now(),
+                                                            ) == ACTIVE_POLL_INTERVAL))
+                                                });
                                         }
-                                        // Poll at 50 Hz while a UI/API consumer is reading and back
-                                        // off to 2 Hz when idle so USB EP0 control traffic stays minimal.
-                                        let wait_for = poll_interval_for_state(&state, now);
-                                        let _ = shared.1.wait_timeout_while(state, wait_for, |s| {
-                                            !(s.stop
-                                                || (wait_for == IDLE_POLL_INTERVAL
-                                                    && poll_interval_for_state(s, Instant::now())
-                                                        == ACTIVE_POLL_INTERVAL))
-                                        });
                                     }
+                                    Err(_) => break,
                                 }
-                                Err(_) => break,
+                            }
+                            if let Ok(mut state) = shared.0.lock()
+                                && state
+                                    .active_collector
+                                    .as_ref()
+                                    .is_some_and(|c| Arc::ptr_eq(c, &collector))
+                            {
+                                state.active_collector = None;
                             }
                         }
                         collector.close();
@@ -111,15 +138,23 @@ impl Preview {
     }
 
     pub fn stop(&self) {
-        // Serialize stop/start, and release the state mutex before joining.
+        // Serialize stop/start, pre-close any active collector to immediately wake an in-flight
+        // stale-poll wait before joining, and release the state mutex before joining.
         let Ok(mut worker) = self.worker.lock() else {
             return;
         };
-        if let Ok(mut state) = self.state.0.lock() {
+        let active_collector = if let Ok(mut state) = self.state.0.lock() {
             state.stop = true;
             state.latest = None;
             state.last_consumer_read = None;
+            let active = state.active_collector.take();
             self.state.1.notify_all();
+            active
+        } else {
+            None
+        };
+        if let Some(collector) = active_collector {
+            collector.close();
         }
         if let Some(worker) = worker.take() {
             let _ = worker.join();
@@ -225,5 +260,19 @@ mod tests {
             assert!(preview.worker.lock().unwrap().is_none());
             assert!(preview.latest().is_none());
         }
+    }
+
+    #[test]
+    fn stop_pre_closes_active_collector_before_joining_worker() {
+        let preview = Preview::default();
+        let collector = Arc::new(Collector::test_with_fd(None));
+        preview.state.0.lock().unwrap().active_collector = Some(Arc::clone(&collector));
+        preview.stop();
+        assert!(preview.state.0.lock().unwrap().active_collector.is_none());
+        let err = collector.read(Duration::from_millis(50)).unwrap_err();
+        assert_eq!(
+            err.code, "invalid_state",
+            "Preview::stop() must close registered active_collector so reads abort immediately"
+        );
     }
 }
