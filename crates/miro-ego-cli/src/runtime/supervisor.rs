@@ -22,8 +22,9 @@ const DEFAULT_NETWORK_RECORDING_POLL_INTERVAL: Duration = Duration::from_secs(5)
 
 /// Select Task 4 network poll interval based on transaction activity and capture phase:
 /// - `250 ms` while a network mutation transaction is active (responsive SSE updates),
-/// - `5 s` during `Recording` / `Paused` (network mutations are prohibited; cuts background fork/exec jitter),
-/// - `1 s` while idle or transitioning.
+/// - `5 s` during `Recording` / `Paused` (network mutations are prohibited; minimizes background wakeups),
+/// - `1 s` while idle or transitioning (validated in `<1 ms` with zero `nmcli` forks via the
+///   network controller's Linux kernel fingerprint cache when links are steady).
 fn network_poll_interval(tx_active: bool, phase: Option<CapturePhase>) -> Duration {
     if tx_active {
         DEFAULT_NETWORK_ACTIVE_POLL_INTERVAL

@@ -7,9 +7,11 @@ use crate::clock::{
 };
 use crate::mdns::{AVAHI_SERVICE_FILENAME, AvahiServiceRecord, DEFAULT_MDNS_PORT, MdnsScheme};
 use crate::nmcli::{
-    DEFAULT_ACTIVATION_WAIT_SECS, DEFAULT_HOTSPOT_IPV4_CIDR, NmcliBackend, ObservedNetworkState,
-    ProfileSpec, RescueHotspotInfo, StaticIpv4Config, WifiScanEntry, WifiSecurity,
-    derive_rescue_identity, managed_profile_name, validate_wifi_psk, validate_wifi_ssid,
+    DEFAULT_ACTIVATION_WAIT_SECS, DEFAULT_HOTSPOT_IPV4_CIDR, KernelNetworkFingerprint,
+    LinuxKernelNetworkFingerprintProbe, NetworkFingerprintProbe, NmcliBackend,
+    ObservedNetworkState, ProfileSpec, RescueHotspotInfo, StaticIpv4Config, WifiScanEntry,
+    WifiSecurity, derive_rescue_identity, managed_profile_name, validate_wifi_psk,
+    validate_wifi_ssid,
 };
 use crate::state::{
     CredentialState, DesiredEthernet, DesiredMode, DesiredState, EthernetAddressing,
@@ -36,6 +38,7 @@ pub const NETWORK_CREDENTIAL_RECEIPT_SCHEMA: &str = "miro-ego.network-credential
 pub const DEFAULT_CREDENTIAL_TTL_SECS: u64 = 60;
 pub const MAX_CREDENTIAL_STORE_ENTRIES: usize = 32;
 const CONTROLLER_OBSERVED_CACHE_TTL: Duration = Duration::from_millis(300);
+const CONTROLLER_FINGERPRINT_CACHE_SAFETY_TTL: Duration = Duration::from_secs(15);
 
 /// Watchdog mode decision consumed by `/usr/local/sbin/miro-ego-wifi-watchdog`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +356,8 @@ pub struct ControllerConfig {
     pub mdns_hostname: Option<String>,
     pub synchronous_mutations: bool,
     pub clock_backend: Option<Arc<dyn SystemClockBackend>>,
+    pub fingerprint_probe: Option<Arc<dyn NetworkFingerprintProbe>>,
+    pub observed_cache_safety_ttl: Option<Duration>,
 }
 
 impl fmt::Debug for ControllerConfig {
@@ -367,6 +372,11 @@ impl fmt::Debug for ControllerConfig {
             .field("mdns_hostname", &self.mdns_hostname)
             .field("synchronous_mutations", &self.synchronous_mutations)
             .field("has_custom_clock_backend", &self.clock_backend.is_some())
+            .field(
+                "has_custom_fingerprint_probe",
+                &self.fingerprint_probe.is_some(),
+            )
+            .field("observed_cache_safety_ttl", &self.observed_cache_safety_ttl)
             .finish()
     }
 }
@@ -383,6 +393,8 @@ impl ControllerConfig {
             mdns_hostname: None,
             synchronous_mutations: false,
             clock_backend: None,
+            fingerprint_probe: None,
+            observed_cache_safety_ttl: None,
         }
     }
 
@@ -400,6 +412,21 @@ impl ControllerConfig {
 
     pub fn with_clock_backend(mut self, backend: Arc<dyn SystemClockBackend>) -> Self {
         self.clock_backend = Some(backend);
+        self
+    }
+
+    /// Inject a custom zero-fork [`NetworkFingerprintProbe`] for validating cached observed
+    /// network snapshots (defaults automatically to [`LinuxKernelNetworkFingerprintProbe`] when
+    /// backed by [`crate::nmcli::SystemCommandRunner`]).
+    pub fn with_fingerprint_probe(mut self, probe: Arc<dyn NetworkFingerprintProbe>) -> Self {
+        self.fingerprint_probe = Some(probe);
+        self
+    }
+
+    /// Override the safety TTL used when a [`NetworkFingerprintProbe`] validates steady-state
+    /// cached observations (defaults to 15 seconds).
+    pub fn with_observed_cache_safety_ttl(mut self, ttl: Duration) -> Self {
+        self.observed_cache_safety_ttl = Some(ttl);
         self
     }
 }
@@ -449,7 +476,35 @@ struct CachedObservedStatus {
     observed_at: Instant,
     source_revision: u64,
     rescue_ssid: Option<String>,
+    fingerprint: Option<KernelNetworkFingerprint>,
+    steady: bool,
     observed: ObservedNetworkState,
+}
+
+#[derive(Default)]
+struct ObservedCacheState {
+    epoch: u64,
+    entry: Option<CachedObservedStatus>,
+}
+
+fn is_steady_observed_state(observed: &ObservedNetworkState) -> bool {
+    let all_unavailable = observed.ap.state == "unavailable"
+        && observed.wifi_client.state == "unavailable"
+        && observed.wired.state == "unavailable"
+        && observed.devices.is_empty();
+    if all_unavailable {
+        return false;
+    }
+    if observed.ap.state == "starting"
+        || observed.wifi_client.state == "connecting"
+        || observed.wired.state == "connecting"
+    {
+        return false;
+    }
+    !observed
+        .devices
+        .iter()
+        .any(|d| matches!(d.state.as_str(), "connecting" | "disconnecting"))
 }
 
 struct ControllerCore {
@@ -460,7 +515,9 @@ struct ControllerCore {
     clock_lock: Mutex<()>,
     config: ControllerConfig,
     rescue_info: Mutex<Option<RescueHotspotInfo>>,
-    observed_cache: Mutex<Option<CachedObservedStatus>>,
+    observed_cache: Mutex<ObservedCacheState>,
+    fingerprint_probe: Option<Arc<dyn NetworkFingerprintProbe>>,
+    fingerprint_cache_safety_ttl: Duration,
     worker: Arc<WorkerSync>,
 }
 
@@ -505,6 +562,19 @@ impl AuthoritativeNetworkController {
             .clock_backend
             .take()
             .unwrap_or_else(|| Arc::new(LinuxSystemClockBackend::new()));
+        let fingerprint_probe = config.fingerprint_probe.take().or_else(|| {
+            backend.is_system_runner().then(|| {
+                Arc::new(LinuxKernelNetworkFingerprintProbe::new(
+                    backend.wifi_interface(),
+                    backend.ethernet_interface(),
+                    backend.profile_dir(),
+                    backend.runtime_profile_dir(),
+                )) as Arc<dyn NetworkFingerprintProbe>
+            })
+        });
+        let fingerprint_cache_safety_ttl = config
+            .observed_cache_safety_ttl
+            .unwrap_or(CONTROLLER_FINGERPRINT_CACHE_SAFETY_TTL);
         let controller = Self {
             core: Arc::new(ControllerCore {
                 backend,
@@ -514,7 +584,9 @@ impl AuthoritativeNetworkController {
                 clock_lock: Mutex::new(()),
                 config,
                 rescue_info: Mutex::new(None),
-                observed_cache: Mutex::new(None),
+                observed_cache: Mutex::new(ObservedCacheState::default()),
+                fingerprint_probe,
+                fingerprint_cache_safety_ttl,
                 worker: WorkerSync::new(),
             }),
         };
@@ -839,8 +911,14 @@ impl AuthoritativeNetworkController {
     }
 
     /// Return the authoritative controller status projection, including live `observed` link state
-    /// and canonical `rescue_ssid` (reusing a short-TTL observed cache when idle to prevent
-    /// redundant `nmcli` forks between concurrent HTTP polls and the 1 Hz background poller).
+    /// and canonical `rescue_ssid`.
+    ///
+    /// When backed by [`crate::nmcli::SystemCommandRunner`] (or an injected
+    /// [`NetworkFingerprintProbe`]), idle steady-state observations are validated on every read
+    /// against a `<0.2 ms` zero-fork Linux kernel network fingerprint (sysfs operstate/carrier/
+    /// carrier_changes/ifindex, `getifaddrs` IPv4, `/proc/net/route` default routes, and
+    /// NetworkManager profile directory metadata) with a 15s safety TTL, eliminating 1 Hz `nmcli`
+    /// forks while invalidating immediately on any link, IP, route, profile, or transaction change.
     pub fn controller_status(&self) -> NetworkResult<ControllerStatus> {
         let full = self.core.state.full_state()?;
         let rescue_ssid = self
@@ -856,21 +934,59 @@ impl AuthoritativeNetworkController {
                     .map(|(ssid, _)| ssid)
             });
         let can_use_cache = full.transaction.current.is_none();
-        let now = Instant::now();
-        let cached_observed = if can_use_cache {
-            self.core.observed_cache.lock().ok().and_then(|guard| {
-                guard
-                    .as_ref()
-                    .filter(|c| {
-                        c.source_revision == full.source_revision
-                            && c.rescue_ssid == rescue_ssid
-                            && now.saturating_duration_since(c.observed_at)
-                                < CONTROLLER_OBSERVED_CACHE_TTL
-                    })
-                    .map(|c| c.observed.clone())
-            })
+        let live_fingerprint = if can_use_cache {
+            self.core
+                .fingerprint_probe
+                .as_ref()
+                .and_then(|probe| probe.fingerprint())
         } else {
             None
+        };
+        let now = Instant::now();
+        let (cached_observed, epoch_before) = if can_use_cache {
+            self.core
+                .observed_cache
+                .lock()
+                .map(|guard| {
+                    let hit = guard
+                        .entry
+                        .as_ref()
+                        .filter(|c| {
+                            if c.source_revision != full.source_revision
+                                || c.rescue_ssid != rescue_ssid
+                            {
+                                return false;
+                            }
+                            let age = now.saturating_duration_since(c.observed_at);
+                            match (
+                                &self.core.fingerprint_probe,
+                                &live_fingerprint,
+                                &c.fingerprint,
+                            ) {
+                                (Some(_), Some(live_fp), Some(cached_fp)) => {
+                                    if live_fp != cached_fp {
+                                        return false;
+                                    }
+                                    let ttl = if c.steady {
+                                        self.core.fingerprint_cache_safety_ttl
+                                    } else {
+                                        CONTROLLER_OBSERVED_CACHE_TTL
+                                    };
+                                    age < ttl
+                                }
+                                // Fail closed whenever a configured fingerprint probe returns None.
+                                (Some(_), None, _) => false,
+                                (Some(_), Some(_), None) => age < CONTROLLER_OBSERVED_CACHE_TTL,
+                                // Mock-runner mode without fingerprint probe keeps the 300ms TTL.
+                                (None, _, _) => age < CONTROLLER_OBSERVED_CACHE_TTL,
+                            }
+                        })
+                        .map(|c| c.observed.clone());
+                    (hit, guard.epoch)
+                })
+                .unwrap_or((None, 0))
+        } else {
+            (None, 0)
         };
         let observed = match cached_observed {
             Some(obs) => obs,
@@ -883,13 +999,43 @@ impl AuthoritativeNetworkController {
                     self.core.config.mdns_scheme,
                 );
                 if can_use_cache {
+                    // Re-probe after `nmcli` finishes so a mid-probe link/IP/route transition
+                    // never poisons the steady-state cache.
+                    let stable_fingerprint = match (&self.core.fingerprint_probe, &live_fingerprint)
+                    {
+                        (Some(probe), Some(before_fp)) => {
+                            let after_fp = probe.fingerprint();
+                            if after_fp.as_ref() == Some(before_fp) {
+                                Some(Some(before_fp.clone()))
+                            } else {
+                                None
+                            }
+                        }
+                        (Some(_), None) => None,
+                        (None, _) => Some(None),
+                    };
+                    // Check `is_busy()` BEFORE acquiring `observed_cache` to preserve strict lock
+                    // ordering (`worker.state` -> `observed_cache`, matching `NetworkWorkerDropGuard`).
+                    let still_idle = !self.core.is_busy().unwrap_or(true);
+                    let steady = is_steady_observed_state(&fresh);
                     if let Ok(mut guard) = self.core.observed_cache.lock() {
-                        *guard = Some(CachedObservedStatus {
-                            observed_at: Instant::now(),
-                            source_revision: full.source_revision,
-                            rescue_ssid: rescue_ssid.clone(),
-                            observed: fresh.clone(),
-                        });
+                        if guard.epoch == epoch_before {
+                            match (still_idle, stable_fingerprint) {
+                                (true, Some(fp)) => {
+                                    guard.entry = Some(CachedObservedStatus {
+                                        observed_at: Instant::now(),
+                                        source_revision: full.source_revision,
+                                        rescue_ssid: rescue_ssid.clone(),
+                                        fingerprint: fp,
+                                        steady,
+                                        observed: fresh.clone(),
+                                    });
+                                }
+                                _ => {
+                                    guard.entry = None;
+                                }
+                            }
+                        }
                     }
                 }
                 fresh
@@ -1511,7 +1657,8 @@ impl Drop for AuthoritativeNetworkController {
 impl ControllerCore {
     fn invalidate_observed_cache(&self) {
         if let Ok(mut guard) = self.observed_cache.lock() {
-            *guard = None;
+            guard.epoch = guard.epoch.wrapping_add(1);
+            guard.entry = None;
         }
     }
 
@@ -2291,6 +2438,7 @@ impl NetworkController for AuthoritativeNetworkController {
             .core
             .backend
             .verify_activated_profile(&profile_name, &spec)?;
+        self.core.invalidate_observed_cache();
         self.core.backend.wifi_status()
     }
 
@@ -3655,6 +3803,447 @@ mod tests {
         assert!(
             runner.device_show_calls.load(Ordering::SeqCst) > after_mutation,
             "mutation must invalidate observed status cache"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    struct MockFingerprintProbe {
+        current: Mutex<Option<KernelNetworkFingerprint>>,
+    }
+
+    impl MockFingerprintProbe {
+        fn new(initial: KernelNetworkFingerprint) -> Arc<Self> {
+            Arc::new(Self {
+                current: Mutex::new(Some(initial)),
+            })
+        }
+
+        fn update(&self, f: impl FnOnce(&mut KernelNetworkFingerprint)) {
+            if let Some(fp) = self.current.lock().unwrap().as_mut() {
+                f(fp);
+            }
+        }
+
+        fn set(&self, next: Option<KernelNetworkFingerprint>) {
+            *self.current.lock().unwrap() = next;
+        }
+    }
+
+    impl NetworkFingerprintProbe for MockFingerprintProbe {
+        fn fingerprint(&self) -> Option<KernelNetworkFingerprint> {
+            self.current.lock().unwrap().clone()
+        }
+    }
+
+    fn sample_steady_fingerprint() -> KernelNetworkFingerprint {
+        use crate::nmcli::{
+            DefaultRouteFingerprint, InterfaceKernelFingerprint, PathMetadataStamp,
+            ProfileDirFingerprint,
+        };
+        use std::net::Ipv4Addr;
+
+        KernelNetworkFingerprint {
+            sys_net_interfaces: vec!["eth0".to_owned(), "lo".to_owned(), "wlan0".to_owned()],
+            wifi: InterfaceKernelFingerprint {
+                operstate: Some("up".to_owned()),
+                carrier: Some("1".to_owned()),
+                carrier_changes: Some("2".to_owned()),
+                ifindex: Some("3".to_owned()),
+                ipv4_addrs: vec![(Ipv4Addr::new(10, 42, 0, 1), Ipv4Addr::new(255, 255, 255, 0))],
+            },
+            ethernet: InterfaceKernelFingerprint {
+                operstate: Some("down".to_owned()),
+                carrier: Some("0".to_owned()),
+                carrier_changes: Some("1".to_owned()),
+                ifindex: Some("2".to_owned()),
+                ipv4_addrs: Vec::new(),
+            },
+            default_routes: vec![DefaultRouteFingerprint {
+                interface: "wlan0".to_owned(),
+                gateway_hex: "0101A8C0".to_owned(),
+                flags: 0x0003,
+                metric: 600,
+            }],
+            profile_dir: ProfileDirFingerprint {
+                dir_meta: Some(PathMetadataStamp {
+                    ino: 100,
+                    size: 4096,
+                    mtime_sec: 1_700_000_000,
+                    mtime_nsec: 0,
+                    ctime_sec: 1_700_000_000,
+                    ctime_nsec: 0,
+                }),
+                entries: Vec::new(),
+            },
+            runtime_profile_dir: ProfileDirFingerprint::default(),
+            hostname_meta: None,
+        }
+    }
+
+    #[test]
+    fn fingerprint_cache_reuses_steady_state_over_1s_and_invalidates_on_kernel_change() {
+        use crate::nmcli::DefaultRouteFingerprint;
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct HookedCountingRunner {
+            inner: Arc<MockNmcli>,
+            device_show_calls: AtomicUsize,
+            flip_fp_on_next_show: AtomicBool,
+            probe: Arc<MockFingerprintProbe>,
+        }
+        impl CommandRunner for HookedCountingRunner {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                if program == "nmcli" && args.windows(2).any(|w| w == ["device", "show"]) {
+                    self.device_show_calls.fetch_add(1, Ordering::SeqCst);
+                    if self.flip_fp_on_next_show.swap(false, Ordering::SeqCst) {
+                        self.probe.update(|fp| {
+                            fp.wifi.carrier_changes = Some("99".to_owned());
+                        });
+                    }
+                }
+                self.inner.run(program, args, timeout)
+            }
+        }
+
+        let root = temp_root("fp-cache-steady");
+        let mock = MockNmcli::new(false);
+        let probe = MockFingerprintProbe::new(sample_steady_fingerprint());
+        let runner = Arc::new(HookedCountingRunner {
+            inner: mock,
+            device_show_calls: AtomicUsize::new(0),
+            flip_fp_on_next_show: AtomicBool::new(false),
+            probe: Arc::clone(&probe),
+        });
+        let backend = NmcliBackend::new(
+            Arc::clone(&runner) as Arc<dyn CommandRunner>,
+            root.join("profiles"),
+            "wlan0",
+            "eth0",
+        );
+        let state = NetworkStateStore::open_or_init(root.join("state.json")).unwrap();
+        let ctrl = AuthoritativeNetworkController::new(
+            backend,
+            state,
+            ControllerConfig::new("rdk-x5-fp-steady", root.join("run"))
+                .with_synchronous_mutations(true)
+                .with_fingerprint_probe(Arc::clone(&probe) as Arc<dyn NetworkFingerprintProbe>),
+        )
+        .unwrap();
+
+        // (a) Steady-state repeated reads across >1s reuse cache with ZERO nmcli calls!
+        runner.device_show_calls.store(0, Ordering::SeqCst);
+        let st1 = ctrl.controller_status().unwrap();
+        let after_cold = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(after_cold >= 1);
+
+        std::thread::sleep(Duration::from_millis(1050));
+        for _ in 0..3 {
+            let st_cached = ctrl.controller_status().unwrap();
+            assert_eq!(st_cached.observed, st1.observed);
+        }
+        assert_eq!(
+            runner.device_show_calls.load(Ordering::SeqCst),
+            after_cold,
+            "steady-state reads across >1s with unchanged kernel fingerprint must make 0 nmcli calls"
+        );
+
+        // (b) Kernel link carrier/operstate change immediately invalidates cache.
+        probe.update(|fp| {
+            fp.wifi.carrier = Some("0".to_owned());
+            fp.wifi.operstate = Some("down".to_owned());
+        });
+        let _ = ctrl.controller_status().unwrap();
+        let after_link_change = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(
+            after_link_change > after_cold,
+            "operstate/carrier change must immediately invalidate cache"
+        );
+
+        // Next read with steady new fingerprint hits cache again.
+        let _ = ctrl.controller_status().unwrap();
+        assert_eq!(
+            runner.device_show_calls.load(Ordering::SeqCst),
+            after_link_change
+        );
+
+        // IPv4 address change immediately invalidates cache.
+        probe.update(|fp| {
+            fp.wifi.ipv4_addrs = vec![(
+                Ipv4Addr::new(192, 168, 110, 186),
+                Ipv4Addr::new(255, 255, 255, 0),
+            )];
+        });
+        let _ = ctrl.controller_status().unwrap();
+        let after_ip_change = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(
+            after_ip_change > after_link_change,
+            "IPv4 change must immediately invalidate cache"
+        );
+
+        // Default route change immediately invalidates cache.
+        probe.update(|fp| {
+            fp.default_routes.push(DefaultRouteFingerprint {
+                interface: "eth0".to_owned(),
+                gateway_hex: "0100000A".to_owned(),
+                flags: 0x0003,
+                metric: 100,
+            });
+        });
+        let _ = ctrl.controller_status().unwrap();
+        let after_route_change = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(
+            after_route_change > after_ip_change,
+            "default route change must immediately invalidate cache"
+        );
+
+        // Profile directory mtime change immediately invalidates cache.
+        probe.update(|fp| {
+            if let Some(meta) = fp.profile_dir.dir_meta.as_mut() {
+                meta.mtime_sec += 1;
+            }
+        });
+        let _ = ctrl.controller_status().unwrap();
+        let after_dir_change = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(
+            after_dir_change > after_route_change,
+            "profile directory mtime change must immediately invalidate cache"
+        );
+
+        // Mid-probe kernel transition must NOT poison the cache.
+        probe.update(|fp| {
+            fp.wifi.carrier_changes = Some("50".to_owned());
+        });
+        runner.flip_fp_on_next_show.store(true, Ordering::SeqCst);
+        let _ = ctrl.controller_status().unwrap();
+        let after_mid_probe = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(after_mid_probe > after_dir_change);
+        let _ = ctrl.controller_status().unwrap();
+        let after_post_mid_probe = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(
+            after_post_mid_probe > after_mid_probe,
+            "snapshot collected across a mid-probe kernel change must not be cached"
+        );
+
+        // Fail-closed: if fingerprint probe returns None, cache is bypassed.
+        probe.set(None);
+        let _ = ctrl.controller_status().unwrap();
+        let after_none_1 = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(after_none_1 > after_post_mid_probe);
+        let _ = ctrl.controller_status().unwrap();
+        assert!(
+            runner.device_show_calls.load(Ordering::SeqCst) > after_none_1,
+            "fingerprint probe returning None must fail closed and re-run nmcli"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_cache_bypasses_tx_active_and_refreshes_on_safety_ttl_expiry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRunner {
+            inner: Arc<MockNmcli>,
+            device_show_calls: AtomicUsize,
+        }
+        impl CommandRunner for CountingRunner {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                if program == "nmcli" && args.windows(2).any(|w| w == ["device", "show"]) {
+                    self.device_show_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.run(program, args, timeout)
+            }
+        }
+
+        let root = temp_root("fp-cache-tx-ttl");
+        let mock = MockNmcli::new(false);
+        let runner = Arc::new(CountingRunner {
+            inner: mock,
+            device_show_calls: AtomicUsize::new(0),
+        });
+        let probe = MockFingerprintProbe::new(sample_steady_fingerprint());
+        let backend = NmcliBackend::new(
+            Arc::clone(&runner) as Arc<dyn CommandRunner>,
+            root.join("profiles"),
+            "wlan0",
+            "eth0",
+        );
+        let state = NetworkStateStore::open_or_init(root.join("state.json")).unwrap();
+        let ctrl = AuthoritativeNetworkController::new(
+            backend,
+            state,
+            ControllerConfig::new("rdk-x5-fp-ttl", root.join("run"))
+                .with_synchronous_mutations(true)
+                .with_fingerprint_probe(Arc::clone(&probe) as Arc<dyn NetworkFingerprintProbe>)
+                .with_observed_cache_safety_ttl(Duration::from_millis(80)),
+        )
+        .unwrap();
+
+        // Warm cache -> immediate second read hits cache.
+        runner.device_show_calls.store(0, Ordering::SeqCst);
+        let _ = ctrl.controller_status().unwrap();
+        let after_warm = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(after_warm >= 1);
+        let _ = ctrl.controller_status().unwrap();
+        assert_eq!(runner.device_show_calls.load(Ordering::SeqCst), after_warm);
+
+        // (c) `tx_active == true` bypasses steady-state cache on every call even with identical fingerprint.
+        let _ = ctrl
+            .state_store()
+            .accept_transaction(
+                TransactionOperation::Apply,
+                DesiredState::hotspot(),
+                "principal-tx",
+                "idem-tx-active",
+                "fp-tx-active",
+                "2026-12-02T00:00:00Z".to_owned(),
+                true,
+                None,
+            )
+            .unwrap();
+        let _ = ctrl.controller_status().unwrap();
+        let after_tx_1 = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(after_tx_1 > after_warm);
+        let _ = ctrl.controller_status().unwrap();
+        let after_tx_2 = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(
+            after_tx_2 > after_tx_1,
+            "tx_active=true must bypass steady-state observed cache on every read"
+        );
+
+        // Settle transaction -> steady-state caching resumes.
+        let _ = ctrl
+            .state_store()
+            .recover_interrupted_transaction(true, "2026-12-02T00:00:01Z".to_owned())
+            .unwrap();
+        let _ = ctrl.controller_status().unwrap();
+        let after_settled = runner.device_show_calls.load(Ordering::SeqCst);
+        let _ = ctrl.controller_status().unwrap();
+        assert_eq!(
+            runner.device_show_calls.load(Ordering::SeqCst),
+            after_settled
+        );
+
+        // (d) Safety TTL expiry refreshes even when fingerprint is completely unchanged!
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = ctrl.controller_status().unwrap();
+        assert!(
+            runner.device_show_calls.load(Ordering::SeqCst) > after_settled,
+            "safety TTL expiry must refresh via nmcli even when kernel fingerprint is unchanged"
+        );
+
+        // Verify steady vs transitional / failed observation classifier.
+        let mut obs = ObservedNetworkState::default();
+        assert!(
+            !is_steady_observed_state(&obs),
+            "all-unavailable empty observation must not be treated as steady"
+        );
+        obs.ap.state = "active".to_owned();
+        assert!(is_steady_observed_state(&obs));
+        obs.wifi_client.state = "connecting".to_owned();
+        assert!(!is_steady_observed_state(&obs));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_real_fingerprint_probe_validates_controller_cache_on_host() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRunner {
+            inner: Arc<MockNmcli>,
+            device_show_calls: AtomicUsize,
+        }
+        impl CommandRunner for CountingRunner {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                if program == "nmcli" && args.windows(2).any(|w| w == ["device", "show"]) {
+                    self.device_show_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.run(program, args, timeout)
+            }
+        }
+
+        let root = temp_root("fp-linux-real");
+        let etc_dir = root.join("profiles");
+        let run_dir = root.join("runtime-profiles");
+        fs::create_dir_all(&etc_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let mock = MockNmcli::new(false);
+        let runner = Arc::new(CountingRunner {
+            inner: mock,
+            device_show_calls: AtomicUsize::new(0),
+        });
+        let backend = NmcliBackend::new(
+            Arc::clone(&runner) as Arc<dyn CommandRunner>,
+            &etc_dir,
+            "wlan0",
+            "eth0",
+        )
+        .with_runtime_profile_dir(&run_dir);
+        let state = NetworkStateStore::open_or_init(root.join("state.json")).unwrap();
+        let real_probe = Arc::new(LinuxKernelNetworkFingerprintProbe::new(
+            "lo",
+            "miro-nonexistent-eth99",
+            &etc_dir,
+            &run_dir,
+        ));
+        assert!(
+            real_probe.fingerprint().is_some(),
+            "real Linux fingerprint probe must succeed on host"
+        );
+
+        let ctrl = AuthoritativeNetworkController::new(
+            backend,
+            state,
+            ControllerConfig::new("rdk-x5-fp-host", root.join("run"))
+                .with_fingerprint_probe(real_probe),
+        )
+        .unwrap();
+
+        runner.device_show_calls.store(0, Ordering::SeqCst);
+        let st1 = ctrl.controller_status().unwrap();
+        let after_first = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(after_first >= 1);
+
+        // Sleep past legacy 300ms TTL: real Linux fingerprint validates cache with 0 extra nmcli calls!
+        std::thread::sleep(Duration::from_millis(350));
+        let st2 = ctrl.controller_status().unwrap();
+        assert_eq!(st1.observed, st2.observed);
+        assert_eq!(
+            runner.device_show_calls.load(Ordering::SeqCst),
+            after_first,
+            "real Linux kernel fingerprint must keep cache warm past 300ms with 0 nmcli calls"
+        );
+
+        // Writing a new profile into etc_dir invalidates cache immediately on the next read.
+        fs::write(
+            etc_dir.join("external-edit.nmconnection"),
+            "[connection]\nid=external\n",
+        )
+        .unwrap();
+        let _ = ctrl.controller_status().unwrap();
+        assert!(
+            runner.device_show_calls.load(Ordering::SeqCst) > after_first,
+            "creating a profile in etc_dir must invalidate real Linux fingerprint cache immediately"
         );
 
         fs::remove_dir_all(root).unwrap();

@@ -982,6 +982,11 @@ class FactoryRecoveryTests(unittest.TestCase):
 
         tmpfiles = (deploy_dir / "miro-ego.tmpfiles").read_text(encoding="utf-8")
         self.assertIn("d /run/miro-ego 2750 root miro-ego -", tmpfiles)
+        self.assertIn("z /run/miro-ego 2750 root miro-ego -", tmpfiles)
+        self.assertIn(
+            "d /run/miro-ego 2750 root miro-ego -\nz /run/miro-ego 2750 root miro-ego -",
+            tmpfiles,
+        )
 
         recover_svc = (deploy_dir / "miro-ego-recover.service").read_text(encoding="utf-8")
         self.assertNotIn("ProtectSystem=strict", recover_svc)

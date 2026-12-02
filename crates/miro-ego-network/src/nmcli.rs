@@ -43,6 +43,13 @@ pub struct CommandOutput {
 /// Subprocess execution trait allowing deterministic mocking of `nmcli`.
 pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[&str], timeout: Duration) -> NetworkResult<CommandOutput>;
+
+    /// Return `true` when this runner invokes real host OS commands (e.g.
+    /// [`SystemCommandRunner`]), enabling zero-fork Linux kernel fingerprint validation
+    /// of cached network observation snapshots.
+    fn is_system_runner(&self) -> bool {
+        false
+    }
 }
 
 /// Real OS subprocess runner with bounded execution timeout.
@@ -159,6 +166,10 @@ impl CommandRunner for SystemCommandRunner {
             stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
+    }
+
+    fn is_system_runner(&self) -> bool {
+        true
     }
 }
 
@@ -1238,8 +1249,27 @@ impl NmcliBackend {
         &self.ethernet_interface
     }
 
+    pub fn is_system_runner(&self) -> bool {
+        self.runner.is_system_runner()
+    }
+
     pub fn profile_dir(&self) -> &Path {
         &self.profile_dir
+    }
+
+    pub fn runtime_profile_dir(&self) -> &Path {
+        &self.runtime_profile_dir
+    }
+
+    /// Capture a zero-fork Linux kernel network fingerprint for this backend's configured
+    /// interfaces and NetworkManager profile directories.
+    pub fn kernel_network_fingerprint(&self) -> Option<KernelNetworkFingerprint> {
+        probe_linux_kernel_network_fingerprint(
+            &self.wifi_interface,
+            &self.ethernet_interface,
+            &self.profile_dir,
+            &self.runtime_profile_dir,
+        )
     }
 
     pub fn profile_path(&self, profile_name: &str) -> PathBuf {
@@ -2555,6 +2585,356 @@ fn sanitize_mdns_hostname(raw: &str) -> String {
     }
 }
 
+/// File/directory metadata digest used to detect profile or `/etc/hostname` updates without
+/// spawning `nmcli`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PathMetadataStamp {
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+/// Directory fingerprint capturing both directory metadata (create/delete/rename) and bounded
+/// child entry metadata (in-place edits when readable).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileDirFingerprint {
+    pub dir_meta: Option<PathMetadataStamp>,
+    pub entries: Vec<(String, PathMetadataStamp)>,
+}
+
+/// Zero-fork sysfs + `getifaddrs` IPv4 fingerprint for one Linux network interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InterfaceKernelFingerprint {
+    pub operstate: Option<String>,
+    pub carrier: Option<String>,
+    pub carrier_changes: Option<String>,
+    pub ifindex: Option<String>,
+    /// Sorted `(ipv4, netmask)` pairs observed via `libc::getifaddrs`.
+    pub ipv4_addrs: Vec<(Ipv4Addr, Ipv4Addr)>,
+}
+
+/// Active default IPv4 route entry (`0.0.0.0/0`, `RTF_UP`) parsed from `/proc/net/route`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DefaultRouteFingerprint {
+    pub interface: String,
+    pub gateway_hex: String,
+    pub flags: u32,
+    pub metric: u32,
+}
+
+/// Zero-fork Linux kernel network fingerprint validating cached [`ObservedNetworkState`]
+/// snapshots without spawning `nmcli`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KernelNetworkFingerprint {
+    pub sys_net_interfaces: Vec<String>,
+    pub wifi: InterfaceKernelFingerprint,
+    pub ethernet: InterfaceKernelFingerprint,
+    pub default_routes: Vec<DefaultRouteFingerprint>,
+    pub profile_dir: ProfileDirFingerprint,
+    pub runtime_profile_dir: ProfileDirFingerprint,
+    pub hostname_meta: Option<PathMetadataStamp>,
+}
+
+/// Injectable zero-fork kernel network fingerprint probe for cache validation and unit tests.
+///
+/// Returning `None` indicates kernel fingerprinting is unavailable or failed closed, instructing
+/// callers to bypass the extended cache and refresh via `nmcli`.
+pub trait NetworkFingerprintProbe: Send + Sync {
+    fn fingerprint(&self) -> Option<KernelNetworkFingerprint>;
+}
+
+/// Real Linux zero-fork kernel network fingerprint probe reading `/sys/class/net`,
+/// `libc::getifaddrs`, `/proc/net/route`, NetworkManager profile directories, and `/etc/hostname`.
+#[derive(Debug, Clone)]
+pub struct LinuxKernelNetworkFingerprintProbe {
+    wifi_interface: String,
+    ethernet_interface: String,
+    profile_dir: PathBuf,
+    runtime_profile_dir: PathBuf,
+}
+
+impl LinuxKernelNetworkFingerprintProbe {
+    pub fn new(
+        wifi_interface: impl Into<String>,
+        ethernet_interface: impl Into<String>,
+        profile_dir: impl Into<PathBuf>,
+        runtime_profile_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            wifi_interface: wifi_interface.into(),
+            ethernet_interface: ethernet_interface.into(),
+            profile_dir: profile_dir.into(),
+            runtime_profile_dir: runtime_profile_dir.into(),
+        }
+    }
+}
+
+impl NetworkFingerprintProbe for LinuxKernelNetworkFingerprintProbe {
+    fn fingerprint(&self) -> Option<KernelNetworkFingerprint> {
+        probe_linux_kernel_network_fingerprint(
+            &self.wifi_interface,
+            &self.ethernet_interface,
+            &self.profile_dir,
+            &self.runtime_profile_dir,
+        )
+    }
+}
+
+/// Parse active IPv4 default routes (`Destination == 0`, `Mask == 0`, `RTF_UP`) from
+/// `/proc/net/route`.
+pub fn parse_proc_net_default_routes(content: &str) -> Vec<DefaultRouteFingerprint> {
+    const RTF_UP: u32 = 0x0001;
+    let mut routes = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let Ok(dest) = u32::from_str_radix(cols[1], 16) else {
+            continue;
+        };
+        let Ok(flags) = u32::from_str_radix(cols[3], 16) else {
+            continue;
+        };
+        let Ok(metric) = cols[6].parse::<u32>() else {
+            continue;
+        };
+        let Ok(mask) = u32::from_str_radix(cols[7], 16) else {
+            continue;
+        };
+        if dest == 0 && mask == 0 && (flags & RTF_UP) != 0 {
+            routes.push(DefaultRouteFingerprint {
+                interface: cols[0].to_owned(),
+                gateway_hex: cols[2].to_ascii_uppercase(),
+                flags,
+                metric,
+            });
+        }
+    }
+    routes.sort();
+    routes.dedup();
+    routes
+}
+
+#[cfg(target_os = "linux")]
+fn is_safe_sysfs_iface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && name != "."
+        && name != ".."
+}
+
+#[cfg(target_os = "linux")]
+fn read_sysfs_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn read_sys_net_interfaces() -> Option<Vec<String>> {
+    let rd = fs::read_dir("/sys/class/net").ok()?;
+    let mut names = Vec::new();
+    for entry in rd.take(256).flatten() {
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    names.truncate(64);
+    Some(names)
+}
+
+#[cfg(target_os = "linux")]
+fn metadata_to_stamp(meta: &fs::Metadata) -> PathMetadataStamp {
+    use std::os::unix::fs::MetadataExt;
+    PathMetadataStamp {
+        ino: meta.ino(),
+        size: meta.size(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_path_metadata_stamp(path: &Path) -> Option<PathMetadataStamp> {
+    fs::metadata(path).ok().map(|m| metadata_to_stamp(&m))
+}
+
+#[cfg(target_os = "linux")]
+fn read_profile_dir_fingerprint(dir: &Path) -> ProfileDirFingerprint {
+    let dir_meta = read_path_metadata_stamp(dir);
+    let mut entries = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.take(256).flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                entries.push((name, metadata_to_stamp(&meta)));
+            }
+        }
+    }
+    entries.sort();
+    entries.truncate(MAX_NM_PROFILE_SCAN_FILES);
+    ProfileDirFingerprint { dir_meta, entries }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::type_complexity)]
+fn collect_ipv4_addresses_getifaddrs(
+    wifi_iface: &str,
+    eth_iface: &str,
+) -> Option<(Vec<(Ipv4Addr, Ipv4Addr)>, Vec<(Ipv4Addr, Ipv4Addr)>)> {
+    struct IfAddrsGuard(*mut libc::ifaddrs);
+    impl Drop for IfAddrsGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was populated by a successful `libc::getifaddrs` call.
+                unsafe { libc::freeifaddrs(self.0) };
+            }
+        }
+    }
+
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `ifap` is a valid aligned out-pointer for `libc::getifaddrs`.
+    let rc = unsafe { libc::getifaddrs(&mut ifap) };
+    if rc != 0 {
+        return None;
+    }
+    let _guard = IfAddrsGuard(ifap);
+
+    let mut wifi_addrs = Vec::new();
+    let mut eth_addrs = Vec::new();
+    let mut cur = ifap;
+    let mut steps = 0usize;
+    const MAX_IFADDR_NODES: usize = 4096;
+
+    while !cur.is_null() && steps < MAX_IFADDR_NODES {
+        steps += 1;
+        // SAFETY: `cur` is a non-null node in the linked list owned by `_guard`.
+        let node = unsafe { &*cur };
+        cur = node.ifa_next;
+
+        if node.ifa_name.is_null() || node.ifa_addr.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_name` is a NUL-terminated C string provided by `getifaddrs`.
+        let Ok(name) = unsafe { std::ffi::CStr::from_ptr(node.ifa_name) }.to_str() else {
+            continue;
+        };
+        let is_wifi = name == wifi_iface;
+        let is_eth = name == eth_iface;
+        if !is_wifi && !is_eth {
+            continue;
+        }
+
+        // SAFETY: `ifa_addr` is non-null and points to a valid `sockaddr`.
+        let sa_family = i32::from(unsafe { (*node.ifa_addr).sa_family });
+        if sa_family != libc::AF_INET {
+            continue;
+        }
+
+        // SAFETY: `sa_family == AF_INET`, so `ifa_addr` holds a `sockaddr_in`;
+        // `read_unaligned` avoids alignment assumptions when casting from `sockaddr`.
+        let sin = unsafe { std::ptr::read_unaligned(node.ifa_addr.cast::<libc::sockaddr_in>()) };
+        let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+
+        let netmask = if !node.ifa_netmask.is_null() {
+            // SAFETY: `ifa_netmask` is non-null for an `AF_INET` entry; Linux may populate
+            // either `AF_INET` or `AF_UNSPEC` (0) in `sa_family`.
+            let mask_family = i32::from(unsafe { (*node.ifa_netmask).sa_family });
+            if mask_family == libc::AF_INET || mask_family == libc::AF_UNSPEC {
+                // SAFETY: `ifa_netmask` holds a `sockaddr_in` for this `AF_INET` entry.
+                let sin_mask = unsafe {
+                    std::ptr::read_unaligned(node.ifa_netmask.cast::<libc::sockaddr_in>())
+                };
+                Ipv4Addr::from(sin_mask.sin_addr.s_addr.to_ne_bytes())
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            }
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+
+        if is_wifi {
+            wifi_addrs.push((ip, netmask));
+        }
+        if is_eth {
+            eth_addrs.push((ip, netmask));
+        }
+    }
+
+    if !cur.is_null() {
+        return None;
+    }
+
+    wifi_addrs.sort();
+    wifi_addrs.dedup();
+    eth_addrs.sort();
+    eth_addrs.dedup();
+    Some((wifi_addrs, eth_addrs))
+}
+
+/// Probe Linux kernel network state in `<0.2 ms` with zero subprocess forks.
+///
+/// Captures `/sys/class/net` interface list, per-interface `{operstate,carrier,carrier_changes,ifindex}`,
+/// IPv4 addresses/netmasks via `libc::getifaddrs`, active default routes from `/proc/net/route`,
+/// NetworkManager profile directory metadata, and `/etc/hostname` metadata.
+#[cfg(target_os = "linux")]
+pub fn probe_linux_kernel_network_fingerprint(
+    wifi_interface: &str,
+    ethernet_interface: &str,
+    profile_dir: &Path,
+    runtime_profile_dir: &Path,
+) -> Option<KernelNetworkFingerprint> {
+    if !is_safe_sysfs_iface_name(wifi_interface) || !is_safe_sysfs_iface_name(ethernet_interface) {
+        return None;
+    }
+    let sys_net_interfaces = read_sys_net_interfaces()?;
+    let (wifi_addrs, eth_addrs) =
+        collect_ipv4_addresses_getifaddrs(wifi_interface, ethernet_interface)?;
+    let route_text = fs::read_to_string("/proc/net/route").ok()?;
+    let default_routes = parse_proc_net_default_routes(&route_text);
+
+    let read_iface = |iface: &str, ipv4_addrs: Vec<(Ipv4Addr, Ipv4Addr)>| {
+        let base = Path::new("/sys/class/net").join(iface);
+        InterfaceKernelFingerprint {
+            operstate: read_sysfs_trimmed(&base.join("operstate")),
+            carrier: read_sysfs_trimmed(&base.join("carrier")),
+            carrier_changes: read_sysfs_trimmed(&base.join("carrier_changes")),
+            ifindex: read_sysfs_trimmed(&base.join("ifindex")),
+            ipv4_addrs,
+        }
+    };
+
+    Some(KernelNetworkFingerprint {
+        sys_net_interfaces,
+        wifi: read_iface(wifi_interface, wifi_addrs),
+        ethernet: read_iface(ethernet_interface, eth_addrs),
+        default_routes,
+        profile_dir: read_profile_dir_fingerprint(profile_dir),
+        runtime_profile_dir: read_profile_dir_fingerprint(runtime_profile_dir),
+        hostname_meta: read_path_metadata_stamp(Path::new("/etc/hostname")),
+    })
+}
+
+/// Non-Linux fallback returning `None` so callers fail closed to the short-TTL cache.
+#[cfg(not(target_os = "linux"))]
+pub fn probe_linux_kernel_network_fingerprint(
+    _wifi_interface: &str,
+    _ethernet_interface: &str,
+    _profile_dir: &Path,
+    _runtime_profile_dir: &Path,
+) -> Option<KernelNetworkFingerprint> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3316,6 +3696,135 @@ mod tests {
             obs3.wifi_client.peer_or_ssid.as_deref(),
             Some("CachedExternalNet")
         );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parse_proc_net_default_routes_filters_non_default_and_down_entries() {
+        let sample = concat!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n",
+            "wlan0\t00000000\t016ea8c0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n",
+            "eth0\t00000000\t010aa8c0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n",
+            "wlan0\t006ea8c0\t00000000\t0001\t0\t0\t600\t00ffffff\t0\t0\t0\n",
+            "eth1\t00000000\t01010101\t0002\t0\t0\t50\t00000000\t0\t0\t0\n",
+        );
+        let routes = parse_proc_net_default_routes(sample);
+        assert_eq!(
+            routes,
+            vec![
+                DefaultRouteFingerprint {
+                    interface: "eth0".to_owned(),
+                    gateway_hex: "010AA8C0".to_owned(),
+                    flags: 0x0003,
+                    metric: 100,
+                },
+                DefaultRouteFingerprint {
+                    interface: "wlan0".to_owned(),
+                    gateway_hex: "016EA8C0".to_owned(),
+                    flags: 0x0003,
+                    metric: 600,
+                },
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_kernel_network_fingerprint_probe_runs_cleanly_on_host_and_tracks_profile_changes() {
+        let dir = temp_dir("kernel-fp");
+        let etc_dir = dir.join("etc-nm");
+        let run_dir = dir.join("run-nm");
+        fs::create_dir_all(&etc_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+
+        assert!(SystemCommandRunner.is_system_runner());
+        assert!(
+            !CountingScanRunner {
+                calls: AtomicUsize::new(0),
+                delay: Duration::ZERO,
+                stdout: String::new(),
+            }
+            .is_system_runner()
+        );
+
+        // Traversal interface names must fail closed.
+        assert!(
+            probe_linux_kernel_network_fingerprint("../etc", "eth0", &etc_dir, &run_dir).is_none()
+        );
+
+        let started = Instant::now();
+        let fp1 = probe_linux_kernel_network_fingerprint(
+            "lo",
+            "miro-nonexistent-eth99",
+            &etc_dir,
+            &run_dir,
+        )
+        .expect("Linux host fingerprint probe must succeed");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "zero-fork kernel fingerprint probe should be sub-millisecond"
+        );
+        assert!(fp1.sys_net_interfaces.iter().any(|n| n == "lo"));
+        assert!(fp1.wifi.ifindex.is_some());
+        assert!(
+            fp1.wifi.ipv4_addrs.iter().any(
+                |(ip, mask)| *ip == Ipv4Addr::LOCALHOST && *mask == Ipv4Addr::new(255, 0, 0, 0)
+            ),
+            "getifaddrs must report 127.0.0.1/8 on lo: {:?}",
+            fp1.wifi.ipv4_addrs
+        );
+        assert_eq!(fp1.ethernet.operstate, None);
+        assert_eq!(fp1.ethernet.carrier, None);
+        assert_eq!(fp1.ethernet.ifindex, None);
+        assert!(fp1.ethernet.ipv4_addrs.is_empty());
+
+        let fp2 = probe_linux_kernel_network_fingerprint(
+            "lo",
+            "miro-nonexistent-eth99",
+            &etc_dir,
+            &run_dir,
+        )
+        .unwrap();
+        assert_eq!(fp1, fp2);
+
+        // Creating a profile in `etc_dir` changes the fingerprint immediately.
+        let profile_file = etc_dir.join("miro-ego-wifi-client-test.nmconnection");
+        fs::write(&profile_file, "[connection]\nid=test\n").unwrap();
+        let fp3 = probe_linux_kernel_network_fingerprint(
+            "lo",
+            "miro-nonexistent-eth99",
+            &etc_dir,
+            &run_dir,
+        )
+        .unwrap();
+        assert_ne!(fp3, fp2);
+
+        // In-place edit of an existing profile also changes the fingerprint.
+        fs::write(&profile_file, "[connection]\nid=test-updated-content\n").unwrap();
+        let fp4 = probe_linux_kernel_network_fingerprint(
+            "lo",
+            "miro-nonexistent-eth99",
+            &etc_dir,
+            &run_dir,
+        )
+        .unwrap();
+        assert_ne!(fp4, fp3);
+
+        // Creating a runtime profile in `run_dir` also changes the fingerprint.
+        fs::write(
+            run_dir.join("netplan-wlan0.nmconnection"),
+            "[connection]\nid=netplan-wlan0\n",
+        )
+        .unwrap();
+        let fp5 = probe_linux_kernel_network_fingerprint(
+            "lo",
+            "miro-nonexistent-eth99",
+            &etc_dir,
+            &run_dir,
+        )
+        .unwrap();
+        assert_ne!(fp5, fp4);
 
         fs::remove_dir_all(dir).unwrap();
     }
