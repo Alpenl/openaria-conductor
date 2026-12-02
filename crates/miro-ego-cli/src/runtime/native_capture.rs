@@ -666,10 +666,9 @@ impl NativeCaptureBackend {
     ) -> StorageResult<Arc<Mutex<EncoderProcess>>> {
         if let Some(ref manager) = self.warm_encoder {
             if !manager.is_persistent_unsupported() {
-                // Note for Round-3 merge: once `@r3-encoder-ion`'s `with_sync_dir(false)` lands in
-                // `stereo_encoder.rs`, append `.with_sync_dir(false)` here (and `set_sync_dir(false)`
-                // on the one-shot fallback below) so coordinator-managed seals eliminate the encoder's
-                // redundant exFAT `syncfs(/data)` while preserving `fdatasync(session.mp4)`.
+                // Coordinator-managed seals immediately publish staging via `manifest_builder` +
+                // `publish_staging_directory()` (which performs `syncfs(/data)` on exFAT), so the
+                // encoder only needs `fdatasync(session.mp4)` and can skip redundant `syncfs`.
                 let session_cfg = PersistentSessionConfig::from_recording_encoding(
                     staging_dir.to_path_buf(),
                     "session.mp4",
@@ -680,7 +679,8 @@ impl NativeCaptureBackend {
                     timescale,
                     audio_tracks,
                     encoding,
-                );
+                )
+                .with_sync_dir(false);
                 match manager.acquire_session(&session_cfg) {
                     Ok(encoder) => return Ok(encoder),
                     Err(err) if err.is_persistent_unsupported() => {
@@ -739,6 +739,21 @@ impl NativeCaptureBackend {
                 "encoder_config_invalid",
                 err.message,
             ));
+        }
+        // Only pass `--no-dir-sync` in one-shot mode when the binary was not downgraded due to
+        // lacking `--persistent` (legacy encoder binaries lack both flags).
+        let legacy_encoder = self
+            .warm_encoder
+            .as_ref()
+            .is_some_and(WarmEncoderManager::is_persistent_unsupported);
+        if !legacy_encoder {
+            if let Err(err) = encoder.set_sync_dir(false) {
+                encoder.abort();
+                return Err(StorageError::invalid_input(
+                    "encoder_config_invalid",
+                    err.message,
+                ));
+            }
         }
         if let Err(err) = encoder.spawn_async().and_then(|()| encoder.wait_ready()) {
             encoder.abort();
