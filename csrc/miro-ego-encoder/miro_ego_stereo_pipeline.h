@@ -51,6 +51,7 @@ typedef struct {
     const miro_ego_split_ops_t *split_ops; /* NULL selects default CPU/NEON backend */
     miro_ego_preview_config_t preview;     /* optional preview hook for VSE backend */
     int input_stall_timeout_ms;            /* 0 selects default 5000ms backpressure ceiling */
+    int skip_dir_sync;                     /* 0 = fsync/syncfs out_dir on seal (default), 1 = skip dir sync (keeps file fdatasync) */
 } miro_ego_pipeline_config_t;
 
 typedef struct {
@@ -84,6 +85,7 @@ typedef struct {
     unsigned long long fdatasync_count;
     unsigned long long sum_fdatasync_ns;
     unsigned long long max_fdatasync_ns;
+    unsigned long long dir_sync_count;
 } miro_ego_pipeline_stats_t;
 
 /*

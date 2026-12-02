@@ -162,7 +162,7 @@ static void emit_stats(const char *event, const miro_ego_pipeline_stats_t *stats
          "\"left_max_write_ns\":%llu,\"right_max_write_ns\":%llu,\"max_seal_ns\":%llu,"
          "\"muxed_frames\":%llu,\"fragments_written\":%llu,\"total_ticks\":%llu,"
          "\"fdatasync_count\":%llu,\"max_fdatasync_ns\":%llu,"
-         "\"shm_dropped_frames\":%llu}",
+         "\"dir_sync_count\":%llu,\"shm_dropped_frames\":%llu}",
          event, stats->offered, stats->submitted, stats->decoded,
          stats->encoded[0], stats->encoded[1], stats->bytes[0], stats->bytes[1],
          stats->drop_decoder_input, stats->drop_encoder_input, stats->drop_decoder_output,
@@ -172,7 +172,7 @@ static void emit_stats(const char *event, const miro_ego_pipeline_stats_t *stats
          stats->max_write_ns[0], stats->max_write_ns[1], stats->max_seal_ns,
          stats->muxed_frames, stats->fragments_written, stats->total_ticks,
          stats->fdatasync_count, stats->max_fdatasync_ns,
-         shm_dropped_frames);
+         stats->dir_sync_count, shm_dropped_frames);
 }
 
 typedef struct {
@@ -253,7 +253,7 @@ static void usage(const char *program)
             "          [--bitrate-kbps 8192] [--fragment-frames 30] [--timescale 48000]\n"
             "          [--audio-tracks 1] [--min-qp 20] [--intra-qp 22]\n"
             "          [--initial-qp 24] [--max-qp 51] [--intra-period 0] [--vbv-ms 3000]\n"
-            "          [--codec h264|hevc] [--rc-mode cbr|vbr|fixqp|avbr]\n",
+            "          [--codec h264|hevc] [--rc-mode cbr|vbr|fixqp|avbr] [--no-dir-sync]\n",
             program);
 }
 
@@ -513,6 +513,21 @@ static int parse_json_int(const char **p, int min_val, int max_val, int *out)
     return 0;
 }
 
+static int parse_json_bool(const char **p, int *out)
+{
+    if (strncmp(*p, "true", 4) == 0 && !isalnum((unsigned char)(*p)[4]) && (*p)[4] != '_') {
+        *p += 4;
+        *out = 1;
+        return 0;
+    }
+    if (strncmp(*p, "false", 5) == 0 && !isalnum((unsigned char)(*p)[5]) && (*p)[5] != '_') {
+        *p += 5;
+        *out = 0;
+        return 0;
+    }
+    return -1;
+}
+
 static int skip_json_value(const char **p)
 {
     skip_json_ws(p);
@@ -721,6 +736,13 @@ static int parse_ctrl_command(const char *line, const miro_ego_pipeline_config_t
                 snprintf(error, error_len, "invalid input_stall_timeout_ms value");
                 return -1;
             }
+        } else if (strcmp(key, "sync_dir") == 0) {
+            int sync_dir = 1;
+            if (parse_json_bool(&p, &sync_dir) != 0) {
+                snprintf(error, error_len, "invalid sync_dir value");
+                return -1;
+            }
+            out->cfg.skip_dir_sync = sync_dir ? 0 : 1;
         } else {
             if (skip_json_value(&p) != 0) {
                 snprintf(error, error_len, "unsupported value for key %s", key);
@@ -794,10 +816,11 @@ static void sanitize_codec_cfg(miro_ego_pipeline_config_t *dst,
                                const miro_ego_pipeline_config_t *src)
 {
     *dst = *src;
-    /* Never keep filesystem paths inside standby codec config. */
+    /* Never keep filesystem paths or per-session seal flags inside standby codec config. */
     dst->out_dir = NULL;
     dst->path_prefix = NULL;
     dst->output_file = NULL;
+    dst->skip_dir_sync = 0;
 }
 
 static int codec_cfg_matches(const miro_ego_pipeline_config_t *a,
@@ -1324,6 +1347,8 @@ int main(int argc, char **argv)
         .output_file = "session.mp4",
         .split_ops = NULL,
         .preview = {0},
+        .input_stall_timeout_ms = 0,
+        .skip_dir_sync = 0,
     };
 
     int shm_fd = -1;
@@ -1362,6 +1387,8 @@ int main(int argc, char **argv)
             explicit_stdin = true;
         } else if (strcmp(name, "--persistent") == 0) {
             persistent = true;
+        } else if (strcmp(name, "--no-dir-sync") == 0) {
+            config.skip_dir_sync = 1;
         } else if (strcmp(name, "--codec") == 0 && has_value) {
             if (miro_ego_parse_codec(argv[++index], &config.hevc) != 0) {
                 return 2;

@@ -26,16 +26,25 @@ static mock_hobot_config_t g_cfg = {
 
 static pthread_mutex_t g_mock_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_enc_index = 0;
+static mc_video_codec_dec_params_t g_last_dec_params;
 static mc_video_codec_enc_params_t g_last_enc_params[2];
 static int g_jpu_timeouts_left = 0;
 static int g_vpu_timeouts_left = 0;
+static int g_start_call_seq = 0;
 static atomic_ullong g_jpu_timeouts_injected = 0;
 static atomic_ullong g_vpu_timeouts_injected = 0;
 static atomic_ullong g_codec_init_count = 0;
+static atomic_ullong g_codec_configure_count = 0;
+static atomic_ullong g_codec_start_count = 0;
+static atomic_ullong g_codec_started_active_count = 0;
+static atomic_ullong g_codec_pause_count = 0;
+static atomic_ullong g_codec_stop_count = 0;
 static atomic_ullong g_codec_release_count = 0;
+static atomic_ullong g_codec_unstarted_release_count = 0;
 static atomic_ullong g_codec_active_count = 0;
 static atomic_ullong g_codec_peak_count = 0;
 static atomic_ullong g_zero_frame_pause_count = 0;
+static atomic_ullong g_invalid_transition_count = 0;
 static pthread_once_t g_env_once = PTHREAD_ONCE_INIT;
 static const char *g_stats_path = NULL;
 
@@ -90,12 +99,21 @@ static void mock_write_stats_file(void)
     pthread_mutex_lock(&g_mock_lock);
     FILE *fp = fopen(tmp_path, "w");
     if (fp != NULL) {
-        fprintf(fp, "init=%llu release=%llu active=%llu peak=%llu zero_frame_pause=%llu\n",
+        fprintf(fp,
+                "init=%llu configure=%llu start=%llu started_active=%llu stop=%llu "
+                "release=%llu unstarted_release=%llu active=%llu peak=%llu "
+                "zero_frame_pause=%llu invalid_transition=%llu\n",
                 atomic_load(&g_codec_init_count),
+                atomic_load(&g_codec_configure_count),
+                atomic_load(&g_codec_start_count),
+                atomic_load(&g_codec_started_active_count),
+                atomic_load(&g_codec_stop_count),
                 atomic_load(&g_codec_release_count),
+                atomic_load(&g_codec_unstarted_release_count),
                 atomic_load(&g_codec_active_count),
                 atomic_load(&g_codec_peak_count),
-                atomic_load(&g_zero_frame_pause_count));
+                atomic_load(&g_zero_frame_pause_count),
+                atomic_load(&g_invalid_transition_count));
         fclose(fp);
         (void)rename(tmp_path, g_stats_path);
     }
@@ -110,16 +128,35 @@ void mock_hobot_reset(const mock_hobot_config_t *cfg)
         g_cfg = *cfg;
     }
     g_enc_index = 0;
+    memset(&g_last_dec_params, 0, sizeof(g_last_dec_params));
     memset(g_last_enc_params, 0, sizeof(g_last_enc_params));
     g_jpu_timeouts_left = g_cfg.transient_jpu_input_timeouts;
     g_vpu_timeouts_left = g_cfg.transient_vpu_input_timeouts;
+    g_start_call_seq = 0;
     atomic_store(&g_jpu_timeouts_injected, 0ULL);
     atomic_store(&g_vpu_timeouts_injected, 0ULL);
     atomic_store(&g_codec_init_count, 0ULL);
+    atomic_store(&g_codec_configure_count, 0ULL);
+    atomic_store(&g_codec_start_count, 0ULL);
+    atomic_store(&g_codec_started_active_count, 0ULL);
+    atomic_store(&g_codec_pause_count, 0ULL);
+    atomic_store(&g_codec_stop_count, 0ULL);
     atomic_store(&g_codec_release_count, 0ULL);
+    atomic_store(&g_codec_unstarted_release_count, 0ULL);
     atomic_store(&g_codec_active_count, 0ULL);
     atomic_store(&g_codec_peak_count, 0ULL);
     atomic_store(&g_zero_frame_pause_count, 0ULL);
+    atomic_store(&g_invalid_transition_count, 0ULL);
+    pthread_mutex_unlock(&g_mock_lock);
+}
+
+void mock_hobot_last_dec_params(mc_video_codec_dec_params_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&g_mock_lock);
+    *out = g_last_dec_params;
     pthread_mutex_unlock(&g_mock_lock);
 }
 
@@ -148,9 +185,39 @@ unsigned long long mock_hobot_codec_init_count(void)
     return atomic_load(&g_codec_init_count);
 }
 
+unsigned long long mock_hobot_codec_configure_count(void)
+{
+    return atomic_load(&g_codec_configure_count);
+}
+
+unsigned long long mock_hobot_codec_start_count(void)
+{
+    return atomic_load(&g_codec_start_count);
+}
+
+unsigned long long mock_hobot_codec_started_active_count(void)
+{
+    return atomic_load(&g_codec_started_active_count);
+}
+
+unsigned long long mock_hobot_codec_pause_count(void)
+{
+    return atomic_load(&g_codec_pause_count);
+}
+
+unsigned long long mock_hobot_codec_stop_count(void)
+{
+    return atomic_load(&g_codec_stop_count);
+}
+
 unsigned long long mock_hobot_codec_release_count(void)
 {
     return atomic_load(&g_codec_release_count);
+}
+
+unsigned long long mock_hobot_codec_unstarted_release_count(void)
+{
+    return atomic_load(&g_codec_unstarted_release_count);
 }
 
 unsigned long long mock_hobot_codec_active_count(void)
@@ -168,9 +235,23 @@ unsigned long long mock_hobot_zero_frame_pause_count(void)
     return atomic_load(&g_zero_frame_pause_count);
 }
 
+unsigned long long mock_hobot_invalid_transition_count(void)
+{
+    return atomic_load(&g_invalid_transition_count);
+}
+
+typedef enum {
+    MOCK_CODEC_INITIALIZED = 1,
+    MOCK_CODEC_CONFIGURED = 2,
+    MOCK_CODEC_STARTED = 3,
+    MOCK_CODEC_PAUSED = 4,
+    MOCK_CODEC_STOPPED = 5,
+} mock_codec_state_t;
+
 typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t ready;
+    mock_codec_state_t state;
     int stopped;
     int is_encoder;
     int codec_id;
@@ -185,6 +266,14 @@ typedef struct {
     uint8_t *out_buf;
     size_t out_buf_size;
 } mock_codec_t;
+
+static void mock_fail_invalid_transition(const char *op, mock_codec_state_t state)
+{
+    atomic_fetch_add(&g_invalid_transition_count, 1ULL);
+    mock_write_stats_file();
+    fprintf(stderr, "mock-hobot-sdk: invalid %s in codec state %d\n", op, (int)state);
+    abort();
+}
 
 hb_s32 hb_mm_mc_get_rate_control_config(media_codec_context_t *context,
                                         mc_rate_control_params_t *params)
@@ -214,6 +303,7 @@ hb_s32 hb_mm_mc_initialize(media_codec_context_t *context)
     }
     pthread_mutex_init(&mc->lock, NULL);
     pthread_cond_init(&mc->ready, NULL);
+    mc->state = MOCK_CODEC_INITIALIZED;
     mc->is_encoder = context->encoder ? 1 : 0;
     mc->codec_id = context->codec_id;
     context->instance_handle = mc;
@@ -238,7 +328,18 @@ hb_s32 hb_mm_mc_configure(media_codec_context_t *context)
     if (mc == NULL) {
         return -EINVAL;
     }
+    pthread_mutex_lock(&mc->lock);
+    mock_codec_state_t cur_state = mc->state;
+    pthread_mutex_unlock(&mc->lock);
+    if (cur_state != MOCK_CODEC_INITIALIZED) {
+        mock_fail_invalid_transition("hb_mm_mc_configure", cur_state);
+    }
     if (mc->is_encoder) {
+        const uint32_t bs = context->video_enc_params.bitstream_buf_size;
+        if (bs == 0u || (bs & 0x3ffu) != 0u) {
+            fprintf(stderr, "mock-hobot-sdk: invalid encoder bitstream_buf_size=%u\n", bs);
+            abort();
+        }
         pthread_mutex_lock(&g_mock_lock);
         g_last_enc_params[g_enc_index % 2] = context->video_enc_params;
         g_enc_index += 1;
@@ -279,11 +380,17 @@ hb_s32 hb_mm_mc_configure(media_codec_context_t *context)
         mc->in_buf_size = (size_t)mc->width * (size_t)mc->height * 3u / 2u;
         mc->out_buf_size = 4096u;
     } else {
+        const uint32_t bs = context->video_dec_params.bitstream_buf_size;
+        if (bs == 0u || (bs & 0x3ffu) != 0u) {
+            fprintf(stderr, "mock-hobot-sdk: invalid decoder bitstream_buf_size=%u\n", bs);
+            abort();
+        }
+        pthread_mutex_lock(&g_mock_lock);
+        g_last_dec_params = context->video_dec_params;
+        pthread_mutex_unlock(&g_mock_lock);
         mc->width = g_cfg.sbs_width;
         mc->height = g_cfg.height;
-        mc->in_buf_size = context->video_dec_params.bitstream_buf_size > 0
-                              ? context->video_dec_params.bitstream_buf_size
-                              : 65536u;
+        mc->in_buf_size = bs;
         mc->out_buf_size = (size_t)mc->width * (size_t)mc->height * 3u / 2u;
     }
     mc->in_buf = calloc(1, mc->in_buf_size > 0 ? mc->in_buf_size : 64u);
@@ -291,13 +398,43 @@ hb_s32 hb_mm_mc_configure(media_codec_context_t *context)
     if (mc->in_buf == NULL || mc->out_buf == NULL) {
         return -ENOMEM;
     }
+    pthread_mutex_lock(&mc->lock);
+    mc->state = MOCK_CODEC_CONFIGURED;
+    pthread_mutex_unlock(&mc->lock);
+    atomic_fetch_add(&g_codec_configure_count, 1ULL);
+    mock_write_stats_file();
     return 0;
 }
 
 hb_s32 hb_mm_mc_start(media_codec_context_t *context, const mc_av_codec_startup_params_t *params)
 {
-    (void)context;
     (void)params;
+    mock_ensure_env_loaded();
+    mock_codec_t *mc = (mock_codec_t *)context->instance_handle;
+    if (mc == NULL) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&mc->lock);
+    mock_codec_state_t cur_state = mc->state;
+    pthread_mutex_unlock(&mc->lock);
+    if (cur_state != MOCK_CODEC_CONFIGURED) {
+        mock_fail_invalid_transition("hb_mm_mc_start", cur_state);
+    }
+    pthread_mutex_lock(&g_mock_lock);
+    g_start_call_seq += 1;
+    const int should_fail =
+        (g_cfg.fail_start_on_call > 0 && g_start_call_seq == g_cfg.fail_start_on_call);
+    pthread_mutex_unlock(&g_mock_lock);
+    if (should_fail) {
+        return -EIO;
+    }
+    pthread_mutex_lock(&mc->lock);
+    mc->state = MOCK_CODEC_STARTED;
+    mc->stopped = 0;
+    pthread_mutex_unlock(&mc->lock);
+    atomic_fetch_add(&g_codec_start_count, 1ULL);
+    atomic_fetch_add(&g_codec_started_active_count, 1ULL);
+    mock_write_stats_file();
     return 0;
 }
 
@@ -305,20 +442,28 @@ hb_s32 hb_mm_mc_pause(media_codec_context_t *context)
 {
     mock_ensure_env_loaded();
     mock_codec_t *mc = (mock_codec_t *)context->instance_handle;
-    if (mc != NULL) {
-        uint32_t queued = 0u;
-        pthread_mutex_lock(&mc->lock);
-        queued = mc->queued_inputs;
-        mc->stopped = 1;
-        pthread_cond_broadcast(&mc->ready);
+    if (mc == NULL) {
+        return -EINVAL;
+    }
+    uint32_t queued = 0u;
+    pthread_mutex_lock(&mc->lock);
+    mock_codec_state_t cur_state = mc->state;
+    if (cur_state != MOCK_CODEC_STARTED) {
         pthread_mutex_unlock(&mc->lock);
-        if (queued == 0u) {
-            atomic_fetch_add(&g_zero_frame_pause_count, 1ULL);
-            mock_write_stats_file();
-            if (g_cfg.reject_zero_frame_pause) {
-                fprintf(stderr, "mock-hobot-sdk: hb_mm_mc_pause called on 0-frame codec\n");
-                abort();
-            }
+        mock_fail_invalid_transition("hb_mm_mc_pause", cur_state);
+    }
+    queued = mc->queued_inputs;
+    mc->state = MOCK_CODEC_PAUSED;
+    mc->stopped = 1;
+    pthread_cond_broadcast(&mc->ready);
+    pthread_mutex_unlock(&mc->lock);
+    atomic_fetch_add(&g_codec_pause_count, 1ULL);
+    if (queued == 0u) {
+        atomic_fetch_add(&g_zero_frame_pause_count, 1ULL);
+        mock_write_stats_file();
+        if (g_cfg.reject_zero_frame_pause) {
+            fprintf(stderr, "mock-hobot-sdk: hb_mm_mc_pause called on 0-frame codec\n");
+            abort();
         }
     }
     return 0;
@@ -327,16 +472,28 @@ hb_s32 hb_mm_mc_pause(media_codec_context_t *context)
 hb_s32 hb_mm_mc_stop(media_codec_context_t *context)
 {
     mock_ensure_env_loaded();
+    mock_codec_t *mc = (mock_codec_t *)context->instance_handle;
+    if (mc == NULL) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&mc->lock);
+    mock_codec_state_t cur_state = mc->state;
+    if (cur_state != MOCK_CODEC_STARTED && cur_state != MOCK_CODEC_PAUSED) {
+        pthread_mutex_unlock(&mc->lock);
+        mock_fail_invalid_transition("hb_mm_mc_stop", cur_state);
+    }
+    pthread_mutex_unlock(&mc->lock);
     if (g_cfg.stop_delay_ms > 0) {
         mock_sleep_ms(g_cfg.stop_delay_ms);
     }
-    mock_codec_t *mc = (mock_codec_t *)context->instance_handle;
-    if (mc != NULL) {
-        pthread_mutex_lock(&mc->lock);
-        mc->stopped = 1;
-        pthread_cond_broadcast(&mc->ready);
-        pthread_mutex_unlock(&mc->lock);
-    }
+    pthread_mutex_lock(&mc->lock);
+    mc->state = MOCK_CODEC_STOPPED;
+    mc->stopped = 1;
+    pthread_cond_broadcast(&mc->ready);
+    pthread_mutex_unlock(&mc->lock);
+    atomic_fetch_add(&g_codec_stop_count, 1ULL);
+    atomic_fetch_sub(&g_codec_started_active_count, 1ULL);
+    mock_write_stats_file();
     return 0;
 }
 
@@ -344,6 +501,17 @@ hb_s32 hb_mm_mc_release(media_codec_context_t *context)
 {
     mock_codec_t *mc = (mock_codec_t *)context->instance_handle;
     if (mc != NULL) {
+        pthread_mutex_lock(&mc->lock);
+        mock_codec_state_t cur_state = mc->state;
+        pthread_mutex_unlock(&mc->lock);
+        if (cur_state != MOCK_CODEC_INITIALIZED &&
+            cur_state != MOCK_CODEC_CONFIGURED &&
+            cur_state != MOCK_CODEC_STOPPED) {
+            mock_fail_invalid_transition("hb_mm_mc_release", cur_state);
+        }
+        if (cur_state != MOCK_CODEC_STOPPED) {
+            atomic_fetch_add(&g_codec_unstarted_release_count, 1ULL);
+        }
         atomic_fetch_add(&g_codec_release_count, 1ULL);
         atomic_fetch_sub(&g_codec_active_count, 1ULL);
         pthread_mutex_destroy(&mc->lock);
@@ -364,6 +532,12 @@ hb_s32 hb_mm_mc_dequeue_input_buffer(media_codec_context_t *context,
     mock_codec_t *mc = (mock_codec_t *)context->instance_handle;
     if (mc == NULL || buffer == NULL) {
         return -EINVAL;
+    }
+    pthread_mutex_lock(&mc->lock);
+    mock_codec_state_t cur_state = mc->state;
+    pthread_mutex_unlock(&mc->lock);
+    if (cur_state != MOCK_CODEC_STARTED) {
+        mock_fail_invalid_transition("hb_mm_mc_dequeue_input_buffer", cur_state);
     }
     pthread_mutex_lock(&g_mock_lock);
     if (g_cfg.permanent_input_timeout) {
@@ -411,7 +585,18 @@ hb_s32 hb_mm_mc_queue_input_buffer(media_codec_context_t *context,
     if (mc == NULL || buffer == NULL) {
         return -EINVAL;
     }
+    pthread_mutex_lock(&mc->lock);
+    mock_codec_state_t cur_state = mc->state;
+    pthread_mutex_unlock(&mc->lock);
+    if (cur_state != MOCK_CODEC_STARTED) {
+        mock_fail_invalid_transition("hb_mm_mc_queue_input_buffer", cur_state);
+    }
     uint32_t sz = mc->is_encoder ? buffer->vframe_buf.size : buffer->vstream_buf.size;
+    if (!mc->is_encoder && (size_t)sz > mc->in_buf_size) {
+        fprintf(stderr, "mock-hobot-sdk: decoder input buffer overflow (%u > %zu)\n",
+                sz, mc->in_buf_size);
+        abort();
+    }
     if (sz > 0) {
         pthread_mutex_lock(&mc->lock);
         mc->queued_inputs += 1u;
@@ -430,6 +615,12 @@ hb_s32 hb_mm_mc_dequeue_output_buffer(media_codec_context_t *context,
     mock_codec_t *mc = (mock_codec_t *)context->instance_handle;
     if (mc == NULL || buffer == NULL || info == NULL) {
         return -EINVAL;
+    }
+    pthread_mutex_lock(&mc->lock);
+    mock_codec_state_t cur_state = mc->state;
+    pthread_mutex_unlock(&mc->lock);
+    if (cur_state != MOCK_CODEC_STARTED) {
+        mock_fail_invalid_transition("hb_mm_mc_dequeue_output_buffer", cur_state);
     }
     pthread_mutex_lock(&g_mock_lock);
     const int forced_err = mc->is_encoder ? g_cfg.force_encoder_output_error
@@ -527,9 +718,18 @@ hb_s32 hb_mm_mc_dequeue_output_buffer(media_codec_context_t *context,
 hb_s32 hb_mm_mc_queue_output_buffer(media_codec_context_t *context,
                                     media_codec_buffer_t *buffer, int timeout_ms)
 {
-    (void)context;
     (void)buffer;
     (void)timeout_ms;
+    mock_codec_t *mc = (mock_codec_t *)context->instance_handle;
+    if (mc == NULL) {
+        return -EINVAL;
+    }
+    pthread_mutex_lock(&mc->lock);
+    mock_codec_state_t cur_state = mc->state;
+    pthread_mutex_unlock(&mc->lock);
+    if (cur_state != MOCK_CODEC_STARTED) {
+        mock_fail_invalid_transition("hb_mm_mc_queue_output_buffer", cur_state);
+    }
     return 0;
 }
 

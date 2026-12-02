@@ -52,6 +52,15 @@ extern int32_t hb_mem_flush_buf_with_vaddr(uint64_t virt_addr, uint64_t size)
 #define MAX_PENDING_FRAGMENTS 16u
 #define MAX_SYNC_QUEUE_ITEMS 2048u
 
+/* Conservative 4 KiB-aligned Hobot ION/CMA bitstream buffer bounds:
+ * - JPU MJPEG input @ 3840x1080 -> 2 MiB (4x-8x typical 260-600 KiB frames)
+ * - VPU HEVC/H.264 output @ 1920x1080 -> 1 MiB (4x largest IDR, ~24x avg frame) */
+#define BITSTREAM_BUF_ALIGN 4096ULL
+#define JPU_BITSTREAM_MIN_BYTES (2u * 1024u * 1024u)
+#define JPU_BITSTREAM_MAX_BYTES (4u * 1024u * 1024u)
+#define VPU_BITSTREAM_MIN_BYTES (1u * 1024u * 1024u)
+#define VPU_BITSTREAM_MAX_BYTES (2u * 1024u * 1024u)
+
 typedef struct sync_item {
     struct sync_item *next;
     uint64_t frame_seq;
@@ -93,9 +102,11 @@ typedef struct {
 struct miro_ego_warm_codecs {
     codec_key_t key;
     media_codec_context_t decoder;
+    int decoder_initialized;
     int decoder_started;
     atomic_int decoder_used;
     media_codec_context_t encoders[MIRO_EGO_EYES];
+    int encoder_initialized[MIRO_EGO_EYES];
     int encoder_started[MIRO_EGO_EYES];
     atomic_int encoder_used[MIRO_EGO_EYES];
 };
@@ -189,6 +200,7 @@ struct miro_ego_pipeline {
     atomic_ullong fdatasync_count;
     atomic_ullong sum_fdatasync_ns;
     atomic_ullong max_fdatasync_ns;
+    atomic_ullong dir_sync_count;
 
     atomic_int stopping;        /* no more frames will be submitted */
     atomic_int abort_requested; /* immediate signal/abort stop */
@@ -230,7 +242,22 @@ static void fail(miro_ego_pipeline_t *pipeline, const char *format, ...)
 
 /* ---------------------------------------------------------------- codec --- */
 
-static int codec_start(media_codec_context_t *context)
+static uint32_t clamp_align4k(uint64_t raw_bytes, uint32_t min_bytes, uint32_t max_bytes)
+{
+    if (raw_bytes <= (uint64_t)min_bytes) {
+        return min_bytes;
+    }
+    if (raw_bytes >= (uint64_t)max_bytes) {
+        return max_bytes;
+    }
+    uint64_t aligned = (raw_bytes + (BITSTREAM_BUF_ALIGN - 1ULL)) & ~(BITSTREAM_BUF_ALIGN - 1ULL);
+    if (aligned > (uint64_t)max_bytes) {
+        return max_bytes;
+    }
+    return (uint32_t)aligned;
+}
+
+static int codec_prepare(media_codec_context_t *context)
 {
     int ret = hb_mm_mc_initialize(context);
     if (ret != 0) {
@@ -238,31 +265,34 @@ static int codec_start(media_codec_context_t *context)
     }
     ret = hb_mm_mc_configure(context);
     if (ret != 0) {
-        hb_mm_mc_release(context);
-        return ret;
-    }
-    mc_av_codec_startup_params_t startup;
-    memset(&startup, 0, sizeof(startup));
-    ret = hb_mm_mc_start(context, &startup);
-    if (ret != 0) {
-        hb_mm_mc_release(context);
+        (void)hb_mm_mc_release(context);
         return ret;
     }
     return 0;
 }
 
-static void codec_stop(media_codec_context_t *context, int had_frames)
+static int codec_begin(media_codec_context_t *context)
 {
-    if (context == NULL) {
+    mc_av_codec_startup_params_t startup;
+    memset(&startup, 0, sizeof(startup));
+    return hb_mm_mc_start(context, &startup);
+}
+
+static void codec_release_state(media_codec_context_t *context, int initialized,
+                                int started, int had_frames)
+{
+    if (context == NULL || !initialized) {
         return;
     }
-    /* Skip hb_mm_mc_pause() on a 0-frame started codec (e.g. idle shutdown,
-     * abort_session before frame 0, or audio_tracks fallback re-acquire) so
-     * libmultimedia never stalls or errors pausing a codec with no frames. */
-    if (had_frames) {
-        (void)hb_mm_mc_pause(context);
+    if (started) {
+        /* Skip hb_mm_mc_pause() on a 0-frame started codec (e.g. early abort
+         * before frame 0) so libmultimedia never stalls or errors pausing a
+         * codec that received no frames. */
+        if (had_frames) {
+            (void)hb_mm_mc_pause(context);
+        }
+        (void)hb_mm_mc_stop(context);
     }
-    (void)hb_mm_mc_stop(context);
     (void)hb_mm_mc_release(context);
 }
 
@@ -275,8 +305,9 @@ static void configure_decoder(media_codec_context_t *context,
     mc_video_codec_dec_params_t *params = &context->video_dec_params;
     params->feed_mode = MC_FEEDING_MODE_FRAME_SIZE;
     params->pix_fmt = MC_PIXEL_FORMAT_NV12;
+    const uint64_t raw_bs = ((uint64_t)config->sbs_width * (uint64_t)config->height) / 2ULL;
     params->bitstream_buf_size =
-        (uint32_t)(((uint64_t)config->sbs_width * (uint64_t)config->height * 3ULL / 2ULL + 0x3ffULL) & ~0x3ffULL);
+        clamp_align4k(raw_bs, JPU_BITSTREAM_MIN_BYTES, JPU_BITSTREAM_MAX_BYTES);
     params->bitstream_buf_count = 6;
     params->frame_buf_count = 6;
     params->mjpeg_dec_config.rot_degree = MC_CCW_0;
@@ -294,8 +325,9 @@ static int configure_encoder(media_codec_context_t *context,
     params->width = eye_width;
     params->height = config->height;
     params->pix_fmt = MC_PIXEL_FORMAT_NV12;
+    const uint64_t raw_bs = ((uint64_t)eye_width * (uint64_t)config->height) / 2ULL;
     params->bitstream_buf_size =
-        (uint32_t)(((uint64_t)eye_width * (uint64_t)config->height * 3ULL / 2ULL + 0x3ffULL) & ~0x3ffULL);
+        clamp_align4k(raw_bs, VPU_BITSTREAM_MIN_BYTES, VPU_BITSTREAM_MAX_BYTES);
     params->frame_buf_count = 8;
     params->external_frame_buf = false;
     params->bitstream_buf_count = 8;
@@ -465,35 +497,77 @@ int miro_ego_warm_codecs_create(const miro_ego_pipeline_config_t *config,
     }
     warm->key = codec_key_from_config(config);
 
+    /* Keep warm standby codecs in initialized+configured state ONLY; deferring
+     * hb_mm_mc_start() until recording begins eliminates Hobot libmultimedia's
+     * continuous idle worker-thread CPU burn during persistent standby. */
     configure_decoder(&warm->decoder, config);
-    int ret = codec_start(&warm->decoder);
+    int ret = codec_prepare(&warm->decoder);
     if (ret != 0) {
         if (error != NULL && error_len > 0) {
-            snprintf(error, error_len, "jpu_unavailable: MJPEG decoder start failed (%d)", ret);
+            snprintf(error, error_len,
+                     "jpu_unavailable: MJPEG decoder init/configure failed (%d)", ret);
         }
         miro_ego_warm_codecs_destroy(warm);
         return -1;
     }
-    warm->decoder_started = 1;
+    warm->decoder_initialized = 1;
 
     const int eye_width = config->sbs_width / MIRO_EGO_EYES;
     for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
         ret = configure_encoder(&warm->encoders[eye], config, eye_width);
         if (ret == 0) {
-            ret = codec_start(&warm->encoders[eye]);
+            ret = codec_prepare(&warm->encoders[eye]);
         }
         if (ret != 0) {
             if (error != NULL && error_len > 0) {
-                snprintf(error, error_len, "vpu_unavailable: %s video encoder start failed (%d)",
+                snprintf(error, error_len,
+                         "vpu_unavailable: %s video encoder init/configure failed (%d)",
                          EYE_NAMES[eye], ret);
             }
             miro_ego_warm_codecs_destroy(warm);
             return -1;
         }
-        warm->encoder_started[eye] = 1;
+        warm->encoder_initialized[eye] = 1;
     }
 
     *out = warm;
+    return 0;
+}
+
+static int warm_codecs_start(miro_ego_warm_codecs_t *warm, char *error, size_t error_len)
+{
+    if (warm == NULL || !warm->decoder_initialized ||
+        !warm->encoder_initialized[0] || !warm->encoder_initialized[1]) {
+        if (error != NULL && error_len > 0) {
+            snprintf(error, error_len, "invalid_codec_state");
+        }
+        return -1;
+    }
+    if (!warm->decoder_started) {
+        int ret = codec_begin(&warm->decoder);
+        if (ret != 0) {
+            if (error != NULL && error_len > 0) {
+                snprintf(error, error_len,
+                         "jpu_unavailable: MJPEG decoder start failed (%d)", ret);
+            }
+            return -1;
+        }
+        warm->decoder_started = 1;
+    }
+    for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
+        if (!warm->encoder_started[eye]) {
+            int ret = codec_begin(&warm->encoders[eye]);
+            if (ret != 0) {
+                if (error != NULL && error_len > 0) {
+                    snprintf(error, error_len,
+                             "vpu_unavailable: %s video encoder start failed (%d)",
+                             EYE_NAMES[eye], ret);
+                }
+                return -1;
+            }
+            warm->encoder_started[eye] = 1;
+        }
+    }
     return 0;
 }
 
@@ -503,7 +577,11 @@ int miro_ego_warm_codecs_matches(const miro_ego_warm_codecs_t *warm,
     if (warm == NULL || validate_codec_config(config) != 0) {
         return 0;
     }
-    if (!warm->decoder_started || !warm->encoder_started[0] || !warm->encoder_started[1]) {
+    if (!warm->decoder_initialized || !warm->encoder_initialized[0] ||
+        !warm->encoder_initialized[1]) {
+        return 0;
+    }
+    if (warm->decoder_started || warm->encoder_started[0] || warm->encoder_started[1]) {
         return 0;
     }
     codec_key_t want = codec_key_from_config(config);
@@ -516,14 +594,20 @@ void miro_ego_warm_codecs_destroy(miro_ego_warm_codecs_t *warm)
         return;
     }
     for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
-        if (warm->encoder_started[eye]) {
-            codec_stop(&warm->encoders[eye], atomic_load(&warm->encoder_used[eye]) != 0);
+        if (warm->encoder_initialized[eye]) {
+            codec_release_state(&warm->encoders[eye], warm->encoder_initialized[eye],
+                                warm->encoder_started[eye],
+                                atomic_load(&warm->encoder_used[eye]) != 0);
             warm->encoder_started[eye] = 0;
+            warm->encoder_initialized[eye] = 0;
         }
     }
-    if (warm->decoder_started) {
-        codec_stop(&warm->decoder, atomic_load(&warm->decoder_used) != 0);
+    if (warm->decoder_initialized) {
+        codec_release_state(&warm->decoder, warm->decoder_initialized,
+                            warm->decoder_started,
+                            atomic_load(&warm->decoder_used) != 0);
         warm->decoder_started = 0;
+        warm->decoder_initialized = 0;
     }
     free(warm);
 }
@@ -1103,10 +1187,17 @@ static void *mux_combiner_thread_main(void *argument)
                         pthread_mutex_unlock(&pipeline->writer_lock);
                         close(out_fd);
                         out_fd = -1;
-                        if (durable_sync_dir(pipeline->out_dir_owned) != 0) {
-                            fail(pipeline, "segment_seal_failed: sync directory: %s",
-                                 strerror(errno));
-                        } else {
+                        int dir_sync_ok = 1;
+                        if (!pipeline->config.skip_dir_sync) {
+                            if (durable_sync_dir(pipeline->out_dir_owned) != 0) {
+                                fail(pipeline, "segment_seal_failed: sync directory: %s",
+                                     strerror(errno));
+                                dir_sync_ok = 0;
+                            } else {
+                                atomic_fetch_add(&pipeline->dir_sync_count, 1ULL);
+                            }
+                        }
+                        if (dir_sync_ok) {
                             observe_max(&pipeline->max_seal_ns, monotonic_time_ns() - seal_started);
                             if (pipeline->on_sealed != NULL) {
                                 pipeline->on_sealed(pipeline->user, rel_path, bytes, sha256_hex,
@@ -1612,7 +1703,8 @@ int miro_ego_pipeline_open_with_warm(const miro_ego_pipeline_config_t *config,
         validate_codec_config(config) != 0 ||
         config->segment_frames < 0 || config->fragment_frames < 0 ||
         config->timescale < 0 || config->audio_tracks < 0 || config->audio_tracks > 1 ||
-        config->input_stall_timeout_ms < 0 || config->input_stall_timeout_ms > 60000) {
+        config->input_stall_timeout_ms < 0 || config->input_stall_timeout_ms > 60000 ||
+        config->skip_dir_sync < 0 || config->skip_dir_sync > 1) {
         if (error != NULL && error_len > 0) {
             snprintf(error, error_len, "invalid_configuration");
         }
@@ -1727,13 +1819,12 @@ int miro_ego_pipeline_open_with_warm(const miro_ego_pipeline_config_t *config,
         pipeline->split_ops_initialized = 1;
     }
 
+    int adopted_warm = 0;
     if (warm_inout != NULL && *warm_inout != NULL &&
         miro_ego_warm_codecs_matches(*warm_inout, &pipeline->config)) {
         pipeline->codecs = *warm_inout;
         *warm_inout = NULL;
-        if (out_warm_hit != NULL) {
-            *out_warm_hit = 1;
-        }
+        adopted_warm = 1;
     } else {
         if (warm_inout != NULL && *warm_inout != NULL) {
             miro_ego_warm_codecs_destroy(*warm_inout);
@@ -1743,6 +1834,9 @@ int miro_ego_pipeline_open_with_warm(const miro_ego_pipeline_config_t *config,
                                         error, error_len) != 0) {
             goto open_failed;
         }
+    }
+    if (warm_codecs_start(pipeline->codecs, error, error_len) != 0) {
+        goto open_failed;
     }
     pipeline->decoder = &pipeline->codecs->decoder;
     pipeline->decoder_started = pipeline->codecs->decoder_started;
@@ -1783,6 +1877,9 @@ int miro_ego_pipeline_open_with_warm(const miro_ego_pipeline_config_t *config,
         (void)pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
     }
 
+    if (out_warm_hit != NULL) {
+        *out_warm_hit = adopted_warm;
+    }
     *out = pipeline;
     return 0;
 
@@ -1830,6 +1927,14 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
     if (jpeg == NULL || length == 0) {
         atomic_fetch_add(&pipeline->drop_decoder_input, 1ULL);
         fail(pipeline, "decoder_input_invalid: bytes=%zu", length);
+        return -1;
+    }
+    const size_t configured_cap =
+        (size_t)pipeline->decoder->video_dec_params.bitstream_buf_size;
+    if (configured_cap > 0u && length > configured_cap) {
+        atomic_fetch_add(&pipeline->drop_decoder_input, 1ULL);
+        fail(pipeline, "decoder_input_capacity: bytes=%zu capacity=%zu",
+             length, configured_cap);
         return -1;
     }
     if (bundle != NULL &&
@@ -1883,7 +1988,10 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
              ret, timeout, length);
         return -1;
     }
-    if ((size_t)input.vstream_buf.size < length || input.vstream_buf.vir_ptr == NULL) {
+    if (input.vstream_buf.size == 0u ||
+        (size_t)input.vstream_buf.size < length ||
+        (configured_cap > 0u && length > configured_cap) ||
+        input.vstream_buf.vir_ptr == NULL) {
         sync_item_free(item);
         fail(pipeline, "decoder_input_capacity: bytes=%zu capacity=%u",
              length, input.vstream_buf.size);
@@ -2126,6 +2234,7 @@ void miro_ego_pipeline_stats(const miro_ego_pipeline_t *pipeline,
     out->fdatasync_count = atomic_load(&mutable_pipeline->fdatasync_count);
     out->sum_fdatasync_ns = atomic_load(&mutable_pipeline->sum_fdatasync_ns);
     out->max_fdatasync_ns = atomic_load(&mutable_pipeline->max_fdatasync_ns);
+    out->dir_sync_count = atomic_load(&mutable_pipeline->dir_sync_count);
     for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
         out->encoded[eye] = atomic_load(&mutable_pipeline->encoded[eye]);
         out->bytes[eye] = atomic_load(&mutable_pipeline->bytes[eye]);

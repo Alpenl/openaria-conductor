@@ -895,9 +895,12 @@ static void test_warm_codecs_handoff_and_mismatch_reconfig(void)
     assert(miro_ego_warm_codecs_create(&base_cfg, &warm, err, sizeof(err)) == 0);
     assert(warm != NULL);
     assert(mock_hobot_codec_init_count() == 3ULL);
+    assert(mock_hobot_codec_configure_count() == 3ULL);
+    assert(mock_hobot_codec_start_count() == 0ULL);
+    assert(mock_hobot_codec_started_active_count() == 0ULL);
     assert(mock_hobot_codec_release_count() == 0ULL);
 
-    /* Matching config adopts warm codecs with ZERO additional codec inits. */
+    /* Matching config adopts warm codecs with ZERO additional codec inits, and starts them now. */
     miro_ego_pipeline_config_t match_cfg = base_cfg;
     match_cfg.out_dir = dir1;
     match_cfg.audio_tracks = 1; /* audio change does NOT invalidate warm video codecs */
@@ -909,6 +912,8 @@ static void test_warm_codecs_handoff_and_mismatch_reconfig(void)
                                             &pipeline, err, sizeof(err)) == 0);
     assert(warm == NULL && warm_hit == 1);
     assert(mock_hobot_codec_init_count() == 3ULL);
+    assert(mock_hobot_codec_start_count() == 3ULL);
+    assert(mock_hobot_codec_started_active_count() == 3ULL);
     uint8_t fake_jpeg[64];
     memset(fake_jpeg, 0xd8, sizeof(fake_jpeg));
     for (int i = 0; i < 4; i += 1) {
@@ -917,13 +922,18 @@ static void test_warm_codecs_handoff_and_mismatch_reconfig(void)
     }
     assert(miro_ego_pipeline_finish(pipeline) == 0);
     assert(mock_hobot_codec_release_count() == 3ULL);
+    assert(mock_hobot_codec_stop_count() == 3ULL);
+    assert(mock_hobot_codec_started_active_count() == 0ULL);
     miro_ego_pipeline_close(pipeline);
     assert(mock_hobot_codec_release_count() == 3ULL);
     assert(col.sealed_count == 1);
 
-    /* Mismatched config (HEVC + bitrate change) destroys old warm codecs and opens fresh ones. */
+    /* Mismatched config (HEVC + bitrate change) destroys unstarted warm codecs via release-only
+     * (NO stop/pause!) and initializes+starts fresh HEVC codecs. */
     assert(miro_ego_warm_codecs_create(&base_cfg, &warm, err, sizeof(err)) == 0);
     assert(mock_hobot_codec_init_count() == 6ULL);
+    assert(mock_hobot_codec_start_count() == 3ULL);
+    assert(mock_hobot_codec_started_active_count() == 0ULL);
     miro_ego_pipeline_config_t hevc_cfg = base_cfg;
     hevc_cfg.out_dir = dir2;
     hevc_cfg.hevc = 1;
@@ -936,7 +946,11 @@ static void test_warm_codecs_handoff_and_mismatch_reconfig(void)
                                             &pipeline, err, sizeof(err)) == 0);
     assert(warm == NULL && warm_hit == 0);
     assert(mock_hobot_codec_release_count() == 6ULL);
+    assert(mock_hobot_codec_unstarted_release_count() == 3ULL);
+    assert(mock_hobot_codec_stop_count() == 3ULL);
     assert(mock_hobot_codec_init_count() == 9ULL);
+    assert(mock_hobot_codec_start_count() == 6ULL);
+    assert(mock_hobot_codec_started_active_count() == 3ULL);
     for (int i = 0; i < 3; i += 1) {
         fake_jpeg[0] = (uint8_t)i;
         assert(miro_ego_pipeline_submit(pipeline, fake_jpeg, sizeof(fake_jpeg), 500) == 0);
@@ -944,6 +958,9 @@ static void test_warm_codecs_handoff_and_mismatch_reconfig(void)
     assert(miro_ego_pipeline_finish(pipeline) == 0);
     miro_ego_pipeline_close(pipeline);
     assert(mock_hobot_codec_release_count() == 9ULL);
+    assert(mock_hobot_codec_stop_count() == 6ULL);
+    assert(mock_hobot_codec_started_active_count() == 0ULL);
+    assert(mock_hobot_invalid_transition_count() == 0ULL);
     assert(col.sealed_count == 1);
     char mp4_2[512];
     snprintf(mp4_2, sizeof(mp4_2), "%s/session.mp4", dir2);
@@ -1280,10 +1297,16 @@ static unsigned long long test_monotonic_ms(void)
 
 typedef struct {
     unsigned long long init;
+    unsigned long long configure;
+    unsigned long long start;
+    unsigned long long started_active;
+    unsigned long long stop;
     unsigned long long release;
+    unsigned long long unstarted_release;
     unsigned long long active;
     unsigned long long peak;
     unsigned long long zero_frame_pause;
+    unsigned long long invalid_transition;
 } mock_stats_snapshot_t;
 
 static void read_mock_stats_file(const char *path, mock_stats_snapshot_t *out)
@@ -1291,11 +1314,16 @@ static void read_mock_stats_file(const char *path, mock_stats_snapshot_t *out)
     memset(out, 0, sizeof(*out));
     FILE *fp = fopen(path, "r");
     assert(fp != NULL);
-    int matched = fscanf(fp, "init=%llu release=%llu active=%llu peak=%llu zero_frame_pause=%llu",
-                         &out->init, &out->release, &out->active, &out->peak,
-                         &out->zero_frame_pause);
+    int matched = fscanf(
+        fp,
+        "init=%llu configure=%llu start=%llu started_active=%llu stop=%llu "
+        "release=%llu unstarted_release=%llu active=%llu peak=%llu "
+        "zero_frame_pause=%llu invalid_transition=%llu",
+        &out->init, &out->configure, &out->start, &out->started_active, &out->stop,
+        &out->release, &out->unstarted_release, &out->active, &out->peak,
+        &out->zero_frame_pause, &out->invalid_transition);
     fclose(fp);
-    assert(matched == 5);
+    assert(matched == 11);
 }
 
 static void test_zero_frame_teardown_and_detached_codec_finish(void)
@@ -1334,17 +1362,23 @@ static void test_zero_frame_teardown_and_detached_codec_finish(void)
         .output_file = "session.mp4",
     };
 
-    /* 1. Idle 0-frame warm codec create -> destroy never pauses a 0-frame codec. */
+    /* 1. Idle 0-frame warm codec create -> destroy never starts, pauses, or stops codecs. */
     miro_ego_warm_codecs_t *warm = NULL;
     char err[256] = {0};
     assert(miro_ego_warm_codecs_create(&cfg, &warm, err, sizeof(err)) == 0);
     assert(mock_hobot_codec_active_count() == 3ULL);
     assert(mock_hobot_codec_peak_count() == 3ULL);
+    assert(mock_hobot_codec_start_count() == 0ULL);
+    assert(mock_hobot_codec_started_active_count() == 0ULL);
     miro_ego_warm_codecs_destroy(warm);
     warm = NULL;
     assert(mock_hobot_codec_active_count() == 0ULL);
     assert(mock_hobot_codec_release_count() == 3ULL);
+    assert(mock_hobot_codec_unstarted_release_count() == 3ULL);
+    assert(mock_hobot_codec_stop_count() == 0ULL);
+    assert(mock_hobot_codec_pause_count() == 0ULL);
     assert(mock_hobot_zero_frame_pause_count() == 0ULL);
+    assert(mock_hobot_invalid_transition_count() == 0ULL);
 
     /* 2. 0-frame open_with_warm -> abort -> finish_detach_codecs -> close -> destroy. */
     assert(miro_ego_warm_codecs_create(&cfg, &warm, err, sizeof(err)) == 0);
@@ -1472,6 +1506,13 @@ static void test_cli_persistent_deferred_teardown_zero_frame_and_1x_peak(void)
         assert(strstr(line, "\"event\":\"ready\"") != NULL);
         assert_no_open_fds_under(pid, root_dir);
 
+        /* Warm standby at idle: all 3 codecs initialized+configured, ZERO started! */
+        mock_stats_snapshot_t idle_st;
+        read_mock_stats_file(stats_idle, &idle_st);
+        assert(idle_st.init == 3ULL && idle_st.configure == 3ULL);
+        assert(idle_st.start == 0ULL && idle_st.started_active == 0ULL);
+        assert(idle_st.active == 3ULL && idle_st.invalid_transition == 0ULL);
+
         write_ctrl_line(in_pipe[1], "{\"cmd\":\"shutdown\"}\n");
         close(in_pipe[1]);
         fclose(out_fp);
@@ -1483,9 +1524,11 @@ static void test_cli_persistent_deferred_teardown_zero_frame_and_1x_peak(void)
 
         mock_stats_snapshot_t st;
         read_mock_stats_file(stats_idle, &st);
-        assert(st.init == 3ULL && st.release == 3ULL);
+        assert(st.init == 3ULL && st.configure == 3ULL);
+        assert(st.start == 0ULL && st.started_active == 0ULL && st.stop == 0ULL);
+        assert(st.release == 3ULL && st.unstarted_release == 3ULL);
         assert(st.active == 0ULL && st.peak == 3ULL);
-        assert(st.zero_frame_pause == 0ULL);
+        assert(st.zero_frame_pause == 0ULL && st.invalid_transition == 0ULL);
 
         miro_ego_shm_ring_detach(&producer);
         close(shm_fd);
@@ -1709,15 +1752,511 @@ static void test_cli_persistent_deferred_teardown_zero_frame_and_1x_peak(void)
     read_mock_stats_file(stats_path, &st);
     assert(st.peak == 3ULL);
     assert(st.active == 0ULL);
+    assert(st.started_active == 0ULL);
     assert(st.init == st.release);
     assert(st.init >= 12ULL);
+    assert(st.start == st.stop);
     assert(st.zero_frame_pause == 0ULL);
+    assert(st.invalid_transition == 0ULL);
 
     miro_ego_shm_ring_detach(&producer);
     close(shm_fd);
     close(kick_fd);
     close(done_fd);
     cleanup_dir(root_dir);
+}
+
+static void test_warm_standby_unstarted_lifecycle_and_partial_start_failure(void)
+{
+    char dir[] = "/tmp/miro_ego_partial_start_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+
+    /* Inject hb_mm_mc_start() failure on 3rd call (right VPU encoder) after decoder + left VPU
+     * already started: decoder & left must stop+release (0-frame, no pause), unstarted right must
+     * release directly without stop/pause, and zero invalid transitions occur. */
+    mock_hobot_config_t mock = {
+        .sbs_width = 64,
+        .height = 32,
+        .intra_period = 3,
+        .emit_stdout_noise = 0,
+        .max_active_codecs = 3,
+        .reject_zero_frame_pause = 1,
+        .fail_start_on_call = 3,
+    };
+    mock_hobot_reset(&mock);
+
+    miro_ego_pipeline_config_t cfg = {
+        .sbs_width = 64,
+        .height = 32,
+        .fps = 30,
+        .bitrate_kbps = 4096,
+        .hevc = 1,
+        .rate_control = 0,
+        .intra_period = 3,
+        .min_qp = 18,
+        .max_qp = 40,
+        .intra_qp = 22,
+        .initial_qp = 24,
+        .vbv_ms = 2000,
+        .fragment_frames = 3,
+        .timescale = 48000,
+        .audio_tracks = 0,
+        .out_dir = NULL,
+        .output_file = "session.mp4",
+    };
+
+    miro_ego_warm_codecs_t *warm = NULL;
+    char err[256] = {0};
+    assert(miro_ego_warm_codecs_create(&cfg, &warm, err, sizeof(err)) == 0);
+    assert(warm != NULL);
+    assert(miro_ego_warm_codecs_matches(warm, &cfg) == 1);
+    assert(mock_hobot_codec_init_count() == 3ULL);
+    assert(mock_hobot_codec_configure_count() == 3ULL);
+    assert(mock_hobot_codec_start_count() == 0ULL);
+    assert(mock_hobot_codec_started_active_count() == 0ULL);
+
+    cfg.out_dir = dir;
+    miro_ego_pipeline_t *pipeline = NULL;
+    int warm_hit = 1;
+    assert(miro_ego_pipeline_open_with_warm(&cfg, &warm, &warm_hit,
+                                            NULL, NULL, NULL,
+                                            &pipeline, err, sizeof(err)) == -1);
+    assert(pipeline == NULL);
+    assert(warm == NULL);
+    assert(warm_hit == 0);
+    assert(strstr(err, "vpu_unavailable: right video encoder start failed") != NULL);
+    assert(mock_hobot_codec_init_count() == 3ULL);
+    assert(mock_hobot_codec_start_count() == 2ULL);
+    assert(mock_hobot_codec_stop_count() == 2ULL);
+    assert(mock_hobot_codec_pause_count() == 0ULL);
+    assert(mock_hobot_codec_release_count() == 3ULL);
+    assert(mock_hobot_codec_unstarted_release_count() == 1ULL);
+    assert(mock_hobot_codec_active_count() == 0ULL);
+    assert(mock_hobot_codec_started_active_count() == 0ULL);
+    assert(mock_hobot_invalid_transition_count() == 0ULL);
+
+    cleanup_dir(dir);
+}
+
+static void test_bitstream_buffer_right_sizing_and_oversized_frame_guard(void)
+{
+    struct {
+        int sbs_width;
+        int height;
+        uint32_t expect_jpu_bs;
+        uint32_t expect_vpu_bs;
+    } cases[] = {
+        {64, 32, 2u * 1024u * 1024u, 1u * 1024u * 1024u},
+        {3840, 1080, 2u * 1024u * 1024u, 1u * 1024u * 1024u},
+        {5120, 1440, 3686400u, 1843200u},
+        {7680, 2160, 4u * 1024u * 1024u, 2u * 1024u * 1024u},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i += 1) {
+        mock_hobot_config_t mock = {
+            .sbs_width = cases[i].sbs_width,
+            .height = cases[i].height,
+            .intra_period = 30,
+            .emit_stdout_noise = 0,
+            .max_active_codecs = 3,
+        };
+        mock_hobot_reset(&mock);
+
+        miro_ego_pipeline_config_t cfg = {
+            .sbs_width = cases[i].sbs_width,
+            .height = cases[i].height,
+            .fps = 30,
+            .bitrate_kbps = 8192,
+            .hevc = 1,
+            .rate_control = 0,
+            .intra_period = 30,
+            .min_qp = 20,
+            .max_qp = 51,
+            .intra_qp = 22,
+            .initial_qp = 24,
+            .vbv_ms = 3000,
+            .out_dir = NULL,
+        };
+        miro_ego_warm_codecs_t *warm = NULL;
+        char err[256] = {0};
+        assert(miro_ego_warm_codecs_create(&cfg, &warm, err, sizeof(err)) == 0);
+        assert(mock_hobot_codec_start_count() == 0ULL);
+
+        mc_video_codec_dec_params_t dec_p;
+        mock_hobot_last_dec_params(&dec_p);
+        assert(dec_p.bitstream_buf_size == cases[i].expect_jpu_bs);
+        assert((dec_p.bitstream_buf_size & 0xfffu) == 0u);
+
+        for (int eye = 0; eye < 2; eye += 1) {
+            mc_video_codec_enc_params_t enc_p;
+            mock_hobot_last_enc_params(eye, &enc_p);
+            assert(enc_p.bitstream_buf_size == cases[i].expect_vpu_bs);
+            assert((enc_p.bitstream_buf_size & 0xfffu) == 0u);
+        }
+
+        miro_ego_warm_codecs_destroy(warm);
+        assert(mock_hobot_codec_unstarted_release_count() == 3ULL);
+        assert(mock_hobot_invalid_transition_count() == 0ULL);
+    }
+
+    /* Oversized MJPEG frame (> configured 2 MiB JPU bitstream buffer) fails cleanly without overflow. */
+    char dir[] = "/tmp/miro_ego_oversize_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    mock_hobot_config_t mock = {
+        .sbs_width = 64,
+        .height = 32,
+        .intra_period = 3,
+        .emit_stdout_noise = 0,
+    };
+    mock_hobot_reset(&mock);
+
+    miro_ego_pipeline_config_t cfg = {
+        .sbs_width = 64,
+        .height = 32,
+        .fps = 30,
+        .bitrate_kbps = 4096,
+        .hevc = 1,
+        .rate_control = 0,
+        .intra_period = 3,
+        .min_qp = 20,
+        .max_qp = 51,
+        .intra_qp = 22,
+        .initial_qp = 24,
+        .vbv_ms = 3000,
+        .fragment_frames = 3,
+        .out_dir = dir,
+        .output_file = "session.mp4",
+    };
+    miro_ego_pipeline_t *pipeline = NULL;
+    char err[256] = {0};
+    assert(miro_ego_pipeline_open(&cfg, NULL, NULL, NULL, &pipeline, err, sizeof(err)) == 0);
+
+    const size_t huge_len = (2u * 1024u * 1024u) + 1u;
+    uint8_t *huge_jpeg = calloc(1, huge_len);
+    assert(huge_jpeg != NULL);
+    huge_jpeg[0] = 0xffu;
+    huge_jpeg[1] = 0xd8u;
+    assert(miro_ego_pipeline_submit(pipeline, huge_jpeg, huge_len, 200) == -1);
+    assert(miro_ego_pipeline_failed(pipeline));
+    assert(strstr(miro_ego_pipeline_error(pipeline), "decoder_input_capacity") != NULL);
+    miro_ego_pipeline_stats_t st;
+    miro_ego_pipeline_stats(pipeline, &st);
+    assert(st.drop_decoder_input == 1ULL && st.submitted == 0ULL);
+    assert(miro_ego_pipeline_finish(pipeline) == -1);
+    miro_ego_pipeline_close(pipeline);
+    free(huge_jpeg);
+
+    /* Smaller SDK-reported buffer capacity (force_decoder_capacity=64) also fails cleanly. */
+    mock.force_decoder_capacity = 64;
+    mock_hobot_reset(&mock);
+    pipeline = NULL;
+    assert(miro_ego_pipeline_open(&cfg, NULL, NULL, NULL, &pipeline, err, sizeof(err)) == 0);
+    uint8_t medium_jpeg[128];
+    memset(medium_jpeg, 0xab, sizeof(medium_jpeg));
+    assert(miro_ego_pipeline_submit(pipeline, medium_jpeg, sizeof(medium_jpeg), 200) == -1);
+    assert(miro_ego_pipeline_failed(pipeline));
+    assert(strstr(miro_ego_pipeline_error(pipeline), "decoder_input_capacity: bytes=128 capacity=64") != NULL);
+    miro_ego_pipeline_stats(pipeline, &st);
+    assert(st.drop_decoder_input == 1ULL && st.submitted == 0ULL);
+    assert(miro_ego_pipeline_finish(pipeline) == -1);
+    miro_ego_pipeline_close(pipeline);
+
+    cleanup_dir(dir);
+}
+
+static void test_sync_dir_option_pipeline_and_cli(void)
+{
+    char root[] = "/tmp/miro_ego_syncdir_XXXXXX";
+    assert(mkdtemp(root) != NULL);
+
+    char real_dir[512];
+    char link_dir[512];
+    snprintf(real_dir, sizeof(real_dir), "%s/real", root);
+    snprintf(link_dir, sizeof(link_dir), "%s/link", root);
+    assert(mkdir(real_dir, 0750) == 0);
+    assert(symlink(real_dir, link_dir) == 0);
+
+    mock_hobot_config_t mock = {
+        .sbs_width = 64,
+        .height = 32,
+        .intra_period = 3,
+        .emit_stdout_noise = 0,
+    };
+    uint8_t fake_jpeg[64];
+    memset(fake_jpeg, 0xd8, sizeof(fake_jpeg));
+
+    /* 1. Default (skip_dir_sync == 0) calls durable_sync_dir(out_dir):
+     *    - real_dir succeeds with dir_sync_count == 1 and fdatasync_count >= 1
+     *    - symlink link_dir fails with ELOOP ("sync directory") proving dir sync ran! */
+    mock_hobot_reset(&mock);
+    miro_ego_pipeline_config_t cfg = {
+        .sbs_width = 64,
+        .height = 32,
+        .fps = 30,
+        .bitrate_kbps = 4096,
+        .hevc = 0,
+        .rate_control = 0,
+        .intra_period = 3,
+        .min_qp = 18,
+        .max_qp = 40,
+        .intra_qp = 22,
+        .initial_qp = 24,
+        .vbv_ms = 2000,
+        .fragment_frames = 3,
+        .timescale = 48000,
+        .audio_tracks = 0,
+        .out_dir = real_dir,
+        .output_file = "default.mp4",
+    };
+    frag_collector_t col = {0};
+    miro_ego_pipeline_t *pipeline = NULL;
+    char err[256] = {0};
+    assert(miro_ego_pipeline_open(&cfg, collect_fragment, collect_sealed, &col,
+                                  &pipeline, err, sizeof(err)) == 0);
+    for (int i = 0; i < 3; i += 1) {
+        assert(miro_ego_pipeline_submit(pipeline, fake_jpeg, sizeof(fake_jpeg), 500) == 0);
+    }
+    assert(miro_ego_pipeline_finish(pipeline) == 0);
+    miro_ego_pipeline_stats_t st;
+    miro_ego_pipeline_stats(pipeline, &st);
+    assert(st.fdatasync_count >= 1ULL && st.dir_sync_count == 1ULL);
+    miro_ego_pipeline_close(pipeline);
+    assert(col.sealed_count == 1);
+
+    mock_hobot_reset(&mock);
+    cfg.out_dir = link_dir;
+    cfg.output_file = "eloop.mp4";
+    memset(&col, 0, sizeof(col));
+    pipeline = NULL;
+    assert(miro_ego_pipeline_open(&cfg, collect_fragment, collect_sealed, &col,
+                                  &pipeline, err, sizeof(err)) == 0);
+    for (int i = 0; i < 3; i += 1) {
+        assert(miro_ego_pipeline_submit(pipeline, fake_jpeg, sizeof(fake_jpeg), 500) == 0);
+    }
+    assert(miro_ego_pipeline_finish(pipeline) == -1);
+    assert(strstr(miro_ego_pipeline_error(pipeline), "sync directory") != NULL);
+    miro_ego_pipeline_close(pipeline);
+
+    /* 2. skip_dir_sync == 1 skips durable_sync_dir(link_dir) (no ELOOP!) while STILL
+     *    fdatasyncing session.mp4 data+size and sealing SHA-256 cleanly! */
+    mock_hobot_reset(&mock);
+    cfg.out_dir = link_dir;
+    cfg.output_file = "nodirsync.mp4";
+    cfg.skip_dir_sync = 1;
+    memset(&col, 0, sizeof(col));
+    pipeline = NULL;
+    assert(miro_ego_pipeline_open(&cfg, collect_fragment, collect_sealed, &col,
+                                  &pipeline, err, sizeof(err)) == 0);
+    for (int i = 0; i < 3; i += 1) {
+        assert(miro_ego_pipeline_submit(pipeline, fake_jpeg, sizeof(fake_jpeg), 500) == 0);
+    }
+    assert(miro_ego_pipeline_finish(pipeline) == 0);
+    miro_ego_pipeline_stats(pipeline, &st);
+    assert(st.fdatasync_count >= 1ULL && st.dir_sync_count == 0ULL);
+    miro_ego_pipeline_close(pipeline);
+    assert(col.sealed_count == 1);
+    char abs_mp4[600];
+    snprintf(abs_mp4, sizeof(abs_mp4), "%s/nodirsync.mp4", real_dir);
+    verify_file_sha256(abs_mp4, col.sealed_bytes, col.sealed_sha256);
+
+    /* 3. CLI one-shot --no-dir-sync against symlink out_dir succeeds with dir_sync_count == 0. */
+    {
+        int in_pipe[2], out_pipe[2];
+        assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            close(in_pipe[1]);
+            close(out_pipe[0]);
+            dup2(in_pipe[0], STDIN_FILENO);
+            dup2(out_pipe[1], STDOUT_FILENO);
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
+            close(in_pipe[0]);
+            close(out_pipe[1]);
+            execl("./tests/build/miro-ego-encoder-mock", "miro-ego-encoder-mock",
+                  "--out-dir", link_dir,
+                  "--output-file", "cli_nodirsync.mp4",
+                  "--stdin",
+                  "--no-dir-sync",
+                  "--width", "64",
+                  "--height", "32",
+                  "--fps", "30",
+                  "--intra-period", "3",
+                  "--fragment-frames", "3",
+                  (char *)NULL);
+            _exit(127);
+        }
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+        uint8_t payload[32] = {0xfe};
+        for (int i = 0; i < 3; i += 1) {
+            uint32_t hdr[2] = {0x464f474du, (uint32_t)sizeof(payload)};
+            assert(write(in_pipe[1], hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr));
+            assert(write(in_pipe[1], payload, sizeof(payload)) == (ssize_t)sizeof(payload));
+        }
+        uint32_t eos[2] = {0x464f474du, 0u};
+        assert(write(in_pipe[1], eos, sizeof(eos)) == (ssize_t)sizeof(eos));
+        close(in_pipe[1]);
+
+        FILE *out_fp = fdopen(out_pipe[0], "r");
+        assert(out_fp != NULL);
+        char line[2048];
+        int sealed_seen = 0, done_seen = 0;
+        while (fgets(line, sizeof(line), out_fp) != NULL) {
+            if (strstr(line, "\"event\":\"sealed\"") != NULL) {
+                sealed_seen += 1;
+            } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+                assert(extract_json_u64(line, "fdatasync_count") >= 1ULL);
+                assert(extract_json_u64(line, "dir_sync_count") == 0ULL);
+                done_seen += 1;
+            }
+        }
+        fclose(out_fp);
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        assert(sealed_seen == 1 && done_seen == 1);
+    }
+
+    /* 4. CLI persistent start_session "sync_dir": false / omitted (default true) / invalid type. */
+    {
+        int shm_fd = memfd_create("miro-ego-syncdir-shm", 0);
+        int kick_fd = eventfd(0, EFD_NONBLOCK);
+        int done_fd = eventfd(0, EFD_NONBLOCK);
+        assert(shm_fd >= 0 && kick_fd >= 0 && done_fd >= 0);
+
+        miro_ego_shm_ring_t producer;
+        char shm_err[128] = {0};
+        assert(miro_ego_shm_ring_init_fd(&producer, shm_fd, kick_fd, done_fd,
+                                         4u, 16384u, shm_err, sizeof(shm_err)) == 0);
+
+        int in_pipe[2], out_pipe[2];
+        assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            close(in_pipe[1]);
+            close(out_pipe[0]);
+            dup2(in_pipe[0], STDIN_FILENO);
+            dup2(out_pipe[1], STDOUT_FILENO);
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
+            close(in_pipe[0]);
+            close(out_pipe[1]);
+            char shm_s[16], kick_s[16], done_s[16];
+            snprintf(shm_s, sizeof(shm_s), "%d", shm_fd);
+            snprintf(kick_s, sizeof(kick_s), "%d", kick_fd);
+            snprintf(done_s, sizeof(done_s), "%d", done_fd);
+            execl("./tests/build/miro-ego-encoder-mock", "miro-ego-encoder-mock",
+                  "--persistent",
+                  "--width", "64",
+                  "--height", "32",
+                  "--fps", "30",
+                  "--bitrate-kbps", "4096",
+                  "--codec", "h264",
+                  "--rc-mode", "cbr",
+                  "--intra-period", "3",
+                  "--fragment-frames", "3",
+                  "--shm-fd", shm_s,
+                  "--kick-fd", kick_s,
+                  "--done-fd", done_s,
+                  (char *)NULL);
+            _exit(127);
+        }
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+        FILE *out_fp = fdopen(out_pipe[0], "r");
+        assert(out_fp != NULL);
+        char line[2048];
+        char cmd[1024];
+        assert(fgets(line, sizeof(line), out_fp) != NULL);
+        assert(strstr(line, "\"event\":\"ready\"") != NULL);
+
+        /* Session A: "sync_dir": false against symlink dir -> succeeds, warm_hit=true, dir_sync_count=0 */
+        snprintf(cmd, sizeof(cmd),
+                 "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"p_nosync.mp4\","
+                 "\"fragment_frames\":3,\"sync_dir\":false}\n",
+                 link_dir);
+        write_ctrl_line(in_pipe[1], cmd);
+        assert(fgets(line, sizeof(line), out_fp) != NULL);
+        assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+        assert(strstr(line, "\"warm_hit\":true") != NULL);
+        for (uint64_t seq = 0; seq < 3u; seq += 1u) {
+            assert(miro_ego_shm_ring_push(&producer, fake_jpeg, sizeof(fake_jpeg),
+                                          seq, seq * 33333000ULL, 0u, 5000) == MIRO_EGO_SHM_OK);
+        }
+        assert(miro_ego_shm_ring_set_eof(&producer) == MIRO_EGO_SHM_OK);
+        int saw_sealed = 0, saw_done = 0;
+        while (fgets(line, sizeof(line), out_fp) != NULL) {
+            if (strstr(line, "\"event\":\"sealed\"") != NULL) {
+                saw_sealed += 1;
+            } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+                assert(extract_json_u64(line, "fdatasync_count") >= 1ULL);
+                assert(extract_json_u64(line, "dir_sync_count") == 0ULL);
+                saw_done += 1;
+                break;
+            }
+        }
+        assert(saw_sealed == 1 && saw_done == 1);
+
+        /* Session B: omitted sync_dir defaults to true -> warm_hit=true, dir_sync_count=1 */
+        assert(miro_ego_shm_ring_reset(&producer) == MIRO_EGO_SHM_OK);
+        snprintf(cmd, sizeof(cmd),
+                 "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"p_default.mp4\","
+                 "\"fragment_frames\":3}\n",
+                 real_dir);
+        write_ctrl_line(in_pipe[1], cmd);
+        assert(fgets(line, sizeof(line), out_fp) != NULL);
+        assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+        assert(strstr(line, "\"warm_hit\":true") != NULL);
+        for (uint64_t seq = 0; seq < 3u; seq += 1u) {
+            assert(miro_ego_shm_ring_push(&producer, fake_jpeg, sizeof(fake_jpeg),
+                                          seq, seq * 33333000ULL, 0u, 5000) == MIRO_EGO_SHM_OK);
+        }
+        assert(miro_ego_shm_ring_set_eof(&producer) == MIRO_EGO_SHM_OK);
+        saw_sealed = saw_done = 0;
+        while (fgets(line, sizeof(line), out_fp) != NULL) {
+            if (strstr(line, "\"event\":\"sealed\"") != NULL) {
+                saw_sealed += 1;
+            } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+                assert(extract_json_u64(line, "fdatasync_count") >= 1ULL);
+                assert(extract_json_u64(line, "dir_sync_count") == 1ULL);
+                saw_done += 1;
+                break;
+            }
+        }
+        assert(saw_sealed == 1 && saw_done == 1);
+
+        /* Session C: invalid non-boolean sync_dir value is rejected cleanly without killing worker */
+        snprintf(cmd, sizeof(cmd),
+                 "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"sync_dir\":\"no\"}\n",
+                 real_dir);
+        write_ctrl_line(in_pipe[1], cmd);
+        assert(fgets(line, sizeof(line), out_fp) != NULL);
+        assert(strstr(line, "\"event\":\"error\"") != NULL);
+        assert(strstr(line, "\"invalid_configuration\"") != NULL);
+        assert(strstr(line, "invalid sync_dir value") != NULL);
+
+        write_ctrl_line(in_pipe[1], "{\"cmd\":\"shutdown\"}\n");
+        close(in_pipe[1]);
+        fclose(out_fp);
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        miro_ego_shm_ring_detach(&producer);
+        close(shm_fd);
+        close(kick_fd);
+        close(done_fd);
+    }
+
+    cleanup_dir(root);
 }
 
 int main(void)
@@ -1739,6 +2278,9 @@ int main(void)
     test_pipeline_vbr_config_and_transient_backpressure();
     test_pipeline_failure_modes();
     test_warm_codecs_handoff_and_mismatch_reconfig();
+    test_warm_standby_unstarted_lifecycle_and_partial_start_failure();
+    test_bitstream_buffer_right_sizing_and_oversized_frame_guard();
+    test_sync_dir_option_pipeline_and_cli();
     test_zero_frame_teardown_and_detached_codec_finish();
     test_cli_shm_end_to_end();
     test_cli_stdin_fallback();

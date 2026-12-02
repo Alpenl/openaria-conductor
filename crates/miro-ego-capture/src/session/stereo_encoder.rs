@@ -375,6 +375,7 @@ pub struct EncoderProcess {
     initial_qp: Option<u8>,
     transport_mode: EncoderTransport,
     persistent: bool,
+    sync_dir: bool,
     session_active: bool,
     eof_signaled: bool,
     shm_slot_capacity: u32,
@@ -470,6 +471,7 @@ pub struct PersistentSessionConfig {
     pub intra_qp: u8,
     pub initial_qp: u8,
     pub vbv_ms: u64,
+    pub sync_dir: bool,
 }
 
 impl PersistentSessionConfig {
@@ -503,7 +505,16 @@ impl PersistentSessionConfig {
             intra_qp: encoding.intra_qp,
             initial_qp: encoding.initial_qp,
             vbv_ms: u64::from(encoding.vbv_ms),
+            sync_dir: true,
         }
+    }
+
+    /// Controls whether `miro-ego-encoder` fsyncs/syncfs `out_dir` after sealing `session.mp4`.
+    /// When `false`, the encoder still calls `fdatasync(out_fd)` on the MP4 file data and skips
+    /// only the parent directory sync (for coordinator-managed seals that run `syncfs` on publish).
+    pub fn with_sync_dir(mut self, sync_dir: bool) -> Self {
+        self.sync_dir = sync_dir;
+        self
     }
 }
 
@@ -593,6 +604,7 @@ impl EncoderProcess {
             initial_qp: None,
             transport_mode,
             persistent: false,
+            sync_dir: true,
             session_active: false,
             eof_signaled: false,
             shm_slot_capacity,
@@ -652,6 +664,7 @@ impl EncoderProcess {
             initial_qp: Some(config.initial_qp),
             transport_mode: EncoderTransport::ShmRing(config.shm_config),
             persistent: true,
+            sync_dir: true,
             session_active: false,
             eof_signaled: false,
             shm_slot_capacity: config.shm_config.slot_capacity,
@@ -727,6 +740,36 @@ impl EncoderProcess {
             upsert_flag_pair(&mut self.args, flag, &val);
         }
         Ok(())
+    }
+
+    /// Controls whether a one-shot `miro-ego-encoder` process fsyncs/syncfs `out_dir` on seal.
+    /// Defaults to `true`. When `false`, passes `--no-dir-sync` (keeping `fdatasync(out_fd)` on
+    /// `session.mp4` while skipping the parent directory sync).
+    pub fn set_sync_dir(&mut self, sync_dir: bool) -> Result<(), EncoderProcessError> {
+        if self.child.is_some() {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "encoder sync_dir cannot be changed after spawn",
+            ));
+        }
+        if self.persistent {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "persistent encoder sync_dir is configured per session via PersistentSessionConfig::with_sync_dir",
+            ));
+        }
+        self.sync_dir = sync_dir;
+        Ok(())
+    }
+
+    /// Builder-style variant of [`EncoderProcess::set_sync_dir`] for one-shot encoders.
+    pub fn with_sync_dir(mut self, sync_dir: bool) -> Result<Self, EncoderProcessError> {
+        self.set_sync_dir(sync_dir)?;
+        Ok(self)
+    }
+
+    pub fn sync_dir(&self) -> bool {
+        self.sync_dir
     }
 
     fn validate_qp_bounds(&self) -> Result<(), EncoderProcessError> {
@@ -900,6 +943,9 @@ impl EncoderProcess {
 
         let mut command = Command::new(&self.executable);
         command.args(&self.args);
+        if !self.persistent && !self.sync_dir {
+            command.arg("--no-dir-sync");
+        }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         command.process_group(0);
 
@@ -1182,6 +1228,7 @@ impl EncoderProcess {
             "intra_qp": session.intra_qp,
             "initial_qp": session.initial_qp,
             "vbv_ms": session.vbv_ms,
+            "sync_dir": session.sync_dir,
         });
         let mut line = serde_json::to_string(&cmd_json).map_err(|err| {
             EncoderProcessError::new(
@@ -4277,6 +4324,7 @@ done
             let actual_sha = format!("{:x}", Sha256::digest(&disk_bytes));
             assert_eq!(actual_sha, sealed.sha256);
             assert_eq!(enc.stats().get("fdatasync_count"), Some(&2));
+            assert_eq!(enc.stats().get("dir_sync_count"), Some(&1));
         }
 
         // Session 2: Param change to HEVC, 6 frames, no audio
@@ -4346,7 +4394,9 @@ done
             48_000,
             0,
             &hevc_enc,
-        );
+        )
+        .with_sync_dir(false);
+        assert!(!s4_cfg.sync_dir);
         let s4 = manager.acquire_session(&s4_cfg).unwrap();
         {
             let mut enc = s4.lock().unwrap();
@@ -4360,10 +4410,272 @@ done
             let disk_bytes = std::fs::read(dir4.join("session.mp4")).unwrap();
             let actual_sha = format!("{:x}", Sha256::digest(&disk_bytes));
             assert_eq!(actual_sha, sealed.sha256);
+            assert_eq!(enc.stats().get("dir_sync_count"), Some(&0));
+            assert!(
+                enc.stats()
+                    .get("fdatasync_count")
+                    .copied()
+                    .unwrap_or_default()
+                    >= 1
+            );
         }
+
+        // Default Session 1 had sync_dir=true -> verify dir_sync_count=1 on Session 2 above and
+        // also verify one-shot with_sync_dir(false) passes --no-dir-sync against real C mock.
+        let oneshot_dir = root.join("oneshot_nosync");
+        let mut oneshot = EncoderProcess::with_transport(
+            EncoderConfig {
+                out_dir: &oneshot_dir,
+                executable: &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../csrc/miro-ego-encoder/tests/build/miro-ego-encoder-mock"),
+                width: 64,
+                height: 32,
+                fps: 30,
+                bitrate_kbps: 4096,
+                segment_frames: 3,
+                path_prefix: "",
+            },
+            EncoderTransport::ShmRing(ShmRingConfig {
+                slot_count: 8,
+                slot_capacity: 2 * 1024 * 1024,
+            }),
+        )
+        .unwrap()
+        .with_sync_dir(false)
+        .unwrap();
+        oneshot.configure(&h264_enc.encoder_arguments()).unwrap();
+        oneshot
+            .set_fmp4_options("session.mp4", 3, 48_000, 0)
+            .unwrap();
+        assert!(!oneshot.sync_dir());
+        oneshot.start().unwrap();
+        for seq in 0..3_u64 {
+            oneshot
+                .submit_frame(seq, (seq + 1) * 33_333_000, &jpeg)
+                .unwrap();
+        }
+        let outcome = oneshot.finish_media(Duration::from_secs(5)).unwrap();
+        let sealed = outcome.sealed.unwrap();
+        assert_eq!(sealed.frames, 3);
+        let disk_bytes = std::fs::read(oneshot_dir.join("session.mp4")).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&disk_bytes)), sealed.sha256);
+        assert_eq!(oneshot.stats().get("dir_sync_count"), Some(&0));
+        assert!(
+            oneshot
+                .stats()
+                .get("fdatasync_count")
+                .copied()
+                .unwrap_or_default()
+                >= 1
+        );
 
         manager.shutdown();
         assert!(!manager.is_warm());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_dir_defaults_true_and_propagates_to_oneshot_cli_and_persistent_json() {
+        use miro_ego_core::config::{EncodingPreset, RecordingEncoding};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-sync-dir-wire-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let encoding = RecordingEncoding::from_preset(EncodingPreset::Standard);
+        let default_session = super::PersistentSessionConfig::from_recording_encoding(
+            root.join("s1"),
+            "session.mp4",
+            64,
+            32,
+            30,
+            30,
+            48_000,
+            0,
+            &encoding,
+        );
+        assert!(default_session.sync_dir);
+        let no_sync_session = default_session.clone().with_sync_dir(false);
+        assert!(!no_sync_session.sync_dir);
+
+        // One-shot EncoderProcess defaults to sync_dir=true, preserves false across configure()
+        // and set_fmp4_options(), and rejects set_sync_dir() on persistent workers.
+        let mut oneshot_cfg = EncoderProcess::new(EncoderConfig {
+            out_dir: &root,
+            executable: std::path::Path::new("/bin/true"),
+            width: 3840,
+            height: 1080,
+            fps: 30,
+            bitrate_kbps: 8192,
+            segment_frames: 30,
+            path_prefix: "",
+        })
+        .unwrap();
+        assert!(oneshot_cfg.sync_dir());
+        oneshot_cfg.set_sync_dir(false).unwrap();
+        assert!(!oneshot_cfg.sync_dir());
+        oneshot_cfg
+            .configure(&encoding.encoder_arguments())
+            .unwrap();
+        oneshot_cfg
+            .set_fmp4_options("session.mp4", 30, 48_000, 0)
+            .unwrap();
+        assert!(!oneshot_cfg.sync_dir());
+
+        let mut warm_cfg = super::WarmEncoderConfig::from_recording_encoding(
+            std::path::PathBuf::from("/bin/true"),
+            64,
+            32,
+            30,
+            &encoding,
+        )
+        .unwrap();
+        warm_cfg.shm_config = ShmRingConfig {
+            slot_count: 4,
+            slot_capacity: 2 * 1024 * 1024,
+        };
+        let mut persist_proc = EncoderProcess::new_persistent(warm_cfg.clone()).unwrap();
+        assert_eq!(
+            persist_proc.set_sync_dir(false).unwrap_err().code,
+            "invalid_state"
+        );
+
+        // Wire-level verification against a capture script:
+        // 1) One-shot default omits --no-dir-sync; with_sync_dir(false) passes --no-dir-sync.
+        // 2) Persistent start_session JSON carries "sync_dir":true by default and "sync_dir":false
+        //    when configured with with_sync_dir(false).
+        let args_log = root.join("args.log");
+        let ctrl_log = root.join("ctrl.log");
+        let script = root.join("capture-args.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+echo "$*" >> "{args_log}"
+PERSIST=0
+for arg in "$@"; do
+  if [ "$arg" = "--persistent" ]; then
+    PERSIST=1
+  fi
+done
+printf '{{"event":"ready"}}\n'
+if [ "$PERSIST" = "1" ]; then
+  while IFS= read -r line; do
+    echo "$line" >> "{ctrl_log}"
+    case "$line" in
+      *'"cmd":"shutdown"'*)
+        exit 0
+        ;;
+      *'"cmd":"start_session"'*)
+        printf '{{"event":"session_ready","warm_hit":true}}\n'
+        printf '{{"event":"done","submitted":0}}\n'
+        ;;
+    esac
+  done
+else
+  printf '{{"event":"done","submitted":0}}\n'
+fi
+"#,
+                args_log = args_log.display(),
+                ctrl_log = ctrl_log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut p_default = EncoderProcess::with_transport(
+            EncoderConfig {
+                out_dir: &root,
+                executable: &script,
+                width: 64,
+                height: 32,
+                fps: 30,
+                bitrate_kbps: 4096,
+                segment_frames: 30,
+                path_prefix: "",
+            },
+            EncoderTransport::StdinPipe,
+        )
+        .unwrap();
+        p_default.start().unwrap();
+        assert_eq!(
+            p_default.set_sync_dir(false).unwrap_err().code,
+            "invalid_state"
+        );
+        p_default.finish_media(Duration::from_secs(3)).unwrap();
+
+        let mut p_nosync = EncoderProcess::with_transport(
+            EncoderConfig {
+                out_dir: &root,
+                executable: &script,
+                width: 64,
+                height: 32,
+                fps: 30,
+                bitrate_kbps: 4096,
+                segment_frames: 30,
+                path_prefix: "",
+            },
+            EncoderTransport::StdinPipe,
+        )
+        .unwrap()
+        .with_sync_dir(false)
+        .unwrap();
+        p_nosync.start().unwrap();
+        p_nosync.finish_media(Duration::from_secs(3)).unwrap();
+
+        warm_cfg.executable = script;
+        let manager = super::WarmEncoderManager::new(warm_cfg).unwrap();
+        {
+            let arc = manager.acquire_session(&default_session).unwrap();
+            let mut enc = arc.lock().unwrap();
+            enc.finish_media(Duration::from_secs(3)).unwrap();
+        }
+        {
+            let arc = manager.acquire_session(&no_sync_session).unwrap();
+            let mut enc = arc.lock().unwrap();
+            enc.finish_media(Duration::from_secs(3)).unwrap();
+        }
+        manager.shutdown();
+
+        let args_lines: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(args_lines.len(), 3);
+        assert!(!args_lines[0].contains("--no-dir-sync"));
+        assert!(args_lines[1].contains("--no-dir-sync"));
+        assert!(args_lines[2].contains("--persistent"));
+        assert!(!args_lines[2].contains("--no-dir-sync"));
+
+        let ctrl_lines: Vec<String> = std::fs::read_to_string(&ctrl_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let start_cmds: Vec<serde_json::Value> = ctrl_lines
+            .iter()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v.get("cmd").and_then(|c| c.as_str()) == Some("start_session"))
+            .collect();
+        assert_eq!(start_cmds.len(), 2);
+        assert_eq!(
+            start_cmds[0].get("sync_dir").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            start_cmds[1].get("sync_dir").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
         std::fs::remove_dir_all(root).unwrap();
     }
 
