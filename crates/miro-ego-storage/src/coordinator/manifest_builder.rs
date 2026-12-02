@@ -529,14 +529,11 @@ impl CaptureCoordinator {
         manifest_bytes.push(b'\n');
         let manifest_sha256 = sha256_hex(&manifest_bytes);
 
-        verify_device_session_artifacts(
-            staging_root,
-            &manifest_bytes,
-            &ctx.session_id,
-            &expected_identities,
-        )
-        .map_err(|e| StorageError::integrity("seal_verify_failed", e.message))?;
-
+        // Every artifact in `staging_root` was just opened & fstat-verified via
+        // `finalize_artifact_with_digest`; perform the single authoritative
+        // `verify_device_session_artifacts` pass on `&final_root` right after atomic publish and
+        // control-marker cleanup (quarantining `&final_root` on any mismatch) rather than
+        // re-parsing and re-statting every artifact twice.
         let manifest_path = staging_root.join("manifest.json");
         write_bytes_atomic(&manifest_path, &manifest_bytes, 0o640, true).map_err(|err| {
             StorageError::io("manifest_write_failed", "write sealed manifest.json", err)

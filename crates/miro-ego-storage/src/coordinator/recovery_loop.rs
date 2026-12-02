@@ -368,8 +368,17 @@ impl CaptureCoordinator {
             (Some(old_v), Some(new_v)) => old_v != new_v,
             _ => false,
         };
+        let generation_changed = was_released
+            || match (&prev_adm, &admitted) {
+                (Some(p), Some(a)) => {
+                    p.volume_id != a.volume_id || p.generation_id != a.generation_id
+                }
+                (None, Some(_)) => true,
+                _ => false,
+            };
         if let Some(ref vid) = new_vid {
-            self.receipts.bind_volume(Some(vid), writable);
+            self.receipts
+                .bind_volume_with_reload(Some(vid), writable, generation_changed);
         } else {
             self.receipts.ensure_loaded_from_disk(writable);
         }
@@ -485,14 +494,16 @@ impl CaptureCoordinator {
         let volume_changed = prev_vid
             .as_deref()
             .is_some_and(|old_vid| old_vid != admitted.volume_id);
-        self.receipts
-            .bind_volume(Some(&admitted.volume_id), admitted.writable);
-
         let generation_changed = was_released
             || was_failed
             || prev.as_ref().is_none_or(|p| {
                 p.volume_id != admitted.volume_id || p.generation_id != admitted.generation_id
             });
+        self.receipts.bind_volume_with_reload(
+            Some(&admitted.volume_id),
+            admitted.writable,
+            generation_changed,
+        );
         if generation_changed {
             self.receipts.set_safe_swap(None, admitted.writable);
         }

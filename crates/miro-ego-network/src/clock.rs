@@ -400,7 +400,10 @@ fn persist_boot_clock_state(run_dir: &Path, state: &PersistedClockState) -> Netw
     })?;
     raw.push(b'\n');
     let path = run_dir.join(CLOCK_STATE_FILENAME);
-    write_bytes_atomic(&path, &raw, 0o640, true).map_err(|err| NetworkError::Backend {
+    // Parent `/run/miro-ego` is `2750 root:miro-ego`, so `0o644` remains unreadable to world while
+    // guaranteeing `miro-ego` can always read `clock-state.json` even if setgid hasn't been
+    // reapplied yet.
+    write_bytes_atomic(&path, &raw, 0o644, true).map_err(|err| NetworkError::Backend {
         message: format!("failed to persist {}: {err}", path.display()),
     })
 }
@@ -482,7 +485,21 @@ mod tests {
         assert_eq!(synced.synchronized_at_ms, Some(t1));
         assert_eq!(synced.age_seconds, Some(0));
         assert_eq!(mock.settime_calls(), 1);
-        assert!(run_dir.join(CLOCK_STATE_FILENAME).is_file());
+        let clock_state_path = run_dir.join(CLOCK_STATE_FILENAME);
+        assert!(clock_state_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&clock_state_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o644,
+                "clock-state.json must be mode 0644 so miro-ego can read it"
+            );
+        }
 
         // Advance 42s monotonic: second sync without replace returns applied=false and age_seconds=42 (NOT 0!).
         mock.advance_seconds(42);

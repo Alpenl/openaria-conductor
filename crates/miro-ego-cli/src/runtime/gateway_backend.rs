@@ -58,6 +58,10 @@ const DEFAULT_NETWORK_HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const DEFAULT_DEPLOY_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const AUDIT_POLL_COALESCE_WINDOW: Duration = Duration::from_secs(30);
 const AUDIT_POLL_COALESCE_MAX_COUNT: u64 = 20;
+const AUDIT_POLL_COALESCE_MAX_KEYS: usize = 64;
+const DEVICE_RELEASE_STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
+
+type AuditPollKey = (Option<String>, String);
 
 fn is_coalesceable_poll_operation(operation_id: &str) -> bool {
     matches!(
@@ -72,10 +76,32 @@ struct PendingAuditPoll {
     started_at: Instant,
 }
 
-#[derive(Default)]
 struct AuditPollCoalescer {
-    seen_initial: HashMap<(Option<String>, String), Instant>,
-    pending: Option<PendingAuditPoll>,
+    seen_initial: HashMap<AuditPollKey, Instant>,
+    pending: HashMap<AuditPollKey, PendingAuditPoll>,
+    last_write_durable: bool,
+}
+
+impl Default for AuditPollCoalescer {
+    fn default() -> Self {
+        Self {
+            seen_initial: HashMap::new(),
+            pending: HashMap::new(),
+            last_write_durable: true,
+        }
+    }
+}
+
+struct CachedVolumeIdentity {
+    device_id: u64,
+    mount_identity: String,
+    volume_id: String,
+}
+
+struct CachedReleaseStatus {
+    cached_at: Instant,
+    current_commit: Option<String>,
+    current_version: Option<String>,
 }
 
 /// Configuration knobs for constructing a [`ProductionGatewayBackend`].
@@ -139,6 +165,8 @@ pub struct ProductionGatewayBackend {
     deploy_client: Option<DeployRpcClient>,
     deploy_status_client: Option<DeployRpcClient>,
     release_manager: Arc<ReleaseManager>,
+    cached_volume_id: Arc<Mutex<Option<CachedVolumeIdentity>>>,
+    cached_release_status: Arc<Mutex<Option<CachedReleaseStatus>>>,
     mjpeg_hub: Arc<MjpegPreviewHub>,
     h264_hub: Option<Arc<H264PreviewHub>>,
     capture_events: Arc<EventReplayBuffer>,
@@ -262,6 +290,8 @@ impl ProductionGatewayBackend {
             deploy_client,
             deploy_status_client,
             release_manager,
+            cached_volume_id: Arc::new(Mutex::new(None)),
+            cached_release_status: Arc::new(Mutex::new(None)),
             mjpeg_hub,
             h264_hub,
             capture_events: Arc::new(EventReplayBuffer::default()),
@@ -353,20 +383,242 @@ impl ProductionGatewayBackend {
         }
     }
 
-    /// Flush any pending coalesced read-only status poll audit event to `AuditLogger`.
-    pub fn flush_coalesced_audit(&self) {
-        let flushed = self
-            .audit_coalescer
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.pending.take())
+    fn drain_all_pending_sorted(
+        pending: &mut HashMap<AuditPollKey, PendingAuditPoll>,
+    ) -> Vec<ApiAuditEvent> {
+        let mut entries: Vec<PendingAuditPoll> = pending.drain().map(|(_, p)| p).collect();
+        entries.sort_by_key(|p| p.started_at);
+        entries
+            .into_iter()
             .map(|mut p| {
                 p.event.poll_count = Some(p.count);
                 p.event
-            });
-        if let Some(ev) = flushed {
-            let _ = self.audit.record(&ev);
+            })
+            .collect()
+    }
+
+    fn flush_expired_coalesced_audit_at(&self, now: Instant) -> usize {
+        let volume_released = self.volume.is_volume_released();
+        let to_flush: Vec<ApiAuditEvent> = {
+            let Ok(mut guard) = self.audit_coalescer.lock() else {
+                return 0;
+            };
+            guard
+                .seen_initial
+                .retain(|_, ts| now.saturating_duration_since(*ts) < AUDIT_POLL_COALESCE_WINDOW);
+            if volume_released {
+                guard.last_write_durable = false;
+                guard.seen_initial.clear();
+                Self::drain_all_pending_sorted(&mut guard.pending)
+            } else {
+                let expired_keys: Vec<AuditPollKey> = guard
+                    .pending
+                    .iter()
+                    .filter(|(_, p)| {
+                        now.saturating_duration_since(p.started_at) >= AUDIT_POLL_COALESCE_WINDOW
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                let mut entries: Vec<PendingAuditPoll> = expired_keys
+                    .into_iter()
+                    .filter_map(|k| guard.pending.remove(&k))
+                    .collect();
+                entries.sort_by_key(|p| p.started_at);
+                entries
+                    .into_iter()
+                    .map(|mut p| {
+                        p.event.poll_count = Some(p.count);
+                        p.event
+                    })
+                    .collect()
+            }
+        };
+        let count = to_flush.len();
+        if count > 0 {
+            let mut durable = !volume_released;
+            for ev in &to_flush {
+                if let Ok(target) = self.audit.record(ev) {
+                    durable = target == AuditWriteTarget::Disk;
+                }
+            }
+            if let Ok(mut guard) = self.audit_coalescer.lock() {
+                guard.last_write_durable = durable;
+                if !durable {
+                    guard.seen_initial.clear();
+                }
+            }
         }
+        count
+    }
+
+    /// Flush only expired (`>= AUDIT_POLL_COALESCE_WINDOW`) coalesced read-only poll audit
+    /// entries to `AuditLogger` (called periodically by the 1 Hz supervisor).
+    pub fn flush_expired_coalesced_audit(&self) {
+        let _ = self.flush_expired_coalesced_audit_at(Instant::now());
+    }
+
+    /// Flush ALL pending coalesced read-only status poll audit events to `AuditLogger`
+    /// (called on SafeSwap volume release and graceful daemon shutdown).
+    pub fn flush_all_coalesced_audit(&self) {
+        let to_flush: Vec<ApiAuditEvent> = self
+            .audit_coalescer
+            .lock()
+            .ok()
+            .map(|mut guard| {
+                guard.seen_initial.clear();
+                Self::drain_all_pending_sorted(&mut guard.pending)
+            })
+            .unwrap_or_default();
+        if !to_flush.is_empty() {
+            let mut durable = !self.volume.is_volume_released();
+            for ev in &to_flush {
+                if let Ok(target) = self.audit.record(ev) {
+                    durable = target == AuditWriteTarget::Disk;
+                }
+            }
+            if let Ok(mut guard) = self.audit_coalescer.lock() {
+                guard.last_write_durable = durable;
+            }
+        }
+    }
+
+    /// Alias for [`Self::flush_all_coalesced_audit`].
+    pub fn flush_coalesced_audit(&self) {
+        self.flush_all_coalesced_audit();
+    }
+
+    fn record_audit_durable_at(&self, event: AuditEvent, now: Instant) -> ApiResult<bool> {
+        let storage_event = ApiAuditEvent {
+            schema: event.schema,
+            recorded_at: event.recorded_at,
+            request_id: event.request_id,
+            principal_id: event.principal_id,
+            operation_id: event.operation_id,
+            poll_count: None,
+            resource_id: event.resource_id,
+            outcome: event.outcome,
+        };
+
+        let volume_released = self.volume.is_volume_released();
+        let candidate_poll = !volume_released
+            && is_coalesceable_poll_operation(&storage_event.operation_id)
+            && storage_event.outcome == "allowed"
+            && storage_event.resource_id.is_none();
+
+        let mut to_write: Vec<ApiAuditEvent> = Vec::with_capacity(2);
+        let mut coalesced = false;
+
+        if let Ok(mut guard) = self.audit_coalescer.lock() {
+            guard
+                .seen_initial
+                .retain(|_, ts| now.saturating_duration_since(*ts) < AUDIT_POLL_COALESCE_WINDOW);
+
+            if candidate_poll && guard.last_write_durable {
+                let key = (
+                    storage_event.principal_id.clone(),
+                    storage_event.operation_id.clone(),
+                );
+                let had_initial = guard.seen_initial.contains_key(&key);
+                if !had_initial {
+                    if let Some(mut prev) = guard.pending.remove(&key) {
+                        prev.event.poll_count = Some(prev.count);
+                        to_write.push(prev.event);
+                    }
+                    if guard.seen_initial.len() >= AUDIT_POLL_COALESCE_MAX_KEYS {
+                        if let Some(oldest_key) = guard
+                            .seen_initial
+                            .iter()
+                            .min_by_key(|(_, ts)| **ts)
+                            .map(|(k, _)| k.clone())
+                        {
+                            guard.seen_initial.remove(&oldest_key);
+                        }
+                    }
+                    guard.seen_initial.insert(key, now);
+                    to_write.push(storage_event);
+                } else {
+                    let can_coalesce_existing = guard.pending.get(&key).is_some_and(|pending| {
+                        now.saturating_duration_since(pending.started_at)
+                            < AUDIT_POLL_COALESCE_WINDOW
+                            && pending.count < AUDIT_POLL_COALESCE_MAX_COUNT
+                    });
+                    if can_coalesce_existing {
+                        if let Some(pending) = guard.pending.get_mut(&key) {
+                            pending.count += 1;
+                            pending.event.recorded_at = storage_event.recorded_at;
+                            pending.event.request_id = storage_event.request_id;
+                            coalesced = true;
+                        }
+                    } else {
+                        if let Some(mut prev) = guard.pending.remove(&key) {
+                            prev.event.poll_count = Some(prev.count);
+                            to_write.push(prev.event);
+                        }
+                        if guard.pending.len() >= AUDIT_POLL_COALESCE_MAX_KEYS {
+                            if let Some(oldest_key) = guard
+                                .pending
+                                .iter()
+                                .min_by_key(|(_, p)| p.started_at)
+                                .map(|(k, _)| k.clone())
+                            {
+                                if let Some(mut evicted) = guard.pending.remove(&oldest_key) {
+                                    evicted.event.poll_count = Some(evicted.count);
+                                    to_write.push(evicted.event);
+                                }
+                            }
+                        }
+                        guard.pending.insert(
+                            key,
+                            PendingAuditPoll {
+                                event: storage_event,
+                                count: 1,
+                                started_at: now,
+                            },
+                        );
+                        if to_write.is_empty() {
+                            coalesced = true;
+                        }
+                    }
+                }
+            } else {
+                to_write.extend(Self::drain_all_pending_sorted(&mut guard.pending));
+                if volume_released {
+                    guard.last_write_durable = false;
+                    guard.seen_initial.clear();
+                }
+                to_write.push(storage_event);
+            }
+        } else {
+            to_write.push(storage_event);
+        }
+
+        if coalesced && to_write.is_empty() {
+            return Ok(true);
+        }
+
+        let mut durable = !volume_released;
+        for ev in &to_write {
+            durable = self.write_storage_audit_event(ev)?;
+        }
+
+        if !to_write.is_empty() {
+            let extra_flush = if let Ok(mut guard) = self.audit_coalescer.lock() {
+                guard.last_write_durable = durable;
+                if !durable {
+                    guard.seen_initial.clear();
+                    Self::drain_all_pending_sorted(&mut guard.pending)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            for ev in &extra_flush {
+                durable = self.write_storage_audit_event(ev)?;
+            }
+        }
+
+        Ok(durable)
     }
 }
 
@@ -566,39 +818,124 @@ impl GatewayBackend for ProductionGatewayBackend {
         let volume = Arc::clone(&self.volume);
         let coordinator = Arc::clone(&self.coordinator);
         let release_manager = Arc::clone(&self.release_manager);
+        let cached_volume_id = Arc::clone(&self.cached_volume_id);
+        let cached_release_status = Arc::clone(&self.cached_release_status);
         let fallback_commit = self.config.software_commit.clone();
         let preview_h264 = self.h264_hub.is_some();
         let network_controller_healthy = Arc::clone(&self.network_controller_healthy);
 
         run_blocking(move || {
             let released = volume.is_volume_released();
-            let vol_cap = if released {
-                None
+            let (vol_cap, volume_id) = if released {
+                if let Ok(mut guard) = cached_volume_id.lock() {
+                    *guard = None;
+                }
+                (None, "00000000-0000-4000-8000-000000000000".to_owned())
             } else {
-                volume.inspect_capacity_checked().ok()
+                let cached = cached_volume_id.lock().ok().and_then(|g| {
+                    g.as_ref()
+                        .map(|c| (c.device_id, c.mount_identity.clone(), c.volume_id.clone()))
+                });
+                if let Some((cached_dev, cached_mnt, cached_vid)) = cached {
+                    match volume.inspect_capacity_checked().ok() {
+                        Some(cap)
+                            if cap.device_id == cached_dev && cap.mount_identity == cached_mnt =>
+                        {
+                            (Some(cap), cached_vid)
+                        }
+                        Some(cap) => {
+                            let meta_vid = volume.read_metadata().ok().map(|m| m.volume_id);
+                            if let Ok(mut guard) = cached_volume_id.lock() {
+                                *guard = meta_vid.as_ref().map(|vid| CachedVolumeIdentity {
+                                    device_id: cap.device_id,
+                                    mount_identity: cap.mount_identity.clone(),
+                                    volume_id: vid.clone(),
+                                });
+                            }
+                            let vid = meta_vid.unwrap_or_else(|| {
+                                "00000000-0000-4000-8000-000000000000".to_owned()
+                            });
+                            (Some(cap), vid)
+                        }
+                        None => {
+                            if let Ok(mut guard) = cached_volume_id.lock() {
+                                *guard = None;
+                            }
+                            let vid = volume
+                                .read_metadata()
+                                .ok()
+                                .map(|m| m.volume_id)
+                                .unwrap_or_else(|| {
+                                    "00000000-0000-4000-8000-000000000000".to_owned()
+                                });
+                            (None, vid)
+                        }
+                    }
+                } else {
+                    match volume.inspect_volume_and_capacity().ok() {
+                        Some((_info, cap, meta)) => {
+                            let meta_vid = meta.map(|m| m.volume_id);
+                            if let Some(ref vid) = meta_vid
+                                && let Ok(mut guard) = cached_volume_id.lock()
+                            {
+                                *guard = Some(CachedVolumeIdentity {
+                                    device_id: cap.device_id,
+                                    mount_identity: cap.mount_identity.clone(),
+                                    volume_id: vid.clone(),
+                                });
+                            }
+                            let vid = meta_vid.unwrap_or_else(|| {
+                                "00000000-0000-4000-8000-000000000000".to_owned()
+                            });
+                            (Some(cap), vid)
+                        }
+                        None => {
+                            let vid = volume
+                                .read_metadata()
+                                .ok()
+                                .map(|m| m.volume_id)
+                                .unwrap_or_else(|| {
+                                    "00000000-0000-4000-8000-000000000000".to_owned()
+                                });
+                            (None, vid)
+                        }
+                    }
+                }
             };
             let writable = vol_cap.is_some();
-            let vol_meta = if released {
-                None
-            } else {
-                volume.read_metadata().ok()
-            };
-            let volume_id = vol_meta
-                .map(|m| m.volume_id)
-                .unwrap_or_else(|| "00000000-0000-4000-8000-000000000000".to_owned());
             let status = coordinator.capture_status().map_err(map_storage_error)?;
             let phase = coordinator.phase().ok();
             let phase_busy = phase.is_some_and(CapturePhase::is_busy);
 
-            let deploy = release_manager.status().ok();
-            let commit = deploy
-                .as_ref()
-                .and_then(|d| d.current.clone())
-                .unwrap_or(fallback_commit);
-            let pkg_version = deploy
-                .as_ref()
-                .and_then(|d| d.current_version.clone())
-                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+            let (cached_commit, cached_pkg_version) = {
+                let now = Instant::now();
+                let hit = cached_release_status.lock().ok().and_then(|g| {
+                    g.as_ref()
+                        .filter(|c| {
+                            now.saturating_duration_since(c.cached_at)
+                                < DEVICE_RELEASE_STATUS_CACHE_TTL
+                        })
+                        .map(|c| (c.current_commit.clone(), c.current_version.clone()))
+                });
+                if let Some(vals) = hit {
+                    vals
+                } else {
+                    let deploy = release_manager.status().ok();
+                    let cur = deploy.as_ref().and_then(|d| d.current.clone());
+                    let ver = deploy.as_ref().and_then(|d| d.current_version.clone());
+                    if let Ok(mut guard) = cached_release_status.lock() {
+                        *guard = Some(CachedReleaseStatus {
+                            cached_at: now,
+                            current_commit: cur.clone(),
+                            current_version: ver.clone(),
+                        });
+                    }
+                    (cur, ver)
+                }
+            };
+            let commit = cached_commit.unwrap_or(fallback_commit);
+            let pkg_version =
+                cached_pkg_version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
             let network_mutation = network_controller_healthy.load(Ordering::Acquire);
 
             let camera_connected = status
@@ -1801,6 +2138,9 @@ impl GatewayBackend for ProductionGatewayBackend {
             .map_err(|_| ApiError::internal("firmware_poisoned", "firmware state poisoned"))?;
         guard.checked_instant = None;
         guard.task = Some(task.clone());
+        if let Ok(mut rel_cache) = self.cached_release_status.lock() {
+            *rel_cache = None;
+        }
         Ok(CommandOutcome::accepted(task, rpc_replayed))
     }
 
@@ -1864,6 +2204,9 @@ impl GatewayBackend for ProductionGatewayBackend {
             .map_err(|_| ApiError::internal("firmware_poisoned", "firmware state poisoned"))?;
         guard.checked_instant = None;
         guard.task = Some(task.clone());
+        if let Ok(mut rel_cache) = self.cached_release_status.lock() {
+            *rel_cache = None;
+        }
         Ok(CommandOutcome::accepted(task, rpc_replayed))
     }
 
@@ -1873,87 +2216,7 @@ impl GatewayBackend for ProductionGatewayBackend {
     }
 
     fn record_audit_durable(&self, event: AuditEvent) -> ApiResult<bool> {
-        let storage_event = ApiAuditEvent {
-            schema: event.schema,
-            recorded_at: event.recorded_at,
-            request_id: event.request_id,
-            principal_id: event.principal_id,
-            operation_id: event.operation_id,
-            poll_count: None,
-            resource_id: event.resource_id,
-            outcome: event.outcome,
-        };
-
-        let volume_durable =
-            !self.volume.is_volume_released() && self.volume.is_mounted_and_writable();
-        let is_poll = volume_durable
-            && is_coalesceable_poll_operation(&storage_event.operation_id)
-            && storage_event.outcome == "allowed"
-            && storage_event.resource_id.is_none();
-
-        let mut to_write: Vec<ApiAuditEvent> = Vec::with_capacity(2);
-
-        if let Ok(mut guard) = self.audit_coalescer.lock() {
-            let now = Instant::now();
-            guard
-                .seen_initial
-                .retain(|_, ts| now.saturating_duration_since(*ts) < AUDIT_POLL_COALESCE_WINDOW);
-
-            if is_poll {
-                let key = (
-                    storage_event.principal_id.clone(),
-                    storage_event.operation_id.clone(),
-                );
-                let had_initial = guard.seen_initial.contains_key(&key);
-                if !had_initial {
-                    if let Some(mut prev) = guard.pending.take() {
-                        prev.event.poll_count = Some(prev.count);
-                        to_write.push(prev.event);
-                    }
-                    guard.seen_initial.insert(key, now);
-                    to_write.push(storage_event);
-                } else {
-                    match guard.pending.as_mut() {
-                        Some(pending)
-                            if pending.event.principal_id == storage_event.principal_id
-                                && pending.event.operation_id == storage_event.operation_id
-                                && now.saturating_duration_since(pending.started_at)
-                                    < AUDIT_POLL_COALESCE_WINDOW
-                                && pending.count < AUDIT_POLL_COALESCE_MAX_COUNT =>
-                        {
-                            pending.count += 1;
-                            pending.event.recorded_at = storage_event.recorded_at;
-                            pending.event.request_id = storage_event.request_id;
-                        }
-                        _ => {
-                            if let Some(mut prev) = guard.pending.take() {
-                                prev.event.poll_count = Some(prev.count);
-                                to_write.push(prev.event);
-                            }
-                            guard.pending = Some(PendingAuditPoll {
-                                event: storage_event,
-                                count: 1,
-                                started_at: now,
-                            });
-                        }
-                    }
-                }
-            } else {
-                if let Some(mut prev) = guard.pending.take() {
-                    prev.event.poll_count = Some(prev.count);
-                    to_write.push(prev.event);
-                }
-                to_write.push(storage_event);
-            }
-        } else {
-            to_write.push(storage_event);
-        }
-
-        let mut durable = volume_durable;
-        for ev in &to_write {
-            durable = self.write_storage_audit_event(ev)?;
-        }
-        Ok(durable)
+        self.record_audit_durable_at(event, Instant::now())
     }
 
     fn get_web_asset(&self, name: &str) -> Option<StaticAsset> {
@@ -2183,6 +2446,211 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = accept_thread.join();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn audit_poll_coalescer_coalesces_multi_endpoint_polls_and_respects_expiry_window() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-gw-audit-coalesce-{}-{unique}",
+            std::process::id()
+        ));
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        for dir in [&data_dir, &state_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let probe = Arc::new(CountingVolumeProbe {
+            volume_probes: AtomicUsize::new(0),
+            available_bytes: 16 * 1024 * 1024 * 1024,
+        });
+        let paths = DataVolumePaths::new(data_dir.clone());
+        let volume = Arc::new(ExfatVolumeManager::with_probe(
+            paths.clone(),
+            VolumePolicy::relaxed_for_tests(1024 * 1024),
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        ));
+        volume.ensure_layout().unwrap();
+        let _ = volume.ensure_metadata().unwrap();
+
+        let catalog = Arc::new(BinarySessionCatalog::open(paths.clone()).unwrap());
+        let v_audit = Arc::clone(&volume);
+        let audit = Arc::new(AuditLogger::new(
+            paths.clone(),
+            AuditConfig::default(),
+            Arc::new(move || v_audit.is_mounted_and_writable()),
+        ));
+        let v_logs = Arc::clone(&volume);
+        let logs = Arc::new(LogStore::new(
+            paths,
+            Arc::new(move || v_logs.is_mounted_and_writable()),
+        ));
+        let mjpeg_hub = Arc::new(MjpegPreviewHub::new(30));
+        let capture_backend: Arc<dyn CaptureBackend> =
+            Arc::new(MockCaptureBackend::new(30, Arc::clone(&mjpeg_hub), None));
+        let coordinator = Arc::new(CaptureCoordinator::new(
+            CoordinatorConfig::default(),
+            Arc::clone(&volume),
+            Arc::clone(&catalog),
+            Arc::clone(&capture_backend),
+        ));
+
+        let dev_cfg = DeviceConfig {
+            schema: DEVICE_CONFIG_SCHEMA.to_owned(),
+            device: DeviceIdentity {
+                device_id: "rdk-x5-audit-01".to_owned(),
+                device_label: "Miro-Ego-AUDIT01".to_owned(),
+                hardware_fingerprint: "hw-audit-01".to_owned(),
+            },
+            listen: ListenConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 8080,
+            },
+            storage: StorageConfig {
+                mountpoint: data_dir.clone(),
+                minimum_available_bytes: 1024 * 1024,
+                minimum_available_inodes: 1,
+            },
+            state_root: state_dir,
+            camera: CameraConfig {
+                device: PathBuf::from("/dev/video0"),
+                width: 2560,
+                height: 720,
+                fps: 30,
+                frame_decimation: 1,
+                exposure_time_absolute: None,
+                calibration_file: None,
+            },
+            recording: RecordingEncoding::default(),
+            audio: AudioConfig::default(),
+            security: SecurityConfig::Lab {
+                isolated_network: true,
+            },
+            segment_seconds: 60.0,
+        };
+        let mut backend_cfg = ProductionBackendConfig::from_device_config(dev_cfg);
+        backend_cfg.network_socket = None;
+        backend_cfg.mock_mode = true;
+
+        let backend = ProductionGatewayBackend::new(
+            backend_cfg,
+            coordinator,
+            Arc::clone(&volume),
+            catalog,
+            Arc::clone(&audit),
+            logs,
+            mjpeg_hub,
+            None,
+        );
+
+        let make_poll = |req_id: &str, principal: Option<&str>, op: &str| AuditEvent {
+            schema: miro_ego_storage::audit::API_AUDIT_EVENT_SCHEMA.to_owned(),
+            recorded_at: "2026-12-02T12:00:00Z".to_owned(),
+            request_id: req_id.to_owned(),
+            principal_id: principal.map(str::to_owned),
+            operation_id: op.to_owned(),
+            resource_id: None,
+            outcome: "allowed".to_owned(),
+        };
+
+        let t0 = Instant::now();
+        // Initial poll for each of the 3 alternating endpoints writes once immediately.
+        for op in ["getDevice", "getCaptureStatus", "getNetworkStatus"] {
+            assert!(
+                backend
+                    .record_audit_durable_at(make_poll(&format!("init-{op}"), Some("ui"), op), t0)
+                    .unwrap()
+            );
+        }
+        let audit_path = audit.active_log_path();
+        let initial_lines: Vec<Value> = fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(initial_lines.len(), 3);
+
+        // Now interleave 5 rounds of all 3 endpoints within the 30s window:
+        // must coalesce completely with ZERO disk writes and ZERO volume probes!
+        probe.volume_probes.store(0, Ordering::SeqCst);
+        for round in 1..=5_u64 {
+            let ts = t0 + Duration::from_secs(round);
+            for op in ["getDevice", "getCaptureStatus", "getNetworkStatus"] {
+                assert!(
+                    backend
+                        .record_audit_durable_at(
+                            make_poll(&format!("r{round}-{op}"), Some("ui"), op),
+                            ts,
+                        )
+                        .unwrap()
+                );
+            }
+        }
+        assert_eq!(
+            probe.volume_probes.load(Ordering::SeqCst),
+            0,
+            "coalesced poll hits must perform zero volume probes"
+        );
+        let mid_lines: Vec<String> = fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            mid_lines.len(),
+            3,
+            "interleaved multi-endpoint polls must not evict each other"
+        );
+
+        // `flush_expired_coalesced_audit` before 30s must NOT flush fresh entries!
+        assert_eq!(
+            backend.flush_expired_coalesced_audit_at(t0 + Duration::from_secs(10)),
+            0
+        );
+        assert_eq!(fs::read_to_string(&audit_path).unwrap().lines().count(), 3);
+
+        // After 30s expires, `flush_expired_coalesced_audit` flushes all 3 with poll_count=5.
+        assert_eq!(
+            backend.flush_expired_coalesced_audit_at(t0 + Duration::from_secs(31)),
+            3
+        );
+        let flushed_lines: Vec<Value> = fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(flushed_lines.len(), 6);
+        for rec in &flushed_lines[3..6] {
+            assert_eq!(rec["poll_count"], 5);
+        }
+
+        // Verify bounded 64-key cap evicts the oldest key instead of growing unbounded.
+        let t_cap = t0 + Duration::from_secs(100);
+        for i in 0..=AUDIT_POLL_COALESCE_MAX_KEYS {
+            let p = format!("p-{i}");
+            backend
+                .record_audit_durable_at(
+                    make_poll(&format!("init-{i}"), Some(&p), "getDevice"),
+                    t_cap,
+                )
+                .unwrap();
+            backend
+                .record_audit_durable_at(
+                    make_poll(&format!("coal-{i}"), Some(&p), "getDevice"),
+                    t_cap + Duration::from_millis(i as u64 + 1),
+                )
+                .unwrap();
+        }
+        let pending_len = backend.audit_coalescer.lock().unwrap().pending.len();
+        assert_eq!(pending_len, AUDIT_POLL_COALESCE_MAX_KEYS);
+        backend.flush_all_coalesced_audit();
+        assert!(backend.audit_coalescer.lock().unwrap().pending.is_empty());
+
         fs::remove_dir_all(root).unwrap();
     }
 }

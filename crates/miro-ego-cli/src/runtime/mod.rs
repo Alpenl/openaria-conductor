@@ -523,10 +523,12 @@ pub async fn bind_daemon(options: DaemonServeOptions) -> Result<BoundDaemon, Str
         .with_capture_backend(capture_backend)
         .with_native_capture(native_capture_ref),
     );
-    let backend_for_swap = Arc::clone(&backend);
+    let backend_for_swap = Arc::downgrade(&backend);
     coordinator.set_safe_swap_release_hook(Arc::new(move || {
-        backend_for_swap.flush_coalesced_audit();
-        backend_for_swap.audit().close_active_file();
+        if let Some(backend) = backend_for_swap.upgrade() {
+            backend.flush_all_coalesced_audit();
+            backend.audit().close_active_file();
+        }
     }));
 
     let (security, tls) = build_security_and_tls(&options.device_config)?;
@@ -561,4 +563,95 @@ pub async fn bind_daemon(options: DaemonServeOptions) -> Result<BoundDaemon, Str
         reserve_poll_interval: options.reserve_poll_interval,
         timer_poll_interval: options.timer_poll_interval,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use miro_ego_core::config::{
+        AudioConfig, CameraConfig, DEVICE_CONFIG_SCHEMA, DeviceIdentity, ListenConfig,
+        RecordingEncoding, StorageConfig,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn bind_daemon_safe_swap_hook_does_not_leak_backend_arc_cycle() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-arc-cycle-{}-{unique}",
+            std::process::id()
+        ));
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        let run_dir = root.join("run");
+        for dir in [&data_dir, &state_dir, &run_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let dev_cfg = DeviceConfig {
+            schema: DEVICE_CONFIG_SCHEMA.to_owned(),
+            device: DeviceIdentity {
+                device_id: miro_ego_core::ids::new_uuid_v4(),
+                device_label: "Miro-Ego-1234ABCD".to_owned(),
+                hardware_fingerprint: format!("sha256:{}", "a".repeat(64)),
+            },
+            listen: ListenConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 8080,
+            },
+            storage: StorageConfig {
+                mountpoint: data_dir,
+                minimum_available_bytes: 1024 * 1024,
+                minimum_available_inodes: 1,
+            },
+            state_root: state_dir,
+            camera: CameraConfig {
+                device: PathBuf::from("/dev/video0"),
+                width: 2560,
+                height: 720,
+                fps: 30,
+                frame_decimation: 1,
+                exposure_time_absolute: None,
+                calibration_file: None,
+            },
+            recording: RecordingEncoding::default(),
+            audio: AudioConfig::default(),
+            security: SecurityConfig::Lab {
+                isolated_network: true,
+            },
+            segment_seconds: 60.0,
+        };
+
+        let mut opts = DaemonServeOptions::from_device_config(dev_cfg, true);
+        opts.listen_override = Some("127.0.0.1:0".parse().unwrap());
+        opts.network_socket = None;
+        opts.deploy_socket = None;
+        opts.run_dir = Some(run_dir);
+
+        let daemon = bind_daemon(opts).await.unwrap();
+        let weak_backend = Arc::downgrade(&daemon.backend);
+        let weak_coord = Arc::downgrade(daemon.backend.coordinator());
+        assert!(weak_backend.upgrade().is_some());
+        assert!(weak_coord.upgrade().is_some());
+
+        // Graceful shutdown consumes `BoundDaemon`; without an Arc cycle through
+        // `set_safe_swap_release_hook`, strong counts drop to 0 on exit.
+        run_bound_daemon_with_shutdown(daemon, async {})
+            .await
+            .unwrap();
+
+        assert!(
+            weak_backend.upgrade().is_none(),
+            "ProductionGatewayBackend leaked after shutdown (strong Arc cycle)"
+        );
+        assert!(
+            weak_coord.upgrade().is_none(),
+            "CaptureCoordinator leaked after shutdown (strong Arc cycle)"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -80,6 +80,7 @@ struct ReceiptWalEntry {
 struct ReceiptStoreState {
     receipts: PersistedReceipts,
     loaded_from_disk: bool,
+    has_unpersisted_ram_changes: bool,
     active_volume_id: Option<String>,
     wal_bytes: usize,
     wal_entries: usize,
@@ -211,7 +212,8 @@ fn load_receipts_from_disk(
                                 "receipt wal is not a regular single-link file",
                             ));
                         }
-                        file.set_len(last_valid_end as u64)
+                        file.set_len(last_valid_end as u64)?;
+                        file.sync_data()
                     })
                     .is_ok();
                 if truncated {
@@ -257,6 +259,7 @@ impl ReceiptStore {
             state: Mutex::new(ReceiptStoreState {
                 receipts: loaded,
                 loaded_from_disk,
+                has_unpersisted_ram_changes: false,
                 active_volume_id: initial_volume_id.map(str::to_owned),
                 wal_bytes,
                 wal_entries,
@@ -271,6 +274,18 @@ impl ReceiptStore {
     /// Bind the receipt store to `new_volume_id`: when a different volume/card is inserted,
     /// isolate RAM state from the prior card and load the new card's receipts atomically.
     pub(super) fn bind_volume(&self, new_volume_id: Option<&str>, volume_writable: bool) {
+        self.bind_volume_with_reload(new_volume_id, volume_writable, false);
+    }
+
+    /// Bind the receipt store to `new_volume_id`, forcing a fresh reload from disk when
+    /// `force_reload` is `true` (e.g. external unmount/remount or generation change of the same
+    /// `volume_id`) so subsequent `set_safe_swap(None)` cannot short-circuit against stale RAM.
+    pub(super) fn bind_volume_with_reload(
+        &self,
+        new_volume_id: Option<&str>,
+        volume_writable: bool,
+        force_reload: bool,
+    ) {
         let Some(vid) = new_volume_id else {
             return;
         };
@@ -287,12 +302,26 @@ impl ReceiptStore {
                 ..PersistedReceipts::default()
             };
             guard.loaded_from_disk = false;
+            guard.has_unpersisted_ram_changes = false;
             guard.active_volume_id = Some(vid.to_owned());
             guard.wal_bytes = 0;
             guard.wal_entries = 0;
-        } else if guard.active_volume_id.is_none() {
-            guard.active_volume_id = Some(vid.to_owned());
-            guard.receipts.volume_id = Some(vid.to_owned());
+        } else {
+            if guard.active_volume_id.is_none() {
+                guard.active_volume_id = Some(vid.to_owned());
+                guard.receipts.volume_id = Some(vid.to_owned());
+            }
+            if force_reload {
+                guard.loaded_from_disk = false;
+                if !guard.has_unpersisted_ram_changes {
+                    guard.receipts = PersistedReceipts {
+                        volume_id: Some(vid.to_owned()),
+                        ..PersistedReceipts::default()
+                    };
+                    guard.wal_bytes = 0;
+                    guard.wal_entries = 0;
+                }
+            }
         }
         self.ensure_loaded_from_disk_locked(&mut guard, volume_writable);
     }
@@ -319,7 +348,8 @@ impl ReceiptStore {
             return;
         }
         let _ = sweep_stale_atomic_temps(&receipts_dir);
-        let had_in_ram_changes = !guard.receipts.idempotency.is_empty()
+        let had_in_ram_changes = guard.has_unpersisted_ram_changes
+            || !guard.receipts.idempotency.is_empty()
             || !guard.receipts.unsuccessful.is_empty()
             || guard.receipts.safe_swap.is_some()
             || guard.receipts.pending_delete.is_some();
@@ -505,6 +535,8 @@ impl ReceiptStore {
         );
         if volume_writable {
             self.append_wal_locked(&mut guard, record);
+        } else {
+            guard.has_unpersisted_ram_changes = true;
         }
     }
 
@@ -552,6 +584,8 @@ impl ReceiptStore {
         }
         if volume_writable {
             self.persist_locked(&mut guard, true);
+        } else {
+            guard.has_unpersisted_ram_changes = true;
         }
     }
 
@@ -574,6 +608,8 @@ impl ReceiptStore {
         }
         if volume_writable {
             self.persist_locked(&mut guard, true);
+        } else {
+            guard.has_unpersisted_ram_changes = true;
         }
     }
 
@@ -589,6 +625,8 @@ impl ReceiptStore {
         guard.receipts.pending_delete = intent;
         if volume_writable {
             self.persist_locked(&mut guard, true);
+        } else {
+            guard.has_unpersisted_ram_changes = true;
         }
     }
 
@@ -630,6 +668,8 @@ impl ReceiptStore {
         );
         if volume_writable {
             self.persist_locked(&mut guard, true);
+        } else {
+            guard.has_unpersisted_ram_changes = true;
         }
     }
 
@@ -644,6 +684,8 @@ impl ReceiptStore {
         guard.receipts.safe_swap = receipt;
         if volume_writable {
             self.persist_locked(&mut guard, true);
+        } else {
+            guard.has_unpersisted_ram_changes = true;
         }
     }
 
@@ -679,6 +721,8 @@ impl ReceiptStore {
         guard.receipts.unsuccessful.push_back(resource);
         if volume_writable {
             self.persist_locked(&mut guard, true);
+        } else {
+            guard.has_unpersisted_ram_changes = true;
         }
     }
 
@@ -701,12 +745,15 @@ impl ReceiptStore {
     }
 
     /// Append a single CRC32-framed idempotency entry to `coordinator-receipts.wal`,
-    /// closing the descriptor immediately so zero open handles remain on `/data`.
-    /// When the WAL reaches its bounded size or entry cap, compacts atomically to
-    /// `coordinator-receipts.json` without triggering `syncfs(/data)`.
+    /// syncing file data (`sync_data()`; plus `sync_all()` + `fsync_directory` once when
+    /// creating a new WAL file) and closing the descriptor immediately so zero open handles
+    /// remain on `/data`. When the WAL reaches its bounded size or entry cap, compacts
+    /// atomically and durably (`fsync_directory` before unlinking the WAL) to
+    /// `coordinator-receipts.json`.
     fn append_wal_locked(&self, state: &mut ReceiptStoreState, record: IdempotencyRecord) {
         let receipts_dir = self.paths.receipts_dir();
         if !receipts_dir.is_dir() {
+            state.has_unpersisted_ram_changes = true;
             return;
         }
         let entry = ReceiptWalEntry {
@@ -719,12 +766,13 @@ impl ReceiptStore {
             record,
         };
         let Some(line) = encode_wal_line(&entry) else {
+            state.has_unpersisted_ram_changes = true;
             return;
         };
         if state.wal_entries >= MAX_RECEIPT_WAL_ENTRIES
             || state.wal_bytes.saturating_add(line.len()) > MAX_RECEIPT_WAL_BYTES
         {
-            self.persist_locked(state, false);
+            self.persist_locked(state, true);
             return;
         }
         let wal_path = receipts_dir.join(RECEIPTS_WAL_FILE);
@@ -735,33 +783,56 @@ impl ReceiptStore {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&wal_path)
         else {
+            state.has_unpersisted_ram_changes = true;
             return;
         };
         let Ok(st) = fstat(file.as_raw_fd()) else {
+            state.has_unpersisted_ram_changes = true;
             return;
         };
         #[allow(clippy::useless_conversion)]
         let nlink = u64::from(st.st_nlink);
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || nlink != 1 {
+            state.has_unpersisted_ram_changes = true;
             return;
         }
         let Ok(orig_len) = u64::try_from(st.st_size) else {
+            state.has_unpersisted_ram_changes = true;
             return;
         };
-        if file.write_all(&line).is_ok() {
+        let durable_write: io::Result<()> = (|| {
+            file.write_all(&line)?;
+            if orig_len == 0 {
+                // Newly created WAL file: sync inode/data and directory entry once per
+                // compaction cycle so the file name and contents survive power loss on exFAT.
+                file.sync_all()?;
+                fsync_directory(&receipts_dir)?;
+            } else {
+                // Existing WAL file: single-file fdatasync keeps hot-path appends crash-safe
+                // without triggering whole-FS syncfs.
+                file.sync_data()?;
+            }
+            Ok(())
+        })();
+        if durable_write.is_ok() {
             state.wal_bytes = state.wal_bytes.saturating_add(line.len());
             state.wal_entries = state.wal_entries.saturating_add(1);
-        } else if file.set_len(orig_len).is_err() {
-            state.wal_entries = MAX_RECEIPT_WAL_ENTRIES;
+        } else {
+            state.has_unpersisted_ram_changes = true;
+            if file.set_len(orig_len).is_err() || file.sync_data().is_err() {
+                state.wal_entries = MAX_RECEIPT_WAL_ENTRIES;
+            }
         }
     }
 
     /// Persist receipts strictly onto `/data/.miro-ego/receipts/` when mounted and writable,
-    /// evicting oldest idempotency entries until serialized size `<= MAX_RECEIPT_FILE_BYTES`,
-    /// and removing any compacted `coordinator-receipts.wal`.
+    /// evicting oldest idempotency entries until serialized size `<= MAX_RECEIPT_FILE_BYTES`.
+    /// Always syncs the renamed `coordinator-receipts.json` directory entry BEFORE unlinking
+    /// `coordinator-receipts.wal`, and never zeroes WAL counters if unlinking fails.
     fn persist_locked(&self, state: &mut ReceiptStoreState, sync_dir: bool) {
         let receipts_dir = self.paths.receipts_dir();
         if !receipts_dir.is_dir() {
+            state.has_unpersisted_ram_changes = true;
             return;
         }
         let prev_seq = state.receipts.snapshot_seq;
@@ -769,21 +840,40 @@ impl ReceiptStore {
         loop {
             let Ok(mut bytes) = serde_json::to_vec(&state.receipts) else {
                 state.receipts.snapshot_seq = prev_seq;
+                state.has_unpersisted_ram_changes = true;
                 return;
             };
             bytes.push(b'\n');
             if bytes.len() <= MAX_RECEIPT_FILE_BYTES {
                 let json_path = receipts_dir.join(RECEIPTS_SNAPSHOT_FILE);
-                if write_bytes_atomic(&json_path, &bytes, 0o640, false).is_ok() {
+                // ALWAYS pass `sync_dir = true` to `write_bytes_atomic` so the atomic
+                // `rename(temp -> coordinator-receipts.json)` is durably synced in the
+                // directory BEFORE removing `coordinator-receipts.wal`.
+                if write_bytes_atomic(&json_path, &bytes, 0o640, true).is_ok() {
+                    state.has_unpersisted_ram_changes = false;
                     let wal_path = receipts_dir.join(RECEIPTS_WAL_FILE);
-                    let _ = fs::remove_file(&wal_path);
-                    state.wal_bytes = 0;
-                    state.wal_entries = 0;
-                    if sync_dir {
-                        let _ = fsync_directory(&receipts_dir);
+                    match fs::remove_file(&wal_path) {
+                        Ok(()) => {
+                            state.wal_bytes = 0;
+                            state.wal_entries = 0;
+                            if sync_dir {
+                                let _ = fsync_directory(&receipts_dir);
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            state.wal_bytes = 0;
+                            state.wal_entries = 0;
+                        }
+                        Err(_) => {
+                            // Unlink failed: keep WAL counters non-zero/saturated so the next
+                            // write does not append mixed `base_seq` entries or grow unbounded.
+                            state.wal_entries = state.wal_entries.max(MAX_RECEIPT_WAL_ENTRIES);
+                            state.wal_bytes = state.wal_bytes.max(MAX_RECEIPT_WAL_BYTES);
+                        }
                     }
                 } else {
                     state.receipts.snapshot_seq = prev_seq;
+                    state.has_unpersisted_ram_changes = true;
                 }
                 return;
             }
@@ -795,6 +885,7 @@ impl ReceiptStore {
                 continue;
             }
             state.receipts.snapshot_seq = prev_seq;
+            state.has_unpersisted_ram_changes = true;
             return;
         }
     }
@@ -1354,5 +1445,112 @@ mod tests {
                 Some(json!({"idx": i}))
             );
         }
+    }
+
+    #[test]
+    fn compaction_preserves_wal_counters_when_wal_unlink_fails_and_persists_snapshot_first() {
+        let env = TempReceiptsEnv::new("wal-unlink-err");
+        let vid = new_uuid_v4();
+        let store = ReceiptStore::open(env.paths.clone(), true, Some(&vid));
+
+        store.store_idempotency(
+            "op-1",
+            "pause_capture",
+            "k-before-err",
+            "h-before-err",
+            json!({"ok": true}),
+            true,
+        );
+        assert!(env.wal_path().is_file());
+
+        // Replace WAL with a directory so `fs::remove_file(&wal_path)` fails with EISDIR.
+        fs::remove_file(env.wal_path()).unwrap();
+        fs::create_dir(env.wal_path()).unwrap();
+
+        let receipt = sample_safe_swap(&vid);
+        store.set_safe_swap(Some(receipt.clone()), true);
+
+        // Snapshot MUST have been persisted atomically first despite WAL remove failure!
+        let snap: PersistedReceipts =
+            serde_json::from_slice(&fs::read(env.json_path()).unwrap()).unwrap();
+        assert_eq!(snap.snapshot_seq, 1);
+        assert_eq!(snap.safe_swap.as_ref(), Some(&receipt));
+
+        // WAL counters must NOT have been silently zeroed when unlink failed!
+        {
+            let guard = store.state.lock().unwrap();
+            assert!(
+                guard.wal_entries >= MAX_RECEIPT_WAL_ENTRIES,
+                "wal_entries must stay non-zero/saturated when remove_file fails"
+            );
+            assert!(
+                guard.wal_bytes >= MAX_RECEIPT_WAL_BYTES,
+                "wal_bytes must stay non-zero/saturated when remove_file fails"
+            );
+        }
+
+        // Clearing the obstruction lets the next compaction clean up and reset WAL counters.
+        fs::remove_dir(env.wal_path()).unwrap();
+        store.store_idempotency(
+            "op-1",
+            "resume_capture",
+            "k-after-err",
+            "h-after-err",
+            json!({"ok": 2}),
+            true,
+        );
+        {
+            let guard = store.state.lock().unwrap();
+            assert_eq!(guard.wal_entries, 0);
+            assert_eq!(guard.wal_bytes, 0);
+        }
+        let snap2: PersistedReceipts =
+            serde_json::from_slice(&fs::read(env.json_path()).unwrap()).unwrap();
+        assert_eq!(snap2.snapshot_seq, 2);
+        assert!(snap2.idempotency.iter().any(|r| r.key == "k-after-err"));
+    }
+
+    #[test]
+    fn bind_volume_with_force_reload_reloads_same_volume_id_from_disk_and_clears_safe_swap() {
+        let env = TempReceiptsEnv::new("same-vid-remount");
+        let vid = new_uuid_v4();
+        let store = ReceiptStore::open(env.paths.clone(), true, Some(&vid));
+        assert!(store.is_loaded_from_disk());
+        assert!(store.get_safe_swap(true).unwrap().is_none());
+
+        // Simulate external unmount/remount of the SAME `volume_id` where disk now contains a
+        // SafeSwap receipt and a newer idempotency record written outside this store instance.
+        let ext_receipt = sample_safe_swap(&vid);
+        let external_store = ReceiptStore::open(env.paths.clone(), true, Some(&vid));
+        external_store.commit_safe_swap_bundle(
+            Some(("op-ext", "ext-key", "ext-hash", json!({"external": true}))),
+            Some(ext_receipt.clone()),
+            Some(&vid),
+            true,
+        );
+
+        // Without `force_reload`, `bind_volume` stays on cached RAM state (fast path).
+        store.bind_volume(Some(&vid), true);
+        assert!(store.get_safe_swap(true).unwrap().is_none());
+
+        // With `force_reload = true` (`generation_changed`), `bind_volume_with_reload` resets
+        // `loaded_from_disk` and reloads fresh disk state for the same `volume_id`.
+        store.bind_volume_with_reload(Some(&vid), true, true);
+        assert_eq!(store.get_safe_swap(true).unwrap(), Some(ext_receipt));
+        assert_eq!(
+            store
+                .lookup_idempotency("op-ext", "stop_capture", "ext-key", "ext-hash", true)
+                .unwrap(),
+            Some(json!({"external": true}))
+        );
+
+        // Subsequent `set_safe_swap(None)` must NOT short-circuit and must clear disk receipt!
+        store.set_safe_swap(None, true);
+        let disk_snap: PersistedReceipts =
+            serde_json::from_slice(&fs::read(env.json_path()).unwrap()).unwrap();
+        assert!(
+            disk_snap.safe_swap.is_none(),
+            "set_safe_swap(None) must clear disk safe_swap after same-volume_id remount reload"
+        );
     }
 }

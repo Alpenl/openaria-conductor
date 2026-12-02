@@ -35,7 +35,7 @@ use miro_ego_core::sys::fs::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -359,6 +359,125 @@ impl CatalogIndex {
                     diagnostic: diag.clone(),
                 })
                 .collect(),
+        }
+    }
+
+    fn apply_wal_mutation_in_place(&mut self, op: WalMutation) {
+        match op {
+            WalMutation::Admit(entry) => {
+                self.diagnostics_by_path.remove(&entry.relative_dir);
+                self.by_path
+                    .insert(entry.relative_dir.clone(), entry.session_id.clone());
+                self.started_at_ns.insert(
+                    entry.session_id.clone(),
+                    parse_rfc3339_utc_nanos(&entry.started_at),
+                );
+                self.by_id.insert(entry.session_id.clone(), entry);
+            }
+            WalMutation::SetVerification {
+                session_id,
+                verification,
+            } => {
+                if let Some(entry) = self.by_id.get_mut(&session_id) {
+                    entry.verification = verification;
+                }
+            }
+            WalMutation::ForgetPaths(paths) => {
+                for rel in paths {
+                    if let Some(sid) = self.by_path.remove(&rel) {
+                        self.by_id.remove(&sid);
+                        self.started_at_ns.remove(&sid);
+                    }
+                    self.diagnostics_by_path.remove(&rel);
+                }
+            }
+        }
+        self.bump_revision();
+    }
+
+    fn to_payload_with_wal_mutation(&self, op: &WalMutation) -> CatalogSnapshotPayload {
+        let entries: Vec<IndexedSession> = match op {
+            WalMutation::Admit(incoming) => {
+                let mut out: Vec<IndexedSession> = self
+                    .sorted_sessions()
+                    .into_iter()
+                    .filter(|e| {
+                        e.session_id != incoming.session_id
+                            && e.relative_dir != incoming.relative_dir
+                    })
+                    .cloned()
+                    .collect();
+                out.push(incoming.clone());
+                out.sort_by(|a, b| {
+                    let a_utc = parse_rfc3339_utc_nanos(&a.started_at);
+                    let b_utc = parse_rfc3339_utc_nanos(&b.started_at);
+                    match (b_utc, a_utc) {
+                        (Some(bn), Some(an)) => bn.cmp(&an),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => b.started_at.cmp(&a.started_at),
+                    }
+                    .then_with(|| b.session_id.cmp(&a.session_id))
+                });
+                out
+            }
+            WalMutation::SetVerification {
+                session_id,
+                verification,
+            } => self
+                .sorted_sessions()
+                .into_iter()
+                .map(|e| {
+                    let mut cloned = e.clone();
+                    if cloned.session_id == *session_id {
+                        cloned.verification = verification.clone();
+                    }
+                    cloned
+                })
+                .collect(),
+            WalMutation::ForgetPaths(paths) => {
+                let removed: HashSet<&str> = paths.iter().map(String::as_str).collect();
+                self.sorted_sessions()
+                    .into_iter()
+                    .filter(|e| !removed.contains(e.relative_dir.as_str()))
+                    .cloned()
+                    .collect()
+            }
+        };
+        let diagnostics: Vec<DiagnosticRecord> = match op {
+            WalMutation::Admit(incoming) => self
+                .diagnostics_by_path
+                .iter()
+                .filter(|(rel, _)| rel.as_str() != incoming.relative_dir.as_str())
+                .map(|(rel, diag)| DiagnosticRecord {
+                    relative_dir: rel.clone(),
+                    diagnostic: diag.clone(),
+                })
+                .collect(),
+            WalMutation::SetVerification { .. } => self
+                .diagnostics_by_path
+                .iter()
+                .map(|(rel, diag)| DiagnosticRecord {
+                    relative_dir: rel.clone(),
+                    diagnostic: diag.clone(),
+                })
+                .collect(),
+            WalMutation::ForgetPaths(paths) => {
+                let removed: HashSet<&str> = paths.iter().map(String::as_str).collect();
+                self.diagnostics_by_path
+                    .iter()
+                    .filter(|(rel, _)| !removed.contains(rel.as_str()))
+                    .map(|(rel, diag)| DiagnosticRecord {
+                        relative_dir: rel.clone(),
+                        diagnostic: diag.clone(),
+                    })
+                    .collect()
+            }
+        };
+        CatalogSnapshotPayload {
+            revision_seq: self.revision_seq.saturating_add(1),
+            entries,
+            diagnostics,
         }
     }
 
@@ -820,11 +939,12 @@ impl BinarySessionCatalog {
     /// Admit a rich [`IndexedSession`] into RAM and persist `catalog.bin` atomically.
     ///
     /// Rejects duplicate `session_id` pointing to a different `relative_dir` to protect
-    /// catalog integrity, and persists `catalog.bin` on disk before committing into RAM.
+    /// catalog integrity, and persists `catalog.bin` / `catalog.wal` on disk before
+    /// mutating the in-memory index in place without cloning the full catalog HashMap.
     pub fn admit_indexed_session(&self, entry: IndexedSession) -> StorageResult<()> {
         validate_indexed_session_record(&entry)?;
-        self.mutate_and_persist(|staged| {
-            if let Some(existing) = staged.by_id.get(&entry.session_id)
+        self.mutate_and_persist(|index| {
+            if let Some(existing) = index.by_id.get(&entry.session_id)
                 && existing.relative_dir != entry.relative_dir
             {
                 return Err(StorageError::conflict(
@@ -835,7 +955,7 @@ impl BinarySessionCatalog {
                     ),
                 ));
             }
-            if let Some(existing_id) = staged.by_path.get(&entry.relative_dir)
+            if let Some(existing_id) = index.by_path.get(&entry.relative_dir)
                 && existing_id != &entry.session_id
             {
                 return Err(StorageError::conflict(
@@ -843,15 +963,7 @@ impl BinarySessionCatalog {
                     "directory path already belongs to another session_id",
                 ));
             }
-
-            let wal_op = WalMutation::Admit(entry.clone());
-            staged.diagnostics_by_path.remove(&entry.relative_dir);
-            staged
-                .by_path
-                .insert(entry.relative_dir.clone(), entry.session_id.clone());
-            staged.by_id.insert(entry.session_id.clone(), entry);
-            staged.bump_revision();
-            Ok(((), Some(wal_op)))
+            Ok(((), Some(WalMutation::Admit(entry))))
         })
     }
 
@@ -864,14 +976,11 @@ impl BinarySessionCatalog {
             .write_lock
             .lock()
             .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_write")))?;
-        let mut staged = {
-            let guard = self
-                .index
-                .read()
-                .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
-            guard.clone()
-        };
-        if let Some(existing) = staged.by_id.get(&entry.session_id) {
+        let mut guard = self
+            .index
+            .write()
+            .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
+        if let Some(existing) = guard.by_id.get(&entry.session_id) {
             if existing.relative_dir != entry.relative_dir {
                 return Err(StorageError::conflict(
                     "duplicate_session_id",
@@ -882,7 +991,7 @@ impl BinarySessionCatalog {
                 ));
             }
         }
-        if let Some(existing_id) = staged.by_path.get(&entry.relative_dir) {
+        if let Some(existing_id) = guard.by_path.get(&entry.relative_dir) {
             if existing_id != &entry.session_id {
                 return Err(StorageError::conflict(
                     "duplicate_session_path",
@@ -890,18 +999,7 @@ impl BinarySessionCatalog {
                 ));
             }
         }
-        staged.diagnostics_by_path.remove(&entry.relative_dir);
-        staged
-            .by_path
-            .insert(entry.relative_dir.clone(), entry.session_id.clone());
-        staged.by_id.insert(entry.session_id.clone(), entry);
-        staged.bump_revision();
-
-        let mut guard = self
-            .index
-            .write()
-            .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
-        *guard = staged;
+        guard.apply_wal_mutation_in_place(WalMutation::Admit(entry));
         Ok(())
     }
 
@@ -942,12 +1040,10 @@ impl BinarySessionCatalog {
         session_id: &str,
         verification: Option<GatewayVerification>,
     ) -> StorageResult<bool> {
-        self.mutate_and_persist(|staged| {
-            let Some(entry) = staged.by_id.get_mut(session_id) else {
+        self.mutate_and_persist(|index| {
+            if !index.by_id.contains_key(session_id) {
                 return Ok((false, None));
-            };
-            entry.verification = verification.clone();
-            staged.bump_revision();
+            }
             Ok((
                 true,
                 Some(WalMutation::SetVerification {
@@ -971,16 +1067,19 @@ impl BinarySessionCatalog {
         if relative_dirs.is_empty() {
             return Ok(0);
         }
-        self.mutate_and_persist(|staged| {
+        self.mutate_and_persist(|index| {
+            let mut seen = HashSet::with_capacity(relative_dirs.len());
             let mut removed_paths = Vec::new();
             for rel in relative_dirs {
-                let removed_id = staged.by_path.remove(rel.as_str());
-                let removed_entry = removed_id
-                    .as_ref()
-                    .and_then(|sid| staged.by_id.remove(sid))
-                    .is_some();
-                let removed_diag = staged.diagnostics_by_path.remove(rel.as_str()).is_some();
-                if removed_entry || removed_diag {
+                if !seen.insert(rel.as_str()) {
+                    continue;
+                }
+                let has_entry = index
+                    .by_path
+                    .get(rel.as_str())
+                    .is_some_and(|sid| index.by_id.contains_key(sid));
+                let has_diag = index.diagnostics_by_path.contains_key(rel.as_str());
+                if has_entry || has_diag {
                     removed_paths.push(rel.clone());
                 }
             }
@@ -988,7 +1087,6 @@ impl BinarySessionCatalog {
                 return Ok((0, None));
             }
             let count = removed_paths.len();
-            staged.bump_revision();
             Ok((count, Some(WalMutation::ForgetPaths(removed_paths))))
         })
     }
@@ -1078,19 +1176,18 @@ impl BinarySessionCatalog {
             None => 0,
         };
 
-        // Filtered schema-valid items (newest started_at first, session_id desc tie-break).
-        let matching_items: Vec<SessionSummary> = guard
+        // Filtered schema-valid item references (newest started_at first, session_id desc tie-break).
+        // Slice BEFORE materializing `SessionSummary` structs so pagination clones only O(limit) items.
+        let matching_items: Vec<&IndexedSession> = guard
             .sorted_sessions()
             .into_iter()
             .filter(|entry| take_id.is_none_or(|tid| entry.take_id == tid))
-            .map(|entry| entry.to_summary(include_recovery))
             .collect();
 
         // Diagnostics always remain visible because their take identity is untrusted.
-        let matching_diags: Vec<SessionDiscoveryDiagnostic> =
-            guard.diagnostics_by_path.values().cloned().collect();
-
-        let total_combined = matching_items.len() + matching_diags.len();
+        let total_items = matching_items.len();
+        let total_diags = guard.diagnostics_by_path.len();
+        let total_combined = total_items + total_diags;
         if offset > total_combined {
             return Err(StorageError::invalid_input(
                 "invalid_cursor",
@@ -1099,16 +1196,26 @@ impl BinarySessionCatalog {
         }
 
         let end = (offset + effective_limit).min(total_combined);
-        let mut page_items = Vec::new();
-        let mut page_diags = Vec::new();
+        let item_start = offset.min(total_items);
+        let item_end = end.min(total_items);
+        let page_items: Vec<SessionSummary> = matching_items[item_start..item_end]
+            .iter()
+            .map(|entry| entry.to_summary(include_recovery))
+            .collect();
 
-        for pos in offset..end {
-            if pos < matching_items.len() {
-                page_items.push(matching_items[pos].clone());
-            } else {
-                page_diags.push(matching_diags[pos - matching_items.len()].clone());
-            }
-        }
+        let page_diags: Vec<SessionDiscoveryDiagnostic> = if end > total_items {
+            let diag_start = offset.saturating_sub(total_items);
+            let diag_count = end.saturating_sub(offset.max(total_items));
+            guard
+                .diagnostics_by_path
+                .values()
+                .skip(diag_start)
+                .take(diag_count)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let next_cursor = if end < total_combined {
             Some(encode_cursor(&PageCursorToken {
@@ -1130,24 +1237,25 @@ impl BinarySessionCatalog {
         })
     }
 
-    fn mutate_and_persist<T, F>(&self, mutator: F) -> StorageResult<T>
+    fn mutate_and_persist<T, F>(&self, planner: F) -> StorageResult<T>
     where
-        F: FnOnce(&mut CatalogIndex) -> StorageResult<(T, Option<WalMutation>)>,
+        F: FnOnce(&CatalogIndex) -> StorageResult<(T, Option<WalMutation>)>,
     {
         let _persist_guard = self
             .write_lock
             .lock()
             .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_write")))?;
         let _flock = self.try_acquire_index_flock(LockMode::Exclusive);
-        let mut staged = {
+
+        let (base_revision_seq, out, wal_op_opt) = {
             let guard = self
                 .index
                 .read()
                 .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
-            guard.clone()
+            let base_seq = guard.revision_seq;
+            let (out, wal_op) = planner(&guard)?;
+            (base_seq, out, wal_op)
         };
-        let base_revision_seq = staged.revision_seq;
-        let (out, wal_op_opt) = mutator(&mut staged)?;
         let Some(wal_op) = wal_op_opt else {
             return Ok(out);
         };
@@ -1158,7 +1266,13 @@ impl BinarySessionCatalog {
         if can_append_wal && self.append_wal_mutation(&wal_op, base_revision_seq).is_ok() {
             self.wal_ops.fetch_add(1, Ordering::AcqRel);
         } else {
-            let snapshot_bytes = encode_catalog_binary(&staged.to_payload())?;
+            let snapshot_bytes = {
+                let guard = self
+                    .index
+                    .read()
+                    .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
+                encode_catalog_binary(&guard.to_payload_with_wal_mutation(&wal_op))?
+            };
             self.write_snapshot_and_clear_wal(&snapshot_bytes)?;
         }
 
@@ -1166,7 +1280,7 @@ impl BinarySessionCatalog {
             .index
             .write()
             .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
-        *guard = staged;
+        guard.apply_wal_mutation_in_place(wal_op);
         Ok(out)
     }
 
@@ -1454,14 +1568,16 @@ impl SessionCatalog for BinarySessionCatalog {
     }
 
     fn remove_session(&self, session_id: &str) -> StorageResult<bool> {
-        self.mutate_and_persist(|staged| {
-            let Some(removed) = staged.by_id.remove(session_id) else {
+        self.mutate_and_persist(|index| {
+            let Some(existing) = index.by_id.get(session_id) else {
                 return Ok((false, None));
             };
-            let rel = removed.relative_dir.clone();
-            staged.by_path.remove(&rel);
-            staged.bump_revision();
-            Ok((true, Some(WalMutation::ForgetPaths(vec![rel]))))
+            Ok((
+                true,
+                Some(WalMutation::ForgetPaths(vec![
+                    existing.relative_dir.clone(),
+                ])),
+            ))
         })
     }
 

@@ -9,7 +9,7 @@ use miro_ego_core::ids::hex_encode;
 use miro_ego_core::sys::fs::{fsync_directory, write_bytes_atomic};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::net::Ipv4Addr;
@@ -27,6 +27,10 @@ pub const DEFAULT_ACTIVATION_WAIT_SECS: u64 = 25;
 pub const DEFAULT_NMCLI_TIMEOUT: Duration = Duration::from_secs(27);
 pub const MAX_SCAN_ENTRIES: usize = 256;
 pub const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const RUNTIME_NM_CONNECTIONS_DIR: &str = "/run/NetworkManager/system-connections";
+const SSID_CACHE_TTL: Duration = Duration::from_secs(60);
+const SSID_CACHE_MAX_ENTRIES: usize = 64;
+const MAX_NM_PROFILE_SCAN_FILES: usize = 64;
 
 /// Output captured from a subprocess invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +85,7 @@ impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str], timeout: Duration) -> NetworkResult<CommandOutput> {
         let mut cmd = Command::new(program);
         cmd.args(args)
+            .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -109,11 +114,14 @@ impl CommandRunner for SystemCommandRunner {
         });
 
         let deadline = Instant::now() + timeout;
+        let mut poll_sleep = Duration::from_millis(1);
+        const MAX_POLL_SLEEP: Duration = Duration::from_millis(10);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
-                    if Instant::now() >= deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
                         kill_child_process_group(&mut child);
                         let _ = stdout_handle.join();
                         let _ = stderr_handle.join();
@@ -124,7 +132,13 @@ impl CommandRunner for SystemCommandRunner {
                             ),
                         });
                     }
-                    std::thread::sleep(Duration::from_millis(20));
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(poll_sleep.min(remaining));
+                    poll_sleep = match poll_sleep.as_millis() {
+                        0..=1 => Duration::from_millis(2),
+                        2..=4 => Duration::from_millis(5),
+                        _ => MAX_POLL_SLEEP,
+                    };
                 }
                 Err(err) => {
                     kill_child_process_group(&mut child);
@@ -1138,9 +1152,11 @@ impl ScanFlight {
 pub struct NmcliBackend {
     runner: Arc<dyn CommandRunner>,
     profile_dir: PathBuf,
+    runtime_profile_dir: PathBuf,
     wifi_interface: String,
     ethernet_interface: String,
     inflight_scan: Mutex<Option<Arc<ScanFlight>>>,
+    ssid_cache: Mutex<HashMap<String, (String, Instant)>>,
 }
 
 impl NmcliBackend {
@@ -1153,10 +1169,56 @@ impl NmcliBackend {
         Self {
             runner,
             profile_dir: profile_dir.into(),
+            runtime_profile_dir: PathBuf::from(RUNTIME_NM_CONNECTIONS_DIR),
             wifi_interface: wifi_interface.into(),
             ethernet_interface: ethernet_interface.into(),
             inflight_scan: Mutex::new(None),
+            ssid_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Override the runtime NetworkManager connections directory (defaults to
+    /// `/run/NetworkManager/system-connections`, used by Netplan-generated profiles).
+    pub fn with_runtime_profile_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.runtime_profile_dir = dir.into();
+        self
+    }
+
+    fn invalidate_ssid_cache(&self) {
+        if let Ok(mut guard) = self.ssid_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    fn cache_connection_ssid(&self, connection_name: &str, ssid: &str) {
+        if let Ok(mut guard) = self.ssid_cache.lock() {
+            let now = Instant::now();
+            guard.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < SSID_CACHE_TTL);
+            if guard.len() >= SSID_CACHE_MAX_ENTRIES && !guard.contains_key(connection_name) {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            guard.insert(connection_name.to_owned(), (ssid.to_owned(), now));
+        }
+    }
+
+    fn resolve_connection_ssid_cached(&self, profile_name: &str) -> Option<String> {
+        let now = Instant::now();
+        if let Ok(guard) = self.ssid_cache.lock() {
+            if let Some((ssid, ts)) = guard.get(profile_name) {
+                if now.saturating_duration_since(*ts) < SSID_CACHE_TTL {
+                    return Some(ssid.clone());
+                }
+            }
+        }
+        let ssid = self.read_profile_ssid(profile_name)?;
+        self.cache_connection_ssid(profile_name, &ssid);
+        Some(ssid)
     }
 
     pub fn system_default() -> Self {
@@ -1251,6 +1313,7 @@ impl NmcliBackend {
 
     /// Reload NetworkManager keyfiles from disk.
     pub fn reload_connections(&self) -> NetworkResult<()> {
+        self.invalidate_ssid_cache();
         let out = self
             .runner
             .run("nmcli", &["connection", "reload"], Duration::from_secs(10))?;
@@ -1622,6 +1685,7 @@ impl NmcliBackend {
 
     /// Delete a connection via `nmcli` and remove its keyfile if present.
     pub fn delete_connection(&self, profile_name: &str) -> NetworkResult<()> {
+        self.invalidate_ssid_cache();
         let path = self.profile_path(profile_name);
         let removed_file = match fs::remove_file(&path) {
             Ok(()) => true,
@@ -1792,7 +1856,7 @@ impl NmcliBackend {
         let ssid = snap.ssid.or_else(|| {
             snap.connection
                 .as_deref()
-                .and_then(|profile| self.read_profile_ssid(profile))
+                .and_then(|profile| self.resolve_connection_ssid_cached(profile))
         });
 
         Ok(WifiStatus {
@@ -1853,26 +1917,8 @@ impl NmcliBackend {
         {
             return None;
         }
-        let text = fs::read_to_string(self.profile_path(profile_name)).ok()?;
-        let mut in_wifi = false;
-        for raw in text.lines() {
-            let no_cr = raw.trim_end_matches('\r');
-            let line = no_cr.trim();
-            if line.starts_with('[') && line.ends_with(']') {
-                in_wifi = line == "[wifi]";
-                continue;
-            }
-            if in_wifi {
-                if let Some((k, v)) = no_cr.split_once('=') {
-                    if k.trim() == "ssid" {
-                        if let Some(ssid) = parse_nm_ssid_value(v) {
-                            return Some(ssid);
-                        }
-                    }
-                }
-            }
-        }
-        None
+        read_profile_ssid_in_dir(&self.profile_dir, profile_name)
+            .or_else(|| read_profile_ssid_in_dir(&self.runtime_profile_dir, profile_name))
     }
 
     /// Attempt to gather `wlan`, `eth`, and full `devices` list in a single `nmcli device show`
@@ -2007,11 +2053,17 @@ impl NmcliBackend {
                     .or_else(|| {
                         snap.connection
                             .as_deref()
-                            .and_then(|profile| self.read_profile_ssid(profile))
+                            .and_then(|profile| self.resolve_connection_ssid_cached(profile))
                     })
                     .or_else(|| {
                         if used_consolidated && !is_ap {
-                            self.inspect_active_wifi_signal(&self.wifi_interface).0
+                            let ssid = self.inspect_active_wifi_signal(&self.wifi_interface).0;
+                            if let (Some(profile), Some(resolved)) =
+                                (snap.connection.as_deref(), ssid.as_deref())
+                            {
+                                self.cache_connection_ssid(profile, resolved);
+                            }
+                            ssid
                         } else {
                             None
                         }
@@ -2289,6 +2341,66 @@ struct ParsedDeviceShowEntry {
     routes: Vec<String>,
 }
 
+fn parse_nmconnection_id_and_ssid(text: &str) -> (Option<String>, Option<String>) {
+    let mut section = "";
+    let mut conn_id = None;
+    let mut wifi_ssid = None;
+    for raw in text.lines() {
+        let no_cr = raw.trim_end_matches('\r');
+        let line = no_cr.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line;
+            continue;
+        }
+        let Some((k, v)) = no_cr.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if section == "[connection]" && key == "id" {
+            let trimmed_id = v.trim();
+            if !trimmed_id.is_empty() {
+                conn_id = Some(keyfile_unescape(trimmed_id));
+            }
+        } else if section == "[wifi]" && key == "ssid" {
+            if let Some(ssid) = parse_nm_ssid_value(v) {
+                wifi_ssid = Some(ssid);
+            }
+        }
+        if conn_id.is_some() && wifi_ssid.is_some() {
+            break;
+        }
+    }
+    (conn_id, wifi_ssid)
+}
+
+fn read_profile_ssid_in_dir(dir: &Path, profile_name: &str) -> Option<String> {
+    let direct_path = dir.join(format!("{profile_name}.nmconnection"));
+    if let Ok(text) = fs::read_to_string(&direct_path) {
+        let (_, ssid) = parse_nmconnection_id_and_ssid(&text);
+        if ssid.is_some() {
+            return ssid;
+        }
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.take(MAX_NM_PROFILE_SCAN_FILES).flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("nmconnection") {
+            continue;
+        }
+        if path == direct_path {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let (conn_id, ssid) = parse_nmconnection_id_and_ssid(&text);
+        if conn_id.as_deref() == Some(profile_name) && ssid.is_some() {
+            return ssid;
+        }
+    }
+    None
+}
+
 fn parse_device_show_state(raw: &str) -> (bool, String) {
     let trimmed = raw.trim();
     let first_token = trimmed.split_whitespace().next().unwrap_or("");
@@ -2296,25 +2408,17 @@ fn parse_device_show_state(raw: &str) -> (bool, String) {
         !first_token.is_empty() && first_token.bytes().all(|b| b.is_ascii_digit());
     let connected = first_token == "100" || first_token == "connected";
     if is_numeric_code {
-        let state_word = if let Some((_, after_paren)) = trimmed.split_once('(') {
-            after_paren
-                .trim_start()
-                .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
-                .next()
-                .unwrap_or("unknown")
-        } else {
-            match first_token {
-                "10" => "unmanaged",
-                "20" => "unavailable",
-                "30" => "disconnected",
-                "40" | "50" | "60" | "70" | "80" | "90" => "connecting",
-                "100" => "connected",
-                "110" => "disconnecting",
-                "120" => "failed",
-                _ => "unknown",
-            }
+        let state_word = match first_token {
+            "10" => "unmanaged",
+            "20" => "unavailable",
+            "30" => "disconnected",
+            "40" | "50" | "60" | "70" | "80" | "90" => "connecting",
+            "100" => "connected",
+            "110" => "disconnecting",
+            "120" => "failed",
+            _ => "unknown",
         };
-        (connected, sanitize_device_token(state_word))
+        (connected, state_word.to_owned())
     } else {
         (connected, sanitize_device_state_token(trimmed))
     }
@@ -3057,6 +3161,162 @@ mod tests {
         assert_eq!(obs.ap.addresses, vec!["10.42.0.1"]);
         assert_eq!(obs.wired.state, "disconnected");
         assert_eq!(obs.devices.len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parse_device_show_state_maps_localized_numeric_states_and_caches_netplan_and_fallback_ssids()
+    {
+        // Localized NM state strings (e.g. zh_CN) must map cleanly by numeric code instead of
+        // corrupting parenthesized text into `___`.
+        assert_eq!(
+            parse_device_show_state("100 (已连接)"),
+            (true, "connected".to_owned())
+        );
+        assert_eq!(
+            parse_device_show_state("70 (正在连接 (获取 IP 配置))"),
+            (false, "connecting".to_owned())
+        );
+        assert_eq!(
+            parse_device_show_state("30 (已断开)"),
+            (false, "disconnected".to_owned())
+        );
+        assert_eq!(
+            parse_device_show_state("10 (未托管)"),
+            (false, "unmanaged".to_owned())
+        );
+        assert_eq!(
+            parse_device_show_state("20 (不可用)"),
+            (false, "unavailable".to_owned())
+        );
+        assert_eq!(
+            parse_device_show_state("110 (正在断开)"),
+            (false, "disconnecting".to_owned())
+        );
+        assert_eq!(
+            parse_device_show_state("120 (失败)"),
+            (false, "failed".to_owned())
+        );
+
+        struct CountingWifiRunner {
+            calls: Mutex<Vec<String>>,
+            device_show_stdout: Mutex<String>,
+        }
+        impl CommandRunner for CountingWifiRunner {
+            fn run(
+                &self,
+                _program: &str,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                let joined = args.join(" ");
+                self.calls.lock().unwrap().push(joined.clone());
+                let stdout = if joined.ends_with("device show") {
+                    self.device_show_stdout.lock().unwrap().clone()
+                } else if joined.contains("device wifi list") {
+                    "yes:CachedExternalNet:80\n".to_owned()
+                } else {
+                    String::new()
+                };
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout,
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let dir = temp_dir("ssid-cache-netplan");
+        let etc_dir = dir.join("etc-conns");
+        let run_dir = dir.join("run-conns");
+        fs::create_dir_all(&etc_dir).unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+
+        // Plant a Netplan-generated profile under runtime dir whose filename differs from `id=`.
+        fs::write(
+            run_dir.join("netplan-wlan0-custom.nmconnection"),
+            "[connection]\nid=netplan-lab-profile\ntype=wifi\n\n[wifi]\nssid=NetplanOffice5G\n",
+        )
+        .unwrap();
+
+        let runner = Arc::new(CountingWifiRunner {
+            calls: Mutex::new(Vec::new()),
+            device_show_stdout: Mutex::new(
+                concat!(
+                    "GENERAL.DEVICE:wlan0\n",
+                    "GENERAL.TYPE:wifi\n",
+                    "GENERAL.STATE:100 (已连接)\n",
+                    "GENERAL.CONNECTION:netplan-lab-profile\n",
+                    "IP4.ADDRESS[1]:192.168.110.186/24\n",
+                    "IP4.ROUTE[1]:dst = 0.0.0.0/0, nh = 192.168.110.1, mt = 600\n",
+                )
+                .to_owned(),
+            ),
+        });
+        let backend = NmcliBackend::new(
+            Arc::clone(&runner) as Arc<dyn CommandRunner>,
+            &etc_dir,
+            "wlan0",
+            "eth0",
+        )
+        .with_runtime_profile_dir(&run_dir);
+
+        // 1. Netplan profile under runtime dir resolves SSID in 1 `nmcli` call (0 `wifi list`).
+        let obs1 = backend.observed_network_state(
+            Some("MiroEgo-AABBCCDD"),
+            "miro-ego",
+            8080,
+            crate::mdns::MdnsScheme::Http,
+        );
+        assert_eq!(runner.calls.lock().unwrap().len(), 1);
+        assert_eq!(obs1.devices[0].state, "connected");
+        assert_eq!(obs1.wifi_client.state, "connected");
+        assert_eq!(
+            obs1.wifi_client.peer_or_ssid.as_deref(),
+            Some("NetplanOffice5G")
+        );
+
+        // 2. Unknown external profile falls back to `device wifi list` ONCE, then caches SSID!
+        runner.calls.lock().unwrap().clear();
+        *runner.device_show_stdout.lock().unwrap() = concat!(
+            "GENERAL.DEVICE:wlan0\n",
+            "GENERAL.TYPE:wifi\n",
+            "GENERAL.STATE:100 (已连接)\n",
+            "GENERAL.CONNECTION:unmanaged-ext-conn\n",
+            "IP4.ADDRESS[1]:192.168.110.186/24\n",
+            "IP4.ROUTE[1]:dst = 0.0.0.0/0, nh = 192.168.110.1, mt = 600\n",
+        )
+        .to_owned();
+        let obs2 = backend.observed_network_state(
+            Some("MiroEgo-AABBCCDD"),
+            "miro-ego",
+            8080,
+            crate::mdns::MdnsScheme::Http,
+        );
+        assert_eq!(runner.calls.lock().unwrap().len(), 2);
+        assert_eq!(
+            obs2.wifi_client.peer_or_ssid.as_deref(),
+            Some("CachedExternalNet")
+        );
+
+        // Second poll reuses cached `(connection -> ssid)`: ONLY 1 `nmcli` call!
+        runner.calls.lock().unwrap().clear();
+        let obs3 = backend.observed_network_state(
+            Some("MiroEgo-AABBCCDD"),
+            "miro-ego",
+            8080,
+            crate::mdns::MdnsScheme::Http,
+        );
+        assert_eq!(
+            runner.calls.lock().unwrap().len(),
+            1,
+            "second poll must hit cached connection->ssid instead of spawning device wifi list"
+        );
+        assert_eq!(
+            obs3.wifi_client.peer_or_ssid.as_deref(),
+            Some("CachedExternalNet")
+        );
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

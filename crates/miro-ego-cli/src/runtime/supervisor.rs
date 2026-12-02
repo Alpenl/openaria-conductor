@@ -108,7 +108,7 @@ where
                     let b = Arc::clone(&reserve_backend);
                     let cam = reserve_native_cam.clone();
                     let outcome = tokio::task::spawn_blocking(move || {
-                        b.flush_coalesced_audit();
+                        b.flush_expired_coalesced_audit();
                         let _ = a.flush_fallback_to_disk();
                         if let Some(ref native) = cam {
                             if matches!(c.phase(), Ok(CapturePhase::Idle))
@@ -270,7 +270,10 @@ where
             thread::sleep(Duration::from_millis(20));
         }
         let _ = shutdown_coord.close();
-        shutdown_backend.flush_coalesced_audit();
+        if let Some(native) = shutdown_backend.native_capture() {
+            native.shutdown();
+        }
+        shutdown_backend.flush_all_coalesced_audit();
         let _ = shutdown_audit.flush_fallback_to_disk();
         shutdown_audit.close_active_file();
         if !shutdown_volume.is_volume_released() && shutdown_volume.is_mounted_and_writable() {

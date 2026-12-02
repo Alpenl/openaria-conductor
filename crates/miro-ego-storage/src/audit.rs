@@ -310,6 +310,13 @@ impl AuditFallbackRing {
         Ok(false)
     }
 
+    fn is_empty(&self) -> bool {
+        match self.state.lock() {
+            Ok(guard) => guard.entries.is_empty(),
+            Err(poisoned) => poisoned.into_inner().entries.is_empty(),
+        }
+    }
+
     fn stats(&self) -> Result<RingStats, miro_ego_core::CoreError> {
         let guard = self
             .state
@@ -473,8 +480,7 @@ impl AuditLogger {
     /// Flush buffered RAM-fallback audit entries to `/data/.miro-ego/audit/api-audit.ndjson`
     /// once the recording volume is mounted and writable.
     pub fn flush_fallback_to_disk(&self) -> StorageResult<usize> {
-        if !(self.volume_ready)() {
-            self.close_disk_handle(true);
+        if self.fallback.is_empty() && !self.has_open_file() {
             return Ok(0);
         }
         let mut guard = self
@@ -483,6 +489,9 @@ impl AuditLogger {
             .map_err(|_| StorageError::Core(miro_ego_core::CoreError::poisoned("audit_disk")))?;
         if !(self.volume_ready)() {
             Self::close_disk_handle_locked(&mut guard, true);
+            return Ok(0);
+        }
+        if self.fallback.is_empty() {
             return Ok(0);
         }
         if guard

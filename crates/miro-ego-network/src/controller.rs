@@ -35,6 +35,7 @@ pub const NETWORK_SCAN_SCHEMA: &str = "miro-ego.network-scan.v1";
 pub const NETWORK_CREDENTIAL_RECEIPT_SCHEMA: &str = "miro-ego.network-credential-receipt.v1";
 pub const DEFAULT_CREDENTIAL_TTL_SECS: u64 = 60;
 pub const MAX_CREDENTIAL_STORE_ENTRIES: usize = 32;
+const CONTROLLER_OBSERVED_CACHE_TTL: Duration = Duration::from_millis(300);
 
 /// Watchdog mode decision consumed by `/usr/local/sbin/miro-ego-wifi-watchdog`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,6 +445,13 @@ impl WorkerSync {
     }
 }
 
+struct CachedObservedStatus {
+    observed_at: Instant,
+    source_revision: u64,
+    rescue_ssid: Option<String>,
+    observed: ObservedNetworkState,
+}
+
 struct ControllerCore {
     backend: NmcliBackend,
     state: NetworkStateStore,
@@ -452,6 +460,7 @@ struct ControllerCore {
     clock_lock: Mutex<()>,
     config: ControllerConfig,
     rescue_info: Mutex<Option<RescueHotspotInfo>>,
+    observed_cache: Mutex<Option<CachedObservedStatus>>,
     worker: Arc<WorkerSync>,
 }
 
@@ -475,6 +484,7 @@ impl Drop for NetworkWorkerDropGuard {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         wguard.active = false;
+        self.core.invalidate_observed_cache();
         self.core.worker.idle_cv.notify_all();
     }
 }
@@ -504,6 +514,7 @@ impl AuthoritativeNetworkController {
                 clock_lock: Mutex::new(()),
                 config,
                 rescue_info: Mutex::new(None),
+                observed_cache: Mutex::new(None),
                 worker: WorkerSync::new(),
             }),
         };
@@ -566,6 +577,7 @@ impl AuthoritativeNetworkController {
     ///    - `EthernetDhcp` / `EthernetStatic`: activates `lkg_ethernet_profile` if healthy and
     ///      present, falling back automatically to the rescue hotspot if missing or unreachable.
     pub fn reconcile_startup(&self) -> NetworkResult<()> {
+        self.core.invalidate_observed_cache();
         let _lock = self.core.acquire_op_lock()?;
         let _info = self.core.ensure_rescue_hotspot_locked(true)?;
         let full = self.core.state.full_state()?;
@@ -827,7 +839,8 @@ impl AuthoritativeNetworkController {
     }
 
     /// Return the authoritative controller status projection, including live `observed` link state
-    /// and canonical `rescue_ssid`.
+    /// and canonical `rescue_ssid` (reusing a short-TTL observed cache when idle to prevent
+    /// redundant `nmcli` forks between concurrent HTTP polls and the 1 Hz background poller).
     pub fn controller_status(&self) -> NetworkResult<ControllerStatus> {
         let full = self.core.state.full_state()?;
         let rescue_ssid = self
@@ -842,13 +855,46 @@ impl AuthoritativeNetworkController {
                     .ok()
                     .map(|(ssid, _)| ssid)
             });
-        let hostname = self.core.resolve_mdns_hostname();
-        let observed = self.core.backend.observed_network_state(
-            rescue_ssid.as_deref(),
-            &hostname,
-            self.core.config.mdns_port,
-            self.core.config.mdns_scheme,
-        );
+        let can_use_cache = full.transaction.current.is_none();
+        let now = Instant::now();
+        let cached_observed = if can_use_cache {
+            self.core.observed_cache.lock().ok().and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|c| {
+                        c.source_revision == full.source_revision
+                            && c.rescue_ssid == rescue_ssid
+                            && now.saturating_duration_since(c.observed_at)
+                                < CONTROLLER_OBSERVED_CACHE_TTL
+                    })
+                    .map(|c| c.observed.clone())
+            })
+        } else {
+            None
+        };
+        let observed = match cached_observed {
+            Some(obs) => obs,
+            None => {
+                let hostname = self.core.resolve_mdns_hostname();
+                let fresh = self.core.backend.observed_network_state(
+                    rescue_ssid.as_deref(),
+                    &hostname,
+                    self.core.config.mdns_port,
+                    self.core.config.mdns_scheme,
+                );
+                if can_use_cache {
+                    if let Ok(mut guard) = self.core.observed_cache.lock() {
+                        *guard = Some(CachedObservedStatus {
+                            observed_at: Instant::now(),
+                            source_revision: full.source_revision,
+                            rescue_ssid: rescue_ssid.clone(),
+                            observed: fresh.clone(),
+                        });
+                    }
+                }
+                fresh
+            }
+        };
         Ok(ControllerStatus {
             schema: NETWORK_CONTROLLER_STATUS_SCHEMA.to_owned(),
             authority_epoch: full.authority_epoch,
@@ -1033,6 +1079,7 @@ impl AuthoritativeNetworkController {
 
         match reconnect_res {
             Ok(()) => {
+                self.core.invalidate_observed_cache();
                 let _ = self
                     .core
                     .backend
@@ -1047,6 +1094,7 @@ impl AuthoritativeNetworkController {
                 }))
             }
             Err(err) => {
+                self.core.invalidate_observed_cache();
                 let rescue_restored = self.core.activate_rescue_hotspot_locked().is_ok();
                 Ok(serde_json::json!({
                     "action": "kept_rescue",
@@ -1461,6 +1509,12 @@ impl Drop for AuthoritativeNetworkController {
 }
 
 impl ControllerCore {
+    fn invalidate_observed_cache(&self) {
+        if let Ok(mut guard) = self.observed_cache.lock() {
+            *guard = None;
+        }
+    }
+
     fn is_busy(&self) -> NetworkResult<bool> {
         let worker_busy = self
             .worker
@@ -1516,7 +1570,8 @@ impl ControllerCore {
     }
 
     fn run_task(&self, task: BackgroundTask) -> NetworkResult<TransactionStatus> {
-        match task {
+        self.invalidate_observed_cache();
+        let res = match task {
             BackgroundTask::RescueCommit { tx_id } => self.execute_rescue_commit(&tx_id),
             BackgroundTask::CandidateActivation {
                 tx_id,
@@ -1525,7 +1580,9 @@ impl ControllerCore {
                 desired,
             } => self.execute_candidate_activation(&tx_id, &profile_name, &spec, &desired),
             BackgroundTask::Forget { tx_id } => self.execute_forget(&tx_id),
-        }
+        };
+        self.invalidate_observed_cache();
+        res
     }
 
     fn execute_forget(&self, tx_id: &str) -> NetworkResult<TransactionStatus> {
@@ -1976,6 +2033,7 @@ impl ControllerCore {
         let _ = self
             .backend
             .verify_activated_profile(&info.profile_name, &hotspot_spec)?;
+        self.invalidate_observed_cache();
         Ok(())
     }
 
@@ -3533,6 +3591,71 @@ mod tests {
             crate::NetworkMode::Hotspot
         );
         assert_eq!(ctrl_dead.watchdog_mode().unwrap(), WatchdogMode::Defer);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn controller_status_caches_observed_state_for_short_ttl_and_invalidates_on_mutation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRunner {
+            inner: Arc<MockNmcli>,
+            device_show_calls: AtomicUsize,
+        }
+        impl CommandRunner for CountingRunner {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                if program == "nmcli" && args.windows(2).any(|w| w == ["device", "show"]) {
+                    self.device_show_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.run(program, args, timeout)
+            }
+        }
+
+        let root = temp_root("status-cache");
+        let mock = MockNmcli::new(false);
+        let runner = Arc::new(CountingRunner {
+            inner: mock,
+            device_show_calls: AtomicUsize::new(0),
+        });
+        let backend = NmcliBackend::new(
+            Arc::clone(&runner) as Arc<dyn CommandRunner>,
+            root.join("profiles"),
+            "wlan0",
+            "eth0",
+        );
+        let state = NetworkStateStore::open_or_init(root.join("state.json")).unwrap();
+        let ctrl = AuthoritativeNetworkController::new(
+            backend,
+            state,
+            ControllerConfig::new("rdk-x5-status-cache", root.join("run"))
+                .with_synchronous_mutations(true),
+        )
+        .unwrap();
+
+        runner.device_show_calls.store(0, Ordering::SeqCst);
+        let st1 = ctrl.controller_status().unwrap();
+        let after_first = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(after_first >= 1);
+
+        // Back-to-back call within TTL must hit the read cache with ZERO extra nmcli spawns!
+        let st2 = ctrl.controller_status().unwrap();
+        assert_eq!(runner.device_show_calls.load(Ordering::SeqCst), after_first);
+        assert_eq!(st1.observed, st2.observed);
+
+        // Mutation invalidates the cache immediately so the next status call re-probes nmcli.
+        let _ = ctrl.forget("op-1", "forget-invalidate-cache").unwrap();
+        let after_mutation = runner.device_show_calls.load(Ordering::SeqCst);
+        let _st3 = ctrl.controller_status().unwrap();
+        assert!(
+            runner.device_show_calls.load(Ordering::SeqCst) > after_mutation,
+            "mutation must invalidate observed status cache"
+        );
 
         fs::remove_dir_all(root).unwrap();
     }
