@@ -66,7 +66,14 @@ type AuditPollKey = (Option<String>, String);
 fn is_coalesceable_poll_operation(operation_id: &str) -> bool {
     matches!(
         operation_id,
-        "getCaptureStatus" | "getDevice" | "getNetworkStatus"
+        "getCaptureStatus"
+            | "getCaptureReadiness"
+            | "getCaptureTimer"
+            | "getDevice"
+            | "getDeviceClock"
+            | "inspectDeviceClock"
+            | "getNetworkStatus"
+            | "getVoice"
     )
 }
 
@@ -1247,15 +1254,15 @@ impl GatewayBackend for ProductionGatewayBackend {
 
     async fn open_session_manifest(&self, session_id: &str) -> ApiResult<RawManifest> {
         let catalog = Arc::clone(&self.catalog);
-        let volume = Arc::clone(&self.volume);
+        let coordinator = Arc::clone(&self.coordinator);
         let recordings_root = self.volume.paths().recordings_dir();
         let sid = session_id.to_owned();
         run_blocking(move || {
-            if volume.is_volume_released() {
+            let Some(_lease) = coordinator.try_acquire_open_handle_lease() else {
                 return Err(ApiError::storage_unavailable(
                     "recording volume has been released for safe swap",
                 ));
-            }
+            };
             let indexed = catalog
                 .get_indexed_session(&sid)
                 .map_err(map_storage_error)?
@@ -1311,15 +1318,16 @@ impl GatewayBackend for ProductionGatewayBackend {
     ) -> ApiResult<OpenRepresentation> {
         let catalog = Arc::clone(&self.catalog);
         let volume = Arc::clone(&self.volume);
+        let coordinator = Arc::clone(&self.coordinator);
         let recordings_root = self.volume.paths().recordings_dir();
         let sid = session_id.to_owned();
         let aid = artifact_id.to_owned();
         run_blocking(move || {
-            if volume.is_volume_released() {
+            let Some(_lookup_lease) = coordinator.try_acquire_open_handle_lease() else {
                 return Err(ApiError::storage_unavailable(
                     "recording volume has been released for safe swap",
                 ));
-            }
+            };
             let indexed = catalog
                 .get_indexed_session(&sid)
                 .map_err(map_storage_error)?
@@ -1423,12 +1431,14 @@ impl GatewayBackend for ProductionGatewayBackend {
     async fn list_logs(&self, query: ListLogsQuery) -> ApiResult<Value> {
         let logs = Arc::clone(&self.logs);
         let volume = Arc::clone(&self.volume);
+        let coordinator = Arc::clone(&self.coordinator);
         run_blocking(move || {
-            let volume_id = if volume.is_volume_released() {
-                None
-            } else {
-                volume.read_metadata().ok().map(|m| m.volume_id)
+            let Some(_lease) = coordinator.try_acquire_open_handle_lease() else {
+                return Err(ApiError::storage_unavailable(
+                    "diagnostic logs are unavailable while storage volume is unmounted or released",
+                ));
             };
+            let volume_id = volume.read_metadata().ok().map(|m| m.volume_id);
             let list = logs
                 .list_logs(query.prefix.as_deref(), Some(query.limit), volume_id)
                 .map_err(map_storage_error)?;
@@ -1986,6 +1996,7 @@ impl GatewayBackend for ProductionGatewayBackend {
 
         let now = now_unix_secs();
         let volume = Arc::clone(&self.volume);
+        let coordinator = Arc::clone(&self.coordinator);
         let updates_dir = self.volume.paths().updates_dir();
         let deploy_client = self.deploy_status_client.clone();
         let release_manager = Arc::clone(&self.release_manager);
@@ -2006,10 +2017,14 @@ impl GatewayBackend for ProductionGatewayBackend {
                 .as_ref()
                 .and_then(|d| d.current.clone())
                 .unwrap_or_else(|| fallback_commit.clone());
-            let packages = if !volume.is_volume_released() && volume.is_mounted_and_writable() {
-                DefaultOfflinePackageHook
-                    .discover_packages(&updates_dir)
-                    .unwrap_or_default()
+            let packages = if let Some(_lease) = coordinator.try_acquire_open_handle_lease() {
+                if volume.is_mounted_and_writable() {
+                    DefaultOfflinePackageHook
+                        .discover_packages(&updates_dir)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
             } else {
                 Vec::new()
             };
@@ -2650,6 +2665,333 @@ mod tests {
         assert_eq!(pending_len, AUDIT_POLL_COALESCE_MAX_KEYS);
         backend.flush_all_coalesced_audit();
         assert!(backend.audit_coalescer.lock().unwrap().pending.is_empty());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn audit_poll_coalescer_covers_all_web_ui_read_polls_without_disk_writes() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-gw-audit-all-polls-{}-{unique}",
+            std::process::id()
+        ));
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        for dir in [&data_dir, &state_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let probe = Arc::new(CountingVolumeProbe {
+            volume_probes: AtomicUsize::new(0),
+            available_bytes: 16 * 1024 * 1024 * 1024,
+        });
+        let paths = DataVolumePaths::new(data_dir.clone());
+        let volume = Arc::new(ExfatVolumeManager::with_probe(
+            paths.clone(),
+            VolumePolicy::relaxed_for_tests(1024 * 1024),
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        ));
+        volume.ensure_layout().unwrap();
+        let _ = volume.ensure_metadata().unwrap();
+
+        let catalog = Arc::new(BinarySessionCatalog::open(paths.clone()).unwrap());
+        let v_audit = Arc::clone(&volume);
+        let audit = Arc::new(AuditLogger::new(
+            paths.clone(),
+            AuditConfig::default(),
+            Arc::new(move || v_audit.is_mounted_and_writable()),
+        ));
+        let v_logs = Arc::clone(&volume);
+        let logs = Arc::new(LogStore::new(
+            paths,
+            Arc::new(move || v_logs.is_mounted_and_writable()),
+        ));
+        let mjpeg_hub = Arc::new(MjpegPreviewHub::new(30));
+        let capture_backend: Arc<dyn CaptureBackend> =
+            Arc::new(MockCaptureBackend::new(30, Arc::clone(&mjpeg_hub), None));
+        let coordinator = Arc::new(CaptureCoordinator::new(
+            CoordinatorConfig::default(),
+            Arc::clone(&volume),
+            Arc::clone(&catalog),
+            Arc::clone(&capture_backend),
+        ));
+
+        let dev_cfg = DeviceConfig {
+            schema: DEVICE_CONFIG_SCHEMA.to_owned(),
+            device: DeviceIdentity {
+                device_id: "rdk-x5-audit-02".to_owned(),
+                device_label: "Miro-Ego-AUDIT02".to_owned(),
+                hardware_fingerprint: "hw-audit-02".to_owned(),
+            },
+            listen: ListenConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 8080,
+            },
+            storage: StorageConfig {
+                mountpoint: data_dir,
+                minimum_available_bytes: 1024 * 1024,
+                minimum_available_inodes: 1,
+            },
+            state_root: state_dir,
+            camera: CameraConfig {
+                device: PathBuf::from("/dev/video0"),
+                width: 2560,
+                height: 720,
+                fps: 30,
+                frame_decimation: 1,
+                exposure_time_absolute: None,
+                calibration_file: None,
+            },
+            recording: RecordingEncoding::default(),
+            audio: AudioConfig::default(),
+            security: SecurityConfig::Lab {
+                isolated_network: true,
+            },
+            segment_seconds: 60.0,
+        };
+        let mut backend_cfg = ProductionBackendConfig::from_device_config(dev_cfg);
+        backend_cfg.network_socket = None;
+        backend_cfg.mock_mode = true;
+
+        let backend = ProductionGatewayBackend::new(
+            backend_cfg,
+            coordinator,
+            Arc::clone(&volume),
+            catalog,
+            Arc::clone(&audit),
+            logs,
+            mjpeg_hub,
+            None,
+        );
+
+        let all_poll_ops = [
+            "getDevice",
+            "getCaptureStatus",
+            "getNetworkStatus",
+            "getCaptureReadiness",
+            "getCaptureTimer",
+            "getVoice",
+            "getDeviceClock",
+            "inspectDeviceClock",
+        ];
+        let make_poll = |req_id: &str, op: &str| AuditEvent {
+            schema: miro_ego_storage::audit::API_AUDIT_EVENT_SCHEMA.to_owned(),
+            recorded_at: "2026-12-02T12:00:00Z".to_owned(),
+            request_id: req_id.to_owned(),
+            principal_id: Some("web-ui".to_owned()),
+            operation_id: op.to_owned(),
+            resource_id: None,
+            outcome: "allowed".to_owned(),
+        };
+
+        let t0 = Instant::now();
+        for op in all_poll_ops {
+            assert!(
+                backend
+                    .record_audit_durable_at(make_poll(&format!("init-{op}"), op), t0)
+                    .unwrap()
+            );
+        }
+        let audit_path = audit.active_log_path();
+        assert_eq!(
+            fs::read_to_string(&audit_path).unwrap().lines().count(),
+            all_poll_ops.len()
+        );
+
+        // Interleaving all 8 Web UI read poll ops must coalesce cleanly with zero disk writes
+        // and zero volume probes!
+        probe.volume_probes.store(0, Ordering::SeqCst);
+        for round in 1..=6_u64 {
+            let ts = t0 + Duration::from_secs(round);
+            for op in all_poll_ops {
+                assert!(
+                    backend
+                        .record_audit_durable_at(make_poll(&format!("r{round}-{op}"), op), ts)
+                        .unwrap()
+                );
+            }
+        }
+        assert_eq!(probe.volume_probes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fs::read_to_string(&audit_path).unwrap().lines().count(),
+            all_poll_ops.len(),
+            "alternating Web UI poll ops must not flush pending audit entries to /data"
+        );
+
+        assert_eq!(
+            backend.flush_expired_coalesced_audit_at(t0 + Duration::from_secs(31)),
+            all_poll_ops.len()
+        );
+        let flushed: Vec<Value> = fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(flushed.len(), all_poll_ops.len() * 2);
+        for rec in &flushed[all_poll_ops.len()..] {
+            assert_eq!(rec["poll_count"], 6);
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn data_read_endpoints_enforce_open_handle_leases_when_volume_released_for_safe_swap() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-gw-safeswap-lease-{}-{unique}",
+            std::process::id()
+        ));
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        for dir in [&data_dir, &state_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let probe = Arc::new(CountingVolumeProbe {
+            volume_probes: AtomicUsize::new(0),
+            available_bytes: 16 * 1024 * 1024 * 1024,
+        });
+        let paths = DataVolumePaths::new(data_dir.clone());
+        let volume = Arc::new(ExfatVolumeManager::with_probe(
+            paths.clone(),
+            VolumePolicy::relaxed_for_tests(1024 * 1024),
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        ));
+        volume.ensure_layout().unwrap();
+        let _ = volume.ensure_metadata().unwrap();
+        fs::write(paths.logs_dir().join("device.log"), b"hello-log\n").unwrap();
+
+        let catalog = Arc::new(BinarySessionCatalog::open(paths.clone()).unwrap());
+        let v_audit = Arc::clone(&volume);
+        let audit = Arc::new(AuditLogger::new(
+            paths.clone(),
+            AuditConfig::default(),
+            Arc::new(move || v_audit.is_mounted_and_writable()),
+        ));
+        let v_logs = Arc::clone(&volume);
+        let logs = Arc::new(LogStore::new(
+            paths,
+            Arc::new(move || v_logs.is_mounted_and_writable()),
+        ));
+        let mjpeg_hub = Arc::new(MjpegPreviewHub::new(30));
+        let capture_backend: Arc<dyn CaptureBackend> =
+            Arc::new(MockCaptureBackend::new(30, Arc::clone(&mjpeg_hub), None));
+        let coordinator = Arc::new(CaptureCoordinator::new(
+            CoordinatorConfig::default(),
+            Arc::clone(&volume),
+            Arc::clone(&catalog),
+            Arc::clone(&capture_backend),
+        ));
+
+        let dev_cfg = DeviceConfig {
+            schema: DEVICE_CONFIG_SCHEMA.to_owned(),
+            device: DeviceIdentity {
+                device_id: "rdk-x5-lease-01".to_owned(),
+                device_label: "Miro-Ego-LEASE01".to_owned(),
+                hardware_fingerprint: "hw-lease-01".to_owned(),
+            },
+            listen: ListenConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 8080,
+            },
+            storage: StorageConfig {
+                mountpoint: data_dir,
+                minimum_available_bytes: 1024 * 1024,
+                minimum_available_inodes: 1,
+            },
+            state_root: state_dir,
+            camera: CameraConfig {
+                device: PathBuf::from("/dev/video0"),
+                width: 2560,
+                height: 720,
+                fps: 30,
+                frame_decimation: 1,
+                exposure_time_absolute: None,
+                calibration_file: None,
+            },
+            recording: RecordingEncoding::default(),
+            audio: AudioConfig::default(),
+            security: SecurityConfig::Lab {
+                isolated_network: true,
+            },
+            segment_seconds: 60.0,
+        };
+        let mut backend_cfg = ProductionBackendConfig::from_device_config(dev_cfg);
+        backend_cfg.network_socket = None;
+        backend_cfg.mock_mode = true;
+
+        let backend = ProductionGatewayBackend::new(
+            backend_cfg,
+            Arc::clone(&coordinator),
+            Arc::clone(&volume),
+            catalog,
+            audit,
+            logs,
+            mjpeg_hub,
+            None,
+        );
+
+        // Before SafeSwap release: `list_logs` succeeds and `open_session_manifest` reaches catalog lookup (`not_found`),
+        // and all open-handle leases are cleanly released afterwards.
+        let logs_ok = backend
+            .list_logs(ListLogsQuery {
+                prefix: None,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(logs_ok["items"].as_array().unwrap().len(), 1);
+        let missing_manifest_err = backend
+            .open_session_manifest("00000000-0000-4000-8000-000000000001")
+            .await
+            .unwrap_err();
+        assert_eq!(missing_manifest_err.code, "not_found");
+        assert_eq!(coordinator.open_handle_count(), 0);
+
+        // Once volume is released for SafeSwap, `try_acquire_open_handle_lease()` returns None:
+        // - `open_session_manifest`, `open_session_artifact`, and `list_logs` reject with `storage_unavailable`
+        // - `firmware_check` skips `/data/updates` without probing `/data`
+        volume.set_volume_released(true);
+        probe.volume_probes.store(0, Ordering::SeqCst);
+
+        let manifest_err = backend
+            .open_session_manifest("00000000-0000-4000-8000-000000000001")
+            .await
+            .unwrap_err();
+        assert_eq!(manifest_err.code, "storage_unavailable");
+
+        let artifact_err = backend
+            .open_session_artifact("00000000-0000-4000-8000-000000000001", "left_video")
+            .await
+            .err()
+            .expect("open_session_artifact must fail when SafeSwap lease is unavailable");
+        assert_eq!(artifact_err.code, "storage_unavailable");
+
+        let list_logs_err = backend
+            .list_logs(ListLogsQuery {
+                prefix: None,
+                limit: 50,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(list_logs_err.code, "storage_unavailable");
+
+        let fw_check = backend.firmware_check(true).await.unwrap();
+        assert_eq!(fw_check["has_update"], false);
+        assert_eq!(
+            probe.volume_probes.load(Ordering::SeqCst),
+            0,
+            "firmware_check must not probe or read /data/updates when SafeSwap lease is unavailable"
+        );
+        assert_eq!(coordinator.open_handle_count(), 0);
 
         fs::remove_dir_all(root).unwrap();
     }

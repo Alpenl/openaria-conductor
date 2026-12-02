@@ -7,7 +7,7 @@ ListenStream=/run/miro-ego/deploy-control.sock
 SocketUser=root
 SocketGroup=miro-ego
 SocketMode=0660
-DirectoryMode=0750
+DirectoryMode=2750
 Accept=no
 RemoveOnStop=yes
 

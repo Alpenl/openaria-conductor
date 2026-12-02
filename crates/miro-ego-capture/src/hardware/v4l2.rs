@@ -1198,7 +1198,7 @@ impl Capture {
             let source_sequence = self.source_sequence(raw_sequence)?;
             let host_monotonic_ns = self.timestamp(&dequeue, flags)?;
             let raw_offset = i128::from(host_monotonic_ns) - i128::from(dequeue_mono);
-            let mut raw_ts = if (-10_000_000..=1_000_000_000).contains(&raw_offset) {
+            let mut raw_ts = if (-1_000_000_000..=10_000_000).contains(&raw_offset) {
                 let shifted = i128::from(dequeue_raw) + raw_offset;
                 u64::try_from(shifted.max(1)).unwrap_or(dequeue_raw)
             } else {
@@ -1340,6 +1340,8 @@ mod tests {
         pub(super) stream_on_error: Option<i32>,
         control_ioctl_error: Option<(c_ulong, i32)>,
         fail_monotonic: bool,
+        monotonic_clock_ns: Option<u64>,
+        monotonic_raw_clock_ns: Option<u64>,
     }
 
     type FakeFrame = (u32, u64, Vec<u8>, u32);
@@ -1371,6 +1373,8 @@ mod tests {
                 stream_on_error: None,
                 control_ioctl_error: None,
                 fail_monotonic: false,
+                monotonic_clock_ns: None,
+                monotonic_raw_clock_ns: None,
             }
         }
     }
@@ -1514,7 +1518,18 @@ mod tests {
             if self.fail_monotonic {
                 Err(io::Error::other("clock_gettime failed"))
             } else {
-                Ok(99)
+                Ok(self.monotonic_clock_ns.unwrap_or(99))
+            }
+        }
+
+        fn monotonic_raw_ns(&self) -> io::Result<u64> {
+            if self.fail_monotonic {
+                Err(io::Error::other("clock_gettime failed"))
+            } else {
+                Ok(self
+                    .monotonic_raw_clock_ns
+                    .or(self.monotonic_clock_ns)
+                    .unwrap_or(99))
             }
         }
     }
@@ -2088,5 +2103,79 @@ mod tests {
             get_err_ctl.configure_exposure(None, true).unwrap_err().code,
             "exposure_get_failed"
         );
+    }
+
+    #[test]
+    fn monotonic_to_raw_bridge_preserves_past_sof_offset_and_rejects_future_offset() {
+        let dequeue_mono = 10_000_000_000_u64;
+        let dequeue_raw = 20_000_000_000_u64;
+
+        // 1. Typical UVC SOF/exposure latency (-35ms relative to dequeue) must be preserved onto RAW clock.
+        let io_past = Arc::new(FakeIo {
+            monotonic_clock_ns: Some(dequeue_mono),
+            monotonic_raw_clock_ns: Some(dequeue_raw),
+            ..FakeIo::new(vec![
+                (
+                    1,
+                    dequeue_mono - 35_000_000,
+                    b"sof-minus-35ms".to_vec(),
+                    BUF_FLAG_TIMESTAMP_MONOTONIC,
+                ),
+                (
+                    2,
+                    dequeue_mono + 5_000_000,
+                    b"small-jitter-plus-5ms".to_vec(),
+                    BUF_FLAG_TIMESTAMP_MONOTONIC,
+                ),
+            ])
+        });
+        let mut cap_past =
+            Capture::with_io(io_past, "/dev/video0", 3840, 1080, 60, "mjpg", 2).unwrap();
+        cap_past.start().unwrap();
+        let f1 = cap_past.read(Duration::from_secs(1)).unwrap();
+        assert_eq!(f1.host_monotonic_ns, dequeue_mono - 35_000_000);
+        assert_eq!(
+            cap_past.last_host_monotonic_raw_ns,
+            dequeue_raw - 35_000_000
+        );
+
+        let f2 = cap_past.read(Duration::from_secs(1)).unwrap();
+        assert_eq!(f2.host_monotonic_ns, dequeue_mono + 5_000_000);
+        assert_eq!(cap_past.last_host_monotonic_raw_ns, dequeue_raw + 5_000_000);
+
+        // 2. Bogus future timestamp (+500ms ahead of dequeue) must be rejected and fall back to dequeue_raw.
+        let io_future = Arc::new(FakeIo {
+            monotonic_clock_ns: Some(dequeue_mono),
+            monotonic_raw_clock_ns: Some(dequeue_raw),
+            ..FakeIo::new(vec![(
+                1,
+                dequeue_mono + 500_000_000,
+                b"bogus-future-500ms".to_vec(),
+                BUF_FLAG_TIMESTAMP_MONOTONIC,
+            )])
+        });
+        let mut cap_future =
+            Capture::with_io(io_future, "/dev/video0", 3840, 1080, 60, "mjpg", 2).unwrap();
+        cap_future.start().unwrap();
+        let f_future = cap_future.read(Duration::from_secs(1)).unwrap();
+        assert_eq!(f_future.host_monotonic_ns, dequeue_mono + 500_000_000);
+        assert_eq!(cap_future.last_host_monotonic_raw_ns, dequeue_raw);
+
+        // 3. Stale timestamp older than -1s (-1.5s) also falls back to dequeue_raw.
+        let io_stale = Arc::new(FakeIo {
+            monotonic_clock_ns: Some(dequeue_mono),
+            monotonic_raw_clock_ns: Some(dequeue_raw),
+            ..FakeIo::new(vec![(
+                1,
+                dequeue_mono - 1_500_000_000,
+                b"stale-minus-1500ms".to_vec(),
+                BUF_FLAG_TIMESTAMP_MONOTONIC,
+            )])
+        });
+        let mut cap_stale =
+            Capture::with_io(io_stale, "/dev/video0", 3840, 1080, 60, "mjpg", 2).unwrap();
+        cap_stale.start().unwrap();
+        let _ = cap_stale.read(Duration::from_secs(1)).unwrap();
+        assert_eq!(cap_stale.last_host_monotonic_raw_ns, dequeue_raw);
     }
 }

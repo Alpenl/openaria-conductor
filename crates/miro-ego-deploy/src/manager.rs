@@ -2059,7 +2059,7 @@ impl ReleaseManager {
         create_dir_with_mode(&self.paths.config_root, 0o750)?;
         create_dir_with_mode(&self.paths.state_root, 0o750)?;
         create_dir_with_mode(&self.paths.deploy_state_root, 0o750)?;
-        create_dir_with_mode(&self.paths.run_dir, 0o750)?;
+        create_dir_with_mode(&self.paths.run_dir, 0o2750)?;
 
         if unsafe { libc::geteuid() } != 0 {
             return Ok(());
@@ -2097,6 +2097,8 @@ impl ReleaseManager {
         chown_path(&self.paths.state_root, uid, gid);
         chown_regular_tree_nofollow(&self.paths.state_root, uid, gid);
         chown_path(&self.paths.run_dir, 0, gid);
+        // On Linux `fchownat` clears the setgid (`0o2000`) bit; re-apply `0o2750` afterwards.
+        create_dir_with_mode(&self.paths.run_dir, 0o2750)?;
         Ok(())
     }
 
@@ -2218,7 +2220,7 @@ impl ReleaseManager {
         create_dir_with_mode(&self.paths.config_root, 0o750)?;
         create_dir_with_mode(&self.paths.state_root, 0o750)?;
         create_dir_with_mode(&self.paths.deploy_state_root, 0o750)?;
-        create_dir_with_mode(&self.paths.run_dir, 0o750)?;
+        create_dir_with_mode(&self.paths.run_dir, 0o2750)?;
         Ok(())
     }
 
@@ -2715,7 +2717,7 @@ fn create_dir_with_mode(path: &Path, mode: u32) -> DeployResult<()> {
     let dir_file = open_directory_safe(path).map_err(|err| DeployError::Failed {
         message: format!("directory {} is unsafe or a symlink: {err}", path.display()),
     })?;
-    if !existed || mode == 0o750 {
+    if !existed || (mode & 0o777) == 0o750 {
         dir_file
             .set_permissions(fs::Permissions::from_mode(mode))
             .map_err(|err| DeployError::Failed {
@@ -3484,7 +3486,7 @@ mod tests {
             );
         }
 
-        // Now succeed installing v1, verify run_dir mode is 0o750!
+        // Now succeed installing v1, verify run_dir mode preserves setgid 0o2750!
         health.healthy.store(true, Ordering::SeqCst);
         mgr.install(&b1, true).unwrap();
         assert_eq!(
@@ -3492,8 +3494,8 @@ mod tests {
                 .unwrap()
                 .permissions()
                 .mode()
-                & 0o777,
-            0o750
+                & 0o7777,
+            0o2750
         );
 
         // Quiesce failure partway (after stopping miro-ego.service & network.socket) MUST:
@@ -3751,5 +3753,66 @@ mod tests {
             "etc/NetworkManager/conf.d/zz-miro-ego-wifi-powersave.conf"
         );
         assert!(asset.source_name > "default-wifi-powersave-on.conf");
+    }
+
+    #[test]
+    fn run_dir_enforces_setgid_2750_even_on_existing_0750_dir() {
+        let (root, paths) = temp_env("run-dir-setgid");
+        let health = Arc::new(ToggleHealth {
+            healthy: AtomicBool::new(true),
+        });
+        let mgr = ReleaseManager::new(paths.clone(), MockSystemctl::new(), health);
+
+        // Pre-create `run_dir` with 0o750 (missing setgid bit) to simulate an existing/upgraded dir.
+        fs::create_dir_all(&paths.run_dir).unwrap();
+        fs::set_permissions(&paths.run_dir, fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&paths.run_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o750
+        );
+
+        // `ensure_layout()` must upgrade existing 0o750 -> 0o2750.
+        mgr.ensure_layout().unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&paths.run_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o2750
+        );
+
+        // `install()` must preserve/restore 0o2750 even if stripped back to 0o750.
+        let commit_v1 = "a".repeat(40);
+        let b1 = root.join("bundles/v1");
+        build_valid_bundle(&b1, "0.3.0", &commit_v1, &[]);
+        fs::set_permissions(&paths.run_dir, fs::Permissions::from_mode(0o750)).unwrap();
+        mgr.install(&b1, true).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&paths.run_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o2750
+        );
+
+        // `recover()` (boot-time `miro-ego-recover.service`) must enforce 0o2750 instead of stripping it.
+        fs::set_permissions(&paths.run_dir, fs::Permissions::from_mode(0o750)).unwrap();
+        mgr.recover(false).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&paths.run_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o2750
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

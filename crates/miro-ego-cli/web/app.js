@@ -4352,22 +4352,39 @@ const DownloadIcon = (props) =>
 // Readiness, Timer, Clock Sync, Voice & Bottom Capture Deck
 // ---------------------------------------------------------------------------
 
-function useCaptureReadiness(connected) {
+function useCaptureReadiness(connected, paused = false) {
   const [status, setStatus] = useState(null);
   const [error, setError] = useState("");
+  const hadSuccessRef = useRef(false);
   useEffect(() => {
-    setStatus(null);
-    setError("");
-    if (!connected) return;
+    if (!connected) {
+      hadSuccessRef.current = false;
+      setStatus(null);
+      setError("");
+      return;
+    }
+    if (paused) return;
     const controller = new AbortController();
     let cancelled = false;
-    let hadSuccess = false;
-    let timerId;
+    let unsupported = false;
+    let inFlight = false;
+    let timerId = null;
+
+    const scheduleNext = () => {
+      if (cancelled || unsupported || document.hidden) return;
+      clearTimeout(timerId);
+      timerId = setTimeout(poll, 2000);
+    };
+
     async function poll() {
+      if (cancelled || unsupported || document.hidden || inFlight) return;
+      inFlight = true;
+      clearTimeout(timerId);
+      timerId = null;
       try {
         const res = await fetchCaptureReadiness(controller.signal);
         if (cancelled) return;
-        hadSuccess = true;
+        hadSuccessRef.current = true;
         setStatus(res);
         setError("");
         if (res.code === "clock_unsynchronized") {
@@ -4375,12 +4392,13 @@ function useCaptureReadiness(connected) {
         }
       } catch (err) {
         if (cancelled) return;
-        if (!hadSuccess && err instanceof DeviceApiError && err.status === 404) {
+        if (!hadSuccessRef.current && err instanceof DeviceApiError && err.status === 404) {
+          unsupported = true;
           setStatus(null);
           setError("");
           return;
         }
-        if (hadSuccess) {
+        if (hadSuccessRef.current) {
           const msg = "暂时无法确认录制条件，正在重试";
           setError(msg);
           setStatus({
@@ -4391,16 +4409,32 @@ function useCaptureReadiness(connected) {
             storage: { recording: null, system: null, backing: null },
           });
         }
+      } finally {
+        inFlight = false;
+        scheduleNext();
       }
-      if (!cancelled) timerId = setTimeout(poll, 2000);
     }
-    poll();
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        clearTimeout(timerId);
+        timerId = null;
+      } else {
+        poll();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    if (!document.hidden) {
+      poll();
+    }
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       controller.abort();
       clearTimeout(timerId);
     };
-  }, [connected]);
+  }, [connected, paused]);
   return { status, error };
 }
 
@@ -4457,33 +4491,88 @@ function CaptureTimerControl({ connected, idle, sessionId }) {
   const [saving, setSaving] = useState(false);
   const dialogRef = useRef(null);
   const epochRef = useRef(0);
+  const dirtyDraftRef = useRef(false);
+  const refreshRef = useRef(null);
 
   useEffect(() => {
-    if (!connected) return;
+    if (!connected) {
+      refreshRef.current = null;
+      return;
+    }
     const controller = new AbortController();
-    let timerId;
+    let timerId = null;
     let cancelled = false;
+    let isUnsupported = false;
+    let inFlight = false;
+
+    const scheduleNext = (delayMs) => {
+      if (cancelled || isUnsupported || document.hidden) return;
+      clearTimeout(timerId);
+      timerId = setTimeout(poll, delayMs);
+    };
+
     const poll = async () => {
+      if (cancelled || isUnsupported || document.hidden || inFlight) return;
+      inFlight = true;
+      clearTimeout(timerId);
+      timerId = null;
       const myEpoch = epochRef.current;
+      let nextDelayMs = null;
       try {
         const res = await TimerApi.get(controller.signal);
         if (!cancelled && myEpoch === epochRef.current) {
           setTimerDoc(res);
           setUnsupported(false);
           setLoadErr("");
+          if (dialogRef.current?.open && !dirtyDraftRef.current) {
+            setEnabledDraft(res.settings?.enabled ?? false);
+            const dur = res.settings?.duration_seconds ?? 600;
+            setMinsDraft(String(Math.floor(dur / 60)));
+            setSecsDraft(String(dur % 60));
+          }
+          // Poll at 1s only while actively recording with the capture timer enabled.
+          const timerActiveForRecording =
+            Boolean(sessionId) && (res.settings?.enabled === true || Boolean(res.active));
+          if (timerActiveForRecording) {
+            nextDelayMs = 1000;
+          }
         }
       } catch (err) {
         if (!cancelled && myEpoch === epochRef.current) {
-          if (err instanceof DeviceApiError && err.status === 404) setUnsupported(true);
-          else setLoadErr(err instanceof Error ? err.message : "读取定时设置失败");
+          if (err instanceof DeviceApiError && err.status === 404) {
+            isUnsupported = true;
+            setUnsupported(true);
+          } else {
+            setLoadErr(err instanceof Error ? err.message : "读取定时设置失败");
+            nextDelayMs = 5000;
+          }
         }
       } finally {
-        if (!cancelled) timerId = setTimeout(poll, sessionId ? 1000 : 5000);
+        inFlight = false;
+        if (nextDelayMs !== null) {
+          scheduleNext(nextDelayMs);
+        }
       }
     };
-    poll();
+
+    refreshRef.current = poll;
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        clearTimeout(timerId);
+        timerId = null;
+      } else {
+        poll();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    if (!document.hidden) {
+      poll();
+    }
     return () => {
       cancelled = true;
+      refreshRef.current = null;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       controller.abort();
       clearTimeout(timerId);
     };
@@ -4528,12 +4617,14 @@ function CaptureTimerControl({ connected, idle, sessionId }) {
         "aria-label": "定时结束设置",
         disabled: !connected || saving,
         onClick: () => {
+          dirtyDraftRef.current = false;
           setSaveErr("");
           setEnabledDraft(timerDoc?.settings.enabled ?? false);
           const dur = timerDoc?.settings.duration_seconds ?? 600;
           setMinsDraft(String(Math.floor(dur / 60)));
           setSecsDraft(String(dur % 60));
           dialogRef.current?.showModal();
+          refreshRef.current?.();
         },
         children: loadErr
           ? "定时状态待确认"
@@ -4565,7 +4656,10 @@ function CaptureTimerControl({ connected, idle, sessionId }) {
                 type: "checkbox",
                 checked: enabledDraft,
                 disabled: !canEdit,
-                onChange: (ev) => setEnabledDraft(ev.currentTarget.checked),
+                onChange: (ev) => {
+                  dirtyDraftRef.current = true;
+                  setEnabledDraft(ev.currentTarget.checked);
+                },
               }),
               "开启定时结束",
             ],
@@ -4585,7 +4679,10 @@ function CaptureTimerControl({ connected, idle, sessionId }) {
                     step: "1",
                     value: minsDraft,
                     disabled: !canEdit,
-                    onInput: (ev) => setMinsDraft(ev.currentTarget.value),
+                    onInput: (ev) => {
+                      dirtyDraftRef.current = true;
+                      setMinsDraft(ev.currentTarget.value);
+                    },
                   }),
                 ],
               }),
@@ -4601,7 +4698,10 @@ function CaptureTimerControl({ connected, idle, sessionId }) {
                     step: "1",
                     value: secsDraft,
                     disabled: !canEdit,
-                    onInput: (ev) => setSecsDraft(ev.currentTarget.value),
+                    onInput: (ev) => {
+                      dirtyDraftRef.current = true;
+                      setSecsDraft(ev.currentTarget.value);
+                    },
                   }),
                 ],
               }),
@@ -4821,35 +4921,66 @@ function VoiceVolumeControl({ connected, idle }) {
   const [saving, setSaving] = useState(false);
   const dialogRef = useRef(null);
   const epochRef = useRef(0);
+  const dirtyDraftRef = useRef(false);
+  const fetchVoiceRef = useRef(null);
 
   useEffect(() => {
-    if (!connected) return;
+    if (!connected) {
+      fetchVoiceRef.current = null;
+      return;
+    }
     const controller = new AbortController();
     let cancelled = false;
-    let timerId;
-    async function poll() {
+    let isUnsupported = false;
+    let loaded = false;
+    let inFlight = false;
+
+    async function fetchVoice() {
+      if (cancelled || isUnsupported || inFlight) return;
+      inFlight = true;
       const myEpoch = epochRef.current;
       try {
         const res = await VoiceApi.get(controller.signal);
         if (!cancelled && myEpoch === epochRef.current) {
+          loaded = true;
           setVoiceDoc(res);
           setUnsupported(false);
-          if (!dialogRef.current?.open) setErrMsg("");
+          setErrMsg("");
+          if (dialogRef.current?.open && !dirtyDraftRef.current) {
+            setDraftVolume(res.volume ?? 100);
+          }
         }
       } catch (err) {
         if (!cancelled && myEpoch === epochRef.current) {
-          if (err instanceof DeviceApiError && err.status === 404) setUnsupported(true);
-          else if (!dialogRef.current?.open) setErrMsg("提示音状态读取失败，请稍后重试");
+          if (err instanceof DeviceApiError && err.status === 404) {
+            isUnsupported = true;
+            setUnsupported(true);
+          } else {
+            setErrMsg("提示音状态读取失败，请稍后重试");
+          }
         }
       } finally {
-        if (!cancelled) timerId = setTimeout(poll, 5000);
+        inFlight = false;
       }
     }
-    poll();
+
+    fetchVoiceRef.current = fetchVoice;
+    const onVisibilityChange = () => {
+      if (!document.hidden && !loaded && !isUnsupported) {
+        fetchVoice();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    // Fetch once on connect (when visible); refresh on demand when opening the modal.
+    if (!document.hidden) {
+      fetchVoice();
+    }
     return () => {
       cancelled = true;
+      fetchVoiceRef.current = null;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       controller.abort();
-      clearTimeout(timerId);
     };
   }, [connected]);
 
@@ -4880,11 +5011,13 @@ function VoiceVolumeControl({ connected, idle }) {
         type: "button",
         class: "capture-timer-trigger",
         "aria-label": "提示音量设置",
-        disabled: !connected || !voiceDoc || saving,
+        disabled: !connected || saving,
         onClick: () => {
+          dirtyDraftRef.current = false;
           setDraftVolume(voiceDoc?.volume ?? 100);
           setErrMsg("");
           dialogRef.current?.showModal();
+          fetchVoiceRef.current?.();
         },
         children:
           errMsg && !dialogRef.current?.open
@@ -4921,7 +5054,10 @@ function VoiceVolumeControl({ connected, idle }) {
                 step: "1",
                 value: draftVolume,
                 disabled: !canSave,
-                onInput: (ev) => setDraftVolume(Number(ev.currentTarget.value)),
+                onInput: (ev) => {
+                  dirtyDraftRef.current = true;
+                  setDraftVolume(Number(ev.currentTarget.value));
+                },
               }),
             ],
           }),
@@ -5032,7 +5168,7 @@ function BottomCommandDeck({ state }) {
     activeRec?.session_id ?? null,
     connected && isRecording
   );
-  const readiness = useCaptureReadiness(connected);
+  const readiness = useCaptureReadiness(connected, isRecordingOrPaused);
   const readinessAllowed = readiness.status?.allowed ?? state.device?.capabilities.capture !== false;
   const cameraConnected =
     (snapshot?.runtime.camera ?? state.device?.runtime.camera)?.state === "connected";
@@ -9621,18 +9757,23 @@ function FirmwarePanel({ state, onClose }) {
     mountedRef.current = true;
     pollFirmware();
     let inFlight = false;
-    const interval = window.setInterval(async () => {
-      if (!inFlight) {
-        inFlight = true;
-        try {
-          await pollFirmware(false, false);
-        } finally {
-          inFlight = false;
-        }
+    const runBackgroundPoll = async () => {
+      if (document.hidden || inFlight) return;
+      inFlight = true;
+      try {
+        await pollFirmware(false, false);
+      } finally {
+        inFlight = false;
       }
-    }, 2500);
+    };
+    const onVisibilityChange = () => {
+      if (!document.hidden) runBackgroundPoll();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    const interval = window.setInterval(runBackgroundPoll, 2500);
     return () => {
       mountedRef.current = false;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       window.clearInterval(interval);
     };
   }, []);
@@ -9872,7 +10013,8 @@ function FirmwarePanel({ state, onClose }) {
 // Root Application Shell & Bootstrap
 // ---------------------------------------------------------------------------
 
-const CAPTURE_RECONCILE_INTERVAL_MS = 500;
+const CAPTURE_RECONCILE_CONNECTED_INTERVAL_MS = 8000;
+const CAPTURE_RECONCILE_DEGRADED_INTERVAL_MS = 1000;
 const PANEL_REFRESH_INTERVAL_MS = 5000;
 
 function resolveInitialInspectMode() {
@@ -9898,27 +10040,67 @@ function ConsoleApp() {
     if (startedRef.current) return;
     startedRef.current = true;
     let disposed = false;
+    let timersStarted = false;
     let reconcileTimer = null;
     let panelTimer = null;
+    let unsubscribeConnection = null;
+    let lastConnection = Store.getState().connection;
+
+    const currentReconcileIntervalMs = () =>
+      Store.getState().connection === "connected"
+        ? CAPTURE_RECONCILE_CONNECTED_INTERVAL_MS
+        : CAPTURE_RECONCILE_DEGRADED_INTERVAL_MS;
+
+    const clearReconcileTimer = () => {
+      if (reconcileTimer !== null) {
+        window.clearTimeout(reconcileTimer);
+        reconcileTimer = null;
+      }
+    };
+
+    const scheduleReconcile = () => {
+      if (disposed || !timersStarted || document.hidden) return;
+      clearReconcileTimer();
+      reconcileTimer = window.setTimeout(tickCapture, currentReconcileIntervalMs());
+    };
 
     const tickCapture = () => {
-      if (!document.hidden) Store.reconcileCapture();
+      reconcileTimer = null;
+      if (disposed || document.hidden) return;
+      Store.reconcileCapture().finally(() => {
+        scheduleReconcile();
+      });
     };
     const tickPanel = () => {
       if (!document.hidden) Store.refreshOpenPanel();
     };
     const onResume = () => {
+      if (disposed || document.hidden) return;
+      clearReconcileTimer();
       tickCapture();
       tickPanel();
     };
     const onVisibility = () => {
-      if (!document.hidden) onResume();
+      if (document.hidden) {
+        clearReconcileTimer();
+      } else {
+        onResume();
+      }
     };
 
     const startTimers = () => {
-      if (reconcileTimer === null) {
-        reconcileTimer = window.setInterval(tickCapture, CAPTURE_RECONCILE_INTERVAL_MS);
+      if (!timersStarted) {
+        timersStarted = true;
+        lastConnection = Store.getState().connection;
+        scheduleReconcile();
         panelTimer = window.setInterval(tickPanel, PANEL_REFRESH_INTERVAL_MS);
+        unsubscribeConnection = Store.subscribe(() => {
+          const nextConn = Store.getState().connection;
+          if (nextConn !== lastConnection) {
+            lastConnection = nextConn;
+            scheduleReconcile();
+          }
+        });
         window.addEventListener("focus", onResume);
         window.addEventListener("online", onResume);
         document.addEventListener("visibilitychange", onVisibility);
@@ -9982,7 +10164,8 @@ function ConsoleApp() {
       window.removeEventListener("focus", onResume);
       window.removeEventListener("online", onResume);
       document.removeEventListener("visibilitychange", onVisibility);
-      if (reconcileTimer !== null) window.clearInterval(reconcileTimer);
+      unsubscribeConnection?.();
+      clearReconcileTimer();
       if (panelTimer !== null) window.clearInterval(panelTimer);
       stopAll();
     };

@@ -68,6 +68,7 @@ fi
 
 MAINTENANCE_LOCK_ACTIVE=0
 LAST_WATCHDOG_MODE=unknown
+REBOOT_REQUESTED=0
 
 ensure_wifi_client_mode()
 {
@@ -422,6 +423,17 @@ reconcile_after_driver_reload()
     esac
 }
 
+reconcile_after_reload_failure()
+{
+    flock -u 8 || true
+    log "driver reload failed without reboot; restarting authoritative network controller to avoid stranding $INTERFACE"
+    if ! systemctl restart miro-ego-network.service; then
+        log "failed to restart the authoritative network controller after driver reload failure"
+        return 1
+    fi
+    return 0
+}
+
 automatic_reboot_is_in_cooldown()
 {
     [ -r "$LAST_REBOOT_FILE" ] || return 1
@@ -438,6 +450,7 @@ automatic_reboot_is_in_cooldown()
 
 maybe_reboot_after_recovery_failure()
 {
+    REBOOT_REQUESTED=0
     [ "$REBOOT_ON_FAILURE" = 1 ] || return 0
     if automatic_reboot_is_in_cooldown; then
         log "automatic reboot is in cooldown"
@@ -466,7 +479,9 @@ maybe_reboot_after_recovery_failure()
     chmod 0600 "$LAST_REBOOT_FILE"
     log "$INTERFACE is still unhealthy after driver recovery; rebooting the device"
     sync
-    systemctl reboot
+    if systemctl reboot; then
+        REBOOT_REQUESTED=1
+    fi
 }
 
 force_recovery()
@@ -481,6 +496,9 @@ force_recovery()
     mark_recovery
     if ! reload_driver; then
         maybe_reboot_after_recovery_failure
+        if [ "$REBOOT_REQUESTED" != 1 ]; then
+            reconcile_after_reload_failure || true
+        fi
         return 1
     fi
     if reconcile_after_driver_reload; then
@@ -528,6 +546,9 @@ check_health()
     mark_recovery
     if ! reload_driver; then
         maybe_reboot_after_recovery_failure
+        if [ "$REBOOT_REQUESTED" != 1 ]; then
+            reconcile_after_reload_failure || true
+        fi
         exit 0
     fi
     if reconcile_after_driver_reload; then

@@ -145,14 +145,18 @@ actual_type="$(blkid -s TYPE -o value "$device")"
 capture_uid="$(id -u miro-ego)"
 capture_gid="$(id -g miro-ego)"
 
-if ! mountpoint -q "$MOUNT"; then
+repair_and_mount_exfat() {
     install -d -o root -g root -m 0755 "$MOUNT"
     # Safe automatic repairs only; never format a damaged recording volume.
     # A failed or timed-out repair leaves the web service available while blocking capture.
-    rc=0
+    local rc=0
     timeout --kill-after=5s 90s fsck.exfat -p "$device" || rc=$?
     [ "$rc" = 0 ] || [ "$rc" = 1 ] || exit "$rc"
     mount -t exfat -o "rw,nosuid,nodev,noexec,noatime,uid=$capture_uid,gid=$capture_gid,fmask=0137,dmask=0027,errors=remount-ro" "$device" "$MOUNT"
+}
+
+if ! mountpoint -q "$MOUNT"; then
+    repair_and_mount_exfat
 fi
 
 fs_type="$(findmnt -rn --mountpoint "$MOUNT" -o FSTYPE)"
@@ -168,11 +172,25 @@ source_dev="$(findmnt -rn --mountpoint "$MOUNT" -o SOURCE)"
 
 options="$(findmnt -rn --mountpoint "$MOUNT" -o OPTIONS)"
 if [[ ",$options," != *,rw,* ]]; then
-    log "remounting $MOUNT read-write"
-    mount -o remount,rw "$MOUNT"
+    log "$MOUNT is mounted read-only ($options); unmounting cleanly to run fsck.exfat -p before mounting rw"
+    if ! umount "$MOUNT"; then
+        log "failed to unmount read-only $MOUNT cleanly; refusing blind remount,rw on dirty exFAT"
+        exit 1
+    fi
+    repair_and_mount_exfat
+    fs_type="$(findmnt -rn --mountpoint "$MOUNT" -o FSTYPE)"
+    [ "$fs_type" = "exfat" ] || {
+        log "unexpected filesystem type mounted at $MOUNT: ${fs_type:-unknown}"
+        exit 1
+    }
+    source_dev="$(findmnt -rn --mountpoint "$MOUNT" -o SOURCE)"
+    [ "$(readlink -f "$source_dev")" = "$(readlink -f "$device")" ] || {
+        log "unexpected mount source at $MOUNT: ${source_dev:-unknown}"
+        exit 1
+    }
     options="$(findmnt -rn --mountpoint "$MOUNT" -o OPTIONS)"
     [[ ",$options," == *,rw,* ]] || {
-        log "$MOUNT is not mounted read-write"
+        log "$MOUNT is not mounted read-write after repair"
         exit 1
     }
 fi

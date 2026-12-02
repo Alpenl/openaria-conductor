@@ -1414,6 +1414,103 @@ mod tests {
         expected_lead.extend_from_slice(&encode_frames(100, 10));
         assert_eq!(s_lead, expected_lead);
     }
+
+    #[test]
+    fn synced_audio_bridge_preserves_nanosecond_precision_beyond_104_days_uptime() {
+        // Test well past 2^53 ns (~104.25 days) where naive `raw_ns as f64 - ref_raw_ns as f64`
+        // loses sub-ULP precision (at 2^63 ns, f64 ULP is 2048 ns, misrounding +/-10_500 ns).
+        let mut bridge = SyncedAudioBridge::new(48_000, 2);
+        let base_ns = 1_u64 << 63;
+        bridge.observe_anchor(base_ns, 1_000);
+        assert_eq!(bridge.ref_raw_ns, base_ns);
+        // 10_500 ns * 48_000 / 1e9 = 0.504 samples -> rounds to +1 / -1 sample.
+        // Broken f64 subtraction rounds (base_ns + 10_500) to (base_ns + 10_240) -> 0.49152 -> 0!
+        assert_eq!(bridge.map_raw_ns_to_sample(base_ns + 10_500), Some(1_001));
+        assert_eq!(bridge.map_raw_ns_to_sample(base_ns - 10_500), Some(999));
+
+        // Also check full OLS regression around ~417 days uptime ((1 << 55) ns).
+        let mut ols_bridge = SyncedAudioBridge::new(48_000, 2);
+        let uptime_ns = (1_u64 << 55) + 123_456_789;
+        for step in 0..16_u64 {
+            let hw_sample = step * 512 + 512;
+            let raw_ns = uptime_ns + (hw_sample * 1_000_000_000) / 48_000;
+            ols_bridge.observe_anchor(raw_ns, hw_sample);
+        }
+        let s_a = ols_bridge
+            .map_raw_ns_to_sample(uptime_ns + 100_000_000)
+            .unwrap();
+        let s_b = ols_bridge
+            .map_raw_ns_to_sample(uptime_ns + 100_000_000 + 20_833)
+            .unwrap();
+        assert_eq!(s_b, s_a + 1);
+    }
+
+    #[test]
+    fn synced_audio_capture_guards_double_start_and_bounds_timeout_join() {
+        // 1. Double-start guard rejects a second start while a worker is already running.
+        let capture = SyncedAudioCapture::new("default", 48_000, 2).unwrap();
+        capture
+            .start_with_worker(
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+                |stop, _state, _changed, ready_tx| {
+                    let _ = ready_tx.send(Ok(()));
+                    while !stop.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Ok(SyncedAudioSummary {
+                        device: "default".to_owned(),
+                        sample_rate_hz: 48_000,
+                        channels: 2,
+                        sample_count: 0,
+                        period_frames: SYNC_AUDIO_PERIOD_FRAMES,
+                        buffer_frames: 0,
+                        started_monotonic_ns: 0,
+                        stopped_monotonic_ns: 0,
+                        max_residual_ns: 0,
+                        effective_rate_hz: 48_000.0,
+                    })
+                },
+            )
+            .unwrap();
+
+        let dup_err = capture.start().unwrap_err();
+        assert_eq!(dup_err.code, "invalid_state");
+        capture.stop().unwrap();
+
+        // 2. Hung worker (simulating wedged ALSA `snd_pcm_open`) times out cleanly within
+        //    START_TIMEOUT + START_TIMEOUT_JOIN_WAIT without blocking forever in `handle.join()`,
+        //    still blocks re-entry via `self.worker`, and drops without hanging.
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let hung = SyncedAudioCapture::new("default", 48_000, 2).unwrap();
+        let t0 = Instant::now();
+        let err = hung
+            .start_with_worker(
+                Duration::from_millis(30),
+                Duration::from_millis(30),
+                move |_stop, _state, _changed, _ready_tx| {
+                    let _ = release_rx.recv();
+                    Err(AudioError::new("audio_open_failed", "simulated hang ended"))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "audio_start_timeout");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "start() timeout join must be bounded, took {:?}",
+            t0.elapsed()
+        );
+        // Double-start while timed-out worker is still active must also be rejected.
+        assert_eq!(hung.start().unwrap_err().code, "invalid_state");
+        let drop_t0 = Instant::now();
+        drop(hung);
+        assert!(
+            drop_t0.elapsed() < Duration::from_millis(200),
+            "Drop must not hang on a timed-out worker, took {:?}",
+            drop_t0.elapsed()
+        );
+        let _ = release_tx.send(());
+    }
 }
 
 /// Summary metrics emitted when [`SyncedAudioCapture`] stops.
@@ -1566,7 +1663,7 @@ impl SyncedAudioBridge {
         if !self.has_anchor {
             return None;
         }
-        let dt = raw_ns as f64 - self.ref_raw_ns as f64;
+        let dt = (i128::from(raw_ns) - i128::from(self.ref_raw_ns)) as f64;
         let pred = self.ref_sample + dt * self.slope_samples_per_ns;
         Some(if pred <= 0.0 { 0 } else { pred.round() as u64 })
     }
@@ -1630,6 +1727,25 @@ impl SyncedAudioBridge {
     }
 }
 
+struct SyncedWorkerHandle {
+    handle: JoinHandle<Result<SyncedAudioSummary, AudioError>>,
+    done_rx: Receiver<()>,
+    start_timed_out: bool,
+}
+
+struct SyncedWorkerSlot {
+    starting: bool,
+    worker: Option<SyncedWorkerHandle>,
+}
+
+struct DoneSignal(mpsc::SyncSender<()>);
+
+impl Drop for DoneSignal {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+
 /// Live ALSA capture maintaining a continuous rolling PCM sample ring +
 /// `CLOCK_MONOTONIC_RAW` OLS clock bridge for zero-boundary-gap video/audio pairing.
 pub struct SyncedAudioCapture {
@@ -1637,7 +1753,7 @@ pub struct SyncedAudioCapture {
     stop: Arc<AtomicBool>,
     state: Arc<Mutex<SyncedAudioBridge>>,
     changed: Arc<Condvar>,
-    worker: Mutex<Option<JoinHandle<Result<SyncedAudioSummary, AudioError>>>>,
+    worker: Mutex<SyncedWorkerSlot>,
     summary: Mutex<Option<SyncedAudioSummary>>,
 }
 
@@ -1660,20 +1776,20 @@ impl SyncedAudioCapture {
             stop: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(SyncedAudioBridge::new(sample_rate_hz, channels))),
             changed: Arc::new(Condvar::new()),
-            worker: Mutex::new(None),
+            worker: Mutex::new(SyncedWorkerSlot {
+                starting: false,
+                worker: None,
+            }),
             summary: Mutex::new(None),
         })
     }
 
     pub fn start(&self) -> Result<(), AudioError> {
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let config = self.config.clone();
-        let stop = Arc::clone(&self.stop);
-        let state = Arc::clone(&self.state);
-        let changed = Arc::clone(&self.changed);
-        let handle = thread::Builder::new()
-            .name("audio-sync-capture".to_owned())
-            .spawn(move || {
+        self.start_with_worker(
+            START_TIMEOUT,
+            START_TIMEOUT_JOIN_WAIT,
+            move |stop, state, changed, ready_tx| {
                 let mut pcm = match Pcm::open_with_period(&config, SYNC_AUDIO_PERIOD_FRAMES) {
                     Ok(pcm) => pcm,
                     Err(error) => {
@@ -1760,29 +1876,117 @@ impl SyncedAudioCapture {
                     max_residual_ns,
                     effective_rate_hz,
                 })
-            })
-            .map_err(|e| {
-                AudioError::new("audio_start_failed", format!("spawn audio thread: {e}"))
-            })?;
+            },
+        )
+    }
 
-        match ready_rx.recv_timeout(START_TIMEOUT) {
+    fn start_with_worker<F>(
+        &self,
+        start_timeout: Duration,
+        join_wait: Duration,
+        worker_fn: F,
+    ) -> Result<(), AudioError>
+    where
+        F: FnOnce(
+                Arc<AtomicBool>,
+                Arc<Mutex<SyncedAudioBridge>>,
+                Arc<Condvar>,
+                mpsc::SyncSender<Result<(), AudioError>>,
+            ) -> Result<SyncedAudioSummary, AudioError>
+            + Send
+            + 'static,
+    {
+        {
+            let mut slot = self.worker.lock().map_err(|_| {
+                AudioError::new("native_audio_poisoned", "synced audio mutex poisoned")
+            })?;
+            if slot.starting || slot.worker.is_some() {
+                return Err(AudioError::new(
+                    "invalid_state",
+                    "synced audio capture is already running",
+                ));
+            }
+            slot.starting = true;
+        }
+        self.stop.store(false, Ordering::Release);
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let stop = Arc::clone(&self.stop);
+        let state = Arc::clone(&self.state);
+        let changed = Arc::clone(&self.changed);
+        let handle = match thread::Builder::new()
+            .name("audio-sync-capture".to_owned())
+            .spawn(move || {
+                let _done = DoneSignal(done_tx);
+                worker_fn(stop, state, changed, ready_tx)
+            }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                if let Ok(mut slot) = self.worker.lock() {
+                    slot.starting = false;
+                }
+                return Err(AudioError::new(
+                    "audio_start_failed",
+                    format!("spawn audio thread: {e}"),
+                ));
+            }
+        };
+
+        let finish_bounded_cleanup =
+            |handle: JoinHandle<Result<SyncedAudioSummary, AudioError>>, done_rx: Receiver<()>| {
+                let finished = handle.is_finished()
+                    || matches!(
+                        done_rx.recv_timeout(join_wait),
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected)
+                    )
+                    || handle.is_finished();
+                let retained = if finished {
+                    let _ = handle.join();
+                    None
+                } else {
+                    Some(SyncedWorkerHandle {
+                        handle,
+                        done_rx,
+                        start_timed_out: true,
+                    })
+                };
+                if let Ok(mut slot) = self.worker.lock() {
+                    slot.starting = false;
+                    slot.worker = retained;
+                }
+            };
+
+        match ready_rx.recv_timeout(start_timeout) {
             Ok(Ok(())) => {
-                if let Ok(mut guard) = self.worker.lock() {
-                    *guard = Some(handle);
+                if let Ok(mut slot) = self.worker.lock() {
+                    slot.starting = false;
+                    slot.worker = Some(SyncedWorkerHandle {
+                        handle,
+                        done_rx,
+                        start_timed_out: false,
+                    });
                 }
                 Ok(())
             }
             Ok(Err(error)) => {
-                self.stop.store(true, Ordering::Release);
-                let _ = handle.join();
+                self.request_stop();
+                finish_bounded_cleanup(handle, done_rx);
                 Err(error)
             }
-            Err(_) => {
-                self.stop.store(true, Ordering::Release);
-                let _ = handle.join();
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.request_stop();
+                finish_bounded_cleanup(handle, done_rx);
                 Err(AudioError::new(
                     "audio_start_timeout",
                     "timed out waiting for first ALSA DMA clock anchor",
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.request_stop();
+                finish_bounded_cleanup(handle, done_rx);
+                Err(AudioError::new(
+                    "audio_start_failed",
+                    "synced audio worker exited before ready",
                 ))
             }
         }
@@ -1861,9 +2065,31 @@ impl SyncedAudioCapture {
 
     pub fn stop(&self) -> Result<SyncedAudioSummary, AudioError> {
         self.request_stop();
-        let handle = self.worker.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(worker) = handle {
+        let worker_opt = self
+            .worker
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.worker.take());
+        if let Some(worker) = worker_opt {
+            if worker.start_timed_out {
+                let finished = worker.handle.is_finished()
+                    || matches!(
+                        worker.done_rx.recv_timeout(START_TIMEOUT_JOIN_WAIT),
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected)
+                    )
+                    || worker.handle.is_finished();
+                if !finished {
+                    if let Ok(mut slot) = self.worker.lock() {
+                        slot.worker = Some(worker);
+                    }
+                    return Err(AudioError::new(
+                        "audio_stop_timeout",
+                        "synced audio worker did not exit in time",
+                    ));
+                }
+            }
             let res = worker
+                .handle
                 .join()
                 .map_err(|_| AudioError::new("audio_failed", "synced audio thread panicked"))??;
             if let Ok(mut sum) = self.summary.lock() {
@@ -1901,9 +2127,23 @@ impl SyncedAudioCapture {
 impl Drop for SyncedAudioCapture {
     fn drop(&mut self) {
         self.request_stop();
-        if let Ok(mut guard) = self.worker.lock() {
-            if let Some(worker) = guard.take() {
-                let _ = worker.join();
+        if let Ok(mut slot) = self.worker.lock() {
+            if let Some(worker) = slot.worker.take() {
+                let wait = if worker.start_timed_out {
+                    Duration::ZERO
+                } else {
+                    ABORT_JOIN_TIMEOUT
+                };
+                let finished = worker.handle.is_finished()
+                    || (!wait.is_zero()
+                        && matches!(
+                            worker.done_rx.recv_timeout(wait),
+                            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected)
+                        ))
+                    || worker.handle.is_finished();
+                if finished {
+                    let _ = worker.handle.join();
+                }
             }
         }
     }

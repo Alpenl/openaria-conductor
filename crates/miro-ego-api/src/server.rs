@@ -344,6 +344,24 @@ fn configure_tcp_keepalive(stream: &tokio::net::TcpStream) {
             std::mem::size_of_val(&keepcnt) as libc::socklen_t,
         );
     }
+    #[cfg(target_os = "linux")]
+    {
+        // Cap unacknowledged transmit retransmission duration (e.g. SSE heartbeats to a vanished
+        // Wi-Fi peer) to 30s instead of Linux's default ~15 min `tcp_retries2`, releasing SSE
+        // concurrency permits promptly.
+        let user_timeout_ms: libc::c_uint = 30_000;
+        // SAFETY: `fd` is a valid open TCP socket descriptor owned by `stream`, and
+        // `TCP_USER_TIMEOUT` accepts an unsigned integer millisecond value (`c_uint`) on Linux.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                std::ptr::from_ref(&user_timeout_ms).cast(),
+                std::mem::size_of_val(&user_timeout_ms) as libc::socklen_t,
+            );
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -676,5 +694,49 @@ mod tests {
         );
         let err = io.shutdown().await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn configure_tcp_keepalive_sets_tcp_user_timeout_30s() {
+        use std::os::fd::AsRawFd;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_res, accept_res) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let _client = client_res.unwrap();
+        let (server_stream, _) = accept_res.unwrap();
+
+        configure_tcp_keepalive(&server_stream);
+
+        let fd = server_stream.as_raw_fd();
+        let mut user_timeout_ms: libc::c_uint = 0;
+        let mut opt_len = std::mem::size_of_val(&user_timeout_ms) as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                std::ptr::from_mut(&mut user_timeout_ms).cast(),
+                &raw mut opt_len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt(TCP_USER_TIMEOUT) failed");
+        assert_eq!(user_timeout_ms, 30_000);
+
+        let mut keepalive: libc::c_int = 0;
+        let mut ka_len = std::mem::size_of_val(&keepalive) as libc::socklen_t;
+        let ka_rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                std::ptr::from_mut(&mut keepalive).cast(),
+                &raw mut ka_len,
+            )
+        };
+        assert_eq!(ka_rc, 0, "getsockopt(SO_KEEPALIVE) failed");
+        assert_ne!(keepalive, 0);
     }
 }
