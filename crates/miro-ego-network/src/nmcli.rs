@@ -1875,6 +1875,86 @@ impl NmcliBackend {
         None
     }
 
+    /// Attempt to gather `wlan`, `eth`, and full `devices` list in a single `nmcli device show`
+    /// subprocess call.
+    ///
+    /// Returns `Ok(Some(...))` when at least one `GENERAL.DEVICE:` record is parsed, `Ok(None)`
+    /// when a legacy mock or older `nmcli` returns empty/unstructured output (allowing fallback to
+    /// per-interface queries), and `Err(_)` if spawning or waiting on `nmcli` fails/times out.
+    #[allow(clippy::type_complexity)]
+    fn inspect_all_devices_for_observation(
+        &self,
+    ) -> NetworkResult<
+        Option<(
+            Option<DeviceLinkSnapshot>,
+            Option<DeviceLinkSnapshot>,
+            Vec<NetworkDeviceInfo>,
+        )>,
+    > {
+        let out = self.runner.run(
+            "nmcli",
+            &[
+                "--terse",
+                "--escape",
+                "no",
+                "--fields",
+                "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS,IP4.ROUTE",
+                "device",
+                "show",
+            ],
+            Duration::from_secs(10),
+        )?;
+        if out.exit_code != 0 {
+            return Ok(None);
+        }
+        let parsed = parse_all_devices_show_output(&out.stdout);
+        if parsed.is_empty() {
+            return Ok(None);
+        }
+
+        let mut devices = Vec::with_capacity(parsed.len().min(64));
+        let mut wlan_snap = None;
+        let mut eth_snap = None;
+
+        for entry in parsed {
+            let Some(dev_name) = entry.device else {
+                continue;
+            };
+            if devices.len() < 64 {
+                devices.push(NetworkDeviceInfo {
+                    interface: sanitize_device_token(&dev_name),
+                    device_type: sanitize_device_token(
+                        entry.device_type.as_deref().unwrap_or("unknown"),
+                    ),
+                    state: entry.state,
+                });
+            }
+            if dev_name == self.wifi_interface && wlan_snap.is_none() {
+                wlan_snap = Some(DeviceLinkSnapshot {
+                    interface: dev_name,
+                    connected: entry.connected,
+                    connection: entry.connection,
+                    ipv4_addresses: entry.ipv4_addresses,
+                    routes: entry.routes,
+                    ssid: None,
+                    signal_dbm: None,
+                });
+            } else if dev_name == self.ethernet_interface && eth_snap.is_none() {
+                eth_snap = Some(DeviceLinkSnapshot {
+                    interface: dev_name,
+                    connected: entry.connected,
+                    connection: entry.connection,
+                    ipv4_addresses: entry.ipv4_addresses,
+                    routes: entry.routes,
+                    ssid: None,
+                    signal_dbm: None,
+                });
+            }
+        }
+
+        Ok(Some((wlan_snap, eth_snap, devices)))
+    }
+
     /// Build a live `ObservedNetworkState` snapshot matching OpenAPI `NetworkObservedState`.
     pub fn observed_network_state(
         &self,
@@ -1883,9 +1963,17 @@ impl NmcliBackend {
         mdns_port: u16,
         mdns_scheme: crate::mdns::MdnsScheme,
     ) -> ObservedNetworkState {
-        let wlan_snap = self.inspect_device(&self.wifi_interface).ok();
-        let eth_snap = self.inspect_device(&self.ethernet_interface).ok();
-        let devices = self.list_devices().unwrap_or_default();
+        let (wlan_snap, eth_snap, devices, used_consolidated) =
+            match self.inspect_all_devices_for_observation() {
+                Ok(Some((wlan, eth, devs))) => (wlan, eth, devs, true),
+                Ok(None) => (
+                    self.inspect_device(&self.wifi_interface).ok(),
+                    self.inspect_device(&self.ethernet_interface).ok(),
+                    self.list_devices().unwrap_or_default(),
+                    false,
+                ),
+                Err(_) => (None, None, Vec::new(), true),
+            };
 
         let (ap, wifi_client, wifi_default_metric) = match &wlan_snap {
             None => (
@@ -1913,11 +2001,21 @@ impl NmcliBackend {
                         .iter()
                         .any(|a| a == DEFAULT_HOTSPOT_IPV4_CIDR);
                 let ips = strip_cidr_prefixes(&usable_ipv4_cidrs(&snap.ipv4_addresses));
-                let resolved_ssid = snap.ssid.clone().or_else(|| {
-                    snap.connection
-                        .as_deref()
-                        .and_then(|profile| self.read_profile_ssid(profile))
-                });
+                let resolved_ssid = snap
+                    .ssid
+                    .clone()
+                    .or_else(|| {
+                        snap.connection
+                            .as_deref()
+                            .and_then(|profile| self.read_profile_ssid(profile))
+                    })
+                    .or_else(|| {
+                        if used_consolidated && !is_ap {
+                            self.inspect_active_wifi_signal(&self.wifi_interface).0
+                        } else {
+                            None
+                        }
+                    });
                 if is_ap {
                     let ap_ssid = resolved_ssid.or_else(|| rescue_ssid.map(str::to_owned));
                     let ap_status = if ips.is_empty() {
@@ -2178,6 +2276,107 @@ impl NmcliBackend {
         removed.sort();
         Ok(removed)
     }
+}
+
+#[derive(Debug, Default)]
+struct ParsedDeviceShowEntry {
+    device: Option<String>,
+    device_type: Option<String>,
+    connected: bool,
+    state: String,
+    connection: Option<String>,
+    ipv4_addresses: Vec<String>,
+    routes: Vec<String>,
+}
+
+fn parse_device_show_state(raw: &str) -> (bool, String) {
+    let trimmed = raw.trim();
+    let first_token = trimmed.split_whitespace().next().unwrap_or("");
+    let is_numeric_code =
+        !first_token.is_empty() && first_token.bytes().all(|b| b.is_ascii_digit());
+    let connected = first_token == "100" || first_token == "connected";
+    if is_numeric_code {
+        let state_word = if let Some((_, after_paren)) = trimmed.split_once('(') {
+            after_paren
+                .trim_start()
+                .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+                .next()
+                .unwrap_or("unknown")
+        } else {
+            match first_token {
+                "10" => "unmanaged",
+                "20" => "unavailable",
+                "30" => "disconnected",
+                "40" | "50" | "60" | "70" | "80" | "90" => "connecting",
+                "100" => "connected",
+                "110" => "disconnecting",
+                "120" => "failed",
+                _ => "unknown",
+            }
+        };
+        (connected, sanitize_device_token(state_word))
+    } else {
+        (connected, sanitize_device_state_token(trimmed))
+    }
+}
+
+fn parse_all_devices_show_output(stdout: &str) -> Vec<ParsedDeviceShowEntry> {
+    let mut entries = Vec::new();
+    let mut current = ParsedDeviceShowEntry::default();
+
+    let flush = |cur: &mut ParsedDeviceShowEntry, out: &mut Vec<ParsedDeviceShowEntry>| {
+        if cur.device.is_some() {
+            let mut finished = std::mem::take(cur);
+            if finished.state.is_empty() {
+                finished.state = "unknown".to_owned();
+            }
+            out.push(finished);
+        } else {
+            *cur = ParsedDeviceShowEntry::default();
+        }
+    };
+
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            flush(&mut current, &mut entries);
+            continue;
+        }
+        let Some((raw_key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let base_key = raw_key.split('[').next().unwrap_or(raw_key);
+        let trimmed = value.trim();
+        match base_key {
+            "GENERAL.DEVICE" => {
+                if current.device.is_some() {
+                    flush(&mut current, &mut entries);
+                }
+                if !trimmed.is_empty() && trimmed != "--" {
+                    current.device = Some(trimmed.to_owned());
+                }
+            }
+            "GENERAL.TYPE" if !trimmed.is_empty() && trimmed != "--" => {
+                current.device_type = Some(trimmed.to_owned());
+            }
+            "GENERAL.STATE" if !trimmed.is_empty() => {
+                let (connected, state) = parse_device_show_state(trimmed);
+                current.connected = connected;
+                current.state = state;
+            }
+            "GENERAL.CONNECTION" if !trimmed.is_empty() && trimmed != "--" => {
+                current.connection = Some(trimmed.to_owned());
+            }
+            "IP4.ADDRESS" if !trimmed.is_empty() => {
+                current.ipv4_addresses.push(trimmed.to_owned());
+            }
+            "IP4.ROUTE" if !trimmed.is_empty() => {
+                current.routes.push(trimmed.to_owned());
+            }
+            _ => {}
+        }
+    }
+    flush(&mut current, &mut entries);
+    entries
 }
 
 fn strip_cidr_prefixes(cidrs: &[String]) -> Vec<String> {
@@ -2619,6 +2818,245 @@ mod tests {
         assert!(updated.contains("powersave=2\n\n[wifi-security]"));
         assert!(updated.contains("psk=operator-custom-psk\n"));
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn consolidated_observed_network_state_uses_single_nmcli_call_for_ap_managed_wifi_and_wired() {
+        struct ConsolidatedRunner {
+            calls: Mutex<Vec<Vec<String>>>,
+            device_show_stdout: Mutex<String>,
+            wifi_list_stdout: Mutex<String>,
+        }
+
+        impl CommandRunner for ConsolidatedRunner {
+            fn run(
+                &self,
+                _program: &str,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| (*s).to_owned()).collect());
+                if args.ends_with(&["device", "show"]) {
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: self.device_show_stdout.lock().unwrap().clone(),
+                        stderr: String::new(),
+                    });
+                }
+                if args.contains(&"wifi") && args.contains(&"list") {
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: self.wifi_list_stdout.lock().unwrap().clone(),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let dir = temp_dir("consolidated-obs");
+        let runner = Arc::new(ConsolidatedRunner {
+            calls: Mutex::new(Vec::new()),
+            device_show_stdout: Mutex::new(
+                concat!(
+                    "GENERAL.DEVICE:wlan0\n",
+                    "GENERAL.TYPE:wifi\n",
+                    "GENERAL.STATE:100 (connected)\n",
+                    "GENERAL.CONNECTION:miro-ego-hotspot-rescue-abc\n",
+                    "IP4.ADDRESS[1]:10.42.0.1/24\n",
+                    "\n",
+                    "GENERAL.DEVICE:eth0\n",
+                    "GENERAL.TYPE:ethernet\n",
+                    "GENERAL.STATE:100 (connected (externally))\n",
+                    "GENERAL.CONNECTION:Wired\n",
+                    "IP4.ADDRESS[1]:192.168.10.25/24\n",
+                    "IP4.ROUTE[1]:dst = 0.0.0.0/0, nh = 192.168.10.1, mt = 100\n",
+                    "\n",
+                    "GENERAL.DEVICE:lo\n",
+                    "GENERAL.TYPE:loopback\n",
+                    "GENERAL.STATE:10 (unmanaged)\n",
+                    "GENERAL.CONNECTION:--\n",
+                    "\n",
+                    "GENERAL.DEVICE:eth0:0\n",
+                    "GENERAL.TYPE:ethernet\n",
+                    "GENERAL.STATE:30 (disconnected)\n",
+                    "GENERAL.CONNECTION:--\n",
+                )
+                .to_owned(),
+            ),
+            wifi_list_stdout: Mutex::new("yes:UnmanagedLab:80\n".to_owned()),
+        });
+        let backend = NmcliBackend::new(runner.clone(), &dir, "wlan0", "eth0");
+
+        // 1. Hotspot AP + Wired: ONE single `nmcli device show` subprocess!
+        let obs = backend.observed_network_state(
+            Some("MiroEgo-AABBCCDD"),
+            "miro-ego.local",
+            8080,
+            crate::mdns::MdnsScheme::Http,
+        );
+        assert_eq!(runner.calls.lock().unwrap().len(), 1);
+        assert_eq!(obs.ap.state, "active");
+        assert_eq!(obs.ap.addresses, vec!["10.42.0.1"]);
+        assert_eq!(obs.ap.peer_or_ssid.as_deref(), Some("MiroEgo-AABBCCDD"));
+        assert_eq!(obs.wifi_client.state, "disconnected");
+        assert_eq!(obs.wired.state, "connected");
+        assert_eq!(obs.wired.addresses, vec!["192.168.10.25"]);
+        assert_eq!(obs.default_route, ObservedDefaultRoute::Wired);
+        assert_eq!(obs.devices.len(), 4);
+        assert_eq!(obs.devices[0].interface, "wlan0");
+        assert_eq!(obs.devices[0].state, "connected");
+        assert_eq!(obs.devices[1].interface, "eth0");
+        assert_eq!(obs.devices[1].state, "connected");
+        assert_eq!(obs.devices[2].interface, "lo");
+        assert_eq!(obs.devices[2].state, "unmanaged");
+        assert_eq!(obs.devices[3].interface, "eth0:0");
+        assert_eq!(obs.devices[3].state, "disconnected");
+
+        // 2. Managed Wi-Fi client profile on disk: still ONE single `nmcli device show` call!
+        backend
+            .write_profile(
+                "miro-ego-wifi-client-lab",
+                &ProfileSpec::WifiClient {
+                    ssid: "Studio5G".to_owned(),
+                    security: WifiSecurity::Wpa2Personal,
+                    psk: Some("secretpass123".to_owned()),
+                },
+            )
+            .unwrap();
+        runner.calls.lock().unwrap().clear();
+        *runner.device_show_stdout.lock().unwrap() = concat!(
+            "GENERAL.DEVICE:wlan0\n",
+            "GENERAL.TYPE:wifi\n",
+            "GENERAL.STATE:100 (connected)\n",
+            "GENERAL.CONNECTION:miro-ego-wifi-client-lab\n",
+            "IP4.ADDRESS[1]:192.168.50.12/24\n",
+            "IP4.ROUTE[1]:dst = 0.0.0.0/0, nh = 192.168.50.1, mt = 600\n",
+            "\n",
+            "GENERAL.DEVICE:eth0\n",
+            "GENERAL.TYPE:ethernet\n",
+            "GENERAL.STATE:20 (unavailable)\n",
+            "GENERAL.CONNECTION:--\n",
+        )
+        .to_owned();
+        let obs_sta = backend.observed_network_state(
+            Some("MiroEgo-AABBCCDD"),
+            "miro-ego",
+            8080,
+            crate::mdns::MdnsScheme::Http,
+        );
+        assert_eq!(runner.calls.lock().unwrap().len(), 1);
+        assert_eq!(obs_sta.ap.state, "disabled");
+        assert_eq!(obs_sta.wifi_client.state, "connected");
+        assert_eq!(obs_sta.wifi_client.addresses, vec!["192.168.50.12"]);
+        assert_eq!(
+            obs_sta.wifi_client.peer_or_ssid.as_deref(),
+            Some("Studio5G")
+        );
+        assert_eq!(obs_sta.wired.state, "disconnected");
+        assert_eq!(obs_sta.default_route, ObservedDefaultRoute::WifiClient);
+
+        // 3. Unmanaged external Wi-Fi profile (not in profile_dir) falls back to `device wifi list --rescan no` for SSID.
+        runner.calls.lock().unwrap().clear();
+        *runner.device_show_stdout.lock().unwrap() = concat!(
+            "GENERAL.DEVICE:wlan0\n",
+            "GENERAL.TYPE:wifi\n",
+            "GENERAL.STATE:100 (connected)\n",
+            "GENERAL.CONNECTION:external-profile\n",
+            "IP4.ADDRESS[1]:192.168.50.18/24\n",
+            "IP4.ROUTE[1]:dst = 0.0.0.0/0, nh = 192.168.50.1, mt = 600\n",
+        )
+        .to_owned();
+        let obs_ext = backend.observed_network_state(
+            Some("MiroEgo-AABBCCDD"),
+            "miro-ego",
+            8080,
+            crate::mdns::MdnsScheme::Http,
+        );
+        assert_eq!(runner.calls.lock().unwrap().len(), 2);
+        assert_eq!(
+            obs_ext.wifi_client.peer_or_ssid.as_deref(),
+            Some("UnmanagedLab")
+        );
+        assert_eq!(obs_ext.wired.state, "unavailable");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parse_device_show_state_and_legacy_fallback_handle_all_state_shapes() {
+        assert_eq!(
+            parse_device_show_state("100 (connected)"),
+            (true, "connected".to_owned())
+        );
+        assert_eq!(
+            parse_device_show_state("100 (connected (externally))"),
+            (true, "connected".to_owned())
+        );
+        assert_eq!(
+            parse_device_show_state("70 (connecting (getting IP configuration))"),
+            (false, "connecting".to_owned())
+        );
+        assert_eq!(
+            parse_device_show_state("30 (disconnected)"),
+            (false, "disconnected".to_owned())
+        );
+        assert_eq!(
+            parse_device_show_state("100"),
+            (true, "connected".to_owned())
+        );
+        assert_eq!(
+            parse_device_show_state("connected (externally)"),
+            (true, "connected".to_owned())
+        );
+
+        // Legacy mock runner that only matches `device show <iface>` and `device status`:
+        struct LegacyPerIfaceRunner;
+        impl CommandRunner for LegacyPerIfaceRunner {
+            fn run(
+                &self,
+                _program: &str,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                let joined = args.join(" ");
+                let stdout = if joined.ends_with("device show wlan0") {
+                    "GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:miro-ego-hotspot-rescue\nIP4.ADDRESS[1]:10.42.0.1/24\n"
+                        .to_owned()
+                } else if joined.ends_with("device show eth0") {
+                    "GENERAL.STATE:30 (disconnected)\nGENERAL.CONNECTION:--\n".to_owned()
+                } else if joined.ends_with("device status") {
+                    "wlan0:wifi:connected\neth0:ethernet:disconnected\n".to_owned()
+                } else {
+                    String::new()
+                };
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout,
+                    stderr: String::new(),
+                })
+            }
+        }
+        let dir = temp_dir("legacy-fallback");
+        let backend = NmcliBackend::new(Arc::new(LegacyPerIfaceRunner), &dir, "wlan0", "eth0");
+        let obs = backend.observed_network_state(
+            Some("MiroEgo-12345678"),
+            "miro-ego",
+            8080,
+            crate::mdns::MdnsScheme::Http,
+        );
+        assert_eq!(obs.ap.state, "active");
+        assert_eq!(obs.ap.addresses, vec!["10.42.0.1"]);
+        assert_eq!(obs.wired.state, "disconnected");
+        assert_eq!(obs.devices.len(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
 }

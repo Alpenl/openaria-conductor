@@ -20,7 +20,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -403,6 +403,38 @@ impl Drop for NetworkRpcServer {
     }
 }
 
+const UNSET_CACHED_UID: u64 = u64::MAX;
+
+/// Lock-free cache for a resolved Unix UID that retries lookup while uncached (`None`)
+/// and avoids repeated `/etc/passwd` (`getpwnam_r`) reads once resolved.
+struct CachedUid {
+    value: AtomicU64,
+}
+
+impl CachedUid {
+    const fn new() -> Self {
+        Self {
+            value: AtomicU64::new(UNSET_CACHED_UID),
+        }
+    }
+
+    fn get_or_resolve(&self, lookup: impl FnOnce() -> Option<u32>) -> Option<u32> {
+        let cached = self.value.load(Ordering::Acquire);
+        if cached != UNSET_CACHED_UID {
+            return u32::try_from(cached).ok();
+        }
+        let resolved = lookup()?;
+        self.value.store(u64::from(resolved), Ordering::Release);
+        Some(resolved)
+    }
+}
+
+static MIRO_EGO_UID_CACHE: CachedUid = CachedUid::new();
+
+fn cached_miro_ego_uid() -> Option<u32> {
+    MIRO_EGO_UID_CACHE.get_or_resolve(lookup_miro_ego_uid_r)
+}
+
 fn lookup_miro_ego_uid_r() -> Option<u32> {
     let name_c = CString::new("miro-ego").ok()?;
     let init_len = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
@@ -518,7 +550,7 @@ fn peer_uid_authorized(stream: &UnixStream) -> Result<(), String> {
             cred.uid
         ));
     }
-    if cred.uid == 0 || lookup_miro_ego_uid_r().is_some_and(|uid| cred.uid == uid) {
+    if cred.uid == 0 || cached_miro_ego_uid().is_some_and(|uid| cred.uid == uid) {
         return Ok(());
     }
     Err(format!("peer uid {} is not authorized", cred.uid))
@@ -1844,5 +1876,43 @@ mod tests {
 
         server.shutdown();
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cached_uid_retries_none_and_caches_resolved_uid_without_re_querying() {
+        let cache = CachedUid::new();
+        let calls = AtomicUsize::new(0);
+
+        // First lookup returns None -> must NOT cache None, so next call retries.
+        assert_eq!(
+            cache.get_or_resolve(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                None
+            }),
+            None
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second lookup resolves UID -> cached in memory.
+        assert_eq!(
+            cache.get_or_resolve(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Some(1001)
+            }),
+            Some(1001)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Subsequent lookups hit cache without invoking the underlying lookup closure.
+        for _ in 0..8 {
+            assert_eq!(
+                cache.get_or_resolve(|| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Some(2002)
+                }),
+                Some(1001)
+            );
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

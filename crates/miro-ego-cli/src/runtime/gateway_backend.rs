@@ -34,6 +34,9 @@ use miro_ego_network::{
     derive_rescue_identity,
 };
 use miro_ego_storage::coordinator::CAPTURE_TIMER_SET_SCHEMA;
+use miro_ego_storage::volume::{
+    PosixVolumeProbe, SYSTEM_RESERVE_BYTES, SYSTEM_RESERVE_INODES, VolumeProbe,
+};
 use miro_ego_storage::{
     ApiAuditEvent, AuditLogger, AuditWriteTarget, BinarySessionCatalog, CameraFocusSetRequest,
     CaptureBackend, CaptureCoordinator, CapturePhase, CaptureStartRequest, CaptureStopRequest,
@@ -44,7 +47,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -80,6 +84,7 @@ pub struct ProductionBackendConfig {
     pub device_config: DeviceConfig,
     pub software_commit: String,
     pub network_socket: Option<PathBuf>,
+    pub run_dir: Option<PathBuf>,
     pub deploy_socket: Option<PathBuf>,
     pub release_paths: ReleaseManagerPaths,
     pub enable_h264_preview: bool,
@@ -99,6 +104,7 @@ impl ProductionBackendConfig {
                 })
                 .unwrap_or_else(|| "0".repeat(40)),
             network_socket: Some(PathBuf::from(miro_ego_network::DEFAULT_CONTROL_SOCKET_PATH)),
+            run_dir: None,
             deploy_socket: std::env::var_os("MIRO_EGO_DEPLOY_SOCKET").map(PathBuf::from),
             release_paths: ReleaseManagerPaths::canonical(),
             enable_h264_preview: false,
@@ -129,7 +135,7 @@ pub struct ProductionGatewayBackend {
     logs: Arc<LogStore>,
     network_client: Option<NetworkRpcClient>,
     network_probe_client: Option<NetworkRpcClient>,
-    network_health_client: Option<NetworkRpcClient>,
+    network_controller_healthy: Arc<AtomicBool>,
     deploy_client: Option<DeployRpcClient>,
     deploy_status_client: Option<DeployRpcClient>,
     release_manager: Arc<ReleaseManager>,
@@ -165,8 +171,16 @@ impl ProductionGatewayBackend {
             .as_ref()
             .map(|sock| NetworkRpcClient::new(sock).with_timeout(DEFAULT_NETWORK_PROBE_TIMEOUT));
 
+        let run_dir = config.run_dir.clone().or_else(|| {
+            config
+                .network_socket
+                .as_ref()
+                .and_then(|sock| sock.parent())
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        });
         let clock = Arc::new(ClockStateService::new(
-            None,
+            run_dir,
             network_probe_client,
             network_client,
             !config.mock_mode,
@@ -204,10 +218,18 @@ impl ProductionGatewayBackend {
             .network_socket
             .as_ref()
             .map(|sock| NetworkRpcClient::new(sock).with_timeout(DEFAULT_NETWORK_PROBE_TIMEOUT));
-        let network_health_client = config
-            .network_socket
-            .as_ref()
-            .map(|sock| NetworkRpcClient::new(sock).with_timeout(DEFAULT_NETWORK_HEALTH_TIMEOUT));
+        let initial_network_healthy = config.network_socket.as_ref().is_some_and(|sock| {
+            let client = NetworkRpcClient::new(sock).with_timeout(DEFAULT_NETWORK_HEALTH_TIMEOUT);
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle)
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                {
+                    tokio::task::block_in_place(|| client.health().is_ok())
+                }
+                _ => client.health().is_ok(),
+            }
+        });
+        let network_controller_healthy = Arc::new(AtomicBool::new(initial_network_healthy));
 
         let deploy_client = config
             .deploy_socket
@@ -236,7 +258,7 @@ impl ProductionGatewayBackend {
             logs,
             network_client,
             network_probe_client,
-            network_health_client,
+            network_controller_healthy,
             deploy_client,
             deploy_status_client,
             release_manager,
@@ -292,6 +314,11 @@ impl ProductionGatewayBackend {
 
     pub(super) fn network_probe_client(&self) -> Option<NetworkRpcClient> {
         self.network_probe_client.clone()
+    }
+
+    pub(super) fn set_network_controller_healthy(&self, healthy: bool) {
+        self.network_controller_healthy
+            .store(healthy, Ordering::Release);
     }
 
     fn require_network_scan_client(&self) -> ApiResult<NetworkRpcClient> {
@@ -541,31 +568,27 @@ impl GatewayBackend for ProductionGatewayBackend {
         let release_manager = Arc::clone(&self.release_manager);
         let fallback_commit = self.config.software_commit.clone();
         let preview_h264 = self.h264_hub.is_some();
-        let net_health_client = self.network_health_client.clone();
+        let network_controller_healthy = Arc::clone(&self.network_controller_healthy);
 
         run_blocking(move || {
             let released = volume.is_volume_released();
-            let vol_info = if released {
+            let vol_cap = if released {
                 None
             } else {
-                volume.inspect_volume().ok()
+                volume.inspect_capacity_checked().ok()
             };
+            let writable = vol_cap.is_some();
             let vol_meta = if released {
                 None
             } else {
                 volume.read_metadata().ok()
             };
-            let writable = !released && volume.is_mounted_and_writable();
             let volume_id = vol_meta
                 .map(|m| m.volume_id)
                 .unwrap_or_else(|| "00000000-0000-4000-8000-000000000000".to_owned());
             let status = coordinator.capture_status().map_err(map_storage_error)?;
-            let phase_busy = coordinator.phase().map(|p| p.is_busy()).unwrap_or(false);
-            let storage_ready = writable
-                && coordinator
-                    .capture_readiness()
-                    .map(|r| r.allowed || r.code == "clock_unsynchronized")
-                    .unwrap_or(false);
+            let phase = coordinator.phase().ok();
+            let phase_busy = phase.is_some_and(CapturePhase::is_busy);
 
             let deploy = release_manager.status().ok();
             let commit = deploy
@@ -576,9 +599,7 @@ impl GatewayBackend for ProductionGatewayBackend {
                 .as_ref()
                 .and_then(|d| d.current_version.clone())
                 .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
-            let network_mutation = net_health_client
-                .as_ref()
-                .is_some_and(|client| client.health().is_ok());
+            let network_mutation = network_controller_healthy.load(Ordering::Acquire);
 
             let camera_connected = status
                 .snapshot
@@ -598,10 +619,29 @@ impl GatewayBackend for ProductionGatewayBackend {
                     false,
                     Value::String("maintenance_or_capture_busy".to_owned()),
                 )
-            } else if !storage_ready {
-                (false, Value::String("storage_unavailable".to_owned()))
             } else {
-                (true, Value::Null)
+                let policy = volume.policy();
+                let recording_reserve_ok = vol_cap.as_ref().is_some_and(|cap| {
+                    cap.available_bytes >= policy.minimum_available_bytes
+                        && cap.available_inodes >= policy.minimum_available_inodes
+                });
+                let storage_ready = writable
+                    && matches!(phase, Some(CapturePhase::Idle))
+                    && status.snapshot.device_state != "blocked"
+                    && recording_reserve_ok
+                    && match &policy.system_state_root {
+                        Some(state_root) => PosixVolumeProbe.probe_system(state_root).is_ok_and(
+                            |(avail, inodes)| {
+                                avail >= SYSTEM_RESERVE_BYTES && inodes >= SYSTEM_RESERVE_INODES
+                            },
+                        ),
+                        None => true,
+                    };
+                if !storage_ready {
+                    (false, Value::String("storage_unavailable".to_owned()))
+                } else {
+                    (true, Value::Null)
+                }
             };
 
             Ok(json!({
@@ -639,8 +679,8 @@ impl GatewayBackend for ProductionGatewayBackend {
                 },
                 "storage": {
                     "volume_id": volume_id,
-                    "total_bytes": vol_info.as_ref().map(|v| v.total_bytes).unwrap_or(0),
-                    "available_bytes": vol_info.as_ref().map(|v| v.available_bytes).unwrap_or(0),
+                    "total_bytes": vol_cap.as_ref().map(|v| v.total_bytes).unwrap_or(0),
+                    "available_bytes": vol_cap.as_ref().map(|v| v.available_bytes).unwrap_or(0),
                     "writable": writable,
                 },
                 "runtime": status.snapshot.runtime,
@@ -1299,6 +1339,7 @@ impl GatewayBackend for ProductionGatewayBackend {
     async fn network_status(&self) -> ApiResult<Value> {
         let client = self.network_probe_client.clone();
         let native_capture = self.native_capture.clone();
+        let network_controller_healthy = Arc::clone(&self.network_controller_healthy);
         let device_id = self.config.device_config.device.device_id.clone();
         let port = self.config.device_config.listen.port;
         let scheme = self.config.mdns_scheme();
@@ -1306,12 +1347,14 @@ impl GatewayBackend for ProductionGatewayBackend {
             let val = match client {
                 Some(ref c) => match c.status() {
                     Ok(st) => {
+                        network_controller_healthy.store(true, Ordering::Release);
                         if let Some(ref native) = native_capture {
                             native.refresh_cached_network_status(Some(&st));
                         }
                         controller_status_to_openapi(&st, &device_id, port, scheme)
                     }
                     Err(_) => {
+                        network_controller_healthy.store(false, Ordering::Release);
                         if let Some(ref native) = native_capture {
                             native.refresh_cached_network_status(None);
                         }
@@ -1324,6 +1367,7 @@ impl GatewayBackend for ProductionGatewayBackend {
                     }
                 },
                 None => {
+                    network_controller_healthy.store(false, Ordering::Release);
                     if let Some(ref native) = native_capture {
                         native.refresh_cached_network_status(None);
                     }
@@ -1914,5 +1958,231 @@ impl GatewayBackend for ProductionGatewayBackend {
 
     fn get_web_asset(&self, name: &str) -> Option<StaticAsset> {
         self.web_assets.get(name).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::MockCaptureBackend;
+    use miro_ego_core::config::{
+        AudioConfig, CameraConfig, DEVICE_CONFIG_SCHEMA, DeviceIdentity, ListenConfig,
+        RecordingEncoding, StorageConfig,
+    };
+    use miro_ego_core::paths::DataVolumePaths;
+    use miro_ego_storage::volume::{FsCapacity, VolumePolicy};
+    use miro_ego_storage::{AuditConfig, ClockSyncProbe, ClockSyncSource, CoordinatorConfig};
+    use std::io;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct CountingVolumeProbe {
+        volume_probes: AtomicUsize,
+        available_bytes: u64,
+    }
+
+    impl VolumeProbe for CountingVolumeProbe {
+        fn probe_volume(&self, _mountpoint: &Path) -> io::Result<FsCapacity> {
+            self.volume_probes.fetch_add(1, Ordering::SeqCst);
+            Ok(FsCapacity {
+                total_bytes: 64 * 1024 * 1024 * 1024,
+                available_bytes: self.available_bytes,
+                available_inodes: 100_000,
+                read_only: false,
+                writable: true,
+                is_exfat: true,
+                device_id: 42,
+                mount_identity: "42:1".to_owned(),
+                mounted: true,
+            })
+        }
+
+        fn probe_system(&self, _state_root: &Path) -> io::Result<(u64, u64)> {
+            Ok((2 * 1024 * 1024 * 1024, 100_000))
+        }
+    }
+
+    #[tokio::test]
+    async fn device_info_uses_cached_network_health_single_volume_probe_and_wires_run_dir() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-gw-devinfo-{}-{unique}",
+            std::process::id()
+        ));
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        let run_dir = root.join("run");
+        for dir in [&data_dir, &state_dir, &run_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let probe = Arc::new(CountingVolumeProbe {
+            volume_probes: AtomicUsize::new(0),
+            available_bytes: 16 * 1024 * 1024 * 1024,
+        });
+        let paths = DataVolumePaths::new(data_dir.clone());
+        let volume = Arc::new(ExfatVolumeManager::with_probe(
+            paths.clone(),
+            VolumePolicy::relaxed_for_tests(1024 * 1024),
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        ));
+        volume.ensure_layout().unwrap();
+        let _ = volume.ensure_metadata().unwrap();
+
+        let catalog = Arc::new(BinarySessionCatalog::open(paths.clone()).unwrap());
+        let v_audit = Arc::clone(&volume);
+        let audit = Arc::new(AuditLogger::new(
+            paths.clone(),
+            AuditConfig::default(),
+            Arc::new(move || v_audit.is_mounted_and_writable()),
+        ));
+        let v_logs = Arc::clone(&volume);
+        let logs = Arc::new(LogStore::new(
+            paths,
+            Arc::new(move || v_logs.is_mounted_and_writable()),
+        ));
+        let mjpeg_hub = Arc::new(MjpegPreviewHub::new(30));
+        let capture_backend: Arc<dyn CaptureBackend> =
+            Arc::new(MockCaptureBackend::new(30, Arc::clone(&mjpeg_hub), None));
+        let coordinator = Arc::new(CaptureCoordinator::new(
+            CoordinatorConfig::default(),
+            Arc::clone(&volume),
+            Arc::clone(&catalog),
+            Arc::clone(&capture_backend),
+        ));
+
+        // Bind a counting Unix socket that rejects/closes immediately so startup probe finishes
+        // quickly, while recording every connection accepted on the socket.
+        let sock_path = run_dir.join("network-control.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let accepts_bg = Arc::clone(&accepts);
+        let accept_thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                if let Ok((_stream, _)) = listener.accept() {
+                    accepts_bg.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+
+        let boot_id = super::super::clock::read_linux_boot_id();
+        fs::write(
+            run_dir.join("clock-state.json"),
+            serde_json::to_vec(&json!({
+                "schema": miro_ego_network::clock::CLOCK_STATE_SCHEMA,
+                "boot_id": boot_id,
+                "synchronized_at_ms": 1_765_000_000_000_u64,
+                "synchronized_mono_ns": 1_000_000_000_u64,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let dev_cfg = DeviceConfig {
+            schema: DEVICE_CONFIG_SCHEMA.to_owned(),
+            device: DeviceIdentity {
+                device_id: "rdk-x5-unit-01".to_owned(),
+                device_label: "Miro-Ego-UNIT01".to_owned(),
+                hardware_fingerprint: "hw-unit-01".to_owned(),
+            },
+            listen: ListenConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 8080,
+            },
+            storage: StorageConfig {
+                mountpoint: data_dir.clone(),
+                minimum_available_bytes: 1024 * 1024,
+                minimum_available_inodes: 1,
+            },
+            state_root: state_dir,
+            camera: CameraConfig {
+                device: PathBuf::from("/dev/video0"),
+                width: 2560,
+                height: 720,
+                fps: 30,
+                frame_decimation: 1,
+                exposure_time_absolute: None,
+                calibration_file: None,
+            },
+            recording: RecordingEncoding::default(),
+            audio: AudioConfig::default(),
+            security: SecurityConfig::Lab {
+                isolated_network: true,
+            },
+            segment_seconds: 60.0,
+        };
+
+        let mut backend_cfg = ProductionBackendConfig::from_device_config(dev_cfg);
+        backend_cfg.network_socket = Some(sock_path);
+        backend_cfg.run_dir = Some(run_dir);
+        backend_cfg.mock_mode = true;
+
+        let backend = ProductionGatewayBackend::new(
+            backend_cfg,
+            coordinator,
+            Arc::clone(&volume),
+            catalog,
+            audit,
+            logs,
+            mjpeg_hub,
+            None,
+        );
+
+        // Startup probe connected once (and saw EOF -> unhealthy).
+        let startup_accepts = accepts.load(Ordering::SeqCst);
+        assert_eq!(startup_accepts, 1);
+
+        // `ProductionGatewayBackend::new` passed `run_dir` to `ClockStateService` so `snapshot()`
+        // resolves locally with zero RPC connections!
+        let clk_snap = backend.clock.snapshot();
+        assert_eq!(clk_snap.source, ClockSyncSource::Client);
+        assert_eq!(accepts.load(Ordering::SeqCst), startup_accepts);
+
+        // Reset volume probe counter and call `device_info()`: must probe `/data` ONCE and make 0 RPCs!
+        probe.volume_probes.store(0, Ordering::SeqCst);
+        let info1 = backend.device_info(SecurityProfile::Lab).await.unwrap();
+        assert_eq!(probe.volume_probes.load(Ordering::SeqCst), 1);
+        assert_eq!(accepts.load(Ordering::SeqCst), startup_accepts);
+        assert_eq!(info1["capabilities"]["network_mutation"], false);
+        assert_eq!(
+            info1["capabilities"]["calibration_capture"]["enabled"],
+            true
+        );
+        assert_eq!(info1["storage"]["writable"], true);
+
+        // Updating cached health via supervisor/network_status immediately reflects in `device_info()`
+        // without touching the Unix socket!
+        backend.set_network_controller_healthy(true);
+        let info2 = backend.device_info(SecurityProfile::Lab).await.unwrap();
+        assert_eq!(probe.volume_probes.load(Ordering::SeqCst), 2);
+        assert_eq!(accepts.load(Ordering::SeqCst), startup_accepts);
+        assert_eq!(info2["capabilities"]["network_mutation"], true);
+
+        // When volume is released for SafeSwap, `device_info()` performs 0 volume probes!
+        volume.set_volume_released(true);
+        let info3 = backend.device_info(SecurityProfile::Lab).await.unwrap();
+        assert_eq!(probe.volume_probes.load(Ordering::SeqCst), 2);
+        assert_eq!(info3["storage"]["writable"], false);
+        assert_eq!(
+            info3["capabilities"]["calibration_capture"]["enabled"],
+            false
+        );
+        assert_eq!(
+            info3["capabilities"]["calibration_capture"]["disabled_reason"],
+            "storage_unavailable"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = accept_thread.join();
+        fs::remove_dir_all(root).unwrap();
     }
 }

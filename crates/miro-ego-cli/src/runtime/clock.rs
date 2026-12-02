@@ -6,7 +6,7 @@ use super::error_map::map_clock_rpc_error;
 use miro_ego_api::{ApiError, ApiResult};
 use miro_ego_core::ids::new_uuid_v4;
 use miro_ego_core::sys::clock::monotonic_ns;
-use miro_ego_core::sys::fs::{read_bounded_json, write_bytes_atomic};
+use miro_ego_core::sys::fs::{read_bounded_bytes, read_bounded_json, write_bytes_atomic};
 use miro_ego_network::NetworkRpcClient;
 use miro_ego_storage::{ClockSyncProbe, ClockSyncSnapshot, ClockSyncSource};
 use serde::{Deserialize, Serialize};
@@ -83,12 +83,37 @@ struct ClockChallenge {
     expires_at: Instant,
 }
 
+fn adjusted_unix_ms(offset_ms: i64) -> u64 {
+    let base = now_unix_ms() as i128;
+    let adjusted = base + i128::from(offset_ms);
+    u64::try_from(adjusted.max(0)).unwrap_or(u64::MAX)
+}
+
+fn parse_sync_source(source: &str) -> ClockSyncSource {
+    match source {
+        "ntp" => ClockSyncSource::Ntp,
+        "client" => ClockSyncSource::Client,
+        _ => ClockSyncSource::Unsynchronized,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedBootSync {
+    boot_id: String,
+    source: ClockSyncSource,
+    offset_ms: i64,
+    synchronized_at_ms: Option<u64>,
+}
+
 struct ClockRuntimeInner {
     boot_id: String,
     synced: bool,
     offset_ms: i64,
     synchronized_at_ms: Option<u64>,
     synchronized_mono_ns: Option<u64>,
+    cached_rpc_sync: Option<CachedBootSync>,
+    cached_file_bytes: Option<Vec<u8>>,
+    cached_file_state: Option<NetworkPersistedClockState>,
     challenges: HashMap<String, ClockChallenge>,
 }
 
@@ -105,6 +130,9 @@ impl ClockRuntimeInner {
                         offset_ms: persisted.offset_ms,
                         synchronized_at_ms: persisted.synchronized_at_ms,
                         synchronized_mono_ns: persisted.synchronized_mono_ns,
+                        cached_rpc_sync: None,
+                        cached_file_bytes: None,
+                        cached_file_state: None,
                         challenges: HashMap::new(),
                     };
                 }
@@ -116,6 +144,9 @@ impl ClockRuntimeInner {
             offset_ms: 0,
             synchronized_at_ms: None,
             synchronized_mono_ns: None,
+            cached_rpc_sync: None,
+            cached_file_bytes: None,
+            cached_file_state: None,
             challenges: HashMap::new(),
         }
     }
@@ -139,9 +170,7 @@ impl ClockRuntimeInner {
     }
 
     fn current_unix_ms(&self) -> u64 {
-        let base = now_unix_ms() as i128;
-        let adjusted = base + i128::from(self.offset_ms);
-        u64::try_from(adjusted.max(0)).unwrap_or(u64::MAX)
+        adjusted_unix_ms(self.offset_ms)
     }
 
     fn age_seconds(&self) -> Option<u64> {
@@ -268,6 +297,212 @@ impl ClockStateService {
         Some(loaded)
     }
 
+    fn read_network_clock_state_cached(
+        &self,
+        guard: &mut ClockRuntimeInner,
+    ) -> Option<NetworkPersistedClockState> {
+        let path = self.network_state_fallback_path.as_deref()?;
+        let Ok(bytes) = read_bounded_bytes(path, 8192) else {
+            guard.cached_file_bytes = None;
+            guard.cached_file_state = None;
+            return None;
+        };
+        if guard.cached_file_bytes.as_deref() == Some(bytes.as_slice()) {
+            if let Some(ref cached) = guard.cached_file_state {
+                if cached.boot_id == guard.boot_id {
+                    return Some(cached.clone());
+                }
+            }
+        }
+        let Ok(loaded) = serde_json::from_slice::<NetworkPersistedClockState>(&bytes) else {
+            guard.cached_file_bytes = None;
+            guard.cached_file_state = None;
+            return None;
+        };
+        if loaded.schema != miro_ego_network::clock::CLOCK_STATE_SCHEMA
+            || loaded.boot_id != guard.boot_id
+        {
+            guard.cached_file_bytes = None;
+            guard.cached_file_state = None;
+            return None;
+        }
+        guard.cached_file_bytes = Some(bytes);
+        guard.cached_file_state = Some(loaded.clone());
+        Some(loaded)
+    }
+
+    fn update_rpc_sync_cache(
+        &self,
+        guard: &mut ClockRuntimeInner,
+        snap: &miro_ego_network::ClockStatusSnapshot,
+    ) {
+        match parse_sync_source(&snap.source) {
+            ClockSyncSource::Client => {
+                let offset_ms = if self.allow_kernel_ntp {
+                    0
+                } else {
+                    let sys_now = now_unix_ms() as i128;
+                    (i128::from(snap.unix_time_ms) - sys_now)
+                        .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                        as i64
+                };
+                guard.cached_rpc_sync = Some(CachedBootSync {
+                    boot_id: snap.boot_id.clone(),
+                    source: ClockSyncSource::Client,
+                    offset_ms,
+                    synchronized_at_ms: snap.synchronized_at_ms.or(Some(snap.unix_time_ms)),
+                });
+            }
+            ClockSyncSource::Ntp if !self.allow_kernel_ntp => {
+                let sys_now = now_unix_ms() as i128;
+                let offset_ms = (i128::from(snap.unix_time_ms) - sys_now)
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64;
+                guard.cached_rpc_sync = Some(CachedBootSync {
+                    boot_id: snap.boot_id.clone(),
+                    source: ClockSyncSource::Ntp,
+                    offset_ms,
+                    synchronized_at_ms: snap.synchronized_at_ms,
+                });
+            }
+            ClockSyncSource::Ntp => {
+                // Live `adjtimex(MOD_OFFSET=0)` is authoritative when `allow_kernel_ntp == true`.
+            }
+            ClockSyncSource::Unsynchronized => {
+                guard.cached_rpc_sync = None;
+            }
+        }
+    }
+
+    fn snapshot_with_ntp_probe(&self, ntp_probe: impl FnOnce() -> bool) -> ClockSyncSnapshot {
+        let mono_ns = monotonic_ns().unwrap_or(0);
+        let kernel_ntp = self.allow_kernel_ntp && ntp_probe();
+
+        // Standalone mode (no network RPC clients configured): purely in-process.
+        if self.network_probe_client.is_none() && self.network_mutation_client.is_none() {
+            if let Ok(guard) = self.inner.lock() {
+                let source = if guard.synced {
+                    ClockSyncSource::Client
+                } else if kernel_ntp {
+                    ClockSyncSource::Ntp
+                } else {
+                    ClockSyncSource::Unsynchronized
+                };
+                return ClockSyncSnapshot {
+                    boot_id: guard.boot_id.clone(),
+                    source,
+                    unix_time_ms: guard.current_unix_ms(),
+                    monotonic_ns: mono_ns,
+                    synchronized_at_ms: guard.synchronized_at_ms,
+                };
+            }
+            return ClockSyncSnapshot {
+                boot_id: read_linux_boot_id(),
+                source: if kernel_ntp {
+                    ClockSyncSource::Ntp
+                } else {
+                    ClockSyncSource::Unsynchronized
+                },
+                unix_time_ms: now_unix_ms(),
+                monotonic_ns: mono_ns,
+                synchronized_at_ms: None,
+            };
+        }
+
+        // RPC-backed daemon mode: prefer lock-free/in-process kernel NTP + boot-scoped cache +
+        // `<run_dir>/clock-state.json` so `start_capture` and `capture_readiness` never block on
+        // a synchronous Unix-socket RPC to `network-control`.
+        let mut should_try_rpc = false;
+        let fallback_boot_id = if let Ok(mut guard) = self.inner.lock() {
+            if kernel_ntp {
+                let unix_time_ms = now_unix_ms();
+                let synchronized_at_ms = guard
+                    .cached_rpc_sync
+                    .as_ref()
+                    .and_then(|c| c.synchronized_at_ms)
+                    .or_else(|| {
+                        guard
+                            .cached_file_state
+                            .as_ref()
+                            .filter(|s| s.boot_id == guard.boot_id)
+                            .map(|s| s.synchronized_at_ms)
+                    })
+                    .or_else(|| {
+                        (unix_time_ms >= miro_ego_network::clock::CLOCK_MIN_MS)
+                            .then_some(unix_time_ms)
+                    });
+                return ClockSyncSnapshot {
+                    boot_id: guard.boot_id.clone(),
+                    source: ClockSyncSource::Ntp,
+                    unix_time_ms,
+                    monotonic_ns: mono_ns,
+                    synchronized_at_ms,
+                };
+            }
+
+            if let Some(ref cached) = guard.cached_rpc_sync {
+                return ClockSyncSnapshot {
+                    boot_id: cached.boot_id.clone(),
+                    source: cached.source,
+                    unix_time_ms: adjusted_unix_ms(cached.offset_ms),
+                    monotonic_ns: mono_ns,
+                    synchronized_at_ms: cached.synchronized_at_ms,
+                };
+            }
+
+            if self.network_state_fallback_path.is_some() {
+                if let Some(net_st) = self.read_network_clock_state_cached(&mut guard) {
+                    return ClockSyncSnapshot {
+                        boot_id: net_st.boot_id,
+                        source: ClockSyncSource::Client,
+                        unix_time_ms: now_unix_ms(),
+                        monotonic_ns: mono_ns,
+                        synchronized_at_ms: Some(net_st.synchronized_at_ms),
+                    };
+                }
+                return ClockSyncSnapshot {
+                    boot_id: guard.boot_id.clone(),
+                    source: ClockSyncSource::Unsynchronized,
+                    unix_time_ms: now_unix_ms(),
+                    monotonic_ns: mono_ns,
+                    synchronized_at_ms: None,
+                };
+            }
+
+            // No `run_dir` was configured and no local sync is cached yet: fall back to RPC.
+            should_try_rpc = true;
+            guard.boot_id.clone()
+        } else {
+            read_linux_boot_id()
+        };
+
+        if should_try_rpc {
+            if let Some(ref rpc) = self.network_probe_client {
+                if let Ok(snap) = rpc.clock_status() {
+                    let source = parse_sync_source(&snap.source);
+                    if let Ok(mut guard) = self.inner.lock() {
+                        self.update_rpc_sync_cache(&mut guard, &snap);
+                    }
+                    return ClockSyncSnapshot {
+                        boot_id: snap.boot_id,
+                        source,
+                        unix_time_ms: snap.unix_time_ms,
+                        monotonic_ns: mono_ns,
+                        synchronized_at_ms: snap.synchronized_at_ms,
+                    };
+                }
+            }
+        }
+
+        ClockSyncSnapshot {
+            boot_id: fallback_boot_id,
+            source: ClockSyncSource::Unsynchronized,
+            unix_time_ms: now_unix_ms(),
+            monotonic_ns: mono_ns,
+            synchronized_at_ms: None,
+        }
+    }
+
     fn local_source(&self, guard: &ClockRuntimeInner) -> ClockSyncSource {
         if guard.synced {
             ClockSyncSource::Client
@@ -285,6 +520,7 @@ impl ClockStateService {
                     let mut guard = self.inner.lock().map_err(|_| {
                         ApiError::internal("clock_poisoned", "clock state mutex poisoned")
                     })?;
+                    self.update_rpc_sync_cache(&mut guard, &snap);
                     let (challenge, expires_in_ms) = if inspect {
                         (
                             Value::String(guard.issue_challenge(principal_id, true)),
@@ -399,6 +635,7 @@ impl ClockStateService {
                 .clock_sync(unix_time_ms, replace)
                 .map_err(map_clock_rpc_error)?;
             if let Ok(mut guard) = self.inner.lock() {
+                self.update_rpc_sync_cache(&mut guard, &snap);
                 if snap.source != "unsynchronized" {
                     let sys_now = now_unix_ms() as i128;
                     guard.offset_ms = (i128::from(snap.unix_time_ms) - sys_now)
@@ -466,55 +703,7 @@ impl ClockStateService {
 
 impl ClockSyncProbe for ClockStateService {
     fn snapshot(&self) -> ClockSyncSnapshot {
-        let mono_ns = monotonic_ns().unwrap_or(0);
-        if let Some(ref rpc) = self.network_probe_client {
-            if let Ok(snap) = rpc.clock_status() {
-                let source = match snap.source.as_str() {
-                    "ntp" => ClockSyncSource::Ntp,
-                    "client" => ClockSyncSource::Client,
-                    _ => ClockSyncSource::Unsynchronized,
-                };
-                return ClockSyncSnapshot {
-                    boot_id: snap.boot_id,
-                    source,
-                    unix_time_ms: snap.unix_time_ms,
-                    monotonic_ns: mono_ns,
-                    synchronized_at_ms: snap.synchronized_at_ms,
-                };
-            }
-        }
-        if let Ok(guard) = self.inner.lock() {
-            if let Some(net_st) = self.read_network_clock_state_fallback(&guard.boot_id) {
-                let source = if self.allow_kernel_ntp && is_kernel_ntp_synchronized() {
-                    ClockSyncSource::Ntp
-                } else {
-                    ClockSyncSource::Client
-                };
-                return ClockSyncSnapshot {
-                    boot_id: net_st.boot_id,
-                    source,
-                    unix_time_ms: now_unix_ms(),
-                    monotonic_ns: mono_ns,
-                    synchronized_at_ms: Some(net_st.synchronized_at_ms),
-                };
-            }
-            let source = self.local_source(&guard);
-            ClockSyncSnapshot {
-                boot_id: guard.boot_id.clone(),
-                source,
-                unix_time_ms: guard.current_unix_ms(),
-                monotonic_ns: mono_ns,
-                synchronized_at_ms: guard.synchronized_at_ms,
-            }
-        } else {
-            ClockSyncSnapshot {
-                boot_id: read_linux_boot_id(),
-                source: ClockSyncSource::Unsynchronized,
-                unix_time_ms: now_unix_ms(),
-                monotonic_ns: mono_ns,
-                synchronized_at_ms: None,
-            }
-        }
+        self.snapshot_with_ntp_probe(is_kernel_ntp_synchronized)
     }
 }
 
@@ -582,5 +771,202 @@ mod tests {
         assert!(svc.status_blocking("p1", false).is_err());
 
         fs::remove_dir_all(run_dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_reads_local_run_dir_and_ntp_without_touching_rpc_socket() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let run_dir = std::env::temp_dir().join(format!(
+            "miro-ego-cli-clock-local-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&run_dir).unwrap();
+
+        let sock_path = run_dir.join("counting.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let accepts_bg = Arc::clone(&accepts);
+        let handle = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                if let Ok((_stream, _)) = listener.accept() {
+                    accepts_bg.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let boot_id = read_linux_boot_id();
+        let svc = ClockStateService::new(
+            Some(run_dir.clone()),
+            Some(NetworkRpcClient::new(&sock_path).with_timeout(Duration::from_millis(200))),
+            None,
+            true,
+        );
+
+        // 1. Before sync & without NTP: local fast path returns Unsynchronized with 0 RPC calls.
+        let s0 = svc.snapshot_with_ntp_probe(|| false);
+        assert_eq!(s0.source, ClockSyncSource::Unsynchronized);
+        assert_eq!(s0.boot_id, boot_id);
+        assert_eq!(accepts.load(Ordering::SeqCst), 0);
+
+        // 2. Write valid boot-scoped clock-state.json -> Client sync with 0 RPC calls.
+        let doc = json!({
+            "schema": miro_ego_network::clock::CLOCK_STATE_SCHEMA,
+            "boot_id": boot_id,
+            "synchronized_at_ms": 1_765_000_000_000_u64,
+            "synchronized_mono_ns": 2_000_000_000_u64,
+        });
+        fs::write(
+            run_dir.join("clock-state.json"),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+        let s1 = svc.snapshot_with_ntp_probe(|| false);
+        assert_eq!(s1.source, ClockSyncSource::Client);
+        assert_eq!(s1.synchronized_at_ms, Some(1_765_000_000_000));
+        // Second call hits cached file bytes without re-parsing or hitting RPC.
+        let s2 = svc.snapshot_with_ntp_probe(|| false);
+        assert_eq!(s2.source, ClockSyncSource::Client);
+        assert_eq!(s2.synchronized_at_ms, Some(1_765_000_000_000));
+        assert_eq!(accepts.load(Ordering::SeqCst), 0);
+
+        // 3. Client -> NTP transition: kernel NTP takes precedence immediately with 0 RPC calls.
+        let s_ntp = svc.snapshot_with_ntp_probe(|| true);
+        assert_eq!(s_ntp.source, ClockSyncSource::Ntp);
+        assert_eq!(s_ntp.synchronized_at_ms, Some(1_765_000_000_000));
+        assert_eq!(accepts.load(Ordering::SeqCst), 0);
+
+        // 4. NTP -> Client transition if kernel loses NTP discipline: client state still valid!
+        let s_back = svc.snapshot_with_ntp_probe(|| false);
+        assert_eq!(s_back.source, ClockSyncSource::Client);
+        assert_eq!(accepts.load(Ordering::SeqCst), 0);
+
+        stop.store(true, Ordering::Release);
+        let _ = handle.join();
+        fs::remove_dir_all(run_dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_caches_rpc_sync_when_run_dir_is_absent_and_updates_on_sync_blocking() {
+        use miro_ego_network::{
+            AuthoritativeNetworkController, CommandOutput, CommandRunner, ControllerConfig,
+            MockSystemClockBackend, NetworkResult, NetworkRpcServer, NetworkStateStore,
+            NmcliBackend, RpcServerConfig,
+        };
+        use std::sync::Arc;
+
+        struct EmptyRunner;
+        impl CommandRunner for EmptyRunner {
+            fn run(
+                &self,
+                _program: &str,
+                _args: &[&str],
+                _timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-cli-clock-rpc-cache-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("profiles")).unwrap();
+        fs::create_dir_all(root.join("net-run")).unwrap();
+
+        let sock = root.join("net.sock");
+        let mock_clock = Arc::new(MockSystemClockBackend::new(
+            "22222222-3333-4444-8555-666666666666",
+            1_764_000_000_000,
+            10_000_000_000,
+        ));
+        let backend = NmcliBackend::new(
+            Arc::new(EmptyRunner),
+            root.join("profiles"),
+            "wlan0",
+            "eth0",
+        );
+        let state = NetworkStateStore::open_or_init(root.join("state.json")).unwrap();
+        let ctrl = Arc::new(
+            AuthoritativeNetworkController::new(
+                backend,
+                state,
+                ControllerConfig::new("rdk-x5-clk-cache", root.join("net-run"))
+                    .with_clock_backend(mock_clock),
+            )
+            .unwrap(),
+        );
+        let server =
+            NetworkRpcServer::bind(&sock, Arc::clone(&ctrl), RpcServerConfig::default()).unwrap();
+
+        // Construct ClockStateService WITHOUT run_dir so snapshot falls back to RPC until synced.
+        let svc = ClockStateService::new(
+            None,
+            Some(NetworkRpcClient::new(&sock).with_timeout(Duration::from_secs(2))),
+            Some(NetworkRpcClient::new(&sock).with_timeout(Duration::from_secs(2))),
+            false,
+        );
+
+        assert_eq!(svc.snapshot().source, ClockSyncSource::Unsynchronized);
+
+        // Sync via `status_blocking` + `sync_blocking` -> populates in-memory boot cache.
+        let st = svc.status_blocking("p1", false).unwrap();
+        let challenge = st["challenge"].as_str().unwrap();
+        let synced = svc
+            .sync_blocking("p1", challenge, 1_764_500_000_000, false, || Ok(()))
+            .unwrap();
+        assert_eq!(synced["source"], "client");
+
+        // Shut down RPC server completely -> `snapshot()` must still return cached `Client` sync
+        // purely from in-memory cache with zero RPC!
+        server.shutdown();
+        let cached_snap = svc.snapshot();
+        assert_eq!(cached_snap.source, ClockSyncSource::Client);
+        assert_eq!(cached_snap.boot_id, "22222222-3333-4444-8555-666666666666");
+        assert_eq!(cached_snap.synchronized_at_ms, Some(1_764_500_000_000));
+
+        // Also test a second ClockStateService without `run_dir` where sync happens externally on
+        // the server: `snapshot()` falls back to RPC once, caches the synced result, and continues
+        // serving it from memory even after the server shuts down.
+        let sock2 = root.join("net2.sock");
+        let server2 =
+            NetworkRpcServer::bind(&sock2, Arc::clone(&ctrl), RpcServerConfig::default()).unwrap();
+        let svc2 = ClockStateService::new(
+            None,
+            Some(NetworkRpcClient::new(&sock2).with_timeout(Duration::from_secs(2))),
+            None,
+            false,
+        );
+        let fallback_snap = svc2.snapshot();
+        assert_eq!(fallback_snap.source, ClockSyncSource::Client);
+        assert_eq!(fallback_snap.synchronized_at_ms, Some(1_764_500_000_000));
+        server2.shutdown();
+        let cached_after_fallback = svc2.snapshot();
+        assert_eq!(cached_after_fallback.source, ClockSyncSource::Client);
+        assert_eq!(
+            cached_after_fallback.boot_id,
+            "22222222-3333-4444-8555-666666666666"
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

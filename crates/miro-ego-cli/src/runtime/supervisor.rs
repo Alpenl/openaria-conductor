@@ -18,6 +18,21 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_NETWORK_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_NETWORK_ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const DEFAULT_NETWORK_RECORDING_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Select Task 4 network poll interval based on transaction activity and capture phase:
+/// - `250 ms` while a network mutation transaction is active (responsive SSE updates),
+/// - `5 s` during `Recording` / `Paused` (network mutations are prohibited; cuts background fork/exec jitter),
+/// - `1 s` while idle or transitioning.
+fn network_poll_interval(tx_active: bool, phase: Option<CapturePhase>) -> Duration {
+    if tx_active {
+        DEFAULT_NETWORK_ACTIVE_POLL_INTERVAL
+    } else if matches!(phase, Some(CapturePhase::Recording | CapturePhase::Paused)) {
+        DEFAULT_NETWORK_RECORDING_POLL_INTERVAL
+    } else {
+        DEFAULT_NETWORK_IDLE_POLL_INTERVAL
+    }
+}
 
 /// Serve a [`BoundDaemon`] together with its background supervisor tasks until `shutdown` fires,
 /// then gracefully drain HTTP connections, seal any active capture, flush audit logs, mark the
@@ -148,11 +163,14 @@ where
         }
     });
 
-    // Task 4: Background network status poller feeding live `/api/v1/network/events` SSE subscribers
-    // and refreshing `NativeCaptureBackend`'s non-blocking network observation cache.
+    // Task 4: Background network status poller feeding live `/api/v1/network/events` SSE subscribers,
+    // refreshing `ProductionGatewayBackend`'s cached controller health, and refreshing
+    // `NativeCaptureBackend`'s non-blocking network observation cache.
     let net_native_cam = backend.native_capture().cloned();
     let net_poll_task = backend.network_probe_client().map(|probe_client| {
         let net_buf = backend.network_event_buffer();
+        let net_backend = Arc::clone(&backend);
+        let net_coord = Arc::clone(backend.coordinator());
         let dev_id = backend.config.device_config.device.device_id.clone();
         let listen_port = backend.config.device_config.listen.port;
         let mdns_scheme = backend.config.mdns_scheme();
@@ -168,6 +186,7 @@ where
                         match polled {
                             Ok(Ok(st)) => {
                                 had_live_status = true;
+                                net_backend.set_network_controller_healthy(true);
                                 if let Some(ref native) = net_native_cam {
                                     native.refresh_cached_network_status(Some(&st));
                                 }
@@ -179,13 +198,11 @@ where
                                     mdns_scheme,
                                 );
                                 let _ = net_buf.observe(val);
-                                next_delay = if tx_active {
-                                    DEFAULT_NETWORK_ACTIVE_POLL_INTERVAL
-                                } else {
-                                    DEFAULT_NETWORK_IDLE_POLL_INTERVAL
-                                };
+                                next_delay =
+                                    network_poll_interval(tx_active, net_coord.phase().ok());
                             }
                             _ => {
+                                net_backend.set_network_controller_healthy(false);
                                 if let Some(ref native) = net_native_cam {
                                     native.refresh_cached_network_status(None);
                                 }
@@ -199,7 +216,7 @@ where
                                     );
                                     let _ = net_buf.observe(val);
                                 }
-                                next_delay = DEFAULT_NETWORK_IDLE_POLL_INTERVAL;
+                                next_delay = network_poll_interval(false, net_coord.phase().ok());
                             }
                         }
                     }
@@ -495,5 +512,57 @@ pub async fn wait_for_termination_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = sigterm => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_poll_interval_adapts_to_tx_activity_and_capture_phase() {
+        // Active network transaction always polls at 250 ms for responsive SSE updates.
+        for phase in [
+            None,
+            Some(CapturePhase::Idle),
+            Some(CapturePhase::Starting),
+            Some(CapturePhase::Recording),
+            Some(CapturePhase::Paused),
+            Some(CapturePhase::Stopping),
+        ] {
+            assert_eq!(
+                network_poll_interval(true, phase),
+                Duration::from_millis(250),
+                "tx_active=true must keep 250ms poll for phase={phase:?}"
+            );
+        }
+
+        // Active Recording / Paused relaxes background polling to 5 s.
+        assert_eq!(
+            network_poll_interval(false, Some(CapturePhase::Recording)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            network_poll_interval(false, Some(CapturePhase::Paused)),
+            Duration::from_secs(5)
+        );
+
+        // Idle & non-recording phases keep the 1 s poll cadence.
+        for phase in [
+            None,
+            Some(CapturePhase::Idle),
+            Some(CapturePhase::Starting),
+            Some(CapturePhase::Stopping),
+            Some(CapturePhase::Recovering),
+            Some(CapturePhase::Deleting),
+            Some(CapturePhase::Failed),
+            Some(CapturePhase::Closing),
+        ] {
+            assert_eq!(
+                network_poll_interval(false, phase),
+                Duration::from_secs(1),
+                "tx_active=false must use 1s poll for phase={phase:?}"
+            );
+        }
     }
 }
