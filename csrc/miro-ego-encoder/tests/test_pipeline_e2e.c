@@ -5,6 +5,7 @@
 #include "mock_hobot_sdk.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -231,14 +232,21 @@ static void test_pipeline_multi_fragment(int hevc, int has_audio, const miro_ego
 
     assert(miro_ego_pipeline_finish(pipeline) == 0);
     assert(!miro_ego_pipeline_failed(pipeline));
+    /* Overlapped codec teardown: JPU + Left/Right VPU are already released inside finish(),
+     * before pipeline_close() is called, and pipeline_close() never double-stops them. */
+    assert(mock_hobot_codec_init_count() == 3ULL);
+    assert(mock_hobot_codec_release_count() == 3ULL);
 
     miro_ego_pipeline_stats_t st;
     miro_ego_pipeline_stats(pipeline, &st);
     assert(st.offered == 8 && st.submitted == 8 && st.decoded == 8);
     assert(st.encoded[0] == 8 && st.encoded[1] == 8 && st.muxed_frames == 8);
     assert(st.fragments_written == 3 && st.total_ticks == sample_pos);
+    /* Tail fragment + mfra share a single fdatasync: 2 full frags + 1 merged tail+mfra = 3! */
+    assert(st.fdatasync_count == 3ULL);
 
     miro_ego_pipeline_close(pipeline);
+    assert(mock_hobot_codec_release_count() == 3ULL);
 
     assert(col.frag_count == 3);
     assert(col.sealed_count == 1);
@@ -619,10 +627,39 @@ static void test_pipeline_exact_boundary_and_zero_frame_lazy_open(void)
     }
     assert(miro_ego_pipeline_finish(pipeline) == 0);
     assert(!miro_ego_pipeline_failed(pipeline));
+    miro_ego_pipeline_stats_t exact_st;
+    miro_ego_pipeline_stats(pipeline, &exact_st);
+    assert(exact_st.fragments_written == 2ULL);
+    /* Exact boundary: 2 full fragments synced by writer_thread + 1 mfra sync = 3. */
+    assert(exact_st.fdatasync_count == 3ULL);
     miro_ego_pipeline_close(pipeline);
 
     assert(col.frag_count == 2 && col.sealed_count == 1);
     cleanup_dir(dir);
+
+    /* Single-frame session: only tail fragment + mfra -> merged into ONE single fdatasync! */
+    char one_dir[] = "/tmp/miro_ego_one_frame_XXXXXX";
+    assert(mkdtemp(one_dir) != NULL);
+    mock_hobot_reset(&mock);
+    cfg.out_dir = one_dir;
+    memset(&col, 0, sizeof(col));
+    pipeline = NULL;
+    assert(miro_ego_pipeline_open(&cfg, collect_fragment, collect_sealed, &col,
+                                  &pipeline, err, sizeof(err)) == 0);
+    assert(miro_ego_pipeline_submit(pipeline, fake_jpeg, sizeof(fake_jpeg), 500) == 0);
+    assert(miro_ego_pipeline_finish(pipeline) == 0);
+    assert(!miro_ego_pipeline_failed(pipeline));
+    miro_ego_pipeline_stats_t one_st;
+    miro_ego_pipeline_stats(pipeline, &one_st);
+    assert(one_st.muxed_frames == 1ULL && one_st.fragments_written == 1ULL);
+    assert(one_st.fdatasync_count == 1ULL);
+    miro_ego_pipeline_close(pipeline);
+    assert(col.frag_count == 1 && col.sealed_count == 1);
+    char one_mp4[512];
+    snprintf(one_mp4, sizeof(one_mp4), "%s/session.mp4", one_dir);
+    verify_file_sha256(one_mp4, col.sealed_bytes, col.sealed_sha256);
+    verify_file_boxes(one_mp4, 0, 0);
+    cleanup_dir(one_dir);
 
     /* Zero-frame session must finish cleanly without creating session.mp4. */
     char zero_dir[] = "/tmp/miro_ego_lazy_zero_XXXXXX";
@@ -794,6 +831,445 @@ static void test_pipeline_vbr_config_and_transient_backpressure(void)
     }
 }
 
+static void assert_no_open_fds_under(pid_t pid, const char *dir_prefix)
+{
+    char fd_dir_path[128];
+    snprintf(fd_dir_path, sizeof(fd_dir_path), "/proc/%d/fd", (int)pid);
+    DIR *dir = opendir(fd_dir_path);
+    assert(dir != NULL);
+    const size_t prefix_len = strlen(dir_prefix);
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] == '.') {
+            continue;
+        }
+        char link_path[512];
+        char target[512];
+        snprintf(link_path, sizeof(link_path), "%s/%s", fd_dir_path, ent->d_name);
+        ssize_t n = readlink(link_path, target, sizeof(target) - 1u);
+        if (n > 0) {
+            target[n] = '\0';
+            assert(strncmp(target, dir_prefix, prefix_len) != 0);
+        }
+    }
+    closedir(dir);
+}
+
+static void test_warm_codecs_handoff_and_mismatch_reconfig(void)
+{
+    char dir1[] = "/tmp/miro_ego_warm1_XXXXXX";
+    char dir2[] = "/tmp/miro_ego_warm2_XXXXXX";
+    assert(mkdtemp(dir1) != NULL && mkdtemp(dir2) != NULL);
+
+    mock_hobot_config_t mock = {
+        .sbs_width = 64,
+        .height = 32,
+        .intra_period = 3,
+        .emit_stdout_noise = 0,
+    };
+    mock_hobot_reset(&mock);
+
+    miro_ego_pipeline_config_t base_cfg = {
+        .sbs_width = 64,
+        .height = 32,
+        .fps = 30,
+        .bitrate_kbps = 4096,
+        .hevc = 0,
+        .rate_control = 0,
+        .intra_period = 3,
+        .min_qp = 18,
+        .max_qp = 40,
+        .intra_qp = 22,
+        .initial_qp = 24,
+        .vbv_ms = 2000,
+        .fragment_frames = 3,
+        .timescale = 48000,
+        .audio_tracks = 0,
+        .out_dir = NULL, /* SafeSwap: warm codec creation requires no /data path */
+        .output_file = "session.mp4",
+    };
+
+    miro_ego_warm_codecs_t *warm = NULL;
+    char err[256] = {0};
+    assert(miro_ego_warm_codecs_create(&base_cfg, &warm, err, sizeof(err)) == 0);
+    assert(warm != NULL);
+    assert(mock_hobot_codec_init_count() == 3ULL);
+    assert(mock_hobot_codec_release_count() == 0ULL);
+
+    /* Matching config adopts warm codecs with ZERO additional codec inits. */
+    miro_ego_pipeline_config_t match_cfg = base_cfg;
+    match_cfg.out_dir = dir1;
+    match_cfg.audio_tracks = 1; /* audio change does NOT invalidate warm video codecs */
+    frag_collector_t col = {0};
+    miro_ego_pipeline_t *pipeline = NULL;
+    int warm_hit = 0;
+    assert(miro_ego_pipeline_open_with_warm(&match_cfg, &warm, &warm_hit,
+                                            collect_fragment, collect_sealed, &col,
+                                            &pipeline, err, sizeof(err)) == 0);
+    assert(warm == NULL && warm_hit == 1);
+    assert(mock_hobot_codec_init_count() == 3ULL);
+    uint8_t fake_jpeg[64];
+    memset(fake_jpeg, 0xd8, sizeof(fake_jpeg));
+    for (int i = 0; i < 4; i += 1) {
+        fake_jpeg[0] = (uint8_t)i;
+        assert(miro_ego_pipeline_submit(pipeline, fake_jpeg, sizeof(fake_jpeg), 500) == 0);
+    }
+    assert(miro_ego_pipeline_finish(pipeline) == 0);
+    assert(mock_hobot_codec_release_count() == 3ULL);
+    miro_ego_pipeline_close(pipeline);
+    assert(mock_hobot_codec_release_count() == 3ULL);
+    assert(col.sealed_count == 1);
+
+    /* Mismatched config (HEVC + bitrate change) destroys old warm codecs and opens fresh ones. */
+    assert(miro_ego_warm_codecs_create(&base_cfg, &warm, err, sizeof(err)) == 0);
+    assert(mock_hobot_codec_init_count() == 6ULL);
+    miro_ego_pipeline_config_t hevc_cfg = base_cfg;
+    hevc_cfg.out_dir = dir2;
+    hevc_cfg.hevc = 1;
+    hevc_cfg.bitrate_kbps = 8192;
+    memset(&col, 0, sizeof(col));
+    pipeline = NULL;
+    warm_hit = 1;
+    assert(miro_ego_pipeline_open_with_warm(&hevc_cfg, &warm, &warm_hit,
+                                            collect_fragment, collect_sealed, &col,
+                                            &pipeline, err, sizeof(err)) == 0);
+    assert(warm == NULL && warm_hit == 0);
+    assert(mock_hobot_codec_release_count() == 6ULL);
+    assert(mock_hobot_codec_init_count() == 9ULL);
+    for (int i = 0; i < 3; i += 1) {
+        fake_jpeg[0] = (uint8_t)i;
+        assert(miro_ego_pipeline_submit(pipeline, fake_jpeg, sizeof(fake_jpeg), 500) == 0);
+    }
+    assert(miro_ego_pipeline_finish(pipeline) == 0);
+    miro_ego_pipeline_close(pipeline);
+    assert(mock_hobot_codec_release_count() == 9ULL);
+    assert(col.sealed_count == 1);
+    char mp4_2[512];
+    snprintf(mp4_2, sizeof(mp4_2), "%s/session.mp4", dir2);
+    verify_file_sha256(mp4_2, col.sealed_bytes, col.sealed_sha256);
+    verify_file_boxes(mp4_2, 1, 0);
+
+    cleanup_dir(dir1);
+    cleanup_dir(dir2);
+}
+
+static void write_ctrl_line(int fd, const char *line)
+{
+    size_t len = strlen(line);
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t n = write(fd, line + off, len - off);
+        assert(n > 0);
+        off += (size_t)n;
+    }
+}
+
+static void test_cli_persistent_multisession_param_change_and_abort(void)
+{
+    char root_dir[] = "/tmp/miro_ego_persist_XXXXXX";
+    assert(mkdtemp(root_dir) != NULL);
+    char dir1[512], dir2[512], dir3[512], dir4[512], dir5[512];
+    snprintf(dir1, sizeof(dir1), "%s/s1", root_dir);
+    snprintf(dir2, sizeof(dir2), "%s/s2", root_dir);
+    snprintf(dir3, sizeof(dir3), "%s/s3", root_dir);
+    snprintf(dir4, sizeof(dir4), "%s/s4", root_dir);
+    snprintf(dir5, sizeof(dir5), "%s/s5", root_dir);
+
+    int shm_fd = memfd_create("miro-ego-persist-shm", 0);
+    int kick_fd = eventfd(0, EFD_NONBLOCK);
+    int done_fd = eventfd(0, EFD_NONBLOCK);
+    assert(shm_fd >= 0 && kick_fd >= 0 && done_fd >= 0);
+
+    miro_ego_shm_ring_t producer;
+    char err[128] = {0};
+    assert(miro_ego_shm_ring_init_fd(&producer, shm_fd, kick_fd, done_fd,
+                                     8u, 16384u, err, sizeof(err)) == 0);
+
+    int in_pipe[2], out_pipe[2], err_pipe[2];
+    assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0 && pipe(err_pipe) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        close(err_pipe[0]);
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+        close(err_pipe[1]);
+
+        char shm_s[16], kick_s[16], done_s[16];
+        snprintf(shm_s, sizeof(shm_s), "%d", shm_fd);
+        snprintf(kick_s, sizeof(kick_s), "%d", kick_fd);
+        snprintf(done_s, sizeof(done_s), "%d", done_fd);
+
+        execl("./tests/build/miro-ego-encoder-mock", "miro-ego-encoder-mock",
+              "--persistent",
+              "--width", "64",
+              "--height", "32",
+              "--fps", "30",
+              "--bitrate-kbps", "4096",
+              "--codec", "h264",
+              "--rc-mode", "cbr",
+              "--intra-period", "3",
+              "--fragment-frames", "3",
+              "--timescale", "48000",
+              "--audio-tracks", "1",
+              "--shm-fd", shm_s,
+              "--kick-fd", kick_s,
+              "--done-fd", done_s,
+              (char *)NULL);
+        _exit(127);
+    }
+
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+
+    FILE *out_fp = fdopen(out_pipe[0], "r");
+    assert(out_fp != NULL);
+    char line[2048];
+
+    /* 0. Boot ready with ZERO handles under root_dir */
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"ready\"") != NULL);
+    assert_no_open_fds_under(pid, root_dir);
+
+    uint8_t jpeg[128];
+    uint8_t pcm[1600 * 4];
+    memset(jpeg, 0xaa, sizeof(jpeg));
+    memset(pcm, 0x22, sizeof(pcm));
+
+    /* 1. Session 1: matching default H.264 params -> warm_hit=true, 5 frames (1 full + 1 tail) */
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd),
+             "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"session.mp4\","
+             "\"audio_tracks\":1,\"fragment_frames\":3}\n",
+             dir1);
+    write_ctrl_line(in_pipe[1], cmd);
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+    assert(strstr(line, "\"warm_hit\":true") != NULL);
+
+    for (uint64_t seq = 0; seq < 5u; seq += 1u) {
+        jpeg[0] = (uint8_t)seq;
+        const char *meta = "{\"seq\":0}";
+        assert(miro_ego_shm_ring_push_bundle(
+                   &producer, jpeg, sizeof(jpeg),
+                   pcm, (uint32_t)sizeof(pcm),
+                   (const uint8_t *)meta, (uint32_t)strlen(meta),
+                   seq, seq * 33333000ULL, seq * 1600ULL, 1600u, 5000) == MIRO_EGO_SHM_OK);
+    }
+    assert(miro_ego_shm_ring_set_eof(&producer) == MIRO_EGO_SHM_OK);
+
+    int frags = 0, sealed = 0, done = 0;
+    while (fgets(line, sizeof(line), out_fp) != NULL) {
+        assert(strstr(line, "mock-hobot-sdk") == NULL);
+        if (strstr(line, "\"event\":\"fragment\"") != NULL) {
+            frags += 1;
+        } else if (strstr(line, "\"event\":\"sealed\"") != NULL) {
+            char sha[MIRO_EGO_SHA256_HEX_LEN];
+            extract_json_str(line, "sha256", sha, sizeof(sha));
+            unsigned long long bytes = extract_json_u64(line, "bytes");
+            assert(extract_json_u64(line, "frames") == 5ULL);
+            char mp4[600];
+            snprintf(mp4, sizeof(mp4), "%s/session.mp4", dir1);
+            verify_file_sha256(mp4, bytes, sha);
+            verify_file_boxes(mp4, 0, 1);
+            sealed += 1;
+        } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+            assert(extract_json_u64(line, "muxed_frames") == 5ULL);
+            assert(extract_json_u64(line, "fragments_written") == 2ULL);
+            assert(extract_json_u64(line, "fdatasync_count") == 2ULL);
+            done += 1;
+            break;
+        }
+    }
+    assert(frags == 2 && sealed == 1 && done == 1);
+    assert_no_open_fds_under(pid, root_dir);
+
+    /* 2. Session 2: immediate back-to-back start with matching video params (audio_tracks=0)
+     *    waits for background re-warm -> warm_hit=true and clean IDR on frame 0! */
+    assert(miro_ego_shm_ring_reset(&producer) == MIRO_EGO_SHM_OK);
+    snprintf(cmd, sizeof(cmd),
+             "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"session.mp4\","
+             "\"audio_tracks\":0,\"fragment_frames\":3}\n",
+             dir2);
+    write_ctrl_line(in_pipe[1], cmd);
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+    assert(strstr(line, "\"warm_hit\":true") != NULL);
+
+    for (uint64_t seq = 0; seq < 4u; seq += 1u) {
+        jpeg[0] = (uint8_t)(seq + 10u);
+        assert(miro_ego_shm_ring_push(&producer, jpeg, sizeof(jpeg),
+                                      seq, seq * 33333000ULL, 0u, 5000) == MIRO_EGO_SHM_OK);
+    }
+    assert(miro_ego_shm_ring_set_eof(&producer) == MIRO_EGO_SHM_OK);
+
+    frags = sealed = done = 0;
+    while (fgets(line, sizeof(line), out_fp) != NULL) {
+        if (strstr(line, "\"event\":\"fragment\"") != NULL) {
+            frags += 1;
+        } else if (strstr(line, "\"event\":\"sealed\"") != NULL) {
+            char sha[MIRO_EGO_SHA256_HEX_LEN];
+            extract_json_str(line, "sha256", sha, sizeof(sha));
+            unsigned long long bytes = extract_json_u64(line, "bytes");
+            assert(extract_json_u64(line, "frames") == 4ULL);
+            char mp4[600];
+            snprintf(mp4, sizeof(mp4), "%s/session.mp4", dir2);
+            verify_file_sha256(mp4, bytes, sha);
+            verify_file_boxes(mp4, 0, 0);
+            sealed += 1;
+        } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+            assert(extract_json_u64(line, "muxed_frames") == 4ULL);
+            done += 1;
+            break;
+        }
+    }
+    assert(frags == 2 && sealed == 1 && done == 1);
+    assert_no_open_fds_under(pid, root_dir);
+
+    /* 3. Session 3: param change (HEVC + VBR + bitrate 8192 + intra_period 6) -> warm_hit=false */
+    assert(miro_ego_shm_ring_reset(&producer) == MIRO_EGO_SHM_OK);
+    snprintf(cmd, sizeof(cmd),
+             "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"session.mp4\","
+             "\"codec\":\"hevc\",\"rc_mode\":\"vbr\",\"bitrate_kbps\":8192,"
+             "\"intra_period\":6,\"fragment_frames\":6,\"audio_tracks\":0}\n",
+             dir3);
+    write_ctrl_line(in_pipe[1], cmd);
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+    assert(strstr(line, "\"warm_hit\":false") != NULL);
+
+    for (uint64_t seq = 0; seq < 6u; seq += 1u) {
+        jpeg[0] = (uint8_t)(seq + 20u);
+        assert(miro_ego_shm_ring_push(&producer, jpeg, sizeof(jpeg),
+                                      seq, seq * 33333000ULL, 0u, 5000) == MIRO_EGO_SHM_OK);
+    }
+    assert(miro_ego_shm_ring_set_eof(&producer) == MIRO_EGO_SHM_OK);
+
+    frags = sealed = done = 0;
+    while (fgets(line, sizeof(line), out_fp) != NULL) {
+        if (strstr(line, "\"event\":\"fragment\"") != NULL) {
+            frags += 1;
+        } else if (strstr(line, "\"event\":\"sealed\"") != NULL) {
+            char sha[MIRO_EGO_SHA256_HEX_LEN];
+            extract_json_str(line, "sha256", sha, sizeof(sha));
+            unsigned long long bytes = extract_json_u64(line, "bytes");
+            assert(extract_json_u64(line, "frames") == 6ULL);
+            char mp4[600];
+            snprintf(mp4, sizeof(mp4), "%s/session.mp4", dir3);
+            verify_file_sha256(mp4, bytes, sha);
+            verify_file_boxes(mp4, 1, 0);
+            sealed += 1;
+        } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+            assert(extract_json_u64(line, "muxed_frames") == 6ULL);
+            done += 1;
+            break;
+        }
+    }
+    assert(frags == 1 && sealed == 1 && done == 1);
+    assert_no_open_fds_under(pid, root_dir);
+
+    /* 4. Session 4: mid-session abort_session (matching HEVC -> warm_hit=true), no sealed event,
+     *    zero /data FDs left open, worker stays alive and background re-warms! */
+    assert(miro_ego_shm_ring_reset(&producer) == MIRO_EGO_SHM_OK);
+    snprintf(cmd, sizeof(cmd),
+             "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"session.mp4\","
+             "\"codec\":\"hevc\",\"rc_mode\":\"vbr\",\"bitrate_kbps\":8192,"
+             "\"intra_period\":6,\"fragment_frames\":6,\"audio_tracks\":0}\n",
+             dir4);
+    write_ctrl_line(in_pipe[1], cmd);
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+    assert(strstr(line, "\"warm_hit\":true") != NULL);
+
+    for (uint64_t seq = 0; seq < 2u; seq += 1u) {
+        jpeg[0] = (uint8_t)(seq + 30u);
+        assert(miro_ego_shm_ring_push(&producer, jpeg, sizeof(jpeg),
+                                      seq, seq * 33333000ULL, 0u, 5000) == MIRO_EGO_SHM_OK);
+    }
+    write_ctrl_line(in_pipe[1], "{\"cmd\":\"abort_session\"}\n");
+
+    int saw_abort_err = 0;
+    sealed = done = 0;
+    while (fgets(line, sizeof(line), out_fp) != NULL) {
+        if (strstr(line, "\"event\":\"error\"") != NULL &&
+            strstr(line, "\"session_aborted\"") != NULL) {
+            saw_abort_err += 1;
+        } else if (strstr(line, "\"event\":\"sealed\"") != NULL) {
+            sealed += 1;
+        } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+            done += 1;
+            break;
+        }
+    }
+    assert(saw_abort_err == 1 && sealed == 0 && done == 1);
+    assert_no_open_fds_under(pid, root_dir);
+
+    /* 5. Session 5: recovery after mid-session abort seals cleanly on the SAME persistent worker! */
+    assert(miro_ego_shm_ring_reset(&producer) == MIRO_EGO_SHM_OK);
+    snprintf(cmd, sizeof(cmd),
+             "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"session.mp4\","
+             "\"codec\":\"hevc\",\"rc_mode\":\"vbr\",\"bitrate_kbps\":8192,"
+             "\"intra_period\":6,\"fragment_frames\":6,\"audio_tracks\":0}\n",
+             dir5);
+    write_ctrl_line(in_pipe[1], cmd);
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+    assert(strstr(line, "\"warm_hit\":true") != NULL);
+
+    for (uint64_t seq = 0; seq < 3u; seq += 1u) {
+        jpeg[0] = (uint8_t)(seq + 40u);
+        assert(miro_ego_shm_ring_push(&producer, jpeg, sizeof(jpeg),
+                                      seq, seq * 33333000ULL, 0u, 5000) == MIRO_EGO_SHM_OK);
+    }
+    assert(miro_ego_shm_ring_set_eof(&producer) == MIRO_EGO_SHM_OK);
+
+    frags = sealed = done = 0;
+    while (fgets(line, sizeof(line), out_fp) != NULL) {
+        if (strstr(line, "\"event\":\"fragment\"") != NULL) {
+            frags += 1;
+        } else if (strstr(line, "\"event\":\"sealed\"") != NULL) {
+            char sha[MIRO_EGO_SHA256_HEX_LEN];
+            extract_json_str(line, "sha256", sha, sizeof(sha));
+            unsigned long long bytes = extract_json_u64(line, "bytes");
+            assert(extract_json_u64(line, "frames") == 3ULL);
+            char mp4[600];
+            snprintf(mp4, sizeof(mp4), "%s/session.mp4", dir5);
+            verify_file_sha256(mp4, bytes, sha);
+            verify_file_boxes(mp4, 1, 0);
+            sealed += 1;
+        } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+            assert(extract_json_u64(line, "muxed_frames") == 3ULL);
+            done += 1;
+            break;
+        }
+    }
+    assert(frags == 1 && sealed == 1 && done == 1);
+    assert_no_open_fds_under(pid, root_dir);
+
+    /* 6. Graceful shutdown -> exit 0, zero leaks under ASan/LSan */
+    write_ctrl_line(in_pipe[1], "{\"cmd\":\"shutdown\"}\n");
+    close(in_pipe[1]);
+    fclose(out_fp);
+    close(err_pipe[0]);
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    miro_ego_shm_ring_detach(&producer);
+    close(shm_fd);
+    close(kick_fd);
+    close(done_fd);
+    cleanup_dir(root_dir);
+}
+
 int main(void)
 {
     test_pipeline_multi_fragment(0, 0, NULL);
@@ -812,8 +1288,10 @@ int main(void)
     test_pipeline_exact_boundary_and_zero_frame_lazy_open();
     test_pipeline_vbr_config_and_transient_backpressure();
     test_pipeline_failure_modes();
+    test_warm_codecs_handoff_and_mismatch_reconfig();
     test_cli_shm_end_to_end();
     test_cli_stdin_fallback();
-    printf("test_pipeline_e2e: PASS (fMP4 H.264/HEVC 3/4-track + VSE hook + failure modes + CLI SHM/stdin E2E)\n");
+    test_cli_persistent_multisession_param_change_and_abort();
+    printf("test_pipeline_e2e: PASS (fMP4 H.264/HEVC 3/4-track + tail+mfra merge + codec overlap + warm-standby persistent + CLI SHM/stdin E2E)\n");
     return 0;
 }

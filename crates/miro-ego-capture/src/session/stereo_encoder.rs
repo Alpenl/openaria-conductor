@@ -3,16 +3,17 @@ use crate::session::shm_ring::{
     ShmRingConfig, ShmRingError, ShmRingProducer, SyncSlotBundle, create_eventfd,
     min_slot_capacity_for_dimensions, wake_eventfd_best_effort,
 };
+use miro_ego_core::config::RecordingEncoding;
 use miro_ego_core::ids::is_valid_sha256;
 use miro_ego_core::sys::clock::monotonic_ns;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -62,6 +63,7 @@ pub struct EncoderMediaOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EncoderEvent {
     Ready,
+    SessionReady { warm_hit: bool },
     Segment(SegmentEvent),
     Fragment(FragmentEvent),
     Sealed(SealedMediaEvent),
@@ -125,6 +127,8 @@ enum ActiveTransport {
 
 struct ProcessState {
     ready: bool,
+    session_ready: bool,
+    last_warm_hit: bool,
     closed: bool,
     saw_done: bool,
     stderr_closed: bool,
@@ -141,6 +145,8 @@ impl ProcessState {
     fn new() -> Self {
         Self {
             ready: false,
+            session_ready: false,
+            last_warm_hit: false,
             closed: false,
             saw_done: false,
             stderr_closed: false,
@@ -152,6 +158,17 @@ impl ProcessState {
             stderr_ring: VecDeque::new(),
             wake_done_fd: None,
         }
+    }
+
+    fn reset_for_session(&mut self) {
+        self.session_ready = false;
+        self.last_warm_hit = false;
+        self.saw_done = false;
+        self.failure = None;
+        self.segments.clear();
+        self.fragments.clear();
+        self.sealed = None;
+        self.stats.clear();
     }
 
     fn append_stderr(&mut self, bytes: &[u8]) {
@@ -211,18 +228,24 @@ impl ProcessState {
 }
 
 struct SharedProcess {
+    persistent: bool,
     state: Mutex<ProcessState>,
     changed: Condvar,
     aborted: AtomicBool,
+    shutdown_requested: AtomicBool,
+    bytes_written: Arc<AtomicU64>,
     live_pgid: Mutex<Option<i32>>,
 }
 
 impl SharedProcess {
-    fn new() -> Self {
+    fn new(persistent: bool) -> Self {
         Self {
+            persistent,
             state: Mutex::new(ProcessState::new()),
             changed: Condvar::new(),
             aborted: AtomicBool::new(false),
+            shutdown_requested: AtomicBool::new(false),
+            bytes_written: Arc::new(AtomicU64::new(0)),
             live_pgid: Mutex::new(None),
         }
     }
@@ -257,18 +280,7 @@ impl SharedProcess {
             .and_then(|state| state.wake_done_fd.as_ref().map(AsRawFd::as_raw_fd))
     }
 
-    fn signal_abort(&self) {
-        self.aborted.store(true, Ordering::Release);
-        if let Ok(mut state) = self.state.lock() {
-            if state.failure.is_none() {
-                state.failure = Some(EncoderProcessError::new(
-                    "encoder_aborted",
-                    "encoder process was aborted",
-                ));
-            }
-            state.wake_producer();
-            self.changed.notify_all();
-        }
+    fn kill_process_group(&self) {
         if let Ok(guard) = self.live_pgid.lock() {
             if let Some(pgid) = *guard {
                 if pgid > 0 {
@@ -281,6 +293,23 @@ impl SharedProcess {
                     }
                 }
             }
+        }
+    }
+
+    fn signal_abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        if let Ok(mut state) = self.state.lock() {
+            if state.failure.is_none() {
+                state.failure = Some(EncoderProcessError::new(
+                    "encoder_aborted",
+                    "encoder process was aborted",
+                ));
+            }
+            state.wake_producer();
+            self.changed.notify_all();
+        }
+        if !self.persistent {
+            self.kill_process_group();
         }
     }
 }
@@ -339,8 +368,13 @@ pub struct EncoderProcess {
     intra_qp: Option<u8>,
     initial_qp: Option<u8>,
     transport_mode: EncoderTransport,
+    persistent: bool,
+    session_active: bool,
+    eof_signaled: bool,
+    shm_slot_capacity: u32,
     shared: Arc<SharedProcess>,
     child: Option<Child>,
+    control_stdin: Option<ChildStdin>,
     active_transport: Option<ActiveTransport>,
     reader: Option<JoinHandle<()>>,
     stderr_reader: Option<JoinHandle<()>>,
@@ -356,6 +390,114 @@ pub struct EncoderConfig<'a> {
     pub bitrate_kbps: u64,
     pub segment_frames: u64,
     pub path_prefix: &'a str,
+}
+
+/// Startup parameters for a persistent warm-standby `miro-ego-encoder --persistent` worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmEncoderConfig {
+    pub executable: PathBuf,
+    pub width: u64,
+    pub height: u64,
+    pub fps: u64,
+    pub bitrate_kbps: u64,
+    pub codec: String,
+    pub rc_mode: String,
+    pub intra_period: u64,
+    pub min_qp: u8,
+    pub max_qp: u8,
+    pub intra_qp: u8,
+    pub initial_qp: u8,
+    pub vbv_ms: u64,
+    pub shm_config: ShmRingConfig,
+}
+
+impl WarmEncoderConfig {
+    pub fn from_recording_encoding(
+        executable: PathBuf,
+        width: u64,
+        height: u64,
+        fps: u64,
+        encoding: &RecordingEncoding,
+    ) -> Result<Self, EncoderProcessError> {
+        let width_u32 = u32::try_from(width).unwrap_or(u32::MAX);
+        let height_u32 = u32::try_from(height).unwrap_or(u32::MAX);
+        let cfg = Self {
+            executable,
+            width,
+            height,
+            fps,
+            bitrate_kbps: u64::from(encoding.bitrate_kbps),
+            codec: encoding.codec.as_str().to_owned(),
+            rc_mode: encoding.rate_control.as_str().to_owned(),
+            intra_period: u64::from(encoding.gop_frames),
+            min_qp: encoding.min_qp,
+            max_qp: encoding.max_qp,
+            intra_qp: encoding.intra_qp,
+            initial_qp: encoding.initial_qp,
+            vbv_ms: u64::from(encoding.vbv_ms),
+            shm_config: ShmRingConfig::for_dimensions(width_u32, height_u32),
+        };
+        validate_warm_encoder_config(&cfg)?;
+        Ok(cfg)
+    }
+}
+
+/// Per-recording parameters sent to a persistent `miro-ego-encoder --persistent` worker via
+/// `{"cmd":"start_session",...}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistentSessionConfig {
+    pub out_dir: PathBuf,
+    pub output_file: String,
+    pub width: u64,
+    pub height: u64,
+    pub fps: u64,
+    pub bitrate_kbps: u64,
+    pub fragment_frames: u64,
+    pub timescale: u32,
+    pub audio_tracks: u8,
+    pub codec: String,
+    pub rc_mode: String,
+    pub intra_period: u64,
+    pub min_qp: u8,
+    pub max_qp: u8,
+    pub intra_qp: u8,
+    pub initial_qp: u8,
+    pub vbv_ms: u64,
+}
+
+impl PersistentSessionConfig {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_recording_encoding(
+        out_dir: PathBuf,
+        output_file: impl Into<String>,
+        width: u64,
+        height: u64,
+        fps: u64,
+        fragment_frames: u64,
+        timescale: u32,
+        audio_tracks: u8,
+        encoding: &RecordingEncoding,
+    ) -> Self {
+        Self {
+            out_dir,
+            output_file: output_file.into(),
+            width,
+            height,
+            fps,
+            bitrate_kbps: u64::from(encoding.bitrate_kbps),
+            fragment_frames,
+            timescale,
+            audio_tracks,
+            codec: encoding.codec.as_str().to_owned(),
+            rc_mode: encoding.rate_control.as_str().to_owned(),
+            intra_period: u64::from(encoding.gop_frames),
+            min_qp: encoding.min_qp,
+            max_qp: encoding.max_qp,
+            intra_qp: encoding.intra_qp,
+            initial_qp: encoding.initial_qp,
+            vbv_ms: u64::from(encoding.vbv_ms),
+        }
+    }
 }
 
 impl EncoderProcess {
@@ -426,6 +568,10 @@ impl EncoderProcess {
             "--segment-frames".to_owned(),
             config.segment_frames.to_string(),
         ];
+        let shm_slot_capacity = match transport_mode {
+            EncoderTransport::ShmRing(shm_cfg) => shm_cfg.slot_capacity,
+            EncoderTransport::StdinPipe => 0,
+        };
         Ok(Self {
             executable: config.executable.to_path_buf(),
             args: base_args.clone(),
@@ -439,8 +585,71 @@ impl EncoderProcess {
             intra_qp: None,
             initial_qp: None,
             transport_mode,
-            shared: Arc::new(SharedProcess::new()),
+            persistent: false,
+            session_active: false,
+            eof_signaled: false,
+            shm_slot_capacity,
+            shared: Arc::new(SharedProcess::new(false)),
             child: None,
+            control_stdin: None,
+            active_transport: None,
+            reader: None,
+            stderr_reader: None,
+            submitted: 0,
+        })
+    }
+
+    /// Create a persistent warm-standby `miro-ego-encoder --persistent` worker reusing a single
+    /// `MEGO_SHM` ring across consecutive recording sessions (holding zero `/data` FDs while idle).
+    pub fn new_persistent(config: WarmEncoderConfig) -> Result<Self, EncoderProcessError> {
+        validate_warm_encoder_config(&config)?;
+        let base_args = vec![
+            "--persistent".to_owned(),
+            "--width".to_owned(),
+            config.width.to_string(),
+            "--height".to_owned(),
+            config.height.to_string(),
+            "--fps".to_owned(),
+            config.fps.to_string(),
+            "--bitrate-kbps".to_owned(),
+            config.bitrate_kbps.to_string(),
+            "--codec".to_owned(),
+            config.codec.clone(),
+            "--rc-mode".to_owned(),
+            config.rc_mode.clone(),
+            "--intra-period".to_owned(),
+            config.intra_period.to_string(),
+            "--min-qp".to_owned(),
+            config.min_qp.to_string(),
+            "--max-qp".to_owned(),
+            config.max_qp.to_string(),
+            "--intra-qp".to_owned(),
+            config.intra_qp.to_string(),
+            "--initial-qp".to_owned(),
+            config.initial_qp.to_string(),
+            "--vbv-ms".to_owned(),
+            config.vbv_ms.to_string(),
+        ];
+        Ok(Self {
+            executable: config.executable,
+            args: base_args.clone(),
+            base_args,
+            fps: config.fps,
+            segment_frames: 0,
+            base_intra_period: Some(config.intra_period),
+            intra_period: Some(config.intra_period),
+            min_qp: Some(config.min_qp),
+            max_qp: Some(config.max_qp),
+            intra_qp: Some(config.intra_qp),
+            initial_qp: Some(config.initial_qp),
+            transport_mode: EncoderTransport::ShmRing(config.shm_config),
+            persistent: true,
+            session_active: false,
+            eof_signaled: false,
+            shm_slot_capacity: config.shm_config.slot_capacity,
+            shared: Arc::new(SharedProcess::new(true)),
+            child: None,
+            control_stdin: None,
             active_transport: None,
             reader: None,
             stderr_reader: None,
@@ -541,17 +750,65 @@ impl EncoderProcess {
         }
     }
 
-    pub fn start(&mut self) -> Result<(), EncoderProcessError> {
+    pub fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
+    /// Lock-free cumulative byte counter updated from `fragment` and `sealed` events for the
+    /// active recording session (reset to `0` at the start of each session).
+    pub fn bytes_written_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.shared.bytes_written)
+    }
+
+    /// Returns `true` if the child encoder process is currently running and its event stream
+    /// has not closed.
+    pub fn is_alive(&mut self) -> bool {
+        let Some(child) = self.child.as_mut() else {
+            return false;
+        };
+        let closed = self
+            .shared
+            .state
+            .lock()
+            .map(|state| state.closed)
+            .unwrap_or(true);
+        if closed {
+            return false;
+        }
+        let mut pgid_guard = self.shared.live_pgid.lock().ok();
+        match child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                if let Some(guard) = pgid_guard.as_mut() {
+                    **guard = None;
+                }
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Spawn the encoder child process and event/stderr reader threads without blocking on
+    /// `{"event":"ready"}`. Follow with [`EncoderProcess::wait_ready`] before submitting frames.
+    pub fn spawn_async(&mut self) -> Result<(), EncoderProcessError> {
         if self.child.is_some() {
             return Err(EncoderProcessError::new(
                 "invalid_state",
                 "encoder child can only be started once",
             ));
         }
-        self.validate_segment_gop()?;
-        self.validate_qp_bounds()?;
+        if !self.persistent {
+            self.validate_segment_gop()?;
+            self.validate_qp_bounds()?;
+        }
         self.submitted = 0;
+        self.session_active = false;
+        self.eof_signaled = false;
         self.shared.aborted.store(false, Ordering::Release);
+        self.shared
+            .shutdown_requested
+            .store(false, Ordering::Release);
+        self.shared.bytes_written.store(0, Ordering::Release);
         if let Ok(mut pgid) = self.shared.live_pgid.lock() {
             *pgid = None;
         }
@@ -582,7 +839,11 @@ impl EncoderProcess {
                     "--done-fd".to_owned(),
                     done_fd.to_string(),
                 ]);
-                command.stdin(Stdio::null());
+                if self.persistent {
+                    command.stdin(Stdio::piped());
+                } else {
+                    command.stdin(Stdio::null());
+                }
                 // SAFETY: `pre_exec` runs only async-signal-safe `libc::fcntl(fd, F_SETFD, 0)`
                 // on the three descriptors explicitly passed to the child process so the parent
                 // retains `FD_CLOEXEC` for every other fork/exec.
@@ -634,7 +895,19 @@ impl EncoderProcess {
         }
 
         self.active_transport = match shm_producer {
-            Some(producer) => Some(ActiveTransport::ShmRing(producer)),
+            Some(producer) => {
+                if self.persistent {
+                    let Some(ctrl_pipe) = stdin else {
+                        self.shutdown_hard();
+                        return Err(EncoderProcessError::new(
+                            "encoder_failed",
+                            "unable to open persistent encoder control stdin",
+                        ));
+                    };
+                    self.control_stdin = Some(ctrl_pipe);
+                }
+                Some(ActiveTransport::ShmRing(producer))
+            }
             None => match stdin {
                 Some(pipe) => {
                     if let Err(error) = set_fd_nonblocking(pipe.as_raw_fd()) {
@@ -657,7 +930,7 @@ impl EncoderProcess {
         };
 
         let Some(stdout) = stdout else {
-            self.abort();
+            self.shutdown_hard();
             return Err(EncoderProcessError::new(
                 "encoder_failed",
                 "unable to open encoder stdout event stream",
@@ -672,7 +945,7 @@ impl EncoderProcess {
                 }) {
                 Ok(handle) => handle,
                 Err(error) => {
-                    self.abort();
+                    self.shutdown_hard();
                     return Err(EncoderProcessError::new(
                         "encoder_failed",
                         format!("failed to start encoder event thread: {error}"),
@@ -690,7 +963,7 @@ impl EncoderProcess {
                     }) {
                     Ok(handle) => handle,
                     Err(error) => {
-                        self.abort();
+                        self.shutdown_hard();
                         return Err(EncoderProcessError::new(
                             "encoder_failed",
                             format!("failed to start encoder stderr thread: {error}"),
@@ -699,7 +972,229 @@ impl EncoderProcess {
                 },
             );
         }
+        Ok(())
+    }
+
+    pub fn start(&mut self) -> Result<(), EncoderProcessError> {
+        self.spawn_async()?;
         self.wait_ready()
+    }
+
+    /// Start a new recording session on an already-running persistent `miro-ego-encoder` worker.
+    /// Reuses the existing `memfd` SHM ring after resetting indices/flags and returns whether the
+    /// worker hit pre-warmed Hobot JPU/VPU codecs (`true`) or reconfigured them (`false`).
+    pub fn start_session(
+        &mut self,
+        session: &PersistentSessionConfig,
+    ) -> Result<bool, EncoderProcessError> {
+        if !self.persistent {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "start_session requires a persistent encoder process",
+            ));
+        }
+        validate_persistent_session_config(session)?;
+        if self.child.is_none() {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "persistent encoder process not started",
+            ));
+        }
+        if self.session_active {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "persistent encoder session already active",
+            ));
+        }
+        let already_ready = {
+            let state = self.shared.state.lock().map_err(|_| {
+                EncoderProcessError::new("encoder_failed", "encoder process mutex is poisoned")
+            })?;
+            if state.closed {
+                drop(state);
+                self.shutdown_hard();
+                return Err(EncoderProcessError::new(
+                    "encoder_unexpected_eof",
+                    self.with_stderr("persistent encoder exited before start_session"),
+                ));
+            }
+            state.ready
+        };
+        if !already_ready {
+            self.wait_ready()?;
+        }
+        if !self.is_alive() {
+            self.shutdown_hard();
+            return Err(EncoderProcessError::new(
+                "encoder_unexpected_eof",
+                self.with_stderr("persistent encoder exited before start_session"),
+            ));
+        }
+        let min_cap = min_shm_slot_capacity(session.width, session.height)?;
+        if (self.shm_slot_capacity as usize) < min_cap {
+            return Err(EncoderProcessError::new(
+                "invalid_shm_config",
+                format!(
+                    "SHM ring slot_capacity ({}) is smaller than minimum bitstream buffer ({min_cap}) for {}x{}",
+                    self.shm_slot_capacity, session.width, session.height
+                ),
+            ));
+        }
+
+        match self.active_transport.as_mut() {
+            Some(ActiveTransport::ShmRing(ring)) => {
+                ring.reset_for_next_session()?;
+            }
+            _ => {
+                return Err(EncoderProcessError::new(
+                    "invalid_state",
+                    "persistent encoder missing SHM ring",
+                ));
+            }
+        }
+
+        self.submitted = 0;
+        self.eof_signaled = false;
+        self.shared.aborted.store(false, Ordering::Release);
+        self.shared.bytes_written.store(0, Ordering::Release);
+        {
+            let mut state = self.shared.state.lock().map_err(|_| {
+                EncoderProcessError::new("encoder_failed", "encoder process mutex is poisoned")
+            })?;
+            if state.closed {
+                drop(state);
+                self.shutdown_hard();
+                return Err(EncoderProcessError::new(
+                    "encoder_unexpected_eof",
+                    self.with_stderr("persistent encoder exited before start_session"),
+                ));
+            }
+            state.reset_for_session();
+        }
+
+        let cmd_json = json!({
+            "cmd": "start_session",
+            "out_dir": session.out_dir.to_string_lossy(),
+            "output_file": session.output_file,
+            "width": session.width,
+            "height": session.height,
+            "fps": session.fps,
+            "bitrate_kbps": session.bitrate_kbps,
+            "fragment_frames": session.fragment_frames,
+            "timescale": session.timescale,
+            "audio_tracks": session.audio_tracks,
+            "codec": session.codec,
+            "rc_mode": session.rc_mode,
+            "intra_period": session.intra_period,
+            "min_qp": session.min_qp,
+            "max_qp": session.max_qp,
+            "intra_qp": session.intra_qp,
+            "initial_qp": session.initial_qp,
+            "vbv_ms": session.vbv_ms,
+        });
+        let mut line = serde_json::to_string(&cmd_json).map_err(|err| {
+            EncoderProcessError::new(
+                "invalid_argument",
+                format!("failed to serialize start_session command: {err}"),
+            )
+        })?;
+        line.push('\n');
+
+        let write_result = match self.control_stdin.as_mut() {
+            Some(stdin) => stdin
+                .write_all(line.as_bytes())
+                .and_then(|()| stdin.flush()),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "persistent encoder control stdin closed",
+            )),
+        };
+        if let Err(error) = write_result {
+            self.shutdown_hard();
+            return Err(EncoderProcessError::new(
+                "encoder_unexpected_eof",
+                self.with_stderr(format!("failed writing start_session command: {error}")),
+            ));
+        }
+
+        let deadline = Instant::now() + READY_TIMEOUT;
+        let mut state = self.shared.state.lock().map_err(|_| {
+            EncoderProcessError::new("encoder_failed", "encoder process mutex is poisoned")
+        })?;
+        while !state.session_ready && !state.closed && state.failure.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let timeout = deadline.saturating_duration_since(now);
+            let (next_state, wait_result) = self
+                .shared
+                .changed
+                .wait_timeout(state, timeout)
+                .map_err(|_| {
+                    EncoderProcessError::new("encoder_failed", "encoder process mutex is poisoned")
+                })?;
+            state = next_state;
+            if wait_result.timed_out() {
+                break;
+            }
+        }
+        if let Some(error) = state.failure.clone() {
+            let closed = state.closed;
+            drop(state);
+            if closed {
+                self.shutdown_hard();
+            }
+            return Err(error);
+        }
+        if !state.session_ready {
+            let closed = state.closed;
+            drop(state);
+            self.shutdown_hard();
+            return Err(EncoderProcessError::new(
+                "encoder_unavailable",
+                self.with_stderr(if closed {
+                    "persistent encoder exited before session_ready"
+                } else {
+                    "persistent encoder timed out waiting for session_ready"
+                }),
+            ));
+        }
+        let warm_hit = state.last_warm_hit;
+        drop(state);
+        self.session_active = true;
+        Ok(warm_hit)
+    }
+
+    /// Idempotently signal end-of-stream to the encoder so callers can kick codec drain and disk
+    /// flush BEFORE stopping ALSA audio, then call [`EncoderProcess::finish_media`].
+    pub fn signal_eof(&mut self) -> Result<(), EncoderProcessError> {
+        if self.child.is_none() {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "encoder process not started",
+            ));
+        }
+        if self.persistent && !self.session_active {
+            return Ok(());
+        }
+        if self.eof_signaled {
+            return Ok(());
+        }
+        self.eof_signaled = true;
+        match self.active_transport.take() {
+            Some(ActiveTransport::ShmRing(ring)) => {
+                let res = ring.signal_eof();
+                // Keep `ring` alive until child/session completes so mmap/fds remain valid.
+                self.active_transport = Some(ActiveTransport::ShmRing(ring));
+                res?;
+            }
+            Some(ActiveTransport::StdinPipe(stdin)) => {
+                drop(stdin);
+            }
+            None => {}
+        }
+        Ok(())
     }
 
     pub fn configure(&mut self, args: &[String]) -> Result<(), EncoderProcessError> {
@@ -888,6 +1383,12 @@ impl EncoderProcess {
                 "encoder frame payload must not be empty",
             ));
         }
+        if self.persistent && !self.session_active {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "persistent encoder session is not active",
+            ));
+        }
         self.raise_if_failed()?;
         let shared = &self.shared;
         let wake_fd = shared.wake_raw_fd();
@@ -981,6 +1482,12 @@ impl EncoderProcess {
             return Err(EncoderProcessError::new(
                 "invalid_argument",
                 "encoder frame payload must not be empty",
+            ));
+        }
+        if self.persistent && !self.session_active {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "persistent encoder session is not active",
             ));
         }
         self.raise_if_failed()?;
@@ -1089,24 +1596,16 @@ impl EncoderProcess {
                 "encoder process not started",
             ));
         }
-        // Signal EOF to the encoder: SHM sets FLAG_EOF + kicks eventfd; stdin closes pipe.
-        match self.active_transport.take() {
-            Some(ActiveTransport::ShmRing(ring)) => {
-                let _ = ring.signal_eof();
-                // Keep `ring` alive until child exits so mmap/fds remain valid while draining,
-                // then drop after wait_child completes.
-                self.active_transport = Some(ActiveTransport::ShmRing(ring));
-            }
-            Some(ActiveTransport::StdinPipe(stdin)) => {
-                drop(stdin);
-            }
-            None => {}
+        if self.persistent {
+            return self.finish_persistent_session(timeout);
         }
+        // Idempotently signal EOF to the encoder (no-op if caller already called signal_eof()).
+        let _ = self.signal_eof();
         let status = {
             let child = self.child.as_mut().ok_or_else(|| {
                 EncoderProcessError::new("invalid_state", "encoder process not started")
             })?;
-            wait_child_and_clear_pgid(child, &self.shared.live_pgid, timeout).map_err(|error| {
+            wait_child_and_clear_pgid(child, &self.shared, timeout).map_err(|error| {
                 EncoderProcessError::new("encoder_failed", format!("wait encoder failed: {error}"))
             })?
         };
@@ -1136,8 +1635,196 @@ impl EncoderProcess {
         Ok(())
     }
 
+    fn finish_persistent_session(&mut self, timeout: Duration) -> Result<(), EncoderProcessError> {
+        if !self.session_active {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "no active persistent encoder session",
+            ));
+        }
+        let _ = self.signal_eof();
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.state.lock().map_err(|_| {
+            EncoderProcessError::new("encoder_failed", "encoder process mutex is poisoned")
+        })?;
+        while !state.saw_done && !state.closed {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next_state, wait_result) = self
+                .shared
+                .changed
+                .wait_timeout(state, remaining)
+                .map_err(|_| {
+                    EncoderProcessError::new("encoder_failed", "encoder process mutex is poisoned")
+                })?;
+            state = next_state;
+            if wait_result.timed_out() {
+                break;
+            }
+        }
+        if state.saw_done && !state.closed {
+            let failure = state.failure.clone();
+            drop(state);
+            self.session_active = false;
+            self.eof_signaled = false;
+            if let Some(err) = failure {
+                return Err(err);
+            }
+            if self.shared.aborted.load(Ordering::Acquire) {
+                return Err(EncoderProcessError::new(
+                    "encoder_aborted",
+                    "encoder process was aborted",
+                ));
+            }
+            return Ok(());
+        }
+        let pre_failure = state.effective_failure();
+        drop(state);
+        self.shutdown_hard();
+        if let Some(failure) = pre_failure {
+            return Err(failure);
+        }
+        if let Some(failure) = self.failure().filter(|err| err.code != "encoder_aborted") {
+            return Err(failure);
+        }
+        Err(EncoderProcessError::new(
+            "encoder_failed",
+            self.with_stderr("persistent encoder session did not finish before timeout"),
+        ))
+    }
+
     pub fn abort(&mut self) {
+        if self.persistent {
+            self.abort_persistent_session(ABORT_WAIT_TIMEOUT);
+        } else {
+            self.abort_with_timeout(ABORT_WAIT_TIMEOUT);
+        }
+    }
+
+    fn abort_persistent_session(&mut self, wait_timeout: Duration) {
+        if !self.session_active {
+            if self.child.is_some() && !self.is_alive() {
+                self.shutdown_hard();
+            }
+            return;
+        }
+        self.shared.signal_abort();
+        let write_ok = self
+            .control_stdin
+            .as_mut()
+            .and_then(|stdin| {
+                stdin
+                    .write_all(b"{\"cmd\":\"abort_session\"}\n")
+                    .and_then(|()| stdin.flush())
+                    .ok()
+            })
+            .is_some();
+        if !write_ok {
+            if let Some(ActiveTransport::ShmRing(ring)) = self.active_transport.as_ref() {
+                let _ = ring.signal_eof();
+            }
+        }
+        if write_ok {
+            let deadline = Instant::now() + wait_timeout;
+            let mut clean_abort = false;
+            if let Ok(mut state) = self.shared.state.lock() {
+                loop {
+                    if state.saw_done && !state.closed {
+                        clean_abort = true;
+                        break;
+                    }
+                    if state.closed {
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    match self.shared.changed.wait_timeout(state, remaining) {
+                        Ok((next_state, wait_result)) => {
+                            state = next_state;
+                            if wait_result.timed_out() {
+                                if state.saw_done && !state.closed {
+                                    clean_abort = true;
+                                }
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            if clean_abort {
+                self.session_active = false;
+                self.eof_signaled = false;
+                return;
+            }
+        }
+        // Escalate to SIGKILL + process-group reap if the persistent worker hung or died.
+        self.shutdown_hard();
+    }
+
+    /// Gracefully shut down a persistent encoder worker (releasing Hobot codecs and SHM ring),
+    /// escalating to SIGKILL if it fails to exit within `ABORT_WAIT_TIMEOUT`. For one-shot
+    /// encoders, behaves identically to [`EncoderProcess::abort`].
+    pub fn shutdown(&mut self) {
+        if !self.persistent {
+            self.abort();
+            return;
+        }
+        if self.child.is_none() {
+            let _ = self.control_stdin.take();
+            let _ = self.active_transport.take();
+            let _ = self.join_readers();
+            self.session_active = false;
+            self.eof_signaled = false;
+            return;
+        }
+        self.shared
+            .shutdown_requested
+            .store(true, Ordering::Release);
+        if let Some(mut stdin) = self.control_stdin.take() {
+            let _ = stdin.write_all(b"{\"cmd\":\"shutdown\"}\n");
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+        if self.session_active {
+            if let Some(ActiveTransport::ShmRing(ring)) = self.active_transport.as_ref() {
+                let _ = ring.signal_eof();
+            }
+        }
+        if let Some(mut child) = self.child.take() {
+            match wait_child_and_clear_pgid(&mut child, &self.shared, ABORT_WAIT_TIMEOUT) {
+                Ok(Some(_)) => {
+                    let _ = self.active_transport.take();
+                    if let Ok(mut state) = self.shared.state.lock() {
+                        state.wake_done_fd = None;
+                    }
+                    let _ = self.join_readers();
+                    self.session_active = false;
+                    self.eof_signaled = false;
+                    return;
+                }
+                Ok(None) | Err(_) => {
+                    self.child = Some(child);
+                }
+            }
+        }
+        self.shutdown_hard();
+    }
+
+    fn shutdown_hard(&mut self) {
+        self.shared
+            .shutdown_requested
+            .store(true, Ordering::Release);
+        let _ = self.control_stdin.take();
         self.abort_with_timeout(ABORT_WAIT_TIMEOUT);
+        self.session_active = false;
+        self.eof_signaled = false;
     }
 
     fn abort_with_timeout(&mut self, wait_timeout: Duration) {
@@ -1145,9 +1832,10 @@ impl EncoderProcess {
             let _ = ring.signal_eof();
         }
         self.shared.signal_abort();
+        self.shared.kill_process_group();
         let mut child_reaped = true;
         if let Some(mut child) = self.child.take() {
-            match wait_child_and_clear_pgid(&mut child, &self.shared.live_pgid, wait_timeout) {
+            match wait_child_and_clear_pgid(&mut child, &self.shared, wait_timeout) {
                 Ok(Some(_)) => {}
                 Ok(None) | Err(_) => {
                     // Uninterruptible kernel D-state child cannot be waited forever on close;
@@ -1157,6 +1845,7 @@ impl EncoderProcess {
                 }
             }
         }
+        let _ = self.control_stdin.take();
         let _ = self.active_transport.take();
         if let Ok(mut state) = self.shared.state.lock() {
             state.wake_done_fd = None;
@@ -1244,7 +1933,13 @@ impl EncoderProcess {
         }
     }
 
-    fn wait_ready(&mut self) -> Result<(), EncoderProcessError> {
+    pub fn wait_ready(&mut self) -> Result<(), EncoderProcessError> {
+        if self.child.is_none() {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "encoder process not started",
+            ));
+        }
         let deadline = Instant::now() + READY_TIMEOUT;
         let mut state = self.shared.state.lock().map_err(|_| {
             EncoderProcessError::new("encoder_failed", "encoder process mutex is poisoned")
@@ -1269,13 +1964,21 @@ impl EncoderProcess {
         }
         if let Some(error) = state.failure.clone() {
             drop(state);
-            self.abort();
+            if self.persistent {
+                self.shutdown_hard();
+            } else {
+                self.abort();
+            }
             return Err(error);
         }
         if !state.ready {
             let closed = state.closed;
             drop(state);
-            self.abort();
+            if self.persistent {
+                self.shutdown_hard();
+            } else {
+                self.abort();
+            }
             return Err(EncoderProcessError::new(
                 "encoder_unavailable",
                 self.with_stderr(if closed {
@@ -1313,8 +2016,281 @@ impl EncoderProcess {
 
 impl Drop for EncoderProcess {
     fn drop(&mut self) {
-        self.abort();
+        self.shutdown();
     }
+}
+
+/// Manages a persistent warm-standby `miro-ego-encoder --persistent` worker and its reusable
+/// 64 MiB `MEGO_SHM` ring across consecutive capture sessions.
+///
+/// - Zero `/data` file descriptors held during Idle standby (SafeSwap compliant).
+/// - Automatic crash recovery: if the persistent worker exits, crashes, or hangs, the next
+///   [`WarmEncoderManager::acquire_session`] transparently spawns a fresh persistent worker.
+/// - Clean teardown via [`WarmEncoderManager::shutdown`] and `Drop`.
+pub struct WarmEncoderManager {
+    config: WarmEncoderConfig,
+    worker: Mutex<Option<Arc<Mutex<EncoderProcess>>>>,
+}
+
+impl WarmEncoderManager {
+    pub fn new(config: WarmEncoderConfig) -> Result<Self, EncoderProcessError> {
+        validate_warm_encoder_config(&config)?;
+        Ok(Self {
+            config,
+            worker: Mutex::new(None),
+        })
+    }
+
+    /// Spawn the persistent encoder worker in the background without blocking on `ready`.
+    /// Subsequent [`WarmEncoderManager::acquire_session`] calls wait only for any remaining boot
+    /// time (instant when already warm).
+    pub fn spawn_prewarm(&self) -> Result<(), EncoderProcessError> {
+        let mut slot = self.worker.lock().map_err(|_| {
+            EncoderProcessError::new("encoder_failed", "warm encoder manager mutex is poisoned")
+        })?;
+        if let Some(existing) = slot.as_ref() {
+            if existing.lock().is_ok_and(|mut enc| enc.is_alive()) {
+                return Ok(());
+            }
+            if let Some(dead) = slot.take() {
+                if let Ok(mut enc) = dead.lock() {
+                    enc.shutdown();
+                }
+            }
+        }
+        let mut enc = EncoderProcess::new_persistent(self.config.clone())?;
+        enc.spawn_async()?;
+        *slot = Some(Arc::new(Mutex::new(enc)));
+        Ok(())
+    }
+
+    /// Ensure a persistent encoder worker is spawned and ready (blocking until `{"event":"ready"}`).
+    pub fn prewarm(&self) -> Result<(), EncoderProcessError> {
+        let mut slot = self.worker.lock().map_err(|_| {
+            EncoderProcessError::new("encoder_failed", "warm encoder manager mutex is poisoned")
+        })?;
+        if let Some(existing) = slot.as_ref() {
+            if let Ok(mut enc) = existing.lock() {
+                if enc.is_alive() && enc.wait_ready().is_ok() {
+                    return Ok(());
+                }
+                enc.shutdown();
+            }
+            *slot = None;
+        }
+        let mut enc = EncoderProcess::new_persistent(self.config.clone())?;
+        enc.start()?;
+        *slot = Some(Arc::new(Mutex::new(enc)));
+        Ok(())
+    }
+
+    /// Acquire the persistent encoder for a new recording session. Reuses the warm worker and
+    /// 64 MiB SHM ring when alive and appropriately sized; lazily spawns or automatically
+    /// recovers from a crashed/wedged worker otherwise.
+    pub fn acquire_session(
+        &self,
+        session: &PersistentSessionConfig,
+    ) -> Result<Arc<Mutex<EncoderProcess>>, EncoderProcessError> {
+        validate_persistent_session_config(session)?;
+        let required_slot_cap = min_shm_slot_capacity(session.width, session.height)?;
+
+        let mut slot = self.worker.lock().map_err(|_| {
+            EncoderProcessError::new("encoder_failed", "warm encoder manager mutex is poisoned")
+        })?;
+
+        if let Some(existing) = slot.as_ref() {
+            let existing = Arc::clone(existing);
+            let reused = match existing.lock() {
+                Ok(mut enc) => {
+                    if enc.session_active {
+                        return Err(EncoderProcessError::new(
+                            "invalid_state",
+                            "persistent encoder session already active",
+                        ));
+                    }
+                    if (enc.shm_slot_capacity as usize) >= required_slot_cap && enc.is_alive() {
+                        match enc.start_session(session) {
+                            Ok(_warm_hit) => true,
+                            Err(err)
+                                if matches!(
+                                    err.code.as_str(),
+                                    "invalid_argument" | "invalid_configuration"
+                                ) =>
+                            {
+                                return Err(err);
+                            }
+                            Err(_) => {
+                                enc.shutdown();
+                                false
+                            }
+                        }
+                    } else {
+                        enc.shutdown();
+                        false
+                    }
+                }
+                Err(_) => false,
+            };
+            if reused {
+                return Ok(existing);
+            }
+            *slot = None;
+        }
+
+        // Lazy first spawn or automatic crash recovery: build a fresh persistent worker matching
+        // this session's video parameters and required SHM slot capacity.
+        let mut spawn_cfg = self.config.clone();
+        spawn_cfg.width = session.width;
+        spawn_cfg.height = session.height;
+        spawn_cfg.fps = session.fps;
+        spawn_cfg.bitrate_kbps = session.bitrate_kbps;
+        spawn_cfg.codec = session.codec.clone();
+        spawn_cfg.rc_mode = session.rc_mode.clone();
+        spawn_cfg.intra_period = session.intra_period;
+        spawn_cfg.min_qp = session.min_qp;
+        spawn_cfg.max_qp = session.max_qp;
+        spawn_cfg.intra_qp = session.intra_qp;
+        spawn_cfg.initial_qp = session.initial_qp;
+        spawn_cfg.vbv_ms = session.vbv_ms;
+        let width_u32 = u32::try_from(session.width).unwrap_or(u32::MAX);
+        let height_u32 = u32::try_from(session.height).unwrap_or(u32::MAX);
+        let scaled = ShmRingConfig::for_dimensions(width_u32, height_u32);
+        spawn_cfg.shm_config.slot_capacity =
+            spawn_cfg.shm_config.slot_capacity.max(scaled.slot_capacity);
+
+        let mut enc = EncoderProcess::new_persistent(spawn_cfg)?;
+        enc.start()?;
+        enc.start_session(session)?;
+        let arc = Arc::new(Mutex::new(enc));
+        *slot = Some(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    pub fn is_warm(&self) -> bool {
+        self.worker
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(Arc::clone))
+            .is_some_and(|arc| arc.lock().is_ok_and(|mut enc| enc.is_alive()))
+    }
+
+    pub fn shutdown(&self) {
+        let worker = self.worker.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(arc) = worker {
+            if let Ok(mut enc) = arc.lock() {
+                enc.shutdown();
+            }
+        }
+    }
+}
+
+impl Drop for WarmEncoderManager {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn validate_warm_encoder_config(config: &WarmEncoderConfig) -> Result<(), EncoderProcessError> {
+    if config.width == 0
+        || config.width % 4 != 0
+        || config.width > MAX_ENCODER_DIMENSION
+        || config.height == 0
+        || config.height % 2 != 0
+        || config.height > MAX_ENCODER_DIMENSION
+        || config.fps == 0
+        || config.fps > MAX_ENCODER_FPS
+        || config.bitrate_kbps == 0
+        || config.bitrate_kbps > MAX_ENCODER_BITRATE_KBPS
+        || config.intra_period > MAX_ENCODER_INTRA_PERIOD
+        || config.vbv_ms == 0
+        || config.vbv_ms > MAX_ENCODER_VBV_MS
+        || !matches!(config.codec.as_str(), "h264" | "hevc")
+        || !matches!(config.rc_mode.as_str(), "cbr" | "vbr" | "fixqp" | "avbr")
+        || config.min_qp > 51
+        || config.max_qp > 51
+        || config.intra_qp > 51
+        || config.initial_qp > 51
+    {
+        return Err(EncoderProcessError::new(
+            "invalid_argument",
+            "invalid warm encoder parameters",
+        ));
+    }
+    validate_effective_qp_bounds(
+        Some(config.min_qp),
+        Some(config.max_qp),
+        Some(config.intra_qp),
+        Some(config.initial_qp),
+    )?;
+    config.shm_config.validate()?;
+    let min_capacity = min_shm_slot_capacity(config.width, config.height)?;
+    if (config.shm_config.slot_capacity as usize) < min_capacity {
+        return Err(EncoderProcessError::new(
+            "invalid_shm_config",
+            format!(
+                "SHM ring slot_capacity ({}) is smaller than minimum bitstream buffer ({min_capacity}) for {}x{}",
+                config.shm_config.slot_capacity, config.width, config.height
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_persistent_session_config(
+    session: &PersistentSessionConfig,
+) -> Result<(), EncoderProcessError> {
+    if session.out_dir.as_os_str().is_empty()
+        || session.output_file.is_empty()
+        || session.width == 0
+        || session.width % 4 != 0
+        || session.width > MAX_ENCODER_DIMENSION
+        || session.height == 0
+        || session.height % 2 != 0
+        || session.height > MAX_ENCODER_DIMENSION
+        || session.fps == 0
+        || session.fps > MAX_ENCODER_FPS
+        || session.bitrate_kbps == 0
+        || session.bitrate_kbps > MAX_ENCODER_BITRATE_KBPS
+        || session.fragment_frames == 0
+        || session.fragment_frames > MAX_ENCODER_SEGMENT_FRAMES
+        || session.timescale == 0
+        || session.audio_tracks > 1
+        || session.intra_period > MAX_ENCODER_INTRA_PERIOD
+        || session.vbv_ms == 0
+        || session.vbv_ms > MAX_ENCODER_VBV_MS
+        || !matches!(session.codec.as_str(), "h264" | "hevc")
+        || !matches!(session.rc_mode.as_str(), "cbr" | "vbr" | "fixqp" | "avbr")
+        || session.min_qp > 51
+        || session.max_qp > 51
+        || session.intra_qp > 51
+        || session.initial_qp > 51
+    {
+        return Err(EncoderProcessError::new(
+            "invalid_argument",
+            "invalid persistent session parameters",
+        ));
+    }
+    validate_effective_qp_bounds(
+        Some(session.min_qp),
+        Some(session.max_qp),
+        Some(session.intra_qp),
+        Some(session.initial_qp),
+    )?;
+    let eff_gop = if session.intra_period > 0 {
+        session.intra_period
+    } else {
+        session.fps
+    };
+    if eff_gop == 0 || session.fragment_frames % eff_gop != 0 {
+        return Err(EncoderProcessError::new(
+            "invalid_argument",
+            format!(
+                "fragment_frames ({}) must be a multiple of effective intra_period ({eff_gop})",
+                session.fragment_frames
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_effective_qp_bounds(
@@ -1434,7 +2410,8 @@ fn read_events(stdout: std::process::ChildStdout, shared: Arc<SharedProcess>) {
         }
     }
     if let Ok(mut state) = shared.state.lock() {
-        if state.ready && !state.saw_done && state.failure.is_none() {
+        let expected_shutdown = shared.shutdown_requested.load(Ordering::Acquire);
+        if !expected_shutdown && state.ready && !state.saw_done && state.failure.is_none() {
             let deadline = Instant::now() + STDERR_DRAIN_GRACE;
             while !state.stderr_closed {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1497,13 +2474,21 @@ fn handle_event(shared: &SharedProcess, line: &[u8]) -> Result<(), EncoderProces
         EncoderEvent::Ready => {
             state.ready = true;
         }
+        EncoderEvent::SessionReady { warm_hit } => {
+            state.session_ready = true;
+            state.last_warm_hit = warm_hit;
+        }
         EncoderEvent::Segment(segment) => {
             state.segments.push(segment);
         }
         EncoderEvent::Fragment(fragment) => {
+            shared
+                .bytes_written
+                .fetch_add(fragment.bytes, Ordering::Relaxed);
             state.fragments.push(fragment);
         }
         EncoderEvent::Sealed(sealed) => {
+            shared.bytes_written.store(sealed.bytes, Ordering::Relaxed);
             state.sealed = Some(sealed);
         }
         EncoderEvent::Stats(stats) => {
@@ -1573,13 +2558,15 @@ fn set_fd_nonblocking(fd: libc::c_int) -> std::io::Result<()> {
 
 fn wait_child_and_clear_pgid(
     child: &mut Child,
-    live_pgid: &Mutex<Option<i32>>,
+    shared: &SharedProcess,
     timeout: Duration,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
+    const FALLBACK_POLL_SLICE: Duration = Duration::from_millis(25);
+    const POST_CLOSE_POLL_SLICE: Duration = Duration::from_millis(1);
     let deadline = Instant::now() + timeout;
     loop {
         {
-            let mut pgid_guard = live_pgid.lock().ok();
+            let mut pgid_guard = shared.live_pgid.lock().ok();
             if let Some(status) = child.try_wait()? {
                 if let Some(guard) = pgid_guard.as_mut() {
                     **guard = None;
@@ -1587,10 +2574,27 @@ fn wait_child_and_clear_pgid(
                 return Ok(Some(status));
             }
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Ok(None);
         }
-        thread::sleep(Duration::from_millis(1));
+        // Event-driven wait on `shared.changed` Condvar (`state.closed`) when stdout is still
+        // open, with bounded fallback slices so raw/detached children still reap on time.
+        let already_closed = match shared.state.lock() {
+            Ok(state) => {
+                if !state.closed {
+                    let wait_slice = remaining.min(FALLBACK_POLL_SLICE);
+                    let _ = shared.changed.wait_timeout(state, wait_slice);
+                    false
+                } else {
+                    true
+                }
+            }
+            Err(_) => true,
+        };
+        if already_closed {
+            thread::sleep(remaining.min(POST_CLOSE_POLL_SLICE));
+        }
     }
 }
 
@@ -1611,6 +2615,13 @@ pub fn parse_event(line: &[u8]) -> Result<Option<EncoderEvent>, EncoderEventErro
     };
     match kind {
         "ready" => Ok(Some(EncoderEvent::Ready)),
+        "session_ready" => {
+            let warm_hit = object
+                .get("warm_hit")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(Some(EncoderEvent::SessionReady { warm_hit }))
+        }
         "segment" => Ok(Some(EncoderEvent::Segment(parse_segment(object)?))),
         "fragment" => Ok(Some(EncoderEvent::Fragment(parse_fragment(object)?))),
         "sealed" => Ok(Some(EncoderEvent::Sealed(parse_sealed(object)?))),
@@ -2520,7 +3531,7 @@ mod tests {
         let child_pid = child.id() as i32;
         enc.shared.live_pgid.lock().unwrap().replace(child_pid);
         assert!(
-            super::wait_child_and_clear_pgid(&mut child, &enc.shared.live_pgid, Duration::ZERO)
+            super::wait_child_and_clear_pgid(&mut child, &enc.shared, Duration::ZERO)
                 .unwrap()
                 .is_none()
         );
@@ -2666,6 +3677,478 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn parses_session_ready_and_supports_async_spawn_and_idempotent_signal_eof() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        assert_eq!(
+            parse_event(br#"{"event":"session_ready","warm_hit":true}"#).unwrap(),
+            Some(EncoderEvent::SessionReady { warm_hit: true })
+        );
+        assert_eq!(
+            parse_event(br#"{"event":"session_ready","warm_hit":false}"#).unwrap(),
+            Some(EncoderEvent::SessionReady { warm_hit: false })
+        );
+        assert_eq!(
+            parse_event(br#"{"event":"session_ready"}"#).unwrap(),
+            Some(EncoderEvent::SessionReady { warm_hit: false })
+        );
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-encoder-async-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let helper = root.join("async-helper.sh");
+        let sha = "d".repeat(64);
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nprintf '{{\"event\":\"ready\"}}\\n'\ncat >/dev/null\nprintf '{{\"event\":\"fragment\",\"index\":0,\"start_frame\":0,\"end_frame\":1,\"duration_ticks\":1600,\"frag_offset\":100,\"frag_bytes\":512}}\\n'\nprintf '{{\"event\":\"sealed\",\"path\":\"session.mp4\",\"bytes\":1024,\"sha256\":\"{sha}\",\"frames\":1,\"duration_ticks\":1600,\"moof_count\":1,\"has_audio\":false}}\\n'\nprintf '{{\"event\":\"done\",\"muxed_frames\":1}}\\n'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut encoder = EncoderProcess::with_transport(
+            EncoderConfig {
+                out_dir: &root,
+                executable: &helper,
+                width: 64,
+                height: 32,
+                fps: 30,
+                bitrate_kbps: 8192,
+                segment_frames: 30,
+                path_prefix: "",
+            },
+            EncoderTransport::StdinPipe,
+        )
+        .unwrap();
+        let bytes_counter = encoder.bytes_written_counter();
+        assert_eq!(bytes_counter.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        encoder.spawn_async().unwrap();
+        encoder.wait_ready().unwrap();
+        encoder.submit_frame(0, 1000, &[0xAB; 32]).unwrap();
+        // Calling signal_eof() multiple times before finish_media() must be idempotent.
+        encoder.signal_eof().unwrap();
+        encoder.signal_eof().unwrap();
+
+        let outcome = encoder.finish_media(Duration::from_secs(2)).unwrap();
+        assert_eq!(outcome.fragments.len(), 1);
+        assert_eq!(outcome.sealed.as_ref().unwrap().bytes, 1024);
+        assert_eq!(
+            bytes_counter.load(std::sync::atomic::Ordering::Relaxed),
+            1024
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn warm_encoder_manager_reuses_worker_handles_abort_and_recovers_from_crash() {
+        use miro_ego_core::config::{EncodingPreset, RecordingEncoding};
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("miro-ego-warm-mgr-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let pid_log = root.join("pids.log");
+        let helper = root.join("persistent-helper.sh");
+        let sha = "e".repeat(64);
+        std::fs::write(
+            &helper,
+            format!(
+                r#"#!/usr/bin/env bash
+set -e
+PERSIST=0; SHM=""; KICK=""; DONE=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --persistent) PERSIST=1; shift ;;
+    --out-dir) exit 99 ;;
+    --shm-fd) SHM="$2"; shift 2 ;;
+    --kick-fd) KICK="$2"; shift 2 ;;
+    --done-fd) DONE="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+test "$PERSIST" = "1"
+test -e "/proc/self/fd/$SHM"
+test -e "/proc/self/fd/$KICK"
+test -e "/proc/self/fd/$DONE"
+echo "$$" >> "{pid_log}"
+printf '{{"event":"ready"}}\n'
+SESSION=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"cmd":"shutdown"'*)
+      exit 0
+      ;;
+    *'"cmd":"start_session"'*)
+      SESSION=$((SESSION + 1))
+      printf '{{"event":"session_ready","warm_hit":true}}\n'
+      ABORTED=0
+      while true; do
+        if read -t 0.01 -r mid 2>/dev/null; then
+          case "$mid" in
+            *'"cmd":"abort_session"'*)
+              ABORTED=1
+              break
+              ;;
+            *'"cmd":"shutdown"'*)
+              printf '{{"event":"error","code":"session_aborted","message":"shutdown"}}\n'
+              printf '{{"event":"done","session":%d}}\n' "$SESSION"
+              exit 0
+              ;;
+          esac
+        fi
+        FLAG_BYTE=$(dd if="/proc/self/fd/$SHM" bs=1 skip=20 count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')
+        if [ "${{FLAG_BYTE:-0}}" -ge 1 ]; then
+          break
+        fi
+      done
+      if [ "$ABORTED" = "1" ]; then
+        printf '{{"event":"error","code":"session_aborted","message":"session aborted"}}\n'
+        printf '{{"event":"done","session":%d}}\n' "$SESSION"
+      else
+        printf '{{"event":"fragment","index":0,"start_frame":0,"end_frame":1,"duration_ticks":1600,"frag_offset":64,"frag_bytes":4096}}\n'
+        printf '{{"event":"sealed","path":"session.mp4","bytes":8192,"sha256":"{sha}","frames":1,"duration_ticks":1600,"moof_count":1,"has_audio":false}}\n'
+        printf '{{"event":"done","session":%d}}\n' "$SESSION"
+      fi
+      ;;
+  esac
+done
+"#,
+                pid_log = pid_log.display(),
+                sha = sha,
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let encoding = RecordingEncoding::from_preset(EncodingPreset::Standard);
+        let mut warm_cfg = super::WarmEncoderConfig::from_recording_encoding(
+            helper.clone(),
+            64,
+            32,
+            30,
+            &encoding,
+        )
+        .unwrap();
+        warm_cfg.shm_config = ShmRingConfig {
+            slot_count: 4,
+            slot_capacity: 2 * 1024 * 1024,
+        };
+        let manager = super::WarmEncoderManager::new(warm_cfg).unwrap();
+        assert!(!manager.is_warm());
+        manager.spawn_prewarm().unwrap();
+
+        let make_session = |name: &str| {
+            super::PersistentSessionConfig::from_recording_encoding(
+                root.join(name),
+                "session.mp4",
+                64,
+                32,
+                30,
+                30,
+                48_000,
+                0,
+                &encoding,
+            )
+        };
+
+        // Session 1: acquires pre-warmed worker
+        let s1 = manager.acquire_session(&make_session("s1")).unwrap();
+        assert!(manager.is_warm());
+        let bytes_counter = s1.lock().unwrap().bytes_written_counter();
+        {
+            let mut enc = s1.lock().unwrap();
+            assert!(enc.is_persistent());
+            enc.submit_frame(0, 1_000, &[0xAA; 64]).unwrap();
+            enc.signal_eof().unwrap();
+            enc.signal_eof().unwrap(); // idempotent
+            let outcome = enc.finish_media(Duration::from_secs(3)).unwrap();
+            assert_eq!(outcome.fragments.len(), 1);
+            assert_eq!(outcome.sealed.as_ref().unwrap().bytes, 8192);
+            assert_eq!(
+                bytes_counter.load(std::sync::atomic::Ordering::Relaxed),
+                8192
+            );
+            assert_eq!(enc.stats().get("session"), Some(&1));
+            assert_eq!(
+                enc.submit_frame(0, 2_000, &[0xBB; 32]).unwrap_err().code,
+                "invalid_state"
+            );
+        }
+
+        // Session 2: reuses the EXACT same persistent worker PID + SHM ring
+        let s2 = manager.acquire_session(&make_session("s2")).unwrap();
+        assert_eq!(
+            bytes_counter.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "bytes_written counter must reset on new session"
+        );
+        {
+            let mut enc = s2.lock().unwrap();
+            enc.submit_frame(0, 3_000, &[0xCC; 64]).unwrap();
+            let outcome = enc.finish_media(Duration::from_secs(3)).unwrap();
+            assert_eq!(outcome.sealed.as_ref().unwrap().bytes, 8192);
+            assert_eq!(enc.stats().get("session"), Some(&2));
+        }
+
+        // Session 3: mid-session abort keeps the persistent worker ALIVE
+        let s3 = manager.acquire_session(&make_session("s3")).unwrap();
+        {
+            let mut enc = s3.lock().unwrap();
+            enc.submit_frame(0, 4_000, &[0xDD; 64]).unwrap();
+            let abort_h = enc.abort_handle();
+            abort_h.abort();
+            enc.abort();
+            assert!(
+                enc.is_alive(),
+                "clean mid-session abort should keep warm worker alive"
+            );
+        }
+
+        // Session 4: still reuses the SAME PID after mid-session abort
+        let s4 = manager.acquire_session(&make_session("s4")).unwrap();
+        {
+            let mut enc = s4.lock().unwrap();
+            enc.submit_frame(0, 5_000, &[0xEE; 64]).unwrap();
+            let outcome = enc.finish_media(Duration::from_secs(3)).unwrap();
+            assert_eq!(outcome.sealed.as_ref().unwrap().bytes, 8192);
+            assert_eq!(enc.stats().get("session"), Some(&4));
+        }
+
+        let pids_before_crash: Vec<i32> = std::fs::read_to_string(&pid_log)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        assert_eq!(
+            pids_before_crash.len(),
+            1,
+            "sessions 1..4 should have reused a single worker PID, got: {pids_before_crash:?}"
+        );
+        let first_pid = pids_before_crash[0];
+
+        // Simulate external crash (SIGKILL) while idle -> manager must auto-recover on Session 5
+        unsafe {
+            libc::kill(first_pid, libc::SIGKILL);
+        }
+        std::thread::sleep(Duration::from_millis(40));
+
+        let s5 = manager.acquire_session(&make_session("s5")).unwrap();
+        {
+            let mut enc = s5.lock().unwrap();
+            enc.submit_frame(0, 6_000, &[0xFF; 64]).unwrap();
+            let outcome = enc.finish_media(Duration::from_secs(3)).unwrap();
+            assert_eq!(outcome.sealed.as_ref().unwrap().bytes, 8192);
+            assert_eq!(enc.stats().get("session"), Some(&1));
+        }
+
+        let pids_after_crash: Vec<i32> = std::fs::read_to_string(&pid_log)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().parse().unwrap())
+            .collect();
+        assert_eq!(pids_after_crash.len(), 2);
+        let second_pid = pids_after_crash[1];
+        assert_ne!(first_pid, second_pid);
+
+        // Clean shutdown terminates and reaps the recovered worker.
+        manager.shutdown();
+        assert!(!manager.is_warm());
+        assert_eq!(unsafe { libc::kill(second_pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn warm_encoder_manager_interoperates_with_compiled_c_mock_encoder_if_built() {
+        use crate::session::shm_ring::SyncSlotBundle;
+        use miro_ego_core::config::{EncodingPreset, RecordingEncoding};
+        use sha2::{Digest, Sha256};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let mock_bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../csrc/miro-ego-encoder/tests/build/miro-ego-encoder-mock");
+        if !mock_bin.is_file() {
+            return;
+        }
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-warm-c-interop-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut h264_enc = RecordingEncoding::from_preset(EncodingPreset::Standard);
+        h264_enc.bitrate_kbps = 4096;
+        h264_enc.gop_frames = 3;
+
+        let mut warm_cfg =
+            super::WarmEncoderConfig::from_recording_encoding(mock_bin, 64, 32, 30, &h264_enc)
+                .unwrap();
+        warm_cfg.shm_config = ShmRingConfig {
+            slot_count: 8,
+            slot_capacity: 2 * 1024 * 1024,
+        };
+        let manager = super::WarmEncoderManager::new(warm_cfg).unwrap();
+        manager.prewarm().unwrap();
+        assert!(manager.is_warm());
+
+        let jpeg = [0xAA_u8; 128];
+        let pcm = [0x11_u8; 1600 * 4];
+        let meta = br#"{"seq":0}"#;
+
+        // Session 1: H.264 + audio, 5 frames (1 full frag + 1 tail frag merged with mfra)
+        let dir1 = root.join("s1");
+        let s1_cfg = super::PersistentSessionConfig::from_recording_encoding(
+            dir1.clone(),
+            "session.mp4",
+            64,
+            32,
+            30,
+            3,
+            48_000,
+            1,
+            &h264_enc,
+        );
+        let s1 = manager.acquire_session(&s1_cfg).unwrap();
+        {
+            let mut enc = s1.lock().unwrap();
+            for seq in 0..5_u64 {
+                enc.submit_sync_bundle_with_stop_check(
+                    SyncSlotBundle {
+                        frame_seq: seq,
+                        monotonic_ns: (seq + 1) * 33_333_000,
+                        sample_number: seq * 1600,
+                        duration_ticks: 1600,
+                        jpeg: &jpeg,
+                        pcm: &pcm,
+                        meta,
+                    },
+                    || false,
+                )
+                .unwrap();
+            }
+            enc.signal_eof().unwrap();
+            let outcome = enc.finish_media(Duration::from_secs(5)).unwrap();
+            assert_eq!(outcome.fragments.len(), 2);
+            let sealed = outcome.sealed.unwrap();
+            assert_eq!(sealed.frames, 5);
+            let disk_bytes = std::fs::read(dir1.join("session.mp4")).unwrap();
+            assert_eq!(disk_bytes.len() as u64, sealed.bytes);
+            let actual_sha = format!("{:x}", Sha256::digest(&disk_bytes));
+            assert_eq!(actual_sha, sealed.sha256);
+            assert_eq!(enc.stats().get("fdatasync_count"), Some(&2));
+        }
+
+        // Session 2: Param change to HEVC, 6 frames, no audio
+        let mut hevc_enc = RecordingEncoding::from_preset(EncodingPreset::Efficient);
+        hevc_enc.bitrate_kbps = 8192;
+        hevc_enc.gop_frames = 6;
+        let dir2 = root.join("s2");
+        let s2_cfg = super::PersistentSessionConfig::from_recording_encoding(
+            dir2.clone(),
+            "session.mp4",
+            64,
+            32,
+            30,
+            6,
+            48_000,
+            0,
+            &hevc_enc,
+        );
+        let s2 = manager.acquire_session(&s2_cfg).unwrap();
+        {
+            let mut enc = s2.lock().unwrap();
+            for seq in 0..6_u64 {
+                enc.submit_frame(seq, (seq + 1) * 33_333_000, &jpeg)
+                    .unwrap();
+            }
+            let outcome = enc.finish_media(Duration::from_secs(5)).unwrap();
+            assert_eq!(outcome.fragments.len(), 1);
+            let sealed = outcome.sealed.unwrap();
+            assert_eq!(sealed.frames, 6);
+            let disk_bytes = std::fs::read(dir2.join("session.mp4")).unwrap();
+            assert_eq!(disk_bytes.len() as u64, sealed.bytes);
+            assert!(disk_bytes.windows(4).any(|w| w == b"hvc1"));
+            let actual_sha = format!("{:x}", Sha256::digest(&disk_bytes));
+            assert_eq!(actual_sha, sealed.sha256);
+        }
+
+        // Session 3: Mid-session abort keeps C worker alive, followed by Session 4 recovery
+        let dir3 = root.join("s3");
+        let s3_cfg = super::PersistentSessionConfig::from_recording_encoding(
+            dir3,
+            "session.mp4",
+            64,
+            32,
+            30,
+            6,
+            48_000,
+            0,
+            &hevc_enc,
+        );
+        let s3 = manager.acquire_session(&s3_cfg).unwrap();
+        {
+            let mut enc = s3.lock().unwrap();
+            enc.submit_frame(0, 1_000_000, &jpeg).unwrap();
+            enc.abort_handle().abort();
+            enc.abort();
+            assert!(enc.is_alive());
+        }
+
+        let dir4 = root.join("s4");
+        let s4_cfg = super::PersistentSessionConfig::from_recording_encoding(
+            dir4.clone(),
+            "session.mp4",
+            64,
+            32,
+            30,
+            6,
+            48_000,
+            0,
+            &hevc_enc,
+        );
+        let s4 = manager.acquire_session(&s4_cfg).unwrap();
+        {
+            let mut enc = s4.lock().unwrap();
+            for seq in 0..3_u64 {
+                enc.submit_frame(seq, (seq + 1) * 33_333_000, &jpeg)
+                    .unwrap();
+            }
+            let outcome = enc.finish_media(Duration::from_secs(5)).unwrap();
+            let sealed = outcome.sealed.unwrap();
+            assert_eq!(sealed.frames, 3);
+            let disk_bytes = std::fs::read(dir4.join("session.mp4")).unwrap();
+            let actual_sha = format!("{:x}", Sha256::digest(&disk_bytes));
+            assert_eq!(actual_sha, sealed.sha256);
+        }
+
+        manager.shutdown();
+        assert!(!manager.is_warm());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

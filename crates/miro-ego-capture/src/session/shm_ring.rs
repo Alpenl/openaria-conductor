@@ -873,6 +873,52 @@ impl ShmRingProducer {
         signal_eventfd(self.kick_fd.as_raw_fd())
     }
 
+    /// Returns `true` if `SHM_FLAG_EOF` is currently set in the SHM header.
+    pub fn is_eof_signaled(&self) -> bool {
+        (self.region.flags_atomic().load(Ordering::Acquire) & SHM_FLAG_EOF) != 0
+    }
+
+    /// Reset ring indices, dropped counter, slot descriptors, and `SHM_FLAG_EOF`, and drain
+    /// pending `kick_fd`/`done_fd` wakeups between persistent sessions while the consumer is idle.
+    pub fn reset_for_next_session(&mut self) -> Result<(), ShmRingError> {
+        drain_eventfd(self.kick_fd.as_raw_fd())?;
+        drain_eventfd(self.done_fd.as_raw_fd())?;
+        for slot in 0..self.layout.slot_count {
+            let data_offset = self
+                .layout
+                .slot_data_offset(slot)
+                .ok_or_else(|| ShmRingError::new("shm_corrupt", "invalid slot data offset"))?;
+            // SAFETY: Caller invokes `reset_for_next_session()` only between sessions while the
+            // consumer is idle; `slot < slot_count` is within the validated slot descriptor table.
+            unsafe {
+                std::ptr::write(
+                    self.region.slot_ptr(slot),
+                    ShmSlotDescriptor {
+                        frame_seq: 0,
+                        monotonic_ns: 0,
+                        payload_len: 0,
+                        flags: 0,
+                        data_offset: data_offset as u64,
+                        sample_number: 0,
+                        duration_ticks: 0,
+                        pcm_offset: 0,
+                        pcm_len: 0,
+                        meta_offset: 0,
+                        meta_len: 0,
+                        reserved: 0,
+                    },
+                );
+            }
+        }
+        self.region.write_idx_atomic().store(0, Ordering::Release);
+        self.region.read_idx_atomic().store(0, Ordering::Release);
+        self.region
+            .dropped_frames_atomic()
+            .store(0, Ordering::Release);
+        self.region.flags_atomic().store(0, Ordering::Release);
+        Ok(())
+    }
+
     /// Duplicate `(shm_fd, kick_fd, done_fd)` with `FD_CLOEXEC` for an in-process consumer
     /// (primarily used in tests and pure-Rust loopback pipelines).
     pub fn clone_consumer_fds(&self) -> Result<(OwnedFd, OwnedFd, OwnedFd), ShmRingError> {
@@ -1618,5 +1664,87 @@ mod tests {
 
         let small = ShmRingConfig::for_dimensions(640, 480);
         assert_eq!(small.slot_capacity, DEFAULT_SLOT_CAPACITY);
+    }
+
+    #[test]
+    fn reset_for_next_session_clears_eof_indices_drops_and_drains_eventfds() {
+        let mut producer = ShmRingProducer::create(ShmRingConfig {
+            slot_count: 4,
+            slot_capacity: 256,
+        })
+        .unwrap();
+        let (shm, kick, done) = producer.clone_consumer_fds().unwrap();
+        let mut consumer = ShmRingConsumer::attach(shm, kick, done).unwrap();
+
+        // Session 1: fill ring, record a drop, signal EOF, and drain
+        for seq in 0..4_u64 {
+            assert!(matches!(
+                producer
+                    .try_push(seq, 1000 + seq, 0, &[seq as u8; 32])
+                    .unwrap(),
+                PushStatus::Pushed { .. }
+            ));
+        }
+        assert_eq!(
+            producer.try_push_or_drop(4, 1004, 0, b"drop").unwrap(),
+            PushStatus::Full
+        );
+        assert_eq!(producer.dropped_frames(), 1);
+        producer.signal_eof().unwrap();
+        assert!(producer.is_eof_signaled());
+
+        for expected in 0..4_u64 {
+            let PopStatus::Frame(frame) = consumer.try_pop().unwrap() else {
+                panic!("expected frame {expected}");
+            };
+            assert_eq!(frame.frame_seq, expected);
+        }
+        assert_eq!(consumer.try_pop().unwrap(), PopStatus::Eof);
+
+        // Reset ring between sessions while consumer is idle
+        producer.reset_for_next_session().unwrap();
+        assert!(!producer.is_eof_signaled());
+        assert_eq!(producer.write_idx(), 0);
+        assert_eq!(producer.read_idx(), 0);
+        assert_eq!(producer.dropped_frames(), 0);
+        assert!(
+            !super::wait_and_drain_eventfd(producer.kick_raw_fd(), Duration::ZERO).unwrap(),
+            "kick_fd should be drained after reset"
+        );
+        assert!(
+            !super::wait_and_drain_eventfd(producer.done_raw_fd(), Duration::ZERO).unwrap(),
+            "done_fd should be drained after reset"
+        );
+
+        // Session 2 reuses the exact same memfd and eventfds cleanly
+        let bundle = SyncSlotBundle {
+            frame_seq: 0,
+            monotonic_ns: 99_000,
+            sample_number: 0,
+            duration_ticks: 1600,
+            jpeg: &[0xDE; 24],
+            pcm: &[0x11; 64],
+            meta: br#"{"seq":0}"#,
+        };
+        assert!(matches!(
+            producer.try_push_sync_bundle(bundle).unwrap(),
+            PushStatus::Pushed {
+                write_idx: 1,
+                slot_index: 0
+            }
+        ));
+        let PopStatus::Frame(f2) = consumer.pop_wait(Duration::from_millis(200)).unwrap() else {
+            panic!("expected session 2 frame");
+        };
+        assert_eq!(f2.frame_seq, 0);
+        assert_eq!(f2.monotonic_ns, 99_000);
+        assert_eq!(f2.payload, vec![0xDE; 24]);
+        assert_eq!(f2.pcm, vec![0x11; 64]);
+        assert_eq!(f2.meta, br#"{"seq":0}"#);
+        producer.signal_eof().unwrap();
+        assert_eq!(
+            consumer.pop_wait(Duration::from_millis(200)).unwrap(),
+            PopStatus::Eof
+        );
     }
 }

@@ -434,6 +434,67 @@ static void test_throughput_benchmark(void)
     close_fds(shm_fd, kick_fd, done_fd);
 }
 
+static void test_reset_for_next_session_and_wake_fd(void)
+{
+    int shm_fd, kick_fd, done_fd;
+    make_fds(&shm_fd, &kick_fd, &done_fd, EFD_NONBLOCK);
+
+    miro_ego_shm_ring_t prod, cons;
+    char err[128] = {0};
+    assert(miro_ego_shm_ring_init_fd(&prod, shm_fd, kick_fd, done_fd,
+                                     4u, 256u, err, sizeof(err)) == 0);
+    assert(miro_ego_shm_ring_attach(&cons, shm_fd, kick_fd, done_fd, err, sizeof(err)) == 0);
+
+    uint8_t msg[32] = {0x42};
+    for (uint64_t i = 0; i < 4u; i += 1u) {
+        msg[0] = (uint8_t)i;
+        assert(miro_ego_shm_ring_push(&prod, msg, sizeof(msg), i, i * 10u, 0u, 100) ==
+               MIRO_EGO_SHM_OK);
+    }
+    /* Force a drop + EOF */
+    assert(miro_ego_shm_ring_push(&prod, msg, sizeof(msg), 4u, 40u, 0u, 0) == MIRO_EGO_SHM_FULL);
+    assert(miro_ego_shm_ring_dropped(&cons) == 1u);
+    assert(miro_ego_shm_ring_set_eof(&prod) == MIRO_EGO_SHM_OK);
+
+    /* Drain session 1 */
+    miro_ego_shm_frame_t frame;
+    for (uint64_t i = 0; i < 4u; i += 1u) {
+        assert(miro_ego_shm_ring_receive(&cons, &frame, 100) == MIRO_EGO_SHM_OK);
+        assert(frame.frame_seq == i && frame.data[0] == (uint8_t)i);
+        assert(miro_ego_shm_ring_release(&cons) == MIRO_EGO_SHM_OK);
+    }
+    assert(miro_ego_shm_ring_receive(&cons, &frame, 100) == MIRO_EGO_SHM_EOF);
+
+    /* Reset between sessions */
+    assert(miro_ego_shm_ring_reset(&cons) == MIRO_EGO_SHM_OK);
+    assert(miro_ego_shm_ring_dropped(&cons) == 0u);
+    assert(atomic_load(&prod.header->write_idx) == 0ULL);
+    assert(atomic_load(&prod.header->read_idx) == 0ULL);
+    assert(atomic_load(&prod.header->flags) == 0u);
+
+    /* Session 2 streams cleanly on the exact same ring */
+    msg[0] = 0x99u;
+    assert(miro_ego_shm_ring_push(&prod, msg, sizeof(msg), 0u, 777u, 0u, 100) == MIRO_EGO_SHM_OK);
+    assert(miro_ego_shm_ring_receive(&cons, &frame, 100) == MIRO_EGO_SHM_OK);
+    assert(frame.frame_seq == 0u && frame.monotonic_ns == 777u && frame.data[0] == 0x99u);
+    assert(miro_ego_shm_ring_release(&cons) == MIRO_EGO_SHM_OK);
+
+    /* Verify wake_fd wakes miro_ego_shm_ring_receive_or_fd immediately */
+    int wake_pipe[2];
+    assert(pipe(wake_pipe) == 0);
+    assert(write(wake_pipe[1], "x", 1) == 1);
+    int wake_ready = 0;
+    assert(miro_ego_shm_ring_receive_or_fd(&cons, &frame, 2000, wake_pipe[0], &wake_ready) ==
+           MIRO_EGO_SHM_TIMEOUT);
+    assert(wake_ready == 1);
+    close(wake_pipe[0]);
+    close(wake_pipe[1]);
+
+    miro_ego_shm_ring_detach(&cons);
+    miro_ego_shm_ring_detach(&prod);
+    close_fds(shm_fd, kick_fd, done_fd);
+}
+
 int main(void)
 {
     test_binary_layout_offsets();
@@ -442,7 +503,8 @@ int main(void)
     test_eof_drain_and_backpressure();
     test_bounds_and_corruption_rejection();
     test_sync_bundle_roundtrip_and_bounds();
+    test_reset_for_next_session_and_wake_fd();
     test_throughput_benchmark();
-    printf("test_shm_ring: PASS (layout + wraparound + backpressure + EOF drain + bounds + bench)\n");
+    printf("test_shm_ring: PASS (layout + wraparound + backpressure + EOF drain + bounds + reset + bench)\n");
     return 0;
 }

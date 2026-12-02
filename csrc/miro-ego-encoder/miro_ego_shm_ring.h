@@ -166,7 +166,20 @@ miro_ego_shm_status_t miro_ego_shm_ring_receive(miro_ego_shm_ring_t *ring,
                                                 miro_ego_shm_frame_t *frame,
                                                 int timeout_ms);
 
+/* Same as miro_ego_shm_ring_receive, but also wakes immediately if `wake_fd`
+ * (>= 0, e.g. persistent control stdin) becomes readable or hangs up. When
+ * `wake_fd` triggers, sets `*wake_fd_ready = 1` and returns MIRO_EGO_SHM_TIMEOUT. */
+miro_ego_shm_status_t miro_ego_shm_ring_receive_or_fd(miro_ego_shm_ring_t *ring,
+                                                      miro_ego_shm_frame_t *frame,
+                                                      int timeout_ms,
+                                                      int wake_fd,
+                                                      int *wake_fd_ready);
+
 miro_ego_shm_status_t miro_ego_shm_ring_release(miro_ego_shm_ring_t *ring);
+
+/* Resets ring indices, EOF flag, dropped counter, slot descriptors, and drains
+ * both eventfds between persistent sessions while neither peer is active. */
+miro_ego_shm_status_t miro_ego_shm_ring_reset(miro_ego_shm_ring_t *ring);
 
 uint64_t miro_ego_shm_ring_dropped(const miro_ego_shm_ring_t *ring);
 

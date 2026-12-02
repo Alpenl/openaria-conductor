@@ -26,6 +26,7 @@ extern "C" {
 #define MIRO_EGO_EYES 2
 
 typedef struct miro_ego_pipeline miro_ego_pipeline_t;
+typedef struct miro_ego_warm_codecs miro_ego_warm_codecs_t;
 
 typedef struct {
     int sbs_width;      /* side-by-side frame width, e.g. 3840 */
@@ -109,11 +110,32 @@ typedef void (*miro_ego_sealed_fn)(void *user,
                                    unsigned long long moof_count,
                                    int has_audio);
 
+int miro_ego_warm_codecs_create(const miro_ego_pipeline_config_t *config,
+                                miro_ego_warm_codecs_t **out,
+                                char *error, size_t error_len);
+
+int miro_ego_warm_codecs_matches(const miro_ego_warm_codecs_t *warm,
+                                 const miro_ego_pipeline_config_t *config);
+
+void miro_ego_warm_codecs_destroy(miro_ego_warm_codecs_t *warm);
+
 int miro_ego_pipeline_open(const miro_ego_pipeline_config_t *config,
                            miro_ego_fragment_fn on_fragment,
                            miro_ego_sealed_fn on_sealed,
                            void *user,
                            miro_ego_pipeline_t **out, char *error, size_t error_len);
+
+/* Opens a pipeline, adopting pre-warmed codecs from `*warm_inout` if present
+ * and matching `config` (setting `*out_warm_hit = 1` and nulling `*warm_inout`),
+ * or tearing down mismatched warm codecs and initializing fresh ones. */
+int miro_ego_pipeline_open_with_warm(const miro_ego_pipeline_config_t *config,
+                                     miro_ego_warm_codecs_t **warm_inout,
+                                     int *out_warm_hit,
+                                     miro_ego_fragment_fn on_fragment,
+                                     miro_ego_sealed_fn on_sealed,
+                                     void *user,
+                                     miro_ego_pipeline_t **out,
+                                     char *error, size_t error_len);
 
 /* Returns 0 when the frame entered the JPU, -1 when it was dropped or failed. */
 int miro_ego_pipeline_submit(miro_ego_pipeline_t *pipeline, const unsigned char *jpeg,
@@ -127,6 +149,9 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
 
 /* Drains the codecs, writes mfra + moov duration patch, hashes, and seals session.mp4. */
 int miro_ego_pipeline_finish(miro_ego_pipeline_t *pipeline);
+
+/* Immediately aborts an active pipeline without sealing output (skips tail/mfra/sync). */
+void miro_ego_pipeline_abort(miro_ego_pipeline_t *pipeline, const char *reason);
 
 void miro_ego_pipeline_close(miro_ego_pipeline_t *pipeline);
 

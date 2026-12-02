@@ -31,6 +31,8 @@ static int g_jpu_timeouts_left = 0;
 static int g_vpu_timeouts_left = 0;
 static atomic_ullong g_jpu_timeouts_injected = 0;
 static atomic_ullong g_vpu_timeouts_injected = 0;
+static atomic_ullong g_codec_init_count = 0;
+static atomic_ullong g_codec_release_count = 0;
 
 void mock_hobot_reset(const mock_hobot_config_t *cfg)
 {
@@ -44,6 +46,8 @@ void mock_hobot_reset(const mock_hobot_config_t *cfg)
     g_vpu_timeouts_left = g_cfg.transient_vpu_input_timeouts;
     atomic_store(&g_jpu_timeouts_injected, 0ULL);
     atomic_store(&g_vpu_timeouts_injected, 0ULL);
+    atomic_store(&g_codec_init_count, 0ULL);
+    atomic_store(&g_codec_release_count, 0ULL);
     pthread_mutex_unlock(&g_mock_lock);
 }
 
@@ -65,6 +69,16 @@ unsigned long long mock_hobot_jpu_timeout_injections(void)
 unsigned long long mock_hobot_vpu_timeout_injections(void)
 {
     return atomic_load(&g_vpu_timeouts_injected);
+}
+
+unsigned long long mock_hobot_codec_init_count(void)
+{
+    return atomic_load(&g_codec_init_count);
+}
+
+unsigned long long mock_hobot_codec_release_count(void)
+{
+    return atomic_load(&g_codec_release_count);
 }
 
 typedef struct {
@@ -111,6 +125,7 @@ hb_s32 hb_mm_mc_initialize(media_codec_context_t *context)
     mc->is_encoder = context->encoder ? 1 : 0;
     mc->codec_id = context->codec_id;
     context->instance_handle = mc;
+    atomic_fetch_add(&g_codec_init_count, 1ULL);
     return 0;
 }
 
@@ -122,9 +137,8 @@ hb_s32 hb_mm_mc_configure(media_codec_context_t *context)
     }
     if (mc->is_encoder) {
         pthread_mutex_lock(&g_mock_lock);
-        if (g_enc_index < 2) {
-            g_last_enc_params[g_enc_index++] = context->video_enc_params;
-        }
+        g_last_enc_params[g_enc_index % 2] = context->video_enc_params;
+        g_enc_index += 1;
         pthread_mutex_unlock(&g_mock_lock);
         mc->width = context->video_enc_params.width;
         mc->height = context->video_enc_params.height;
@@ -205,6 +219,7 @@ hb_s32 hb_mm_mc_release(media_codec_context_t *context)
 {
     mock_codec_t *mc = (mock_codec_t *)context->instance_handle;
     if (mc != NULL) {
+        atomic_fetch_add(&g_codec_release_count, 1ULL);
         pthread_mutex_destroy(&mc->lock);
         pthread_cond_destroy(&mc->ready);
         free(mc->in_buf);

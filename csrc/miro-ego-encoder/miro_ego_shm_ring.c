@@ -70,12 +70,65 @@ static int signal_eventfd(int fd)
     }
 }
 
-static int wait_eventfd(int fd, int timeout_ms)
+static int drain_eventfd_nonblock(int fd)
 {
+    if (fd < 0) {
+        return 0;
+    }
     struct pollfd pfd;
     pfd.fd = fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
+    for (;;) {
+        int rc = poll(&pfd, 1, 0);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (rc == 0) {
+            return 0;
+        }
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            errno = EIO;
+            return -1;
+        }
+        uint64_t value = 0;
+        ssize_t got = read(fd, &value, sizeof(value));
+        if (got == (ssize_t)sizeof(value)) {
+            return 0;
+        }
+        if (got < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN) {
+                return 0;
+            }
+            return -1;
+        }
+        errno = EIO;
+        return -1;
+    }
+}
+
+static int wait_eventfd_or_fd(int fd, int timeout_ms, int wake_fd, int *wake_fd_ready)
+{
+    if (wake_fd_ready != NULL) {
+        *wake_fd_ready = 0;
+    }
+    struct pollfd pfds[2];
+    nfds_t nfds = 1;
+    pfds[0].fd = fd;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    if (wake_fd >= 0) {
+        pfds[1].fd = wake_fd;
+        pfds[1].events = POLLIN;
+        pfds[1].revents = 0;
+        nfds = 2;
+    }
 
     struct timespec deadline = {0};
     if (timeout_ms > 0) {
@@ -108,8 +161,11 @@ static int wait_eventfd(int fd, int timeout_ms)
             long long rem_ms = (rem_ns + 999999LL) / 1000000LL;
             wait_ms = rem_ms > (long long)INT32_MAX ? INT32_MAX : (int)rem_ms;
         }
-        pfd.revents = 0;
-        ret = poll(&pfd, 1, wait_ms);
+        pfds[0].revents = 0;
+        if (nfds == 2) {
+            pfds[1].revents = 0;
+        }
+        ret = poll(pfds, nfds, wait_ms);
         if (ret >= 0 || errno != EINTR) {
             break;
         }
@@ -121,7 +177,13 @@ static int wait_eventfd(int fd, int timeout_ms)
     if (ret == 0) {
         return 0; /* timeout */
     }
-    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+    if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        if (wake_fd_ready != NULL) {
+            *wake_fd_ready = 1;
+        }
+        return 2; /* control fd ready */
+    }
+    if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
         errno = EIO;
         return -1;
     }
@@ -145,6 +207,11 @@ static int wait_eventfd(int fd, int timeout_ms)
         errno = EIO;
         return -1;
     }
+}
+
+static int wait_eventfd(int fd, int timeout_ms)
+{
+    return wait_eventfd_or_fd(fd, timeout_ms, -1, NULL);
 }
 
 int miro_ego_shm_ring_attach(miro_ego_shm_ring_t *ring, int shm_fd, int kick_fd,
@@ -256,10 +323,15 @@ void miro_ego_shm_ring_detach(miro_ego_shm_ring_t *ring)
     ring->done_fd = -1;
 }
 
-miro_ego_shm_status_t miro_ego_shm_ring_receive(miro_ego_shm_ring_t *ring,
-                                                miro_ego_shm_frame_t *frame,
-                                                int timeout_ms)
+miro_ego_shm_status_t miro_ego_shm_ring_receive_or_fd(miro_ego_shm_ring_t *ring,
+                                                      miro_ego_shm_frame_t *frame,
+                                                      int timeout_ms,
+                                                      int wake_fd,
+                                                      int *wake_fd_ready)
 {
+    if (wake_fd_ready != NULL) {
+        *wake_fd_ready = 0;
+    }
     if (ring == NULL || ring->header == NULL || frame == NULL || ring->in_flight) {
         return MIRO_EGO_SHM_INVALID_ARG;
     }
@@ -348,9 +420,12 @@ miro_ego_shm_status_t miro_ego_shm_ring_receive(miro_ego_shm_ring_t *ring,
             return MIRO_EGO_SHM_EOF;
         }
 
-        int wait_ret = wait_eventfd(ring->kick_fd, timeout_ms);
+        int wait_ret = wait_eventfd_or_fd(ring->kick_fd, timeout_ms, wake_fd, wake_fd_ready);
         if (wait_ret < 0) {
             return MIRO_EGO_SHM_IO_ERROR;
+        }
+        if (wait_ret == 2) {
+            return MIRO_EGO_SHM_TIMEOUT;
         }
         if (wait_ret == 0) {
             /* Final check before reporting timeout in case producer raced poll(). */
@@ -366,6 +441,13 @@ miro_ego_shm_status_t miro_ego_shm_ring_receive(miro_ego_shm_ring_t *ring,
     }
 }
 
+miro_ego_shm_status_t miro_ego_shm_ring_receive(miro_ego_shm_ring_t *ring,
+                                                miro_ego_shm_frame_t *frame,
+                                                int timeout_ms)
+{
+    return miro_ego_shm_ring_receive_or_fd(ring, frame, timeout_ms, -1, NULL);
+}
+
 miro_ego_shm_status_t miro_ego_shm_ring_release(miro_ego_shm_ring_t *ring)
 {
     if (ring == NULL || ring->header == NULL || !ring->in_flight) {
@@ -379,6 +461,28 @@ miro_ego_shm_status_t miro_ego_shm_ring_release(miro_ego_shm_ring_t *ring)
     if (signal_eventfd(ring->done_fd) != 0) {
         return MIRO_EGO_SHM_IO_ERROR;
     }
+    return MIRO_EGO_SHM_OK;
+}
+
+miro_ego_shm_status_t miro_ego_shm_ring_reset(miro_ego_shm_ring_t *ring)
+{
+    if (ring == NULL || ring->header == NULL || ring->slots == NULL) {
+        return MIRO_EGO_SHM_INVALID_ARG;
+    }
+    if (drain_eventfd_nonblock(ring->kick_fd) != 0 ||
+        drain_eventfd_nonblock(ring->done_fd) != 0) {
+        return MIRO_EGO_SHM_IO_ERROR;
+    }
+    for (uint32_t i = 0; i < ring->slot_count; i += 1u) {
+        memset(&ring->slots[i], 0, sizeof(ring->slots[i]));
+        ring->slots[i].data_offset =
+            ring->data_offset + (uint64_t)i * (uint64_t)ring->slot_capacity;
+    }
+    ring->in_flight = 0;
+    atomic_store_explicit(&ring->header->write_idx, 0ULL, memory_order_release);
+    atomic_store_explicit(&ring->header->read_idx, 0ULL, memory_order_release);
+    atomic_store_explicit(&ring->header->dropped_frames, 0ULL, memory_order_release);
+    atomic_store_explicit(&ring->header->flags, 0u, memory_order_release);
     return MIRO_EGO_SHM_OK;
 }
 

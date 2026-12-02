@@ -23,9 +23,12 @@
  */
 
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -44,6 +47,8 @@
 #define STDIN_FRAME_MAGIC 0x464f474du /* "MGOF" little-endian */
 #define MAX_FRAME_BYTES (32u * 1024u * 1024u)
 #define SHM_POLL_INTERVAL_MS 20
+#define CTRL_LINE_MAX_BYTES 65536u
+#define CTRL_POLL_INTERVAL_MS 50
 
 static FILE *event_stream = NULL;
 static volatile sig_atomic_t g_stop_requested = 0;
@@ -242,7 +247,7 @@ static input_result_t read_exact(void *destination, size_t length)
 static void usage(const char *program)
 {
     fprintf(stderr,
-            "usage: %s --out-dir DIR [--output-file session.mp4]\n"
+            "usage: %s [--persistent] [--out-dir DIR] [--output-file session.mp4]\n"
             "          [--shm-fd FD --kick-fd FD --done-fd FD | --stdin]\n"
             "          [--width 3840] [--height 1080] [--fps 30]\n"
             "          [--bitrate-kbps 8192] [--fragment-frames 30] [--timescale 48000]\n"
@@ -250,6 +255,966 @@ static void usage(const char *program)
             "          [--initial-qp 24] [--max-qp 51] [--intra-period 0] [--vbv-ms 3000]\n"
             "          [--codec h264|hevc] [--rc-mode cbr|vbr|fixqp|avbr]\n",
             program);
+}
+
+/* --------------------- persistent warm-standby control & codec pool --- */
+
+typedef struct {
+    int fd;
+    char buf[CTRL_LINE_MAX_BYTES];
+    size_t pos;
+    size_t len;
+    int eof;
+} ctrl_reader_t;
+
+static void ctrl_reader_init(ctrl_reader_t *r, int fd)
+{
+    memset(r, 0, sizeof(*r));
+    r->fd = fd;
+}
+
+static int ctrl_reader_has_buffered(const ctrl_reader_t *r)
+{
+    return r->pos < r->len;
+}
+
+/* Returns:
+ *   1 = line read into `out` (NUL-terminated, trailing \r\n stripped)
+ *   0 = no complete line yet (only when blocking == 0 or g_stop_requested)
+ *  -1 = clean EOF / I/O error
+ *  -2 = line exceeded CTRL_LINE_MAX_BYTES
+ */
+static int ctrl_reader_read_line(ctrl_reader_t *r, char *out, size_t out_cap, int blocking)
+{
+    if (out == NULL || out_cap == 0u) {
+        return -1;
+    }
+    for (;;) {
+        for (size_t i = r->pos; i < r->len; i += 1u) {
+            if (r->buf[i] == '\n') {
+                size_t line_len = i - r->pos;
+                if (line_len > 0u && r->buf[r->pos + line_len - 1u] == '\r') {
+                    line_len -= 1u;
+                }
+                int overflow = line_len >= out_cap;
+                if (!overflow) {
+                    memcpy(out, r->buf + r->pos, line_len);
+                    out[line_len] = '\0';
+                }
+                r->pos = i + 1u;
+                if (r->pos == r->len) {
+                    r->pos = 0u;
+                    r->len = 0u;
+                }
+                return overflow ? -2 : 1;
+            }
+        }
+        if (r->eof) {
+            if (r->pos < r->len) {
+                size_t line_len = r->len - r->pos;
+                if (line_len > 0u && r->buf[r->pos + line_len - 1u] == '\r') {
+                    line_len -= 1u;
+                }
+                int overflow = line_len >= out_cap;
+                if (!overflow) {
+                    memcpy(out, r->buf + r->pos, line_len);
+                    out[line_len] = '\0';
+                }
+                r->pos = 0u;
+                r->len = 0u;
+                return overflow ? -2 : 1;
+            }
+            return -1;
+        }
+        if (r->pos > 0u) {
+            size_t rem = r->len - r->pos;
+            if (rem > 0u) {
+                memmove(r->buf, r->buf + r->pos, rem);
+            }
+            r->pos = 0u;
+            r->len = rem;
+        }
+        if (r->len >= sizeof(r->buf)) {
+            /* Discard overlong line up to next newline. */
+            r->pos = 0u;
+            r->len = 0u;
+            for (;;) {
+                char discard[256];
+                ssize_t got = read(r->fd, discard, sizeof(discard));
+                if (got < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    r->eof = 1;
+                    break;
+                }
+                if (got == 0) {
+                    r->eof = 1;
+                    break;
+                }
+                char *nl = memchr(discard, '\n', (size_t)got);
+                if (nl != NULL) {
+                    size_t tail_off = (size_t)(nl - discard) + 1u;
+                    size_t tail_len = (size_t)got - tail_off;
+                    if (tail_len > 0u && tail_len <= sizeof(r->buf)) {
+                        memcpy(r->buf, discard + tail_off, tail_len);
+                        r->len = tail_len;
+                    }
+                    break;
+                }
+            }
+            return -2;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = r->fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int wait_ms = blocking ? CTRL_POLL_INTERVAL_MS : 0;
+        int prc = poll(&pfd, 1, wait_ms);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                if (g_stop_requested) {
+                    return 0;
+                }
+                continue;
+            }
+            r->eof = 1;
+            return -1;
+        }
+        if (prc == 0) {
+            if (!blocking || g_stop_requested) {
+                return 0;
+            }
+            continue;
+        }
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+            r->eof = 1;
+            return -1;
+        }
+        if ((pfd.revents & (POLLIN | POLLHUP)) != 0) {
+            ssize_t got;
+            do {
+                got = read(r->fd, r->buf + r->len, sizeof(r->buf) - r->len);
+            } while (got < 0 && errno == EINTR);
+            if (got < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    if (!blocking) {
+                        return 0;
+                    }
+                    continue;
+                }
+                r->eof = 1;
+                return -1;
+            }
+            if (got == 0) {
+                r->eof = 1;
+                continue;
+            }
+            r->len += (size_t)got;
+        }
+    }
+}
+
+static void skip_json_ws(const char **p)
+{
+    while (**p != '\0' && isspace((unsigned char)**p)) {
+        *p += 1;
+    }
+}
+
+static int parse_json_string(const char **p, char *out, size_t out_cap)
+{
+    if (**p != '"') {
+        return -1;
+    }
+    *p += 1;
+    size_t len = 0u;
+    while (**p != '\0' && **p != '"') {
+        unsigned char ch = (unsigned char)**p;
+        *p += 1;
+        if (ch < 0x20u) {
+            return -1;
+        }
+        if (ch == '\\') {
+            char esc = **p;
+            if (esc == '\0') {
+                return -1;
+            }
+            *p += 1;
+            switch (esc) {
+            case '"':  ch = '"';  break;
+            case '\\': ch = '\\'; break;
+            case '/':  ch = '/';  break;
+            case 'b':  ch = '\b'; break;
+            case 'f':  ch = '\f'; break;
+            case 'n':  ch = '\n'; break;
+            case 'r':  ch = '\r'; break;
+            case 't':  ch = '\t'; break;
+            case 'u': {
+                unsigned int code = 0u;
+                for (int i = 0; i < 4; i += 1) {
+                    char h = (*p)[i];
+                    unsigned int nib;
+                    if (h >= '0' && h <= '9') nib = (unsigned int)(h - '0');
+                    else if (h >= 'a' && h <= 'f') nib = (unsigned int)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') nib = (unsigned int)(h - 'A' + 10);
+                    else return -1;
+                    code = (code << 4) | nib;
+                }
+                *p += 4;
+                if (code == 0u || code > 0x7fu) {
+                    return -1;
+                }
+                ch = (unsigned char)code;
+                break;
+            }
+            default:
+                return -1;
+            }
+        }
+        if (out != NULL && out_cap > 0u) {
+            if (len + 1u >= out_cap) {
+                return -1;
+            }
+            out[len++] = (char)ch;
+        }
+    }
+    if (**p != '"') {
+        return -1;
+    }
+    *p += 1;
+    if (out != NULL && out_cap > 0u) {
+        out[len] = '\0';
+    }
+    return 0;
+}
+
+static int parse_json_int(const char **p, int min_val, int max_val, int *out)
+{
+    const char *start = *p;
+    if (*start == '-') {
+        start += 1;
+    }
+    if (!isdigit((unsigned char)*start)) {
+        return -1;
+    }
+    char *end = NULL;
+    errno = 0;
+    long val = strtol(*p, &end, 10);
+    if (errno != 0 || end == *p || val < (long)min_val || val > (long)max_val) {
+        return -1;
+    }
+    if (*end == '.' || *end == 'e' || *end == 'E') {
+        return -1;
+    }
+    *p = end;
+    *out = (int)val;
+    return 0;
+}
+
+static int skip_json_value(const char **p)
+{
+    skip_json_ws(p);
+    if (**p == '"') {
+        return parse_json_string(p, NULL, 0u);
+    }
+    if (strncmp(*p, "true", 4) == 0) {
+        *p += 4;
+        return 0;
+    }
+    if (strncmp(*p, "false", 5) == 0) {
+        *p += 5;
+        return 0;
+    }
+    if (strncmp(*p, "null", 4) == 0) {
+        *p += 4;
+        return 0;
+    }
+    if (**p == '-' || isdigit((unsigned char)**p)) {
+        char *end = NULL;
+        (void)strtod(*p, &end);
+        if (end == *p) {
+            return -1;
+        }
+        *p = end;
+        return 0;
+    }
+    return -1;
+}
+
+typedef enum {
+    CTRL_CMD_INVALID = 0,
+    CTRL_CMD_START_SESSION,
+    CTRL_CMD_ABORT_SESSION,
+    CTRL_CMD_SHUTDOWN,
+} ctrl_cmd_kind_t;
+
+typedef struct {
+    ctrl_cmd_kind_t kind;
+    miro_ego_pipeline_config_t cfg;
+    char out_dir[4096];
+    char output_file[256];
+    char path_prefix[256];
+} ctrl_command_t;
+
+static int parse_ctrl_command(const char *line, const miro_ego_pipeline_config_t *defaults,
+                              ctrl_command_t *out, char *error, size_t error_len)
+{
+    memset(out, 0, sizeof(*out));
+    out->cfg = *defaults;
+    out->cfg.out_dir = NULL;
+    snprintf(out->output_file, sizeof(out->output_file), "%s",
+             (defaults->output_file != NULL && defaults->output_file[0] != '\0')
+                 ? defaults->output_file
+                 : "session.mp4");
+    snprintf(out->path_prefix, sizeof(out->path_prefix), "%s",
+             defaults->path_prefix != NULL ? defaults->path_prefix : "");
+    out->cfg.output_file = out->output_file;
+    out->cfg.path_prefix = out->path_prefix;
+
+    const char *p = line;
+    skip_json_ws(&p);
+    if (*p != '{') {
+        snprintf(error, error_len, "control command must be a JSON object");
+        return -1;
+    }
+    p += 1;
+    skip_json_ws(&p);
+    if (*p == '}') {
+        snprintf(error, error_len, "control command missing cmd");
+        return -1;
+    }
+
+    char cmd_str[64] = {0};
+    int has_cmd = 0;
+    int has_out_dir = 0;
+    int saw_fragment_frames = 0;
+
+    for (;;) {
+        skip_json_ws(&p);
+        char key[64] = {0};
+        if (parse_json_string(&p, key, sizeof(key)) != 0) {
+            snprintf(error, error_len, "invalid JSON key in control command");
+            return -1;
+        }
+        skip_json_ws(&p);
+        if (*p != ':') {
+            snprintf(error, error_len, "expected ':' after key %s", key);
+            return -1;
+        }
+        p += 1;
+        skip_json_ws(&p);
+
+        if (strcmp(key, "cmd") == 0) {
+            if (parse_json_string(&p, cmd_str, sizeof(cmd_str)) != 0) {
+                snprintf(error, error_len, "invalid cmd value");
+                return -1;
+            }
+            has_cmd = 1;
+        } else if (strcmp(key, "out_dir") == 0) {
+            if (parse_json_string(&p, out->out_dir, sizeof(out->out_dir)) != 0 ||
+                out->out_dir[0] == '\0') {
+                snprintf(error, error_len, "invalid out_dir value");
+                return -1;
+            }
+            out->cfg.out_dir = out->out_dir;
+            has_out_dir = 1;
+        } else if (strcmp(key, "output_file") == 0) {
+            if (parse_json_string(&p, out->output_file, sizeof(out->output_file)) != 0 ||
+                out->output_file[0] == '\0') {
+                snprintf(error, error_len, "invalid output_file value");
+                return -1;
+            }
+        } else if (strcmp(key, "path_prefix") == 0) {
+            if (parse_json_string(&p, out->path_prefix, sizeof(out->path_prefix)) != 0) {
+                snprintf(error, error_len, "invalid path_prefix value");
+                return -1;
+            }
+        } else if (strcmp(key, "codec") == 0) {
+            char val[32] = {0};
+            if (parse_json_string(&p, val, sizeof(val)) != 0 ||
+                miro_ego_parse_codec(val, &out->cfg.hevc) != 0) {
+                snprintf(error, error_len, "invalid codec value");
+                return -1;
+            }
+        } else if (strcmp(key, "rc_mode") == 0) {
+            char val[32] = {0};
+            if (parse_json_string(&p, val, sizeof(val)) != 0 ||
+                miro_ego_parse_rc_mode(val, &out->cfg.rate_control) != 0) {
+                snprintf(error, error_len, "invalid rc_mode value");
+                return -1;
+            }
+        } else if (strcmp(key, "width") == 0) {
+            if (parse_json_int(&p, 4, 16384, &out->cfg.sbs_width) != 0) {
+                snprintf(error, error_len, "invalid width value");
+                return -1;
+            }
+        } else if (strcmp(key, "height") == 0) {
+            if (parse_json_int(&p, 2, 16384, &out->cfg.height) != 0) {
+                snprintf(error, error_len, "invalid height value");
+                return -1;
+            }
+        } else if (strcmp(key, "fps") == 0) {
+            if (parse_json_int(&p, 1, 60, &out->cfg.fps) != 0) {
+                snprintf(error, error_len, "invalid fps value");
+                return -1;
+            }
+        } else if (strcmp(key, "bitrate_kbps") == 0) {
+            if (parse_json_int(&p, 1, 100000, &out->cfg.bitrate_kbps) != 0) {
+                snprintf(error, error_len, "invalid bitrate_kbps value");
+                return -1;
+            }
+        } else if (strcmp(key, "intra_period") == 0) {
+            if (parse_json_int(&p, 0, 300, &out->cfg.intra_period) != 0) {
+                snprintf(error, error_len, "invalid intra_period value");
+                return -1;
+            }
+        } else if (strcmp(key, "min_qp") == 0) {
+            if (parse_json_int(&p, 0, 51, &out->cfg.min_qp) != 0) {
+                snprintf(error, error_len, "invalid min_qp value");
+                return -1;
+            }
+        } else if (strcmp(key, "max_qp") == 0) {
+            if (parse_json_int(&p, 0, 51, &out->cfg.max_qp) != 0) {
+                snprintf(error, error_len, "invalid max_qp value");
+                return -1;
+            }
+        } else if (strcmp(key, "intra_qp") == 0) {
+            if (parse_json_int(&p, 0, 51, &out->cfg.intra_qp) != 0) {
+                snprintf(error, error_len, "invalid intra_qp value");
+                return -1;
+            }
+        } else if (strcmp(key, "initial_qp") == 0) {
+            if (parse_json_int(&p, 0, 51, &out->cfg.initial_qp) != 0) {
+                snprintf(error, error_len, "invalid initial_qp value");
+                return -1;
+            }
+        } else if (strcmp(key, "vbv_ms") == 0) {
+            if (parse_json_int(&p, 1, 3000, &out->cfg.vbv_ms) != 0) {
+                snprintf(error, error_len, "invalid vbv_ms value");
+                return -1;
+            }
+        } else if (strcmp(key, "fragment_frames") == 0) {
+            if (parse_json_int(&p, 0, 1000000, &out->cfg.fragment_frames) != 0) {
+                snprintf(error, error_len, "invalid fragment_frames value");
+                return -1;
+            }
+            saw_fragment_frames = 1;
+        } else if (strcmp(key, "segment_frames") == 0) {
+            if (parse_json_int(&p, 0, 1000000, &out->cfg.segment_frames) != 0) {
+                snprintf(error, error_len, "invalid segment_frames value");
+                return -1;
+            }
+        } else if (strcmp(key, "timescale") == 0) {
+            if (parse_json_int(&p, 0, 1000000, &out->cfg.timescale) != 0) {
+                snprintf(error, error_len, "invalid timescale value");
+                return -1;
+            }
+        } else if (strcmp(key, "audio_tracks") == 0) {
+            if (parse_json_int(&p, 0, 1, &out->cfg.audio_tracks) != 0) {
+                snprintf(error, error_len, "invalid audio_tracks value");
+                return -1;
+            }
+        } else if (strcmp(key, "input_stall_timeout_ms") == 0) {
+            if (parse_json_int(&p, 0, 60000, &out->cfg.input_stall_timeout_ms) != 0) {
+                snprintf(error, error_len, "invalid input_stall_timeout_ms value");
+                return -1;
+            }
+        } else {
+            if (skip_json_value(&p) != 0) {
+                snprintf(error, error_len, "unsupported value for key %s", key);
+                return -1;
+            }
+        }
+
+        skip_json_ws(&p);
+        if (*p == ',') {
+            p += 1;
+            continue;
+        }
+        if (*p == '}') {
+            p += 1;
+            break;
+        }
+        snprintf(error, error_len, "expected ',' or '}' in control command");
+        return -1;
+    }
+
+    skip_json_ws(&p);
+    if (*p != '\0') {
+        snprintf(error, error_len, "trailing characters after JSON command");
+        return -1;
+    }
+    if (!has_cmd) {
+        snprintf(error, error_len, "control command missing cmd");
+        return -1;
+    }
+    if (strcmp(cmd_str, "start_session") == 0) {
+        if (!has_out_dir) {
+            snprintf(error, error_len, "start_session missing out_dir");
+            return -1;
+        }
+        if (saw_fragment_frames) {
+            out->cfg.segment_frames = out->cfg.fragment_frames;
+        }
+        out->kind = CTRL_CMD_START_SESSION;
+        return 0;
+    }
+    if (strcmp(cmd_str, "abort_session") == 0) {
+        out->kind = CTRL_CMD_ABORT_SESSION;
+        return 0;
+    }
+    if (strcmp(cmd_str, "shutdown") == 0) {
+        out->kind = CTRL_CMD_SHUTDOWN;
+        return 0;
+    }
+    snprintf(error, error_len, "unknown cmd: %s", cmd_str);
+    return -1;
+}
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    pthread_t thread;
+    int lock_init;
+    int cond_init;
+    int thread_started;
+    int shutdown;
+    int busy;
+    int req_pending;
+    miro_ego_pipeline_config_t req_cfg;
+    miro_ego_warm_codecs_t *warm;
+} warm_pool_t;
+
+static void sanitize_codec_cfg(miro_ego_pipeline_config_t *dst,
+                               const miro_ego_pipeline_config_t *src)
+{
+    *dst = *src;
+    /* Never keep filesystem paths inside standby codec config. */
+    dst->out_dir = NULL;
+    dst->path_prefix = NULL;
+    dst->output_file = NULL;
+}
+
+static void *warm_pool_thread_main(void *arg)
+{
+    warm_pool_t *pool = (warm_pool_t *)arg;
+    for (;;) {
+        pthread_mutex_lock(&pool->lock);
+        while (!pool->req_pending && !pool->shutdown) {
+            pthread_cond_wait(&pool->cond, &pool->lock);
+        }
+        if (pool->shutdown) {
+            pthread_mutex_unlock(&pool->lock);
+            break;
+        }
+        miro_ego_pipeline_config_t local_cfg = pool->req_cfg;
+        pool->req_pending = 0;
+        pool->busy = 1;
+        miro_ego_warm_codecs_t *old_warm = pool->warm;
+        pool->warm = NULL;
+        pthread_mutex_unlock(&pool->lock);
+
+        if (old_warm != NULL) {
+            miro_ego_warm_codecs_destroy(old_warm);
+        }
+        miro_ego_warm_codecs_t *fresh = NULL;
+        char err[256] = {0};
+        if (miro_ego_warm_codecs_create(&local_cfg, &fresh, err, sizeof(err)) != 0) {
+            fresh = NULL;
+        }
+
+        pthread_mutex_lock(&pool->lock);
+        if (pool->shutdown) {
+            pool->busy = 0;
+            pthread_cond_broadcast(&pool->cond);
+            pthread_mutex_unlock(&pool->lock);
+            miro_ego_warm_codecs_destroy(fresh);
+            break;
+        }
+        pool->warm = fresh;
+        pool->busy = 0;
+        pthread_cond_broadcast(&pool->cond);
+        pthread_mutex_unlock(&pool->lock);
+    }
+    return NULL;
+}
+
+static int warm_pool_init(warm_pool_t *pool, const miro_ego_pipeline_config_t *initial_cfg,
+                          char *error, size_t error_len)
+{
+    memset(pool, 0, sizeof(*pool));
+    if (pthread_mutex_init(&pool->lock, NULL) != 0) {
+        snprintf(error, error_len, "warm_pool_mutex_init_failed");
+        return -1;
+    }
+    pool->lock_init = 1;
+    if (pthread_cond_init(&pool->cond, NULL) != 0) {
+        snprintf(error, error_len, "warm_pool_cond_init_failed");
+        return -1;
+    }
+    pool->cond_init = 1;
+
+    miro_ego_pipeline_config_t codec_cfg;
+    sanitize_codec_cfg(&codec_cfg, initial_cfg);
+    if (miro_ego_warm_codecs_create(&codec_cfg, &pool->warm, error, error_len) != 0) {
+        return -1;
+    }
+    /* Block SIGINT/SIGTERM while spawning the standby re-warm thread so the
+     * worker inherits blocked stop signals: handle_stop_signal() can then only
+     * run on the main thread (eliminating any g_active_pipeline UAF across
+     * miro_ego_pipeline_close and preventing signal interruption of Hobot ioctls). */
+    sigset_t block_mask, old_mask;
+    sigemptyset(&block_mask);
+    sigaddset(&block_mask, SIGINT);
+    sigaddset(&block_mask, SIGTERM);
+    const int masked = (pthread_sigmask(SIG_BLOCK, &block_mask, &old_mask) == 0);
+    const int create_ret = pthread_create(&pool->thread, NULL, warm_pool_thread_main, pool);
+    if (masked) {
+        (void)pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+    }
+    if (create_ret != 0) {
+        snprintf(error, error_len, "warm_pool_thread_start_failed");
+        miro_ego_warm_codecs_destroy(pool->warm);
+        pool->warm = NULL;
+        return -1;
+    }
+    pool->thread_started = 1;
+    return 0;
+}
+
+static void warm_pool_request_rewarm(warm_pool_t *pool, const miro_ego_pipeline_config_t *cfg)
+{
+    pthread_mutex_lock(&pool->lock);
+    if (!pool->shutdown) {
+        sanitize_codec_cfg(&pool->req_cfg, cfg);
+        pool->req_pending = 1;
+        pthread_cond_signal(&pool->cond);
+    }
+    pthread_mutex_unlock(&pool->lock);
+}
+
+static miro_ego_warm_codecs_t *warm_pool_take_for_config(warm_pool_t *pool,
+                                                         const miro_ego_pipeline_config_t *want)
+{
+    pthread_mutex_lock(&pool->lock);
+    /* Wait for any in-flight background codec creation so hb_mm_mc calls never
+     * overlap concurrently across threads. If a pending re-warm has not started
+     * yet and targets different params than `want`, cancel it to skip wasted work. */
+    if (pool->req_pending && !pool->busy) {
+        const int want_intra = want->intra_period > 0 ? want->intra_period : want->fps;
+        const int req_intra = pool->req_cfg.intra_period > 0 ? pool->req_cfg.intra_period
+                                                             : pool->req_cfg.fps;
+        const int same_params =
+            pool->req_cfg.sbs_width == want->sbs_width &&
+            pool->req_cfg.height == want->height &&
+            pool->req_cfg.fps == want->fps &&
+            pool->req_cfg.bitrate_kbps == want->bitrate_kbps &&
+            pool->req_cfg.hevc == want->hevc &&
+            pool->req_cfg.rate_control == want->rate_control &&
+            req_intra == want_intra &&
+            pool->req_cfg.min_qp == want->min_qp &&
+            pool->req_cfg.max_qp == want->max_qp &&
+            pool->req_cfg.intra_qp == want->intra_qp &&
+            pool->req_cfg.initial_qp == want->initial_qp &&
+            pool->req_cfg.vbv_ms == want->vbv_ms;
+        if (!same_params) {
+            pool->req_pending = 0;
+        }
+    }
+    while (pool->busy || pool->req_pending) {
+        pthread_cond_wait(&pool->cond, &pool->lock);
+    }
+    miro_ego_warm_codecs_t *warm = pool->warm;
+    pool->warm = NULL;
+    pthread_mutex_unlock(&pool->lock);
+    return warm;
+}
+
+static void warm_pool_destroy(warm_pool_t *pool)
+{
+    if (pool->thread_started) {
+        pthread_mutex_lock(&pool->lock);
+        pool->req_pending = 0;
+        pool->shutdown = 1;
+        pthread_cond_broadcast(&pool->cond);
+        pthread_mutex_unlock(&pool->lock);
+        pthread_join(pool->thread, NULL);
+        pool->thread_started = 0;
+    }
+    if (pool->warm != NULL) {
+        miro_ego_warm_codecs_destroy(pool->warm);
+        pool->warm = NULL;
+    }
+    if (pool->cond_init) {
+        pthread_cond_destroy(&pool->cond);
+        pool->cond_init = 0;
+    }
+    if (pool->lock_init) {
+        pthread_mutex_destroy(&pool->lock);
+        pool->lock_init = 0;
+    }
+}
+
+static int run_persistent_mode(const miro_ego_pipeline_config_t *base_config,
+                               miro_ego_shm_ring_t *shm_ring)
+{
+    char error[256] = {0};
+    warm_pool_t warm_pool;
+    if (warm_pool_init(&warm_pool, base_config, error, sizeof(error)) != 0) {
+        emit_error_event("pipeline_open_failed",
+                         error[0] != '\0' ? error : "warm_pool_init_failed");
+        warm_pool_destroy(&warm_pool);
+        return 3;
+    }
+
+    emit("{\"event\":\"ready\"}");
+
+    ctrl_reader_t ctrl;
+    ctrl_reader_init(&ctrl, STDIN_FILENO);
+    char *line = malloc(CTRL_LINE_MAX_BYTES);
+    if (line == NULL) {
+        emit_error_event("out_of_memory", "control line buffer");
+        warm_pool_destroy(&warm_pool);
+        return 4;
+    }
+
+    int exit_code = 0;
+    for (;;) {
+        if (g_stop_requested) {
+            break;
+        }
+        int rrc = ctrl_reader_read_line(&ctrl, line, CTRL_LINE_MAX_BYTES, 1);
+        if (rrc == 0) {
+            continue;
+        }
+        if (rrc == -1) {
+            break; /* stdin EOF */
+        }
+        if (rrc == -2) {
+            emit_error_event("invalid_configuration", "control command line too long");
+            continue;
+        }
+        const char *trim = line;
+        skip_json_ws(&trim);
+        if (*trim == '\0') {
+            continue;
+        }
+
+        ctrl_command_t cmd;
+        char parse_err[256] = {0};
+        if (parse_ctrl_command(line, base_config, &cmd, parse_err, sizeof(parse_err)) != 0) {
+            emit_error_event("invalid_configuration", parse_err);
+            continue;
+        }
+        if (cmd.kind == CTRL_CMD_SHUTDOWN) {
+            break;
+        }
+        if (cmd.kind == CTRL_CMD_ABORT_SESSION) {
+            continue; /* already idle */
+        }
+
+        /* Start a new recording session on the shared MEGO_SHM ring. */
+        if (miro_ego_shm_ring_reset(shm_ring) != MIRO_EGO_SHM_OK) {
+            emit_error_event("shm_reset_failed", "failed to reset SHM ring for next session");
+            exit_code = 1;
+            break;
+        }
+        mkdir(cmd.cfg.out_dir, 0750);
+
+        miro_ego_warm_codecs_t *warm = warm_pool_take_for_config(&warm_pool, &cmd.cfg);
+        encoder_callback_ctx_t callback_ctx = {0};
+        miro_ego_pipeline_t *pipeline = NULL;
+        int warm_hit = 0;
+        memset(error, 0, sizeof(error));
+        if (miro_ego_pipeline_open_with_warm(&cmd.cfg, &warm, &warm_hit,
+                                             on_fragment, on_sealed, &callback_ctx,
+                                             &pipeline, error, sizeof(error)) != 0) {
+            if (warm != NULL) {
+                /* Config validation failed before codecs were touched; return warm codecs
+                 * to the standby pool so the next valid start_session stays warm. */
+                pthread_mutex_lock(&warm_pool.lock);
+                if (warm_pool.warm == NULL && !warm_pool.shutdown) {
+                    warm_pool.warm = warm;
+                    warm = NULL;
+                }
+                pthread_mutex_unlock(&warm_pool.lock);
+                miro_ego_warm_codecs_destroy(warm);
+            }
+            emit_error_event("pipeline_open_failed",
+                             error[0] != '\0' ? error : "pipeline_open_failed");
+            continue;
+        }
+
+        atomic_store_explicit(&g_active_pipeline, pipeline, memory_order_release);
+        if (g_stop_requested) {
+            miro_ego_pipeline_request_stop(pipeline);
+        }
+        emit("{\"event\":\"session_ready\",\"warm_hit\":%s}", warm_hit ? "true" : "false");
+
+        const char *failure_code = NULL;
+        int input_errno = 0;
+        bool aborted_by_ctrl = false;
+        bool shutdown_after_session = false;
+
+        for (;;) {
+            if (g_stop_requested) {
+                shutdown_after_session = true;
+                break;
+            }
+            if (miro_ego_pipeline_failed(pipeline)) {
+                failure_code = "pipeline_failed";
+                break;
+            }
+
+            /* Non-blocking check for mid-session control commands (abort_session/shutdown). */
+            int ctrl_ready = ctrl_reader_has_buffered(&ctrl);
+            if (!ctrl_ready) {
+                struct pollfd spfd;
+                spfd.fd = STDIN_FILENO;
+                spfd.events = POLLIN;
+                spfd.revents = 0;
+                if (poll(&spfd, 1, 0) > 0 &&
+                    (spfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+                    ctrl_ready = 1;
+                }
+            }
+            if (ctrl_ready) {
+                int cr = ctrl_reader_read_line(&ctrl, line, CTRL_LINE_MAX_BYTES, 0);
+                if (cr == -1) {
+                    aborted_by_ctrl = true;
+                    shutdown_after_session = true;
+                    failure_code = "session_aborted";
+                    break;
+                }
+                if (cr == 1) {
+                    ctrl_command_t mid_cmd;
+                    char mid_err[128] = {0};
+                    if (parse_ctrl_command(line, base_config, &mid_cmd,
+                                           mid_err, sizeof(mid_err)) == 0) {
+                        if (mid_cmd.kind == CTRL_CMD_ABORT_SESSION) {
+                            aborted_by_ctrl = true;
+                            failure_code = "session_aborted";
+                            break;
+                        }
+                        if (mid_cmd.kind == CTRL_CMD_SHUTDOWN) {
+                            aborted_by_ctrl = true;
+                            shutdown_after_session = true;
+                            failure_code = "session_aborted";
+                            break;
+                        }
+                    }
+                }
+            }
+
+            miro_ego_shm_frame_t frame;
+            memset(&frame, 0, sizeof(frame));
+            int wake_stdin = 0;
+            miro_ego_shm_status_t status = miro_ego_shm_ring_receive_or_fd(
+                shm_ring, &frame, SHM_POLL_INTERVAL_MS, STDIN_FILENO, &wake_stdin);
+            if (status == MIRO_EGO_SHM_TIMEOUT) {
+                continue;
+            }
+            if (status == MIRO_EGO_SHM_EOF) {
+                break;
+            }
+            if (status != MIRO_EGO_SHM_OK) {
+                input_errno = status == MIRO_EGO_SHM_IO_ERROR ? errno : 0;
+                failure_code = status == MIRO_EGO_SHM_CORRUPT ? "shm_ring_corrupt"
+                                                              : "shm_read_failed";
+                break;
+            }
+
+            int submit_ret;
+            if ((frame.flags & MIRO_EGO_SHM_SLOT_FLAG_SYNC_BUNDLE) != 0u) {
+                miro_ego_sync_bundle_t bundle = {
+                    .frame_seq = frame.frame_seq,
+                    .monotonic_ns = frame.monotonic_ns,
+                    .sample_number = frame.sample_number,
+                    .duration_ticks = frame.duration_ticks,
+                    .pcm = frame.pcm,
+                    .pcm_len = frame.pcm_len,
+                    .meta_json = frame.meta,
+                    .meta_len = frame.meta_len,
+                };
+                submit_ret = miro_ego_pipeline_submit_bundle(
+                    pipeline, frame.data, (size_t)frame.payload_len, &bundle, 0);
+            } else {
+                submit_ret = miro_ego_pipeline_submit(
+                    pipeline, frame.data, (size_t)frame.payload_len, 0);
+            }
+            const miro_ego_shm_status_t release_ret = miro_ego_shm_ring_release(shm_ring);
+
+            if (submit_ret != 0) {
+                failure_code = "frame_rejected";
+                break;
+            }
+            if (release_ret != MIRO_EGO_SHM_OK) {
+                input_errno = errno;
+                failure_code = "shm_release_failed";
+                break;
+            }
+            if (atomic_exchange(&callback_ctx.stats_pending, 0) != 0) {
+                miro_ego_pipeline_stats_t snapshot;
+                miro_ego_pipeline_stats(pipeline, &snapshot);
+                emit_stats("stats", &snapshot,
+                           (unsigned long long)miro_ego_shm_ring_dropped(shm_ring));
+            }
+        }
+
+        if (aborted_by_ctrl) {
+            miro_ego_pipeline_abort(pipeline,
+                                    shutdown_after_session ? "encoder shutting down"
+                                                           : "session aborted");
+        }
+
+        const bool error_emitted = failure_code != NULL;
+        if (error_emitted) {
+            char input_reason[256] = {0};
+            if (input_errno != 0) {
+                snprintf(input_reason, sizeof(input_reason), "%s: %s",
+                         failure_code, strerror(input_errno));
+            }
+            const char *reason = miro_ego_pipeline_error(pipeline);
+            emit_error_event(failure_code, reason[0] != '\0' ? reason :
+                             input_reason[0] != '\0' ? input_reason : failure_code);
+        }
+
+        /* Drain codecs, overlap codec_stop with tail+mfra fdatasync, close out_fd,
+         * sync out_dir, and emit on_sealed. After this returns, zero /data FDs remain. */
+        const int finished = miro_ego_pipeline_finish(pipeline);
+        miro_ego_pipeline_stats_t stats;
+        miro_ego_pipeline_stats(pipeline, &stats);
+        const char *pipeline_error = miro_ego_pipeline_error(pipeline);
+        const unsigned long long dropped = (unsigned long long)miro_ego_shm_ring_dropped(shm_ring);
+
+        if (failure_code == NULL && finished != 0) {
+            failure_code = "pipeline_failed";
+        }
+        if (failure_code != NULL && !error_emitted) {
+            emit_error_event(failure_code,
+                             pipeline_error[0] != '\0' ? pipeline_error : failure_code);
+        }
+
+        /* Emit `done` BEFORE background codec re-warm so Stop -> Idle stays completely
+         * off the JPU/VPU re-initialization critical path. */
+        emit_stats("done", &stats, dropped);
+
+        atomic_store_explicit(&g_active_pipeline, NULL, memory_order_release);
+        miro_ego_pipeline_close(pipeline);
+
+        if (shutdown_after_session || g_stop_requested) {
+            break;
+        }
+        /* Pre-warm fresh JPU/VPU codecs in background for the next session
+         * (guarantees clean IDR on frame 0 and zero stale VPU state across sessions). */
+        warm_pool_request_rewarm(&warm_pool, &cmd.cfg);
+    }
+
+    free(line);
+    warm_pool_destroy(&warm_pool);
+    return exit_code;
 }
 
 int main(int argc, char **argv)
@@ -292,6 +1257,7 @@ int main(int argc, char **argv)
     int kick_fd = -1;
     int done_fd = -1;
     bool explicit_stdin = false;
+    bool persistent = false;
 
     const struct {
         const char *flag;
@@ -321,6 +1287,8 @@ int main(int argc, char **argv)
         const bool has_value = index + 1 < argc;
         if (strcmp(name, "--stdin") == 0) {
             explicit_stdin = true;
+        } else if (strcmp(name, "--persistent") == 0) {
+            persistent = true;
         } else if (strcmp(name, "--codec") == 0 && has_value) {
             if (miro_ego_parse_codec(argv[++index], &config.hevc) != 0) {
                 return 2;
@@ -357,7 +1325,8 @@ int main(int argc, char **argv)
     const int shm_arg_count = (shm_fd >= 0 ? 1 : 0) +
                               (kick_fd >= 0 ? 1 : 0) +
                               (done_fd >= 0 ? 1 : 0);
-    if (config.out_dir == NULL ||
+    if ((!persistent && config.out_dir == NULL) ||
+        (persistent && (shm_arg_count != 3 || explicit_stdin)) ||
         (shm_arg_count != 0 && shm_arg_count != 3) ||
         (explicit_stdin && shm_arg_count != 0)) {
         usage(argv[0]);
@@ -365,7 +1334,9 @@ int main(int argc, char **argv)
     }
     const bool use_shm = (shm_arg_count == 3);
 
-    mkdir(config.out_dir, 0750);
+    if (!persistent) {
+        mkdir(config.out_dir, 0750);
+    }
     if (isolate_event_stream() != 0) {
         emit_error_event("event_stream_failed", "failed to isolate stdout event stream");
         return 5;
@@ -386,6 +1357,17 @@ int main(int argc, char **argv)
             emit_error_event("shm_attach_failed", error[0] != '\0' ? error : "shm_attach_failed");
             return 3;
         }
+    }
+
+    if (persistent) {
+        int rc = run_persistent_mode(&config, &shm_ring);
+        disarm_stop_signals();
+        miro_ego_shm_ring_detach(&shm_ring);
+        if (event_stream != NULL) {
+            fclose(event_stream);
+            event_stream = NULL;
+        }
+        return rc;
     }
 
     encoder_callback_ctx_t callback_ctx = {0};

@@ -25,5 +25,7 @@ void mock_hobot_reset(const mock_hobot_config_t *cfg);
 void mock_hobot_last_enc_params(int eye, mc_video_codec_enc_params_t *out);
 unsigned long long mock_hobot_jpu_timeout_injections(void);
 unsigned long long mock_hobot_vpu_timeout_injections(void);
+unsigned long long mock_hobot_codec_init_count(void);
+unsigned long long mock_hobot_codec_release_count(void);
 
 #endif /* MIRO_EGO_MOCK_HOBOT_SDK_H */
