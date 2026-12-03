@@ -312,6 +312,7 @@ struct DeployTaskCoordinator {
 impl DeployTaskCoordinator {
     fn new(manager: Arc<ReleaseManager>, allowed_updates_root: PathBuf) -> Arc<Self> {
         let initial = load_initial_task_state(&manager);
+        manager.sync_public_firmware_status(Some(initial.latest_task.clone()));
         let now_ns = monotonic_now_ns();
         Arc::new(Self {
             manager,
@@ -348,7 +349,10 @@ impl DeployTaskCoordinator {
         raw.push(b'\n');
         write_bytes_atomic(&path, &raw, 0o600, true).map_err(|err| DeployError::Failed {
             message: format!("failed writing {}: {err}", path.display()),
-        })
+        })?;
+        self.manager
+            .sync_public_firmware_status(Some(state.latest_task.clone()));
+        Ok(())
     }
 
     fn bump_activity(&self) {

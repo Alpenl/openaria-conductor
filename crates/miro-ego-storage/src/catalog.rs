@@ -1798,6 +1798,17 @@ fn dir_has_entries(dir: &Path, required_suffix: Option<&str>) -> bool {
 /// additions made while the SD card was mounted on another host, without opening or parsing
 /// any `manifest.json` files on the clean-boot fast path.
 fn recordings_tree_matches_index(recordings_dir: &Path, loaded: &CatalogIndex) -> bool {
+    match fs::symlink_metadata(recordings_dir) {
+        Ok(meta) => {
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return false;
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return loaded.by_id.is_empty();
+        }
+        Err(_) => return false,
+    }
     let mut disk_dirs: HashSet<String> = HashSet::with_capacity(loaded.by_id.len());
     match fs::read_dir(recordings_dir) {
         Ok(date_entries) => {
@@ -1808,14 +1819,17 @@ fn recordings_tree_matches_index(recordings_dir: &Path, loaded: &CatalogIndex) -
                 let Ok(date_name) = date_entry.file_name().into_string() else {
                     return false;
                 };
-                if date_name.starts_with('.') {
+                if date_name.starts_with('.') || date_name.ends_with(".partial") {
+                    continue;
+                }
+                if !is_date_dir_name(&date_name) && date_name != UNKNOWN_DATE_DIR_NAME {
                     continue;
                 }
                 let Ok(date_ft) = date_entry.file_type() else {
                     return false;
                 };
                 if !date_ft.is_dir() || date_ft.is_symlink() {
-                    continue;
+                    return false;
                 }
                 let Ok(session_entries) = fs::read_dir(date_entry.path()) else {
                     return false;
@@ -1827,16 +1841,20 @@ fn recordings_tree_matches_index(recordings_dir: &Path, loaded: &CatalogIndex) -
                     let Ok(sess_name) = sess_entry.file_name().into_string() else {
                         return false;
                     };
-                    if sess_name.starts_with('.') {
+                    if sess_name.starts_with('.') || sess_name.ends_with(".partial") {
+                        continue;
+                    }
+                    let rel = format!("{date_name}/{sess_name}");
+                    if !is_canonical_session_relative_dir(&rel) {
                         continue;
                     }
                     let Ok(sess_ft) = sess_entry.file_type() else {
                         return false;
                     };
                     if !sess_ft.is_dir() || sess_ft.is_symlink() {
-                        continue;
+                        return false;
                     }
-                    disk_dirs.insert(format!("{date_name}/{sess_name}"));
+                    disk_dirs.insert(rel);
                 }
             }
         }
@@ -4548,10 +4566,42 @@ mod tests {
         // Offline addition of an unindexed directory must also force full scan!
         reconciled.mark_mount_clean();
         fs::create_dir_all(paths.recordings_dir().join("2026-12-03/11-00-00")).unwrap();
-        let (_reconciled2, skipped3) = BinarySessionCatalog::open_fast_if_clean(paths).unwrap();
+        let (_reconciled2, skipped3) =
+            BinarySessionCatalog::open_fast_if_clean(paths.clone()).unwrap();
         assert!(
             !skipped3,
             "offline addition under /data/recordings must force full reconciliation"
+        );
+
+        // Non-canonical nested folders (e.g. OS metadata or user notes) must NOT disable fast path,
+        // while canonical-named symlinks or non-dir files MUST force full scan!
+        fs::remove_dir_all(paths.recordings_dir().join("2026-12-03/11-00-00")).unwrap();
+        let cat_clean = BinarySessionCatalog::open(paths.clone()).unwrap();
+        cat_clean.mark_mount_clean();
+        fs::create_dir_all(
+            paths
+                .recordings_dir()
+                .join("System Volume Information/nested"),
+        )
+        .unwrap();
+        let (_fast_ignored, skipped4) =
+            BinarySessionCatalog::open_fast_if_clean(paths.clone()).unwrap();
+        assert!(
+            skipped4,
+            "non-canonical dirs should not permanently disable clean-mount fast path"
+        );
+
+        // Canonical-named regular file (or symlink) must force full scan so diagnostics are emitted.
+        fs::create_dir_all(paths.recordings_dir().join("2026-12-03")).unwrap();
+        fs::write(
+            paths.recordings_dir().join("2026-12-03/12-00-00"),
+            b"not-a-dir",
+        )
+        .unwrap();
+        let (_reconciled3, skipped5) = BinarySessionCatalog::open_fast_if_clean(paths).unwrap();
+        assert!(
+            !skipped5,
+            "canonical-named non-directory entry must force full reconciliation"
         );
 
         let _ = fs::remove_dir_all(&root);

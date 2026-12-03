@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+
+TX_FILE="${MIRO_EGO_TX_FILE:-/var/lib/miro-ego-deploy/install-transaction.json}"
+INSTALL_ROOT="${MIRO_EGO_INSTALL_ROOT:-/opt/miro-ego}"
+
+try_recover() {
+    bin="$1"
+    if [ -x "$bin" ] && "$bin" deploy recover --service-start; then
+        exit 0
+    fi
+}
+
+if [ -f "$TX_FILE" ]; then
+    bak=$(sed -n 's/.*"backup_dir_name"[[:space:]]*:[[:space:]]*"\(\.[0-9a-f]\{40\}\.backup-[0-9a-f]\{32\}\)".*/\1/p' "$TX_FILE" 2>/dev/null | head -n 1 || true)
+    if [ -n "$bak" ]; then
+        try_recover "$INSTALL_ROOT/releases/$bak/bin/miro-ego"
+    fi
+
+    old=$(sed -n 's/.*"old_current"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' "$TX_FILE" 2>/dev/null | head -n 1 || true)
+    if [ -n "$old" ]; then
+        try_recover "$INSTALL_ROOT/releases/$old/bin/miro-ego"
+    fi
+
+    try_recover "$INSTALL_ROOT/previous/bin/miro-ego"
+fi
+
+try_recover "$INSTALL_ROOT/current/bin/miro-ego"
+try_recover "$INSTALL_ROOT/previous/bin/miro-ego"
+exit 1

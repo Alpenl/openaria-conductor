@@ -230,6 +230,12 @@ pub struct CaptureCoordinator {
     pub(super) phase_cv: Condvar,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdempotencyReplayPolicy {
+    Allow { disk_allowed: bool },
+    Skip,
+}
+
 impl CaptureCoordinator {
     pub fn new(
         config: CoordinatorConfig,
@@ -644,16 +650,47 @@ impl CaptureCoordinator {
         self.set_camera_focus_for_principal(req, idempotency_key, "")
     }
 
-    /// Idempotently update manual or automatic camera focus scoped to `principal_id`.
-    /// Detect an unannounced SD swap before replaying persisted receipts without adding an extra
+    /// Synchronize `ReceiptStore` volume binding before idempotency replay without adding an extra
     /// `probe_volume()` call in the steady-state same-volume path.
-    pub(super) fn sync_volume_binding_before_idempotency(&self) {
-        if !self.volume.is_volume_released()
-            && let Ok(meta) = self.volume.read_metadata()
-            && !self.receipts.matches_bound_volume(&meta.volume_id)
-        {
-            let writable = self.volume.is_mounted_and_writable();
-            self.receipts.bind_volume(Some(&meta.volume_id), writable);
+    ///
+    /// - When the recording volume is released for `SafeSwap`, only `stop_capture`
+    ///   (`allow_released_replay == true`) may replay cached RAM receipts (e.g. SafeSwap retry);
+    ///   all other mutations skip Card-A RAM replay so they fail closed against the released state.
+    /// - When the volume is not released and `/data/.miro-ego/volume.json` is unreadable (e.g.
+    ///   unannounced card eject or swap to a fresh uninitialized card), clears Card-A's bound RAM
+    ///   state and sets `disk_allowed = false` so orphaned disk receipts without a valid
+    ///   `volume.json` are never loaded or replayed.
+    pub(super) fn sync_volume_binding_before_idempotency(
+        &self,
+        allow_released_replay: bool,
+    ) -> IdempotencyReplayPolicy {
+        if self.volume.is_volume_released() {
+            return if allow_released_replay {
+                IdempotencyReplayPolicy::Allow {
+                    disk_allowed: false,
+                }
+            } else {
+                IdempotencyReplayPolicy::Skip
+            };
+        }
+        match self.volume.read_metadata() {
+            Ok(meta) => {
+                if !self.receipts.matches_bound_volume(&meta.volume_id) {
+                    let writable = self.volume.is_mounted_and_writable();
+                    self.receipts.bind_volume(Some(&meta.volume_id), writable);
+                }
+                IdempotencyReplayPolicy::Allow { disk_allowed: true }
+            }
+            Err(_) => {
+                if self.receipts.has_bound_volume()
+                    && (!allow_released_replay || !self.receipts.has_unpersisted_ram_changes())
+                {
+                    self.receipts.unbind_volume();
+                }
+                IdempotencyReplayPolicy::Allow {
+                    disk_allowed: false,
+                }
+            }
         }
     }
 
@@ -680,14 +717,16 @@ impl CaptureCoordinator {
         let mut inflight_guard = None;
         if let Some(key) = idempotency_key {
             validate_idempotency_key(key)?;
-            self.sync_volume_binding_before_idempotency();
-            if let Some(cached) = self.receipts.lookup_idempotency_lazy(
-                principal_id,
-                "set_camera_focus",
-                key,
-                &req_hash,
-                || self.volume.is_mounted_and_writable(),
-            )? {
+            let replay_policy = self.sync_volume_binding_before_idempotency(false);
+            if let IdempotencyReplayPolicy::Allow { disk_allowed } = replay_policy
+                && let Some(cached) = self.receipts.lookup_idempotency_lazy(
+                    principal_id,
+                    "set_camera_focus",
+                    key,
+                    &req_hash,
+                    || disk_allowed && self.volume.is_mounted_and_writable(),
+                )?
+            {
                 let status: CameraFocusStatus =
                     serde_json::from_value(cached).map_err(|err| StorageError::Catalog {
                         message: format!("corrupt cached focus receipt: {err}"),
@@ -712,13 +751,15 @@ impl CaptureCoordinator {
                     });
                 }
                 InFlightRegistration::Leader(leader) => {
-                    if let Some(cached) = self.receipts.lookup_idempotency_lazy(
-                        principal_id,
-                        "set_camera_focus",
-                        key,
-                        &req_hash,
-                        || self.volume.is_mounted_and_writable(),
-                    )? {
+                    if let IdempotencyReplayPolicy::Allow { disk_allowed } = replay_policy
+                        && let Some(cached) = self.receipts.lookup_idempotency_lazy(
+                            principal_id,
+                            "set_camera_focus",
+                            key,
+                            &req_hash,
+                            || disk_allowed && self.volume.is_mounted_and_writable(),
+                        )?
+                    {
                         let status: CameraFocusStatus = serde_json::from_value(cached.clone())
                             .map_err(|err| StorageError::Catalog {
                                 message: format!("corrupt cached focus receipt: {err}"),
@@ -915,14 +956,16 @@ impl CaptureCoordinator {
         let mut inflight_guard = None;
         if let Some(key) = idempotency_key {
             validate_idempotency_key(key)?;
-            self.sync_volume_binding_before_idempotency();
-            if let Some(cached) = self.receipts.lookup_idempotency_lazy(
-                principal_id,
-                "start_capture",
-                key,
-                &req_hash,
-                || self.volume.is_mounted_and_writable(),
-            )? {
+            let replay_policy = self.sync_volume_binding_before_idempotency(false);
+            if let IdempotencyReplayPolicy::Allow { disk_allowed } = replay_policy
+                && let Some(cached) = self.receipts.lookup_idempotency_lazy(
+                    principal_id,
+                    "start_capture",
+                    key,
+                    &req_hash,
+                    || disk_allowed && self.volume.is_mounted_and_writable(),
+                )?
+            {
                 let snap: CaptureStatusSnapshot =
                     serde_json::from_value(cached).map_err(|e| StorageError::Catalog {
                         message: format!("corrupt cached start receipt: {e}"),
@@ -947,13 +990,15 @@ impl CaptureCoordinator {
                     });
                 }
                 InFlightRegistration::Leader(leader) => {
-                    if let Some(cached) = self.receipts.lookup_idempotency_lazy(
-                        principal_id,
-                        "start_capture",
-                        key,
-                        &req_hash,
-                        || self.volume.is_mounted_and_writable(),
-                    )? {
+                    if let IdempotencyReplayPolicy::Allow { disk_allowed } = replay_policy
+                        && let Some(cached) = self.receipts.lookup_idempotency_lazy(
+                            principal_id,
+                            "start_capture",
+                            key,
+                            &req_hash,
+                            || disk_allowed && self.volume.is_mounted_and_writable(),
+                        )?
+                    {
                         let snap: CaptureStatusSnapshot = serde_json::from_value(cached.clone())
                             .map_err(|e| StorageError::Catalog {
                                 message: format!("corrupt cached start receipt: {e}"),
@@ -1752,14 +1797,16 @@ impl CaptureCoordinator {
         let mut inflight_guard = None;
         if let Some(key) = idempotency_key {
             validate_idempotency_key(key)?;
-            self.sync_volume_binding_before_idempotency();
-            if let Some(cached) = self.receipts.lookup_idempotency_lazy(
-                principal_id,
-                op_name,
-                key,
-                &req_hash,
-                || self.volume.is_mounted_and_writable(),
-            )? {
+            let replay_policy = self.sync_volume_binding_before_idempotency(false);
+            if let IdempotencyReplayPolicy::Allow { disk_allowed } = replay_policy
+                && let Some(cached) = self.receipts.lookup_idempotency_lazy(
+                    principal_id,
+                    op_name,
+                    key,
+                    &req_hash,
+                    || disk_allowed && self.volume.is_mounted_and_writable(),
+                )?
+            {
                 let snap: CaptureStatusSnapshot =
                     serde_json::from_value(cached).map_err(|e| StorageError::Catalog {
                         message: format!("corrupt cached {op_name} receipt: {e}"),
@@ -1784,13 +1831,15 @@ impl CaptureCoordinator {
                     });
                 }
                 InFlightRegistration::Leader(leader) => {
-                    if let Some(cached) = self.receipts.lookup_idempotency_lazy(
-                        principal_id,
-                        op_name,
-                        key,
-                        &req_hash,
-                        || self.volume.is_mounted_and_writable(),
-                    )? {
+                    if let IdempotencyReplayPolicy::Allow { disk_allowed } = replay_policy
+                        && let Some(cached) = self.receipts.lookup_idempotency_lazy(
+                            principal_id,
+                            op_name,
+                            key,
+                            &req_hash,
+                            || disk_allowed && self.volume.is_mounted_and_writable(),
+                        )?
+                    {
                         let snap: CaptureStatusSnapshot = serde_json::from_value(cached.clone())
                             .map_err(|e| StorageError::Catalog {
                                 message: format!("corrupt cached {op_name} receipt: {e}"),
@@ -2979,6 +3028,143 @@ mod tests {
         let posix_path = root.join("startup-posix.json");
         write_new_staging_startup_file(&posix_path, b"{\"y\":2}\n", false).unwrap();
         assert_eq!(fs::read(&posix_path).unwrap(), b"{\"y\":2}\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn idempotency_does_not_replay_card_a_ram_receipts_after_safe_swap_or_blank_card_eject() {
+        let seq = FSM_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-fsm-idem-swap-unit-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let paths = DataVolumePaths::new(&root);
+        let mut policy = VolumePolicy::production(1024 * 1024 * 1024, 100);
+        policy.system_state_root = Some(root.clone());
+        let probe = Arc::new(CountingVolumeProbe::new(&root));
+        let vol = Arc::new(ExfatVolumeManager::with_probe(
+            paths.clone(),
+            policy,
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        ));
+        let _ = vol.ensure_layout().unwrap();
+        let cat = Arc::new(BinarySessionCatalog::open(paths.clone()).unwrap());
+        let spy = Arc::new(RecordingMarkerSpyBackend::new());
+        let backend: Arc<dyn CaptureBackend> = Arc::clone(&spy) as Arc<dyn CaptureBackend>;
+        let coord = CaptureCoordinator::new(
+            CoordinatorConfig::default(),
+            Arc::clone(&vol),
+            Arc::clone(&cat),
+            Arc::clone(&backend),
+        )
+        .with_clock_probe(Arc::new(StaticClockProbe));
+
+        // 1. Start capture with key K1 on Card A, then SafeSwap stop with key K_swap.
+        let started = coord
+            .start_capture_for_principal(
+                CaptureStartRequest::new_production(),
+                Some("k-start-a"),
+                "op-1",
+            )
+            .unwrap();
+        assert!(!started.replayed);
+        let swapped = coord
+            .stop_capture_for_principal(
+                crate::coordinator::types::CaptureStopRequest::safe_swap(),
+                Some("k-swap-a"),
+                "op-1",
+            )
+            .unwrap();
+        assert!(!swapped.replayed);
+        assert!(vol.is_volume_released());
+
+        // Retrying SafeSwap stop_capture with K_swap MUST still replay while volume is released!
+        let swapped_retry = coord
+            .stop_capture_for_principal(
+                crate::coordinator::types::CaptureStopRequest::safe_swap(),
+                Some("k-swap-a"),
+                "op-1",
+            )
+            .unwrap();
+        assert!(swapped_retry.replayed);
+
+        // Retrying start_capture with K1 while released MUST NOT replay Card A's RAM receipt!
+        let err_released = coord
+            .start_capture_for_principal(
+                CaptureStartRequest::new_production(),
+                Some("k-start-a"),
+                "op-1",
+            )
+            .unwrap_err();
+        assert_eq!(err_released.code(), "volume_released");
+
+        // 2. Now re-admit volume, start+stop a normal recording with key K2, then simulate an
+        //    unannounced card eject / swap to a freshly formatted blank card (no volume.json):
+        //    volume is NOT marked released, `.miro-ego/volume.json` is absent.
+        let _ = coord.refresh_volume_admission().unwrap();
+        let started_a2 = coord
+            .start_capture_for_principal(
+                CaptureStartRequest::new_production(),
+                Some("k-start-a2"),
+                "op-1",
+            )
+            .unwrap();
+        assert!(!started_a2.replayed);
+        let _ = coord
+            .stop_capture(crate::coordinator::types::CaptureStopRequest::user(), None)
+            .unwrap();
+
+        fs::remove_file(paths.volume_metadata_file()).unwrap();
+        // Start capture with Card A's key K2 while volume.json is missing must NOT replay Card A's
+        // RAM receipt; it must fail closed with `volume_invalid`!
+        let err_missing = coord
+            .start_capture_for_principal(
+                CaptureStartRequest::new_production(),
+                Some("k-start-a2"),
+                "op-1",
+            )
+            .unwrap_err();
+        assert_eq!(err_missing.code(), "volume_invalid");
+
+        // Now initialize a fresh Card B (new volume_id, no Card-A receipts): Card A's key K2
+        // must start a brand-new session rather than replaying or merging Card A's receipts!
+        let _ = fs::remove_dir_all(paths.receipts_dir());
+        let _ = vol.ensure_layout().unwrap();
+        let started_new = coord
+            .start_capture_for_principal(
+                CaptureStartRequest::new_production(),
+                Some("k-start-a2"),
+                "op-1",
+            )
+            .unwrap();
+        assert!(
+            !started_new.replayed,
+            "fresh Card B must not replay Card A RAM receipt"
+        );
+        let old_sid = started_a2
+            .value
+            .snapshot
+            .active_recording
+            .as_ref()
+            .unwrap()
+            .recording_state
+            .session_id
+            .clone();
+        let new_sid = started_new
+            .value
+            .snapshot
+            .active_recording
+            .as_ref()
+            .unwrap()
+            .recording_state
+            .session_id
+            .clone();
+        assert_ne!(old_sid, new_sid);
+        let _ = coord.stop_capture(crate::coordinator::types::CaptureStopRequest::user(), None);
 
         let _ = fs::remove_dir_all(&root);
     }

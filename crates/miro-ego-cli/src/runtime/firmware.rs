@@ -14,6 +14,53 @@ pub(super) struct FirmwareRuntimeState {
     pub task: Option<Value>,
 }
 
+fn task_value_is_active(task: Option<&Value>) -> bool {
+    task.and_then(|v| v.get("status"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| matches!(s, "accepted" | "running"))
+}
+
+pub(super) fn load_firmware_status_parts(
+    deploy_client: Option<&DeployRpcClient>,
+    release_manager: &ReleaseManager,
+    fallback_task: Option<&Value>,
+) -> (Option<miro_ego_deploy::DeploymentStatus>, Option<Value>) {
+    // Fast path: when no update/rollback task is active and the root-authored secret-free
+    // public status mirror exists, read `/opt/miro-ego/{current,previous}` +
+    // `/var/lib/miro-ego/firmware-status-public.json` locally (~0.5 ms) instead of
+    // socket-activating `miro-ego-deploy.service` (~180-220 ms).
+    if !task_value_is_active(fallback_task)
+        && let Some(mirror) = release_manager.read_public_firmware_status()
+        && mirror
+            .latest_task
+            .as_ref()
+            .is_none_or(|t| t.status.is_terminal())
+        && let Ok(mut deploy) = release_manager.status()
+    {
+        if deploy.activation_failure.is_none() {
+            deploy.activation_failure = mirror.activation_failure;
+        }
+        let task = mirror
+            .latest_task
+            .and_then(|t| serde_json::to_value(t).ok())
+            .or_else(|| fallback_task.cloned());
+        return (Some(deploy), task);
+    }
+
+    match deploy_client {
+        Some(rpc) => match rpc.status() {
+            Ok(ctrl) => (
+                Some(ctrl.deployment),
+                ctrl.task
+                    .and_then(|t| serde_json::to_value(t).ok())
+                    .or_else(|| fallback_task.cloned()),
+            ),
+            Err(_) => (release_manager.status().ok(), fallback_task.cloned()),
+        },
+        None => (release_manager.status().ok(), fallback_task.cloned()),
+    }
+}
+
 pub(super) fn build_firmware_status_payload(
     deploy_client: Option<&DeployRpcClient>,
     release_manager: &ReleaseManager,
@@ -22,18 +69,8 @@ pub(super) fn build_firmware_status_payload(
     available: Option<Value>,
     fallback_task: Option<Value>,
 ) -> Value {
-    let (deploy, task) = match deploy_client {
-        Some(rpc) => match rpc.status() {
-            Ok(ctrl) => (
-                Some(ctrl.deployment),
-                ctrl.task
-                    .and_then(|t| serde_json::to_value(t).ok())
-                    .or(fallback_task),
-            ),
-            Err(_) => (release_manager.status().ok(), fallback_task),
-        },
-        None => (release_manager.status().ok(), fallback_task),
-    };
+    let (deploy, task) =
+        load_firmware_status_parts(deploy_client, release_manager, fallback_task.as_ref());
     format_firmware_status_from_parts(deploy, fallback_commit, checked_at, available, task)
 }
 
@@ -89,4 +126,144 @@ pub(super) fn format_firmware_status_from_parts(
         "warning": warning,
         "task": task,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use miro_ego_deploy::{
+        ActivationFailureRecord, DeployResult, FirmwareTaskAction, FirmwareTaskSnapshot,
+        FirmwareTaskStatus, HealthChecker, PUBLIC_FIRMWARE_STATUS_SCHEMA,
+        PublicFirmwareStatusMirror, ReleaseManagerPaths, SystemctlRunner,
+    };
+    use std::fs;
+    use std::os::unix::net::UnixListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct NoopSysctl;
+    impl SystemctlRunner for NoopSysctl {
+        fn run_systemctl(&self, _args: &[&str]) -> DeployResult<()> {
+            Ok(())
+        }
+        fn unit_load_state(&self, _unit: &str) -> DeployResult<String> {
+            Ok("loaded".to_owned())
+        }
+    }
+    struct NoopHealth;
+    impl HealthChecker for NoopHealth {
+        fn check_health(&self) -> DeployResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn firmware_status_uses_public_mirror_without_waking_deploy_socket_when_idle() {
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-fw-mirror-test-{}",
+            miro_ego_core::ids::new_uuid_v4()
+        ));
+        let paths = ReleaseManagerPaths::for_system_root(&root);
+        fs::create_dir_all(&paths.state_root).unwrap();
+        let sock_path = root.join("deploy.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let mgr = ReleaseManager::new(paths.clone(), Arc::new(NoopSysctl), Arc::new(NoopHealth));
+        let rpc_client = DeployRpcClient::new(&sock_path).with_timeout(Duration::from_millis(200));
+
+        // Populate secret-free public mirror with a terminal task + activation failure warning.
+        let mirror = PublicFirmwareStatusMirror {
+            schema: PUBLIC_FIRMWARE_STATUS_SCHEMA.to_owned(),
+            latest_task: Some(FirmwareTaskSnapshot {
+                id: "task-1".to_owned(),
+                action: FirmwareTaskAction::Update,
+                target_commit: "a".repeat(40),
+                status: FirmwareTaskStatus::Succeeded,
+                message: "active commit aaa".to_owned(),
+                started_at: 100,
+                finished_at: Some(110),
+            }),
+            activation_failure: Some(ActivationFailureRecord {
+                schema: miro_ego_deploy::ACTIVATION_FAILURE_SCHEMA.to_owned(),
+                release_commit: "b".repeat(40),
+                message: "health probe timed out".to_owned(),
+                rolled_back_to: Some("a".repeat(40)),
+            }),
+        };
+        fs::write(
+            paths.firmware_public_status_file(),
+            serde_json::to_vec(&mirror).unwrap(),
+        )
+        .unwrap();
+
+        let payload = build_firmware_status_payload(
+            Some(&rpc_client),
+            &mgr,
+            &"0".repeat(40),
+            Some(1234),
+            None,
+            None,
+        );
+        // Listener MUST receive zero connections (zero socket activation of miro-ego-deploy.service).
+        assert!(
+            listener.accept().is_err(),
+            "idle firmware status must not connect to deploy-control.sock"
+        );
+        assert_eq!(
+            payload.get("warning").and_then(Value::as_str),
+            Some("health probe timed out")
+        );
+        assert_eq!(
+            payload
+                .get("task")
+                .and_then(|t| t.get("status"))
+                .and_then(Value::as_str),
+            Some("succeeded")
+        );
+
+        // When the mirror reports an active `Running` task, it MUST hit the RPC socket.
+        let running_mirror = PublicFirmwareStatusMirror {
+            latest_task: Some(FirmwareTaskSnapshot {
+                id: "task-2".to_owned(),
+                action: FirmwareTaskAction::Update,
+                target_commit: "c".repeat(40),
+                status: FirmwareTaskStatus::Running,
+                message: "installing".to_owned(),
+                started_at: 200,
+                finished_at: None,
+            }),
+            ..mirror
+        };
+        fs::write(
+            paths.firmware_public_status_file(),
+            serde_json::to_vec(&running_mirror).unwrap(),
+        )
+        .unwrap();
+
+        let connects = Arc::new(AtomicUsize::new(0));
+        let connects_bg = Arc::clone(&connects);
+        let bg = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            if let Ok((_stream, _)) = listener.accept() {
+                connects_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let _ = build_firmware_status_payload(
+            Some(&rpc_client),
+            &mgr,
+            &"0".repeat(40),
+            None,
+            None,
+            None,
+        );
+        bg.join().unwrap();
+        assert_eq!(
+            connects.load(Ordering::SeqCst),
+            1,
+            "active running task must query live deploy RPC"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

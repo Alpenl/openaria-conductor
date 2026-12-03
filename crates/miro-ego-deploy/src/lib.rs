@@ -27,8 +27,9 @@ pub use manager::{
     DEPLOYMENT_ASSETS, DEPLOYMENT_LOCK_NAME, DeploymentStatus, HealthChecker,
     INSTALL_TRANSACTION_SCHEMA, INSTALLED_ASSETS_SCHEMA, InstallTransaction,
     InstalledAssetsManifest, InstalledReleaseMetadata, LocalHttpHealthChecker,
-    RELEASE_METADATA_SCHEMA, RealSystemctlRunner, ReleaseManager, ReleaseManagerPaths,
-    SYSTEM_DEPLOY_STATE_DIR, SystemctlRunner, TransactionAction, TransactionState, UninstallReport,
+    PUBLIC_FIRMWARE_STATUS_SCHEMA, PublicFirmwareStatusMirror, RELEASE_METADATA_SCHEMA,
+    RealSystemctlRunner, ReleaseManager, ReleaseManagerPaths, SYSTEM_DEPLOY_STATE_DIR,
+    SystemctlRunner, TransactionAction, TransactionState, UninstallReport,
 };
 pub use rpc::{
     DEFAULT_ALLOWED_UPDATES_ROOT, DEFAULT_DEPLOY_CLIENT_TIMEOUT, DEFAULT_DEPLOY_IDLE_TIMEOUT,

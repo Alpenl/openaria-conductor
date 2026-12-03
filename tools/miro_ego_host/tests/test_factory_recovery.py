@@ -994,6 +994,74 @@ class FactoryRecoveryTests(unittest.TestCase):
         self.assertNotIn("NoNewPrivileges=yes", recover_svc)
         self.assertNotIn("CapabilityBoundingSet=", recover_svc)
         self.assertIn("AF_NETLINK", recover_svc)
+        self.assertIn("ExecStart=/usr/local/sbin/miro-ego-recover", recover_svc)
+
+        recover_script = deploy_dir / "miro-ego-recover"
+        self.assertTrue(recover_script.is_file())
+        if os.name == "posix":
+            with tempfile.TemporaryDirectory() as folder:
+                tmp = Path(folder)
+                install_root = tmp / "opt-miro-ego"
+                tx_file = tmp / "install-transaction.json"
+                log_file = tmp / "invoked.log"
+                commit_old = "a" * 40
+                commit_new = "b" * 40
+                bak_name = f".{commit_old}.backup-{'1' * 32}"
+
+                def _make_fake_bin(path: Path, tag: str) -> None:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(
+                        f'#!/bin/sh\necho {tag} "$*" >> {str(log_file)!r}\nexit 0\n',
+                        encoding="utf-8",
+                    )
+                    path.chmod(0o755)
+
+                _make_fake_bin(install_root / "releases" / bak_name / "bin" / "miro-ego", "bak")
+                _make_fake_bin(install_root / "releases" / commit_old / "bin" / "miro-ego", "old")
+                _make_fake_bin(install_root / "releases" / commit_new / "bin" / "miro-ego", "new")
+                (install_root / "current").symlink_to(f"releases/{commit_new}")
+                (install_root / "previous").symlink_to(f"releases/{commit_old}")
+
+                env = dict(os.environ)
+                env["MIRO_EGO_TX_FILE"] = str(tx_file)
+                env["MIRO_EGO_INSTALL_ROOT"] = str(install_root)
+
+                # 1. With backup_dir_name present, prefers backup_dir_name binary over new current.
+                tx_file.write_text(
+                    json.dumps(
+                        {
+                            "old_current": commit_old,
+                            "new_current": commit_old,
+                            "backup_dir_name": bak_name,
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                subprocess.run(["/bin/sh", str(recover_script)], env=env, check=True)
+                self.assertEqual(
+                    log_file.read_text(encoding="utf-8").strip(),
+                    "bak deploy recover --service-start",
+                )
+
+                # 2. Without backup_dir_name, prefers old_current binary over new current.
+                log_file.unlink()
+                tx_file.write_text(
+                    json.dumps(
+                        {
+                            "old_current": commit_old,
+                            "new_current": commit_new,
+                            "backup_dir_name": None,
+                        },
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                subprocess.run(["/bin/sh", str(recover_script)], env=env, check=True)
+                self.assertEqual(
+                    log_file.read_text(encoding="utf-8").strip(),
+                    "old deploy recover --service-start",
+                )
 
         net_svc = (deploy_dir / "miro-ego-network.service").read_text(encoding="utf-8")
         self.assertIn("ReadWritePaths=/run/miro-ego", net_svc)

@@ -2,7 +2,7 @@
 //! with continuation DAG validation, single-batch `catalog.forget_paths` WAL commit, and
 //! pre-unlink idempotency receipt persistence.
 
-use super::fsm::CaptureCoordinator;
+use super::fsm::{CaptureCoordinator, IdempotencyReplayPolicy};
 use super::receipts::{InFlightRegistration, PendingDeleteIntent};
 use super::types::{
     CapturePhase, DeleteSessionsRequest, DeleteSessionsResult, FailedDeleteSession,
@@ -34,8 +34,12 @@ impl CaptureCoordinator {
         principal_id: &str,
     ) -> StorageResult<Option<DeleteSessionsResult>> {
         validate_idempotency_key(idempotency_key)?;
-        self.sync_volume_binding_before_idempotency();
-        let volume_writable_hint = self.volume.is_mounted_and_writable();
+        let IdempotencyReplayPolicy::Allow { disk_allowed } =
+            self.sync_volume_binding_before_idempotency(false)
+        else {
+            return Ok(None);
+        };
+        let volume_writable_hint = disk_allowed && self.volume.is_mounted_and_writable();
         let req_hash = request_fingerprint(req)?;
         let Some(cached) = self.receipts.lookup_idempotency(
             principal_id,
@@ -101,16 +105,21 @@ impl CaptureCoordinator {
             }
         }
 
-        self.sync_volume_binding_before_idempotency();
-        let volume_writable_hint = self.volume.is_mounted_and_writable();
+        let replay_policy = self.sync_volume_binding_before_idempotency(false);
+        let volume_writable_hint = matches!(
+            replay_policy,
+            IdempotencyReplayPolicy::Allow { disk_allowed: true }
+        ) && self.volume.is_mounted_and_writable();
         let req_hash = request_fingerprint(&req)?;
-        if let Some(cached) = self.receipts.lookup_idempotency(
-            principal_id,
-            "delete_sessions",
-            idempotency_key,
-            &req_hash,
-            volume_writable_hint,
-        )? {
+        if matches!(replay_policy, IdempotencyReplayPolicy::Allow { .. })
+            && let Some(cached) = self.receipts.lookup_idempotency(
+                principal_id,
+                "delete_sessions",
+                idempotency_key,
+                &req_hash,
+                volume_writable_hint,
+            )?
+        {
             let result: DeleteSessionsResult =
                 serde_json::from_value(cached).map_err(|e| StorageError::Catalog {
                     message: format!("corrupt cached delete receipt: {e}"),
@@ -138,13 +147,15 @@ impl CaptureCoordinator {
                 });
             }
             InFlightRegistration::Leader(leader) => {
-                if let Some(cached) = self.receipts.lookup_idempotency(
-                    principal_id,
-                    "delete_sessions",
-                    idempotency_key,
-                    &req_hash,
-                    volume_writable_hint,
-                )? {
+                if matches!(replay_policy, IdempotencyReplayPolicy::Allow { .. })
+                    && let Some(cached) = self.receipts.lookup_idempotency(
+                        principal_id,
+                        "delete_sessions",
+                        idempotency_key,
+                        &req_hash,
+                        volume_writable_hint,
+                    )?
+                {
                     let result: DeleteSessionsResult = serde_json::from_value(cached.clone())
                         .map_err(|e| StorageError::Catalog {
                             message: format!("corrupt cached delete receipt: {e}"),

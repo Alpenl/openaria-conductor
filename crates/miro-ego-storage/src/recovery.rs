@@ -13,7 +13,8 @@ use miro_ego_core::ids::{is_valid_uuid_v4, is_valid_uuid_v7, new_uuid_v4, new_uu
 use miro_ego_core::paths::DataVolumePaths;
 use miro_ego_core::sys::fs::{
     fstat, fsync_directory, is_exfat_or_msdos, open_directory_safe, open_readonly_safe,
-    pread_retry, read_bounded_json_value, renameat2_noreplace, write_bytes_atomic,
+    pread_retry, read_bounded_bytes, read_bounded_json_value, renameat2_noreplace,
+    write_bytes_atomic,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -3718,12 +3719,27 @@ fn scan_and_repair_partial_fmp4(
     }))
 }
 
+const MAX_RECOVERED_CALIBRATION_LOG_BYTES: usize = 256 * 1024;
+
 fn fmp4_calibration_log_role(file_name: &str) -> Option<&'static str> {
     match file_name {
         "clock-calibration.json" => Some("log.clock-calibration"),
         "camera-calibration.json" => Some("log.camera-calibration"),
         _ => None,
     }
+}
+
+fn read_valid_fmp4_calibration_log(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let bytes = read_bounded_bytes(path, MAX_RECOVERED_CALIBRATION_LOG_BYTES).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let _: Value = serde_json::from_slice(&bytes).ok()?;
+    Some(bytes)
 }
 
 fn collect_recovered_fmp4_calibration_logs(partial_path: &Path) -> StorageResult<Vec<Value>> {
@@ -3737,15 +3753,9 @@ fn collect_recovered_fmp4_calibration_logs(partial_path: &Path) -> StorageResult
             continue;
         };
         let path = logs_dir.join(file_name);
-        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&path) else {
+        let Some(bytes) = read_valid_fmp4_calibration_log(&path) else {
             continue;
         };
-        if bytes.is_empty() {
-            continue;
-        }
         let sha256 = sha256_hex(&bytes);
         entries.push(json!({
             "artifact_id": sha256,
@@ -3785,9 +3795,7 @@ fn collect_fmp4_stray_files(partial_path: &Path) -> StorageResult<Vec<(PathBuf, 
                 if let Ok(sname) = sub.file_name().into_string() {
                     let is_preserved_cal_log = name == "logs"
                         && fmp4_calibration_log_role(&sname).is_some()
-                        && fs::symlink_metadata(sub.path()).is_ok_and(|m| {
-                            m.is_file() && !m.file_type().is_symlink() && m.len() > 0
-                        });
+                        && read_valid_fmp4_calibration_log(&sub.path()).is_some();
                     if !is_preserved_cal_log
                         && (name != "audio" || !is_audio_checkpoint_control_name(&sname))
                     {
@@ -4072,6 +4080,53 @@ mod tests {
             Some(sid.as_str())
         );
         assert_eq!(parsed.get("sealed").and_then(Value::as_bool), Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_or_oversized_fmp4_calibration_log_is_rejected_and_quarantined_consistently() {
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-rec-cal-log-unit-{}",
+            miro_ego_core::ids::new_uuid_v4()
+        ));
+        let partial = dir.join("partial");
+        fs::create_dir_all(partial.join("logs")).unwrap();
+
+        // Valid JSON calibration log is preserved and indexed.
+        fs::write(
+            partial.join("logs/clock-calibration.json"),
+            b"{\"schema\":\"miro-ego.clock-calibration.v1\",\"source\":\"ntp\"}\n",
+        )
+        .unwrap();
+        // Corrupt truncated JSON calibration log must be excluded AND reported as stray!
+        fs::write(partial.join("logs/camera-calibration.json"), b"{truncated").unwrap();
+
+        let indexed = collect_recovered_fmp4_calibration_logs(&partial).unwrap();
+        assert_eq!(indexed.len(), 1);
+        assert_eq!(
+            indexed[0].get("path").and_then(Value::as_str),
+            Some("logs/clock-calibration.json")
+        );
+
+        let strays = collect_fmp4_stray_files(&partial).unwrap();
+        assert_eq!(strays.len(), 1);
+        assert_eq!(strays[0].1, "logs_camera-calibration.json");
+
+        // Oversized (>256 KiB) JSON calibration log must also be rejected and quarantined.
+        let mut oversized = Vec::with_capacity(MAX_RECOVERED_CALIBRATION_LOG_BYTES + 64);
+        oversized.extend_from_slice(b"{\"pad\":\"");
+        oversized.resize(MAX_RECOVERED_CALIBRATION_LOG_BYTES + 32, b'x');
+        oversized.extend_from_slice(b"\"}");
+        fs::write(partial.join("logs/clock-calibration.json"), &oversized).unwrap();
+
+        assert!(
+            collect_recovered_fmp4_calibration_logs(&partial)
+                .unwrap()
+                .is_empty()
+        );
+        let strays2 = collect_fmp4_stray_files(&partial).unwrap();
+        assert_eq!(strays2.len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

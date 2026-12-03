@@ -9,7 +9,7 @@ use super::error_map::{
 };
 use super::firmware::{
     FIRMWARE_CHECK_CACHE_TTL, FirmwareRuntimeState, build_firmware_status_payload,
-    format_firmware_status_from_parts,
+    format_firmware_status_from_parts, load_firmware_status_parts,
 };
 use super::native_capture::NativeCaptureBackend;
 use super::web_assets::load_embedded_web_assets;
@@ -2071,16 +2071,8 @@ impl GatewayBackend for ProductionGatewayBackend {
         let fallback_commit = self.config.software_commit.clone();
 
         let (discovered_available, deploy, rpc_task) = run_blocking(move || {
-            let (deploy, rpc_task) = match deploy_client {
-                Some(ref rpc) => match rpc.status() {
-                    Ok(ctrl) => (
-                        Some(ctrl.deployment),
-                        ctrl.task.and_then(|t| serde_json::to_value(t).ok()),
-                    ),
-                    Err(_) => (release_manager.status().ok(), None),
-                },
-                None => (release_manager.status().ok(), None),
-            };
+            let (deploy, rpc_task) =
+                load_firmware_status_parts(deploy_client.as_ref(), &release_manager, None);
             let current_commit = deploy
                 .as_ref()
                 .and_then(|d| d.current.clone())

@@ -515,6 +515,7 @@ struct ControllerCore {
     clock_lock: Mutex<()>,
     config: ControllerConfig,
     rescue_info: Mutex<Option<RescueHotspotInfo>>,
+    observed_refresh_lock: Mutex<()>,
     observed_cache: Mutex<ObservedCacheState>,
     fingerprint_probe: Option<Arc<dyn NetworkFingerprintProbe>>,
     fingerprint_cache_safety_ttl: Duration,
@@ -584,6 +585,7 @@ impl AuthoritativeNetworkController {
                 clock_lock: Mutex::new(()),
                 config,
                 rescue_info: Mutex::new(None),
+                observed_refresh_lock: Mutex::new(()),
                 observed_cache: Mutex::new(ObservedCacheState::default()),
                 fingerprint_probe,
                 fingerprint_cache_safety_ttl,
@@ -936,16 +938,7 @@ impl AuthoritativeNetworkController {
                     .map(|(ssid, _)| ssid)
             });
         let can_use_cache = full.transaction.current.is_none();
-        let live_fingerprint = if can_use_cache {
-            self.core
-                .fingerprint_probe
-                .as_ref()
-                .and_then(|probe| probe.fingerprint())
-        } else {
-            None
-        };
-        let now = Instant::now();
-        let (cached_observed, epoch_before, fingerprint_changed) = if can_use_cache {
+        let probe_cache = |live_fp: &Option<KernelNetworkFingerprint>, now_ts: Instant| {
             self.core
                 .observed_cache
                 .lock()
@@ -960,12 +953,8 @@ impl AuthoritativeNetworkController {
                             {
                                 return false;
                             }
-                            let age = now.saturating_duration_since(c.observed_at);
-                            match (
-                                &self.core.fingerprint_probe,
-                                &live_fingerprint,
-                                &c.fingerprint,
-                            ) {
+                            let age = now_ts.saturating_duration_since(c.observed_at);
+                            match (&self.core.fingerprint_probe, live_fp, &c.fingerprint) {
                                 (Some(_), Some(live_fp), Some(cached_fp)) => {
                                     if live_fp != cached_fp {
                                         fp_changed = true;
@@ -989,63 +978,98 @@ impl AuthoritativeNetworkController {
                     (hit, guard.epoch, fp_changed)
                 })
                 .unwrap_or((None, 0, false))
+        };
+
+        let cached_observed = if can_use_cache {
+            let live_fingerprint = self
+                .core
+                .fingerprint_probe
+                .as_ref()
+                .and_then(|probe| probe.fingerprint());
+            probe_cache(&live_fingerprint, Instant::now()).0
         } else {
-            (None, 0, false)
+            None
         };
         let observed = match cached_observed {
             Some(obs) => obs,
             None => {
-                if fingerprint_changed {
-                    self.core.backend.invalidate_ssid_cache();
-                }
-                let hostname = self.core.resolve_mdns_hostname();
-                let fresh = self.core.backend.observed_network_state(
-                    rescue_ssid.as_deref(),
-                    &hostname,
-                    self.core.config.mdns_port,
-                    self.core.config.mdns_scheme,
-                );
-                if can_use_cache {
-                    // Re-probe after `nmcli` finishes so a mid-probe link/IP/route transition
-                    // never poisons the steady-state cache.
-                    let stable_fingerprint = match (&self.core.fingerprint_probe, &live_fingerprint)
-                    {
-                        (Some(probe), Some(before_fp)) => {
-                            let after_fp = probe.fingerprint();
-                            if after_fp.as_ref() == Some(before_fp) {
-                                Some(Some(before_fp.clone()))
-                            } else {
-                                None
-                            }
-                        }
-                        (Some(_), None) => None,
-                        (None, _) => Some(None),
-                    };
-                    // Check `is_busy()` BEFORE acquiring `observed_cache` to preserve strict lock
-                    // ordering (`worker.state` -> `observed_cache`, matching `NetworkWorkerDropGuard`).
-                    let still_idle = !self.core.is_busy().unwrap_or(true);
-                    let steady = is_steady_observed_state(&fresh);
-                    if let Ok(mut guard) = self.core.observed_cache.lock() {
-                        if guard.epoch == epoch_before {
-                            match (still_idle, stable_fingerprint) {
-                                (true, Some(fp)) => {
-                                    guard.entry = Some(CachedObservedStatus {
-                                        observed_at: Instant::now(),
-                                        source_revision: full.source_revision,
-                                        rescue_ssid: rescue_ssid.clone(),
-                                        fingerprint: fp,
-                                        steady,
-                                        observed: fresh.clone(),
-                                    });
+                // Single-flight double-checked refresh for idle cache misses so concurrent
+                // `/api/v1/device` + `/api/v1/network` probes coalesce onto a single `nmcli`
+                // invocation. Strict lock order: `observed_refresh_lock -> worker.state -> observed_cache`.
+                let _refresh_guard = can_use_cache.then(|| {
+                    self.core
+                        .observed_refresh_lock
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                });
+                let live_fingerprint = if can_use_cache {
+                    self.core
+                        .fingerprint_probe
+                        .as_ref()
+                        .and_then(|probe| probe.fingerprint())
+                } else {
+                    None
+                };
+                let (recheck_hit, epoch_before, fingerprint_changed) = if can_use_cache {
+                    probe_cache(&live_fingerprint, Instant::now())
+                } else {
+                    (None, 0, false)
+                };
+                if let Some(obs) = recheck_hit {
+                    obs
+                } else {
+                    if fingerprint_changed {
+                        self.core.backend.invalidate_ssid_cache();
+                    }
+                    let hostname = self.core.resolve_mdns_hostname();
+                    let fresh = self.core.backend.observed_network_state(
+                        rescue_ssid.as_deref(),
+                        &hostname,
+                        self.core.config.mdns_port,
+                        self.core.config.mdns_scheme,
+                    );
+                    if can_use_cache {
+                        // Re-probe after `nmcli` finishes so a mid-probe link/IP/route transition
+                        // never poisons the steady-state cache.
+                        let stable_fingerprint =
+                            match (&self.core.fingerprint_probe, &live_fingerprint) {
+                                (Some(probe), Some(before_fp)) => {
+                                    let after_fp = probe.fingerprint();
+                                    if after_fp.as_ref() == Some(before_fp) {
+                                        Some(Some(before_fp.clone()))
+                                    } else {
+                                        None
+                                    }
                                 }
-                                _ => {
-                                    guard.entry = None;
+                                (Some(_), None) => None,
+                                (None, _) => Some(None),
+                            };
+                        // Check `is_busy()` BEFORE acquiring `observed_cache` to preserve strict lock
+                        // ordering (`observed_refresh_lock -> worker.state -> observed_cache`).
+                        let still_idle = !self.core.is_busy().unwrap_or(true);
+                        let steady = is_steady_observed_state(&fresh);
+                        if let Ok(mut guard) = self.core.observed_cache.lock() {
+                            if guard.epoch == epoch_before {
+                                match (still_idle, stable_fingerprint) {
+                                    (true, Some(fp)) => {
+                                        guard.entry = Some(CachedObservedStatus {
+                                            observed_at: Instant::now(),
+                                            source_revision: full.source_revision,
+                                            rescue_ssid: rescue_ssid.clone(),
+                                            fingerprint: fp,
+                                            steady,
+                                            observed: fresh.clone(),
+                                        });
+                                    }
+                                    _ => {
+                                        guard.entry = None;
+                                    }
                                 }
                             }
                         }
                     }
+                    fresh
                 }
-                fresh
             }
         };
         Ok(ControllerStatus {
@@ -4252,6 +4276,83 @@ mod tests {
         assert!(
             runner.device_show_calls.load(Ordering::SeqCst) > after_first,
             "creating a profile in etc_dir must invalidate real Linux fingerprint cache immediately"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn controller_status_single_flights_concurrent_cache_miss_nmcli_refreshes() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SlowCountingRunner {
+            inner: Arc<MockNmcli>,
+            device_show_calls: AtomicUsize,
+        }
+        impl CommandRunner for SlowCountingRunner {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                if program == "nmcli" && args.windows(2).any(|w| w == ["device", "show"]) {
+                    self.device_show_calls.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                self.inner.run(program, args, timeout)
+            }
+        }
+
+        let root = temp_root("singleflight-status");
+        let etc_dir = root.join("profiles");
+        fs::create_dir_all(&etc_dir).unwrap();
+        let runner = Arc::new(SlowCountingRunner {
+            inner: MockNmcli::new(false),
+            device_show_calls: AtomicUsize::new(0),
+        });
+        let backend = NmcliBackend::new(
+            Arc::clone(&runner) as Arc<dyn CommandRunner>,
+            &etc_dir,
+            "wlan0",
+            "eth0",
+        );
+        let state = NetworkStateStore::open_or_init(root.join("state.json")).unwrap();
+        let ctrl = Arc::new(
+            AuthoritativeNetworkController::new(
+                backend,
+                state,
+                ControllerConfig::new("rdk-x5-sf", root.join("run")),
+            )
+            .unwrap(),
+        );
+        runner.device_show_calls.store(0, Ordering::SeqCst);
+        let _ = ctrl.controller_status().unwrap();
+        let single_refresh_calls = runner.device_show_calls.load(Ordering::SeqCst);
+        assert!(single_refresh_calls >= 1);
+
+        ctrl.core.invalidate_observed_cache();
+        runner.device_show_calls.store(0, Ordering::SeqCst);
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&ctrl);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                c.controller_status().unwrap()
+            }));
+        }
+        for h in handles {
+            let st = h.join().unwrap();
+            assert_eq!(st.schema, NETWORK_CONTROLLER_STATUS_SCHEMA);
+        }
+        assert_eq!(
+            runner.device_show_calls.load(Ordering::SeqCst),
+            single_refresh_calls,
+            "4 concurrent cold-cache controller_status() calls must coalesce to 1 refresh"
         );
 
         fs::remove_dir_all(root).unwrap();

@@ -45,6 +45,7 @@ pub const RELEASE_METADATA_SCHEMA: &str = "miro-ego.installed-release.v1";
 pub const INSTALLED_ASSETS_SCHEMA: &str = "miro-ego.installed-assets.v1";
 pub const INSTALL_TRANSACTION_SCHEMA: &str = "miro-ego.install-transaction.v1";
 pub const ACTIVATION_FAILURE_SCHEMA: &str = "miro-ego.activation-failure.v1";
+pub const PUBLIC_FIRMWARE_STATUS_SCHEMA: &str = "miro-ego.firmware-status-public.v1";
 pub const DEPLOYMENT_LOCK_NAME: &str = "deployment.lock";
 pub const SYSTEM_DEPLOY_STATE_DIR: &str = "/var/lib/miro-ego-deploy";
 pub const MAX_DEPLOY_JSON_BYTES: usize = 64 * 1024;
@@ -108,6 +109,12 @@ pub const DEPLOYMENT_ASSETS: &[AssetSpec] = &[
         source_name: "miro-ego-idle-fstrim.conf",
         dest_relative: "etc/systemd/system/fstrim.service.d/50-miro-ego-idle.conf",
         mode: 0o644,
+        preserve_if_exists: false,
+    },
+    AssetSpec {
+        source_name: "miro-ego-recover",
+        dest_relative: "usr/local/sbin/miro-ego-recover",
+        mode: 0o755,
         preserve_if_exists: false,
     },
     AssetSpec {
@@ -262,6 +269,16 @@ pub trait SystemctlRunner: Send + Sync {
     fn run_systemctl(&self, args: &[&str]) -> DeployResult<()>;
     fn unit_load_state(&self, unit: &str) -> DeployResult<String>;
 
+    /// Query `LoadState` for multiple units in one `systemctl show` call where supported.
+    /// Defaults to calling [`Self::unit_load_state`] per unit for mocks.
+    fn units_load_states(&self, units: &[&str]) -> DeployResult<Vec<String>> {
+        let mut out = Vec::with_capacity(units.len());
+        for unit in units {
+            out.push(self.unit_load_state(unit)?);
+        }
+        Ok(out)
+    }
+
     /// Execute an auxiliary bootstrap utility (`systemd-sysusers`, `systemd-tmpfiles`,
     /// `udevadm`, `/usr/local/sbin/miro-ego-device-login`). Default is a no-op for mocks.
     fn run_bootstrap_command(&self, program: &str, args: &[&str]) -> DeployResult<()> {
@@ -400,6 +417,33 @@ impl SystemctlRunner for BoundedSystemctlRunner {
         Ok(state)
     }
 
+    fn units_load_states(&self, units: &[&str]) -> DeployResult<Vec<String>> {
+        if units.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args = Vec::with_capacity(units.len() + 3);
+        args.push("show");
+        args.push("--property=LoadState");
+        args.push("--value");
+        args.extend_from_slice(units);
+        if let Ok((0, stdout, _)) = run_command_bounded("systemctl", &args, self.timeout) {
+            let parsed: Vec<String> = stdout
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if parsed.len() == units.len() {
+                return Ok(parsed);
+            }
+        }
+        let mut out = Vec::with_capacity(units.len());
+        for unit in units {
+            out.push(self.unit_load_state(unit)?);
+        }
+        Ok(out)
+    }
+
     fn run_bootstrap_command(&self, program: &str, args: &[&str]) -> DeployResult<()> {
         let (code, _stdout, stderr) = run_command_bounded(program, args, self.timeout)?;
         if code != 0 {
@@ -422,6 +466,10 @@ impl SystemctlRunner for RealSystemctlRunner {
 
     fn unit_load_state(&self, unit: &str) -> DeployResult<String> {
         Self::with_timeout(DEFAULT_SYSTEM_COMMAND_TIMEOUT).unit_load_state(unit)
+    }
+
+    fn units_load_states(&self, units: &[&str]) -> DeployResult<Vec<String>> {
+        Self::with_timeout(DEFAULT_SYSTEM_COMMAND_TIMEOUT).units_load_states(units)
     }
 
     fn run_bootstrap_command(&self, program: &str, args: &[&str]) -> DeployResult<()> {
@@ -914,6 +962,22 @@ pub struct ActivationFailureRecord {
     pub rolled_back_to: Option<String>,
 }
 
+/// Secret-free public mirror written at `/var/lib/miro-ego/firmware-status-public.json`
+/// (`root:miro-ego 0o640`) so unprivileged `miro-ego.service` can serve idle
+/// `GET /api/v1/firmware` polls without socket-activating root `miro-ego-deploy.service`.
+///
+/// Never read as authoritative input by privileged `miro-ego-deploy`, and strictly omits
+/// `idempotency` records kept inside `root:root 0o600` `/var/lib/miro-ego-deploy/firmware-task.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicFirmwareStatusMirror {
+    pub schema: String,
+    #[serde(default)]
+    pub latest_task: Option<crate::rpc::FirmwareTaskSnapshot>,
+    #[serde(default)]
+    pub activation_failure: Option<ActivationFailureRecord>,
+}
+
 /// Rich deployment status returned by `status`, `install`, `rollback`, and `recover`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeploymentStatus {
@@ -987,6 +1051,10 @@ impl ReleaseManagerPaths {
 
     pub fn firmware_task_file(&self) -> PathBuf {
         self.deploy_state_root.join("firmware-task.json")
+    }
+
+    pub fn firmware_public_status_file(&self) -> PathBuf {
+        self.state_root.join("firmware-status-public.json")
     }
 
     pub fn deployment_lock_file(&self) -> PathBuf {
@@ -1168,10 +1236,13 @@ impl ReleaseManager {
         };
         self.write_transaction(&tx)?;
 
-        let old_release_dir = old_current
-            .as_ref()
-            .filter(|&old| old != &new_commit)
-            .map(|old| self.paths.releases_dir().join(old));
+        let old_release_dir = if release_changed {
+            old_current
+                .as_ref()
+                .map(|old| self.paths.releases_dir().join(old))
+        } else {
+            backup_dir.clone()
+        };
 
         let switch_res = (|| -> DeployResult<AssetSyncChanges> {
             let raw_changes =
@@ -1557,6 +1628,7 @@ impl ReleaseManager {
             }
         }
 
+        self.sync_public_firmware_status(None);
         self.status()
     }
 
@@ -1577,6 +1649,7 @@ impl ReleaseManager {
                     let _ = fsync_directory(&self.paths.releases_dir());
                 }
                 let _ = fs::remove_file(self.paths.activation_failure_file());
+                self.sync_public_firmware_status(None);
                 Ok(())
             }
             Err(activation_err) => {
@@ -2100,6 +2173,7 @@ impl ReleaseManager {
 
         let _ = fs::remove_file(self.paths.transaction_file());
         let _ = fsync_directory(&self.paths.deploy_state_root);
+        self.sync_public_firmware_status(None);
         Ok(())
     }
 
@@ -2126,6 +2200,7 @@ impl ReleaseManager {
 
         let _ = fs::remove_file(self.paths.transaction_file());
         let _ = fsync_directory(&self.paths.deploy_state_root);
+        self.sync_public_firmware_status(None);
         Ok(())
     }
 
@@ -2275,6 +2350,15 @@ impl ReleaseManager {
 
         chown_path(&self.paths.state_root, uid, gid);
         chown_regular_tree_nofollow(&self.paths.state_root, uid, gid);
+        // Keep the root-authored public firmware mirror owned by `root:miro-ego 0640` so
+        // unprivileged `miro-ego.service` reads it without being granted ownership.
+        let public_fw_status = self.paths.firmware_public_status_file();
+        if fs::symlink_metadata(&public_fw_status)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        {
+            chown_path(&public_fw_status, 0, gid);
+            let _ = fs::set_permissions(&public_fw_status, fs::Permissions::from_mode(0o640));
+        }
         chown_path(&self.paths.run_dir, 0, gid);
         // On Linux `fchownat` clears the setgid (`0o2000`) bit; re-apply `0o2750` afterwards.
         create_dir_with_mode(&self.paths.run_dir, 0o2750)?;
@@ -2294,23 +2378,37 @@ impl ReleaseManager {
         Ok(self.systemctl.unit_load_state(unit)? != "not-found")
     }
 
+    fn units_exist(&self, units: &[&str]) -> DeployResult<Vec<bool>> {
+        Ok(self
+            .systemctl
+            .units_load_states(units)?
+            .into_iter()
+            .map(|state| state != "not-found")
+            .collect())
+    }
+
     fn quiesce_services(&self) -> DeployResult<()> {
         let mut disabled_timer = false;
         let mut stopped_units: Vec<&str> = Vec::new();
+        let stop_order = [
+            WATCHDOG_SERVICE_UNIT,
+            "miro-ego.service",
+            "miro-ego-network.socket",
+            NETWORK_SERVICE_UNIT,
+        ];
+        let mut probe_units = Vec::with_capacity(1 + stop_order.len());
+        probe_units.push(WATCHDOG_TIMER_UNIT);
+        probe_units.extend_from_slice(&stop_order);
+        let exists = self.units_exist(&probe_units)?;
 
         let res = (|| -> DeployResult<()> {
-            if self.unit_exists(WATCHDOG_TIMER_UNIT)? {
+            if exists.first().copied().unwrap_or(false) {
                 self.systemctl
                     .run_systemctl(&["disable", "--now", WATCHDOG_TIMER_UNIT])?;
                 disabled_timer = true;
             }
-            for unit in [
-                WATCHDOG_SERVICE_UNIT,
-                "miro-ego.service",
-                "miro-ego-network.socket",
-                NETWORK_SERVICE_UNIT,
-            ] {
-                if self.unit_exists(unit)? {
+            for (idx, unit) in stop_order.iter().copied().enumerate() {
+                if exists.get(idx + 1).copied().unwrap_or(false) {
                     self.systemctl.run_systemctl(&["stop", unit])?;
                     stopped_units.push(unit);
                 }
@@ -2348,27 +2446,33 @@ impl ReleaseManager {
             self.systemctl
                 .run_systemctl(&["try-restart", "systemd-journald.service"])?;
         }
-        if self.unit_exists("logrotate.timer")? {
-            self.systemctl
-                .run_systemctl(&["enable", "--now", "logrotate.timer"])?;
+        let exists = self.units_exist(&[
+            "logrotate.timer",
+            DEPLOY_SOCKET_UNIT,
+            BUTTON_UNIT,
+            WATCHDOG_TIMER_UNIT,
+        ])?;
+        let mut pre_health_args: Vec<&str> = Vec::with_capacity(2 + 2 + CORE_UNITS.len());
+        pre_health_args.push("enable");
+        pre_health_args.push("--now");
+        if exists.first().copied().unwrap_or(false) {
+            pre_health_args.push("logrotate.timer");
         }
-        if self.unit_exists(DEPLOY_SOCKET_UNIT)? {
-            self.systemctl
-                .run_systemctl(&["enable", "--now", DEPLOY_SOCKET_UNIT])?;
+        if exists.get(1).copied().unwrap_or(false) {
+            pre_health_args.push(DEPLOY_SOCKET_UNIT);
         }
-        for unit in CORE_UNITS {
-            self.systemctl.run_systemctl(&["enable", "--now", unit])?;
-        }
+        pre_health_args.extend_from_slice(CORE_UNITS);
+        self.systemctl.run_systemctl(&pre_health_args)?;
         if check_health {
             self.health.check_health()?;
         }
-        if self.unit_exists(BUTTON_UNIT)? {
+        if exists.get(2).copied().unwrap_or(false) {
             let button_enabled = self.button_config_enabled();
             let button_action = if button_enabled { "enable" } else { "disable" };
             self.systemctl
                 .run_systemctl(&[button_action, "--now", BUTTON_UNIT])?;
         }
-        if self.unit_exists(WATCHDOG_TIMER_UNIT)? {
+        if exists.get(3).copied().unwrap_or(false) {
             self.systemctl
                 .run_systemctl(&["enable", "--now", WATCHDOG_TIMER_UNIT])?;
         }
@@ -2568,7 +2672,9 @@ impl ReleaseManager {
             |err| DeployError::Failed {
                 message: format!("failed writing activation failure record: {err}"),
             },
-        )
+        )?;
+        self.sync_public_firmware_status(None);
+        Ok(())
     }
 
     fn read_activation_failure(&self) -> Option<ActivationFailureRecord> {
@@ -2579,6 +2685,84 @@ impl ReleaseManager {
         read_bounded_json::<ActivationFailureRecord>(&path, MAX_DEPLOY_JSON_BYTES, 8)
             .ok()
             .filter(|r| r.schema == ACTIVATION_FAILURE_SCHEMA)
+    }
+
+    /// Read the secret-free public firmware status mirror (`/var/lib/miro-ego/firmware-status-public.json`).
+    pub fn read_public_firmware_status(&self) -> Option<PublicFirmwareStatusMirror> {
+        let path = self.paths.firmware_public_status_file();
+        if fs::symlink_metadata(&path).is_err() {
+            return None;
+        }
+        read_bounded_json::<PublicFirmwareStatusMirror>(&path, MAX_DEPLOY_JSON_BYTES, 12)
+            .ok()
+            .filter(|m| m.schema == PUBLIC_FIRMWARE_STATUS_SCHEMA)
+    }
+
+    /// Best-effort atomic update of the secret-free public firmware status mirror
+    /// (`root:miro-ego 0o640`), omitting `idempotency` entries stored in `firmware-task.json`.
+    pub(crate) fn sync_public_firmware_status(
+        &self,
+        latest_task_override: Option<Option<crate::rpc::FirmwareTaskSnapshot>>,
+    ) {
+        #[derive(Deserialize)]
+        struct TaskFileLatestOnly {
+            #[serde(default)]
+            latest_task: Option<crate::rpc::FirmwareTaskSnapshot>,
+        }
+
+        let latest_task = match latest_task_override {
+            Some(task) => task,
+            None => read_bounded_json::<TaskFileLatestOnly>(
+                &self.paths.firmware_task_file(),
+                crate::rpc::MAX_DEPLOY_TASK_STATE_BYTES,
+                16,
+            )
+            .ok()
+            .and_then(|t| t.latest_task),
+        };
+        let mirror = PublicFirmwareStatusMirror {
+            schema: PUBLIC_FIRMWARE_STATUS_SCHEMA.to_owned(),
+            latest_task,
+            activation_failure: self.read_activation_failure(),
+        };
+        let Ok(mut raw) = serde_json::to_vec_pretty(&mirror) else {
+            return;
+        };
+        raw.push(b'\n');
+
+        let dest = self.paths.firmware_public_status_file();
+        let Some(parent) = dest.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let tmp = parent.join(format!(
+            ".firmware-status-public.{}.tmp",
+            new_uuid_v4().replace('-', "")
+        ));
+        let write_ok = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            file.set_permissions(fs::Permissions::from_mode(0o640))?;
+            if unsafe { libc::geteuid() } == 0
+                && let (_, Some(gid)) = lookup_miro_ego_uid_gid()
+            {
+                // SAFETY: `file` is an open regular descriptor owned by root.
+                let _ = unsafe { libc::fchown(file.as_raw_fd(), 0, gid) };
+            }
+            file.write_all(&raw)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &dest)?;
+            let _ = fsync_directory(parent);
+            Ok(())
+        })();
+        if write_ok.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -4172,6 +4356,48 @@ mod tests {
         assert!(
             bs_calls.is_empty(),
             "bootstrap subprocesses should be skipped when assets are unchanged: {bs_calls:?}"
+        );
+
+        // Public firmware mirror must exist under `state_root` (0o640) with zero idempotency data.
+        let mirror_path = paths.firmware_public_status_file();
+        assert!(mirror_path.is_file());
+        assert_eq!(
+            fs::symlink_metadata(&mirror_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        let mirror_raw = fs::read_to_string(&mirror_path).unwrap();
+        assert!(!mirror_raw.contains("idempotency"));
+        let mirror = mgr.read_public_firmware_status().unwrap();
+        assert_eq!(mirror.schema, PUBLIC_FIRMWARE_STATUS_SCHEMA);
+        assert!(mirror.activation_failure.is_none());
+
+        // Same-commit in-place reinstall dropping a previously shipped drop-in must prune it
+        // using `backup_dir` as `old_release_dir`.
+        let c3 = "3".repeat(40);
+        let b3_with_dropin = root.join("bundles/v3-with-dropin");
+        let b3_without_dropin = root.join("bundles/v3-without-dropin");
+        build_valid_bundle(
+            &b3_with_dropin,
+            "0.3.1",
+            &c3,
+            &[(
+                "deploy/miro-ego/miro-ego.service.d/99-temp.conf",
+                b"[Service]\nEnvironment=TMP_DROPIN=1\n",
+                false,
+            )],
+        );
+        build_valid_bundle(&b3_without_dropin, "0.3.1-clean", &c3, &[]);
+        mgr.install(&b3_with_dropin, true).unwrap();
+        let dropin_dest = root.join("etc/systemd/system/miro-ego.service.d/99-temp.conf");
+        assert!(dropin_dest.is_file());
+        mgr.install(&b3_without_dropin, true).unwrap();
+        assert!(
+            !dropin_dest.exists(),
+            "same-commit reinstall must prune drop-ins removed from the release"
         );
 
         fs::remove_dir_all(root).unwrap();

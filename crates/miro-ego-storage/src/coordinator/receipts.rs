@@ -340,6 +340,38 @@ impl ReceiptStore {
         guard.active_volume_id.as_deref() == Some(volume_id)
     }
 
+    pub(super) fn has_bound_volume(&self) -> bool {
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        guard.active_volume_id.is_some()
+    }
+
+    pub(super) fn has_unpersisted_ram_changes(&self) -> bool {
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        guard.has_unpersisted_ram_changes
+    }
+
+    /// Clear volume-bound RAM receipt state when a previously bound card is unannounced-ejected
+    /// or swapped for an uninitialized blank card without `.miro-ego/volume.json`, so Card-A
+    /// receipts can never replay or leak onto Card B.
+    pub(super) fn unbind_volume(&self) {
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        if guard.active_volume_id.is_none() {
+            return;
+        }
+        guard.receipts = PersistedReceipts::default();
+        guard.loaded_from_disk = false;
+        guard.has_unpersisted_ram_changes = false;
+        guard.active_volume_id = None;
+        guard.wal_bytes = 0;
+        guard.wal_entries = 0;
+    }
+
     /// Reload and merge on-disk `coordinator-receipts.json` + `coordinator-receipts.wal`
     /// when transitioning from an unmounted boot into a mounted writable recording volume
     /// so prior receipts are never wiped.
