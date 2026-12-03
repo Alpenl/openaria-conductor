@@ -407,51 +407,164 @@ pub fn hash_file_safe(path: &Path) -> DeployResult<(u64, String, Vec<u8>)> {
     Ok((total, hex_encode(hasher.finalize().as_slice()), header))
 }
 
-/// Fast synchronous preflight verification of `bundle.json`, detached Ed25519 `bundle.json.sig`,
-/// non-symlink regular-file existence, declared byte sizes, and 64-byte AArch64 ELF64 binary
-/// headers against the compiled-in trusted release public key (deferring full-file SHA-256 reads
-/// to single-pass `stage_release` / `copy_and_verify_safe`).
-pub fn verify_bundle_manifest(bundle_dir: &Path) -> DeployResult<VerifiedBundle> {
-    let trusted_pubkey = default_release_public_key();
-    verify_bundle_manifest_with_key(bundle_dir, &trusted_pubkey)
+/// Parsed strict SemVer 2.0 version (`MAJOR.MINOR.PATCH[-prerelease][+build]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    prerelease: Option<Vec<PrereleaseIdent>>,
 }
 
-/// Fast synchronous preflight verification of `bundle.json`, detached Ed25519 `bundle.json.sig`,
-/// non-symlink regular-file existence, declared byte sizes, and 64-byte AArch64 ELF64 binary
-/// headers against an explicit 32-byte Ed25519 `trusted_pubkey`.
-pub fn verify_bundle_manifest_with_key(
-    bundle_dir: &Path,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PrereleaseIdent {
+    Numeric(u64),
+    AlphaNum(String),
+}
+
+impl Ord for PrereleaseIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNum(_)) => Ordering::Less,
+            (Self::AlphaNum(_), Self::Numeric(_)) => Ordering::Greater,
+            (Self::AlphaNum(a), Self::AlphaNum(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PrereleaseIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ParsedSemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.prerelease, &other.prerelease) {
+                (None, None) => Ordering::Equal,
+                // Stable release ranks strictly above pre-release of the same core triplet.
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => a.cmp(b),
+            })
+    }
+}
+
+impl PartialOrd for ParsedSemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Strictly parse a SemVer 2.0 version (`MAJOR.MINOR.PATCH[-prerelease][+build]`, optionally
+/// prefixed with `v`). Rejects empty/control/leading-zero numeric components.
+pub fn parse_semver_strict(version: &str) -> Option<ParsedSemVer> {
+    if version.is_empty() || version.len() > 64 || version.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
+    let s = version.strip_prefix('v').unwrap_or(version);
+    let without_build = match s.split_once('+') {
+        Some((before, build)) => {
+            if build.is_empty()
+                || !build.split('.').all(|seg| {
+                    !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+            {
+                return None;
+            }
+            before
+        }
+        None => s,
+    };
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) => {
+            if pre.is_empty() {
+                return None;
+            }
+            let mut idents = Vec::new();
+            for seg in pre.split('.') {
+                if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    return None;
+                }
+                if seg.bytes().all(|b| b.is_ascii_digit()) {
+                    if seg.len() > 1 && seg.starts_with('0') {
+                        return None;
+                    }
+                    idents.push(PrereleaseIdent::Numeric(seg.parse().ok()?));
+                } else {
+                    idents.push(PrereleaseIdent::AlphaNum(seg.to_owned()));
+                }
+            }
+            (c, Some(idents))
+        }
+        None => (without_build, None),
+    };
+
+    let mut parts = core.split('.');
+    let major_s = parts.next()?;
+    let minor_s = parts.next()?;
+    let patch_s = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    for seg in [major_s, minor_s, patch_s] {
+        if seg.is_empty()
+            || !seg.bytes().all(|b| b.is_ascii_digit())
+            || (seg.len() > 1 && seg.starts_with('0'))
+        {
+            return None;
+        }
+    }
+    Some(ParsedSemVer {
+        major: major_s.parse().ok()?,
+        minor: minor_s.parse().ok()?,
+        patch: patch_s.parse().ok()?,
+        prerelease,
+    })
+}
+
+/// Compare two version strings strictly using SemVer 2.0 precedence. Returns `None` (fail-closed)
+/// if either version cannot be parsed cleanly.
+pub fn compare_semver_strict(candidate: &str, current: &str) -> Option<std::cmp::Ordering> {
+    let cand = parse_semver_strict(candidate)?;
+    let cur = parse_semver_strict(current)?;
+    Some(cand.cmp(&cur))
+}
+
+/// Verify detached Ed25519 signature bytes over exact `bundle.json` bytes and validate core
+/// manifest schema, platform, version, commit, required binary list, and asset allowlist in memory.
+pub(crate) fn verify_bundle_manifest_bytes(
+    manifest_bytes: &[u8],
+    sig_raw: &[u8],
     trusted_pubkey: &[u8; 32],
-) -> DeployResult<VerifiedBundle> {
-    let root_meta = fs::symlink_metadata(bundle_dir).map_err(|err| DeployError::InvalidBundle {
-        message: format!("bundle path unavailable {}: {err}", bundle_dir.display()),
-    })?;
-    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+) -> DeployResult<(BundleManifest, String)> {
+    if sig_raw.is_empty() || sig_raw.len() > MAX_SIGNATURE_FILE_BYTES {
         return Err(DeployError::InvalidBundle {
-            message: "bundle path must be a real directory, not a symlink".to_owned(),
+            message: format!(
+                "{BUNDLE_SIGNATURE_FILENAME} size {} out of bounds (1..={MAX_SIGNATURE_FILE_BYTES})",
+                sig_raw.len()
+            ),
+        });
+    }
+    if manifest_bytes.is_empty() || manifest_bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "bundle.json size {} out of bounds (1..={MAX_MANIFEST_BYTES})",
+                manifest_bytes.len()
+            ),
         });
     }
 
-    // Verify detached Ed25519 signature (`bundle.json.sig`) and read `bundle.json` ONCE into memory.
-    let sig_path = resolve_no_symlinks(bundle_dir, Path::new(BUNDLE_SIGNATURE_FILENAME))?;
-    let sig_raw = read_bounded_bytes(&sig_path, MAX_SIGNATURE_FILE_BYTES).map_err(|err| {
-        DeployError::InvalidBundle {
-            message: format!("invalid or unreadable {BUNDLE_SIGNATURE_FILENAME}: {err}"),
-        }
-    })?;
-    let signature_bytes = decode_signature_hex_strict(&sig_raw)?;
-
-    let manifest_path = resolve_no_symlinks(bundle_dir, Path::new("bundle.json"))?;
-    let manifest_bytes = read_bounded_bytes(&manifest_path, MAX_MANIFEST_BYTES).map_err(|err| {
-        DeployError::InvalidBundle {
-            message: format!("invalid or unreadable bundle.json: {err}"),
-        }
-    })?;
-
+    let signature_bytes = decode_signature_hex_strict(sig_raw)?;
     let mut signed_message =
         Vec::with_capacity(BUNDLE_SIGNATURE_DOMAIN.len() + manifest_bytes.len());
     signed_message.extend_from_slice(BUNDLE_SIGNATURE_DOMAIN);
-    signed_message.extend_from_slice(&manifest_bytes);
+    signed_message.extend_from_slice(manifest_bytes);
 
     let verifier = UnparsedPublicKey::new(&ED25519, trusted_pubkey);
     verifier
@@ -460,9 +573,9 @@ pub fn verify_bundle_manifest_with_key(
             message: "bundle.json.sig Ed25519 signature verification failed".to_owned(),
         })?;
 
-    let manifest_sha256 = hex_encode(Sha256::digest(&manifest_bytes).as_slice());
+    let manifest_sha256 = hex_encode(Sha256::digest(manifest_bytes).as_slice());
     let manifest_val =
-        parse_strict_json_value(&manifest_bytes, 16).map_err(|err| DeployError::InvalidBundle {
+        parse_strict_json_value(manifest_bytes, 16).map_err(|err| DeployError::InvalidBundle {
             message: format!("invalid bundle.json: {err}"),
         })?;
     let manifest: BundleManifest =
@@ -505,6 +618,52 @@ pub fn verify_bundle_manifest_with_key(
             message: format!("bundle entry count {total_entries} is out of bounds"),
         });
     }
+
+    Ok((manifest, manifest_sha256))
+}
+
+/// Fast synchronous preflight verification of `bundle.json`, detached Ed25519 `bundle.json.sig`,
+/// non-symlink regular-file existence, declared byte sizes, and 64-byte AArch64 ELF64 binary
+/// headers against the compiled-in trusted release public key (deferring full-file SHA-256 reads
+/// to single-pass `stage_release` / `copy_and_verify_safe`).
+pub fn verify_bundle_manifest(bundle_dir: &Path) -> DeployResult<VerifiedBundle> {
+    let trusted_pubkey = default_release_public_key();
+    verify_bundle_manifest_with_key(bundle_dir, &trusted_pubkey)
+}
+
+/// Fast synchronous preflight verification of `bundle.json`, detached Ed25519 `bundle.json.sig`,
+/// non-symlink regular-file existence, declared byte sizes, and 64-byte AArch64 ELF64 binary
+/// headers against an explicit 32-byte Ed25519 `trusted_pubkey`.
+pub fn verify_bundle_manifest_with_key(
+    bundle_dir: &Path,
+    trusted_pubkey: &[u8; 32],
+) -> DeployResult<VerifiedBundle> {
+    let root_meta = fs::symlink_metadata(bundle_dir).map_err(|err| DeployError::InvalidBundle {
+        message: format!("bundle path unavailable {}: {err}", bundle_dir.display()),
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(DeployError::InvalidBundle {
+            message: "bundle path must be a real directory, not a symlink".to_owned(),
+        });
+    }
+
+    // Verify detached Ed25519 signature (`bundle.json.sig`) and read `bundle.json` ONCE into memory.
+    let sig_path = resolve_no_symlinks(bundle_dir, Path::new(BUNDLE_SIGNATURE_FILENAME))?;
+    let sig_raw = read_bounded_bytes(&sig_path, MAX_SIGNATURE_FILE_BYTES).map_err(|err| {
+        DeployError::InvalidBundle {
+            message: format!("invalid or unreadable {BUNDLE_SIGNATURE_FILENAME}: {err}"),
+        }
+    })?;
+
+    let manifest_path = resolve_no_symlinks(bundle_dir, Path::new("bundle.json"))?;
+    let manifest_bytes = read_bounded_bytes(&manifest_path, MAX_MANIFEST_BYTES).map_err(|err| {
+        DeployError::InvalidBundle {
+            message: format!("invalid or unreadable bundle.json: {err}"),
+        }
+    })?;
+
+    let (manifest, manifest_sha256) =
+        verify_bundle_manifest_bytes(&manifest_bytes, &sig_raw, trusted_pubkey)?;
 
     let mut seen_paths = HashSet::new();
     let mut seen_binaries = HashSet::new();
@@ -861,6 +1020,147 @@ pub fn copy_and_verify_safe(
     copy_res
 }
 
+/// Stream-copy a regular file opened with `O_NOFOLLOW` directly into a newly created destination
+/// file inside a private staging directory (skipping per-file temp rename & fsync barriers so
+/// callers can batch-sync the staging tree once before atomic directory promotion).
+pub(crate) fn copy_and_verify_into_staging_direct(
+    bundle_root: &Path,
+    src_rel: &Path,
+    dst: &Path,
+    mode: u32,
+    expected_bytes: Option<u64>,
+    expected_sha256: &str,
+    require_aarch64_elf: bool,
+) -> DeployResult<u64> {
+    if !is_valid_sha256(expected_sha256) {
+        return Err(DeployError::InvalidBundle {
+            message: format!("invalid expected sha256: {expected_sha256}"),
+        });
+    }
+    let resolved_src = resolve_no_symlinks(bundle_root, src_rel)?;
+    let mut src_file =
+        open_readonly_safe(&resolved_src).map_err(|err| DeployError::InvalidBundle {
+            message: format!("cannot safely open {}: {err}", resolved_src.display()),
+        })?;
+
+    let parent = dst.parent().ok_or_else(|| DeployError::Failed {
+        message: format!("destination path has no parent: {}", dst.display()),
+    })?;
+    let parent_dir = open_or_create_dir_tree_nofollow(parent)?;
+
+    let file_name = dst
+        .file_name()
+        .ok_or_else(|| DeployError::Failed {
+            message: format!("destination path has no file name: {}", dst.display()),
+        })?
+        .as_bytes();
+    let dst_name_c = CString::new(file_name).map_err(|_| DeployError::Failed {
+        message: format!("destination file name contains NUL byte: {}", dst.display()),
+    })?;
+
+    let out_fd = loop {
+        // SAFETY: `parent_dir` is an open `O_DIRECTORY` fd and `dst_name_c` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                parent_dir.as_raw_fd(),
+                dst_name_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                mode as libc::mode_t,
+            )
+        };
+        if fd >= 0 {
+            break fd;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(DeployError::Failed {
+                message: format!("failed creating staged file {}: {err}", dst.display()),
+            });
+        }
+    };
+    // SAFETY: `out_fd` is a newly opened owned descriptor.
+    let mut out_file = unsafe { File::from_raw_fd(out_fd) };
+
+    let copy_res = (|| -> DeployResult<u64> {
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        let mut header = Vec::with_capacity(64);
+
+        loop {
+            let n = src_file
+                .read(&mut buf)
+                .map_err(|err| DeployError::InvalidBundle {
+                    message: format!("failed reading {}: {err}", resolved_src.display()),
+                })?;
+            if n == 0 {
+                break;
+            }
+            if header.len() < 64 {
+                let need = (64 - header.len()).min(n);
+                header.extend_from_slice(&buf[..need]);
+            }
+            hasher.update(&buf[..n]);
+            out_file
+                .write_all(&buf[..n])
+                .map_err(|err| DeployError::Failed {
+                    message: format!("failed writing {}: {err}", dst.display()),
+                })?;
+            total = total
+                .checked_add(n as u64)
+                .ok_or_else(|| DeployError::InvalidBundle {
+                    message: "copied file byte length overflow".to_owned(),
+                })?;
+            if total > MAX_BINARY_BYTES {
+                return Err(DeployError::InvalidBundle {
+                    message: format!(
+                        "copied file {} exceeded max size {MAX_BINARY_BYTES}",
+                        resolved_src.display()
+                    ),
+                });
+            }
+        }
+
+        if let Some(exp_len) = expected_bytes
+            && total != exp_len
+        {
+            return Err(DeployError::InvalidBundle {
+                message: format!(
+                    "size mismatch while staging {} (expected {exp_len}, got {total})",
+                    resolved_src.display()
+                ),
+            });
+        }
+        let actual_sha = hex_encode(hasher.finalize().as_slice());
+        if actual_sha != expected_sha256 {
+            return Err(DeployError::InvalidBundle {
+                message: format!(
+                    "SHA-256 mismatch while staging {} (expected {expected_sha256}, got {actual_sha})",
+                    resolved_src.display()
+                ),
+            });
+        }
+        if require_aarch64_elf {
+            validate_aarch64_elf64_header(&header, &resolved_src.display().to_string())?;
+        }
+        out_file
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|err| DeployError::Failed {
+                message: format!("failed chmod on {}: {err}", dst.display()),
+            })?;
+        Ok(total)
+    })();
+
+    drop(out_file);
+    if copy_res.is_err() {
+        // SAFETY: `parent_dir` is an open directory fd and `dst_name_c` is NUL-terminated.
+        unsafe {
+            let _ = libc::unlinkat(parent_dir.as_raw_fd(), dst_name_c.as_ptr(), 0);
+        }
+    }
+    copy_res
+}
+
 fn read_prefix_safe(path: &Path, max_len: usize) -> DeployResult<Vec<u8>> {
     let mut file = open_readonly_safe(path).map_err(|err| DeployError::InvalidBundle {
         message: format!("cannot safely open {}: {err}", path.display()),
@@ -1085,6 +1385,7 @@ impl OfflinePackageHook for DefaultOfflinePackageHook {
         })?;
         let mut candidate_paths: Vec<PathBuf> = entries
             .filter_map(Result::ok)
+            .filter(|e| !e.file_name().as_bytes().starts_with(b"."))
             .take(MAX_UPDATES_DIR_ENTRIES)
             .map(|e| e.path())
             .collect();
@@ -1097,7 +1398,9 @@ impl OfflinePackageHook for DefaultOfflinePackageHook {
                 .unwrap_or(false)
                 && path.join("bundle.json").is_file()
             {
-                if let Ok(verified) = verify_bundle_dir(&path) {
+                // Fast manifest + Ed25519 signature + size + 64B ELF header preflight;
+                // full-file SHA-256 verification runs once in `stage_release` on install.
+                if let Ok(verified) = verify_bundle_manifest(&path) {
                     found.push(OfflinePackageDescriptor {
                         path,
                         version: verified.manifest.version,

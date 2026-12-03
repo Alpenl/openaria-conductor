@@ -104,6 +104,19 @@ impl AvahiServiceRecord {
         }
     }
 
+    /// Device-label service definition matching `ReleaseManager::render_dynamic_avahi_from_device_config`.
+    pub fn for_device_label(label: &str, port: u16, scheme: MdnsScheme) -> Self {
+        Self {
+            instance_name: label.trim().to_owned(),
+            replace_wildcards: false,
+            service_type: MDNS_SERVICE_TYPE.to_owned(),
+            port,
+            scheme,
+            api_path: DEFAULT_MDNS_API_PATH.to_owned(),
+            extra_txt_records: Vec::new(),
+        }
+    }
+
     pub fn with_txt_record(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.extra_txt_records.push((key.into(), value.into()));
         self
@@ -242,6 +255,13 @@ impl MdnsStatus {
             port,
         }
     }
+}
+
+/// Return `true` if `label` is a valid Avahi instance name (1..=63 UTF-8 bytes after trimming,
+/// with no ASCII control characters or DEL).
+pub fn is_valid_device_label(label: &str) -> bool {
+    let trimmed = label.trim();
+    !trimmed.is_empty() && trimmed.len() <= 63 && !trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 fn is_valid_service_type(value: &str) -> bool {

@@ -630,6 +630,7 @@ impl NetworkStateStore {
             }
         }
         next.verified = false;
+        next.retained_candidate = None;
         next.transaction.latest = Some(interrupted.clone());
         prune_receipts(&mut next, MAX_RETAINED_RECEIPTS);
         next.validate()?;
@@ -883,9 +884,8 @@ impl NetworkStateStore {
             next.verified = false;
         }
         next.transaction.current = Some(tx);
-        if let Some(candidate) = retained_candidate {
-            next.retained_candidate = Some(candidate);
-        }
+        // Always overwrite `retained_candidate` (clearing stale candidates on non-retry Apply/Forget).
+        next.retained_candidate = retained_candidate;
         next.receipts.push(StoredReceipt {
             scope,
             request_fingerprint: request_fingerprint.to_owned(),

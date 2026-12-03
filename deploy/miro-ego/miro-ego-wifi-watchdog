@@ -24,6 +24,8 @@ NETWORK_OPERATION_LOCK=${MIRO_EGO_NETWORK_OPERATION_LOCK_PATH:-/run/miro-ego/net
 MAINTENANCE_LOCK=${MIRO_EGO_MAINTENANCE_LOCK:-/run/miro-ego/maintenance.lock}
 DIAGNOSTIC_LOG_LIMIT=${WIFI_DIAGNOSTIC_LOG_LIMIT:-10}
 RUNTIME_DIAGNOSTIC_LOG_LIMIT=${WIFI_RUNTIME_DIAGNOSTIC_LOG_LIMIT:-3}
+DIAGNOSTIC_JOURNAL_LINES=${WIFI_DIAGNOSTIC_JOURNAL_LINES:-500}
+DIAGNOSTIC_MAX_BYTES=${WIFI_DIAGNOSTIC_MAX_BYTES:-524288}
 
 FAILURE_FILE=$RUNTIME_DIRECTORY/failures
 LOCK_FILE=$RUNTIME_DIRECTORY/lock
@@ -75,6 +77,8 @@ require_unsigned_integer WIFI_RESCUE_AP_IDLE_RECONNECT_SECONDS "$RESCUE_AP_IDLE_
 require_unsigned_integer WIFI_RESCUE_AP_RECONNECT_COOLDOWN_SECONDS "$RESCUE_AP_RECONNECT_COOLDOWN"
 require_unsigned_integer WIFI_DIAGNOSTIC_LOG_LIMIT "$DIAGNOSTIC_LOG_LIMIT"
 require_unsigned_integer WIFI_RUNTIME_DIAGNOSTIC_LOG_LIMIT "$RUNTIME_DIAGNOSTIC_LOG_LIMIT"
+require_unsigned_integer WIFI_DIAGNOSTIC_JOURNAL_LINES "$DIAGNOSTIC_JOURNAL_LINES"
+require_unsigned_integer WIFI_DIAGNOSTIC_MAX_BYTES "$DIAGNOSTIC_MAX_BYTES"
 
 mkdir -p "$STATE_DIRECTORY" "$RUNTIME_DIRECTORY"
 chmod 0700 "$STATE_DIRECTORY" "$RUNTIME_DIRECTORY"
@@ -174,6 +178,10 @@ maybe_reconnect_idle_rescue_ap()
         log "capture or maintenance is active; skipping idle rescue-AP reconnect"
         return 0
     fi
+    # Release maintenance.lock before invoking rescue-reconnect so recording,
+    # delete, and deploy operations are never blocked across reconnect attempts;
+    # miro-ego-network.service enforces mutual exclusion via network-operation.lock.
+    flock -u 6 || true
     printf '%s\n' "$now" >"$LAST_RESCUE_RECONNECT_FILE"
     log "rescue AP idle with 0 stations for >=${RESCUE_AP_IDLE_RECONNECT}s; attempting Wi-Fi reconnect"
     if reconnect_out=$("$MIRO_EGO_COMMAND" network-control rescue-reconnect 2>&1); then
@@ -186,7 +194,6 @@ maybe_reconnect_idle_rescue_ap()
     else
         log "rescue-reconnect failed: $reconnect_out"
     fi
-    flock -u 6 || true
 }
 
 acquire_recovery_locks()
@@ -335,10 +342,10 @@ record_diagnostics()
         iw dev "$INTERFACE" link 2>&1 || true
         iw dev "$INTERFACE" get power_save 2>&1 || true
         timeout "$NMCLI_TIMEOUT" nmcli -f GENERAL,IP4 device show "$INTERFACE" 2>&1 || true
-        journalctl -k --since=-15min --no-pager 2>&1 || true
-        journalctl -u NetworkManager.service --since=-15min --no-pager 2>&1 || true
-        journalctl -u wpa_supplicant.service --since=-15min --no-pager 2>&1 || true
-    } >"$output"
+        journalctl -k --since=-15min -n "$DIAGNOSTIC_JOURNAL_LINES" --no-pager 2>&1 || true
+        journalctl -u NetworkManager.service --since=-15min -n "$DIAGNOSTIC_JOURNAL_LINES" --no-pager 2>&1 || true
+        journalctl -u wpa_supplicant.service --since=-15min -n "$DIAGNOSTIC_JOURNAL_LINES" --no-pager 2>&1 || true
+    } | head -c "$DIAGNOSTIC_MAX_BYTES" >"$output"
     if [ "$diag_dir" = "$RUNTIME_DIAG_DIRECTORY" ]; then
         chmod 0600 "$output"
     fi
@@ -462,6 +469,16 @@ automatic_reboot_is_in_cooldown()
     esac
     now=$(date +%s)
     if [ "$now" -lt "$last" ]; then
+        # On RTC-less boards booted offline without NTP, wall clock resets behind
+        # `last`. Expire cooldown once monotonic uptime reaches REBOOT_COOLDOWN
+        # so automatic recovery is never permanently locked out.
+        if [ -r /proc/uptime ]; then
+            up=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || printf '')
+            case "$up" in
+                ''|*[!0-9]*) return 0 ;;
+                *) [ "$up" -lt "$REBOOT_COOLDOWN" ] && return 0 || return 1 ;;
+            esac
+        fi
         return 0
     fi
     [ $((now - last)) -lt "$REBOOT_COOLDOWN" ]
@@ -543,10 +560,11 @@ check_health()
         exit 0
     fi
     if is_healthy; then
-        if [ "$(read_failure_count)" -ne 0 ]; then
+        prev_failures=$(read_failure_count)
+        if [ "$prev_failures" -ne 0 ]; then
             log "$INTERFACE connectivity recovered"
+            write_failure_count 0
         fi
-        write_failure_count 0
         exit 0
     fi
 

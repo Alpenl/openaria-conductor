@@ -1,16 +1,115 @@
 #!/bin/sh
 set -eu
 
-LOGIN_USER=MiroEgo
-# shellcheck disable=SC2016
-LOGIN_PASSWORD_HASH='$6$MiroEgo$lrJfBEJiHnAu0q9DFRn8VK9DQv0TLDKpPyHvonTuRqpIuYj40/ee1wYh0GNYnnFNQRVWxnEPurLVU8ZZJwybs1'
+# Opt-in factory/lab SSH login provisioning helper.
+# By default (and always in `customer` security profile) this helper is a no-op:
+# no hardcoded password hashes exist in firmware bundles, secrets are never passed
+# on process argv, and an operator-locked login shell is never reverted.
 
-if ! passwd_entry=$(getent passwd "$LOGIN_USER"); then
-    useradd --badname --create-home --shell /bin/bash --user-group --groups sudo --password "$LOGIN_PASSWORD_HASH" "$LOGIN_USER"
-    chage --maxdays -1 --expiredate -1 "$LOGIN_USER"
-else
-    current_shell=${passwd_entry##*:}
-    if [ "$current_shell" != "/bin/bash" ]; then
-        usermod --shell /bin/bash "$LOGIN_USER"
+CONFIG_FILE=${MIRO_EGO_DEVICE_LOGIN_CONFIG:-/etc/miro-ego/device-login.env}
+DEVICE_CONFIG=${MIRO_EGO_DEVICE_CONFIG:-/etc/miro-ego/device.json}
+
+# Always no-op when no explicit factory/lab opt-in config is present.
+if [ -L "$CONFIG_FILE" ] || [ ! -f "$CONFIG_FILE" ] || [ ! -r "$CONFIG_FILE" ]; then
+    exit 0
+fi
+
+# Always no-op in `customer` security profile.
+if [ ! -L "$DEVICE_CONFIG" ] && [ -f "$DEVICE_CONFIG" ] && [ -r "$DEVICE_CONFIG" ]; then
+    if grep -Eq '"profile"[[:space:]]*:[[:space:]]*"customer"' "$DEVICE_CONFIG" 2>/dev/null; then
+        exit 0
     fi
 fi
+
+# Refuse config files that are group/world-writable or world-readable when stat is available.
+if command -v stat >/dev/null 2>&1; then
+    cfg_mode=$(stat -c '%a' "$CONFIG_FILE" 2>/dev/null || printf '')
+    case "$cfg_mode" in
+        600|400) ;;
+        *)
+            printf 'miro-ego-device-login: refusing %s with unsafe mode %s (require 0600 or 0400)\n' \
+                "$CONFIG_FILE" "${cfg_mode:-unknown}" >&2
+            exit 1
+            ;;
+    esac
+fi
+
+LOGIN_ENABLED=0
+LOGIN_USER=MiroEgo
+AUTHORIZED_KEYS_FILE=
+GRANT_SUDO=0
+
+while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+    line=$(printf '%s' "$raw_line" | tr -d '\r')
+    case "$line" in
+        ''|\#*) continue ;;
+        export\ *) line=${line#export } ;;
+    esac
+    case "$line" in
+        *=*)
+            key=${line%%=*}
+            val=${line#*=}
+            case "$val" in
+                \"*\") val=${val#\"}; val=${val%\"} ;;
+                \'*\') val=${val#\'}; val=${val%\'} ;;
+            esac
+            case "$key" in
+                MIRO_EGO_DEVICE_LOGIN_ENABLED) LOGIN_ENABLED=$val ;;
+                MIRO_EGO_DEVICE_LOGIN_USER) LOGIN_USER=$val ;;
+                MIRO_EGO_DEVICE_LOGIN_AUTHORIZED_KEYS_FILE) AUTHORIZED_KEYS_FILE=$val ;;
+                MIRO_EGO_DEVICE_LOGIN_SUDO) GRANT_SUDO=$val ;;
+            esac
+            ;;
+    esac
+done <"$CONFIG_FILE"
+
+if [ "$LOGIN_ENABLED" != "1" ]; then
+    exit 0
+fi
+
+# Validate username (never manage root or unsafe names).
+case "$LOGIN_USER" in
+    ''|root|*[!A-Za-z0-9_.-]*|[-.]*)
+        printf 'miro-ego-device-login: invalid username: %s\n' "$LOGIN_USER" >&2
+        exit 1
+        ;;
+esac
+if [ "${#LOGIN_USER}" -gt 32 ]; then
+    printf 'miro-ego-device-login: username too long: %s\n' "$LOGIN_USER" >&2
+    exit 1
+fi
+
+# Require explicit non-symlink SSH authorized_keys file (no password backdoors).
+if [ -z "$AUTHORIZED_KEYS_FILE" ] || [ -L "$AUTHORIZED_KEYS_FILE" ] || [ ! -f "$AUTHORIZED_KEYS_FILE" ] || [ ! -s "$AUTHORIZED_KEYS_FILE" ]; then
+    printf 'miro-ego-device-login: missing or invalid MIRO_EGO_DEVICE_LOGIN_AUTHORIZED_KEYS_FILE\n' >&2
+    exit 1
+fi
+
+if ! passwd_entry=$(getent passwd "$LOGIN_USER"); then
+    if [ "$GRANT_SUDO" = "1" ]; then
+        useradd --badname --create-home --shell /bin/bash --user-group --groups sudo "$LOGIN_USER"
+    else
+        useradd --badname --create-home --shell /bin/bash --user-group "$LOGIN_USER"
+    fi
+    # Keep password authentication locked (`!`); access is SSH key-only.
+    passwd -l "$LOGIN_USER" >/dev/null 2>&1 || true
+    passwd_entry=$(getent passwd "$LOGIN_USER")
+fi
+# Existing account shell is intentionally never modified so operator lockouts
+# (e.g. /usr/sbin/nologin or /bin/false) persist across upgrades.
+
+home_dir=$(printf '%s\n' "$passwd_entry" | awk -F: '{print $6}')
+if [ -z "$home_dir" ] || [ -L "$home_dir" ] || [ ! -d "$home_dir" ]; then
+    printf 'miro-ego-device-login: invalid home directory for %s\n' "$LOGIN_USER" >&2
+    exit 1
+fi
+
+ssh_dir="$home_dir/.ssh"
+auth_keys="$ssh_dir/authorized_keys"
+if [ -L "$ssh_dir" ] || [ -L "$auth_keys" ]; then
+    printf 'miro-ego-device-login: refusing symlink under %s\n' "$ssh_dir" >&2
+    exit 1
+fi
+
+install -d -o "$LOGIN_USER" -g "$LOGIN_USER" -m 0700 "$ssh_dir"
+install -o "$LOGIN_USER" -g "$LOGIN_USER" -m 0600 "$AUTHORIZED_KEYS_FILE" "$auth_keys"

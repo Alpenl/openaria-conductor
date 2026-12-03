@@ -10,10 +10,11 @@ use miro_ego_core::sys::fs::{fsync_directory, write_bytes_atomic};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
-use std::io::Read;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read};
 use std::net::Ipv4Addr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
@@ -22,7 +23,11 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_WIFI_INTERFACE: &str = "wlan0";
 pub const DEFAULT_ETHERNET_INTERFACE: &str = "eth0";
 pub const DEFAULT_HOTSPOT_IPV4_CIDR: &str = "10.42.0.1/24";
-pub const DEFAULT_RESCUE_HOTSPOT_PSK: &str = "12345678";
+/// Filename for the persisted per-device cryptographically random rescue hotspot PSK (`0600 root:root`).
+pub const RESCUE_HOTSPOT_PSK_FILENAME: &str = "rescue-hotspot.psk";
+const LEGACY_INSECURE_RESCUE_PSK: &str = "12345678";
+const MAX_RESCUE_PSK_FILE_BYTES: usize = 256;
+const RESCUE_PSK_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 pub const DEFAULT_ACTIVATION_WAIT_SECS: u64 = 25;
 pub const DEFAULT_NMCLI_TIMEOUT: Duration = Duration::from_secs(27);
 pub const MAX_SCAN_ENTRIES: usize = 256;
@@ -56,23 +61,188 @@ pub trait CommandRunner: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemCommandRunner;
 
-fn read_pipe_bounded<R: Read>(mut pipe: R, max_bytes: usize) -> Vec<u8> {
-    let mut out = Vec::new();
+/// Return `true` when `psk` is empty, fails WPA2 PSK validation, or matches the legacy insecure
+/// `"12345678"` default PSK.
+pub fn is_weak_rescue_psk(psk: &str) -> bool {
+    psk == LEGACY_INSECURE_RESCUE_PSK || validate_wifi_psk(psk).is_err()
+}
+
+fn fill_csprng_bytes(buf: &mut [u8]) -> NetworkResult<()> {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        // SAFETY: `buf[offset..]` is a valid writable byte slice.
+        let rc = unsafe {
+            libc::getrandom(
+                buf[offset..].as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() - offset,
+                0,
+            )
+        };
+        if rc > 0 {
+            offset += rc as usize;
+            continue;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        if err.raw_os_error() == Some(libc::ENOSYS) {
+            let mut urandom =
+                fs::File::open("/dev/urandom").map_err(|io_err| NetworkError::Backend {
+                    message: format!("failed opening /dev/urandom for rescue PSK: {io_err}"),
+                })?;
+            urandom
+                .read_exact(&mut buf[offset..])
+                .map_err(|io_err| NetworkError::Backend {
+                    message: format!("failed reading /dev/urandom for rescue PSK: {io_err}"),
+                })?;
+            return Ok(());
+        }
+        return Err(NetworkError::Backend {
+            message: format!("getrandom failed while generating rescue PSK: {err}"),
+        });
+    }
+    Ok(())
+}
+
+/// Generate a cryptographically random per-device WPA2 rescue hotspot PSK (`XXXX-XXXX-XXXX-XXXX`,
+/// 80 bits of entropy) using Linux `getrandom(2)` (with `/dev/urandom` fallback).
+pub fn generate_rescue_hotspot_psk() -> NetworkResult<String> {
+    let mut raw = [0u8; 16];
+    fill_csprng_bytes(&mut raw)?;
+    let mut out = String::with_capacity(19);
+    for (idx, byte) in raw.iter().enumerate() {
+        if idx > 0 && idx % 4 == 0 {
+            out.push('-');
+        }
+        out.push(RESCUE_PSK_ALPHABET[usize::from(byte & 0x1f)] as char);
+    }
+    Ok(out)
+}
+
+fn read_rescue_psk_file_safe(path: &Path) -> NetworkResult<Option<String>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(NetworkError::Backend {
+                message: format!("cannot open rescue PSK file {}: {err}", path.display()),
+            });
+        }
+    };
+    let meta = file.metadata().map_err(|err| NetworkError::Backend {
+        message: format!("cannot stat rescue PSK file {}: {err}", path.display()),
+    })?;
+    if !meta.file_type().is_file() || meta.nlink() != 1 {
+        return Err(NetworkError::Invalid {
+            message: format!(
+                "rescue PSK file {} must be a single-link regular file",
+                path.display()
+            ),
+        });
+    }
+    if (meta.permissions().mode() & 0o777) != 0o600 {
+        // SAFETY: `file` is an open fd to the verified regular file.
+        let _ = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
+    }
+    if unsafe { libc::geteuid() } == 0 && (meta.uid() != 0 || meta.gid() != 0) {
+        // SAFETY: `file` is an open fd to the verified regular file.
+        let _ = unsafe { libc::fchown(file.as_raw_fd(), 0, 0) };
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_RESCUE_PSK_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| NetworkError::Backend {
+            message: format!("cannot read rescue PSK file {}: {err}", path.display()),
+        })?;
+    if buf.len() > MAX_RESCUE_PSK_FILE_BYTES {
+        return Err(NetworkError::Invalid {
+            message: format!("rescue PSK file {} exceeds max bytes", path.display()),
+        });
+    }
+    let raw = String::from_utf8(buf).map_err(|_| NetworkError::Invalid {
+        message: format!("rescue PSK file {} is not valid UTF-8", path.display()),
+    })?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn persist_rescue_psk_file_safe(path: &Path, psk: &str) -> NetworkResult<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| NetworkError::Backend {
+            message: format!(
+                "failed creating rescue PSK directory {}: {err}",
+                parent.display()
+            ),
+        })?;
+    }
+    let payload = format!("{psk}\n");
+    write_bytes_atomic(path, payload.as_bytes(), 0o600, true).map_err(|err| {
+        NetworkError::Backend {
+            message: format!("failed writing rescue PSK file {}: {err}", path.display()),
+        }
+    })?;
+    if unsafe { libc::geteuid() } == 0
+        && let Ok(file) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+    {
+        // SAFETY: `file` is an open fd to the newly written regular PSK file.
+        let _ = unsafe { libc::fchown(file.as_raw_fd(), 0, 0) };
+        let _ = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
+    }
+    Ok(())
+}
+
+fn set_fd_nonblocking(fd: libc::c_int) -> NetworkResult<()> {
+    // SAFETY: standard fcntl(F_GETFL/F_SETFL) on a valid pipe descriptor owned by this process.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(NetworkError::Backend {
+            message: format!(
+                "failed reading pipe flags: {}",
+                std::io::Error::last_os_error()
+            ),
+        });
+    }
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(NetworkError::Backend {
+            message: format!(
+                "failed setting pipe nonblocking: {}",
+                std::io::Error::last_os_error()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn drain_nonblocking_pipe<R: Read>(pipe: &mut R, out: &mut Vec<u8>, max_bytes: usize) -> bool {
     let mut chunk = [0u8; 8192];
     loop {
         match pipe.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return true, // EOF
             Ok(n) => {
                 if out.len() < max_bytes {
                     let take = n.min(max_bytes - out.len());
                     out.extend_from_slice(&chunk[..take]);
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return false,
+            Err(_) => return true,
         }
     }
-    out
 }
 
 fn kill_child_process_group(child: &mut std::process::Child) {
@@ -105,24 +275,101 @@ impl CommandRunner for SystemCommandRunner {
             message: format!("failed to spawn {program}: {err}"),
         })?;
 
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let stdout_handle = std::thread::spawn(move || -> Vec<u8> {
-            match stdout_pipe {
-                Some(pipe) => read_pipe_bounded(pipe, MAX_COMMAND_OUTPUT_BYTES),
-                None => Vec::new(),
-            }
-        });
-        let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
-            match stderr_pipe {
-                Some(pipe) => read_pipe_bounded(pipe, MAX_COMMAND_OUTPUT_BYTES),
-                None => Vec::new(),
-            }
-        });
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        if let Some(ref p) = stdout_pipe
+            && let Err(err) = set_fd_nonblocking(p.as_raw_fd())
+        {
+            kill_child_process_group(&mut child);
+            return Err(err);
+        }
+        if let Some(ref p) = stderr_pipe
+            && let Err(err) = set_fd_nonblocking(p.as_raw_fd())
+        {
+            kill_child_process_group(&mut child);
+            return Err(err);
+        }
 
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
         let deadline = Instant::now() + timeout;
-        let mut poll_sleep = Duration::from_millis(1);
-        const MAX_POLL_SLEEP: Duration = Duration::from_millis(10);
+
+        // Single-thread nonblocking poll() loop draining both stdout & stderr without spawning
+        // per-invocation helper threads or burning wakeups in a try_wait() sleep loop.
+        while stdout_pipe.is_some() || stderr_pipe.is_some() {
+            let now = Instant::now();
+            if now >= deadline {
+                kill_child_process_group(&mut child);
+                return Err(NetworkError::Backend {
+                    message: format!(
+                        "network_timeout: {program} timed out after {}ms",
+                        timeout.as_millis()
+                    ),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let timeout_ms =
+                i32::try_from(remaining.as_millis().clamp(1, i32::MAX as u128)).unwrap_or(i32::MAX);
+
+            let mut pfds = [
+                libc::pollfd {
+                    fd: -1,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: -1,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let mut nfds: libc::nfds_t = 0;
+            let mut out_idx: Option<usize> = None;
+            let mut err_idx: Option<usize> = None;
+            if let Some(ref p) = stdout_pipe {
+                out_idx = Some(nfds as usize);
+                pfds[nfds as usize].fd = p.as_raw_fd();
+                nfds += 1;
+            }
+            if let Some(ref p) = stderr_pipe {
+                err_idx = Some(nfds as usize);
+                pfds[nfds as usize].fd = p.as_raw_fd();
+                nfds += 1;
+            }
+
+            // SAFETY: `pfds[..nfds]` contains valid open pipe file descriptors.
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                kill_child_process_group(&mut child);
+                return Err(NetworkError::Backend {
+                    message: format!("poll failed waiting on {program}: {err}"),
+                });
+            }
+            if rc == 0 {
+                continue;
+            }
+
+            if let Some(idx) = out_idx
+                && pfds[idx].revents != 0
+                && let Some(ref mut p) = stdout_pipe
+                && drain_nonblocking_pipe(p, &mut stdout_bytes, MAX_COMMAND_OUTPUT_BYTES)
+            {
+                stdout_pipe = None;
+            }
+            if let Some(idx) = err_idx
+                && pfds[idx].revents != 0
+                && let Some(ref mut p) = stderr_pipe
+                && drain_nonblocking_pipe(p, &mut stderr_bytes, MAX_COMMAND_OUTPUT_BYTES)
+            {
+                stderr_pipe = None;
+            }
+        }
+
+        let mut wait_sleep = Duration::from_millis(1);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -130,8 +377,6 @@ impl CommandRunner for SystemCommandRunner {
                     let now = Instant::now();
                     if now >= deadline {
                         kill_child_process_group(&mut child);
-                        let _ = stdout_handle.join();
-                        let _ = stderr_handle.join();
                         return Err(NetworkError::Backend {
                             message: format!(
                                 "network_timeout: {program} timed out after {}ms",
@@ -140,26 +385,17 @@ impl CommandRunner for SystemCommandRunner {
                         });
                     }
                     let remaining = deadline.saturating_duration_since(now);
-                    std::thread::sleep(poll_sleep.min(remaining));
-                    poll_sleep = match poll_sleep.as_millis() {
-                        0..=1 => Duration::from_millis(2),
-                        2..=4 => Duration::from_millis(5),
-                        _ => MAX_POLL_SLEEP,
-                    };
+                    std::thread::sleep(wait_sleep.min(remaining));
+                    wait_sleep = (wait_sleep * 2).min(Duration::from_millis(10));
                 }
                 Err(err) => {
                     kill_child_process_group(&mut child);
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
                     return Err(NetworkError::Backend {
                         message: format!("failed waiting on {program}: {err}"),
                     });
                 }
             }
         };
-
-        let stdout_bytes = stdout_handle.join().unwrap_or_default();
-        let stderr_bytes = stderr_handle.join().unwrap_or_default();
 
         Ok(CommandOutput {
             exit_code: status.code().unwrap_or(-1),
@@ -1166,6 +1402,9 @@ pub struct NmcliBackend {
     runtime_profile_dir: PathBuf,
     wifi_interface: String,
     ethernet_interface: String,
+    rescue_psk_path: Option<PathBuf>,
+    rescue_psk_override: Option<String>,
+    reject_weak_rescue_psk: bool,
     inflight_scan: Mutex<Option<Arc<ScanFlight>>>,
     ssid_cache: Mutex<HashMap<String, (String, Instant)>>,
 }
@@ -1183,6 +1422,9 @@ impl NmcliBackend {
             runtime_profile_dir: PathBuf::from(RUNTIME_NM_CONNECTIONS_DIR),
             wifi_interface: wifi_interface.into(),
             ethernet_interface: ethernet_interface.into(),
+            rescue_psk_path: None,
+            rescue_psk_override: None,
+            reject_weak_rescue_psk: true,
             inflight_scan: Mutex::new(None),
             ssid_cache: Mutex::new(HashMap::new()),
         }
@@ -1193,6 +1435,63 @@ impl NmcliBackend {
     pub fn with_runtime_profile_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.runtime_profile_dir = dir.into();
         self
+    }
+
+    /// Configure the `0600 root:root` path where the per-device generated rescue hotspot PSK is
+    /// persisted (e.g. `/var/lib/miro-ego-network/rescue-hotspot.psk`).
+    pub fn with_rescue_psk_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.rescue_psk_path = Some(path.into());
+        self
+    }
+
+    /// Override the rescue hotspot PSK (intended for deterministic factory provisioning or tests).
+    pub fn with_rescue_psk_override(mut self, psk: impl Into<String>) -> Self {
+        self.rescue_psk_override = Some(psk.into());
+        self
+    }
+
+    /// Control whether the legacy insecure `"12345678"` rescue PSK is rejected and rotated
+    /// automatically (defaults to `true`).
+    pub fn with_reject_weak_rescue_psk(mut self, reject: bool) -> Self {
+        self.reject_weak_rescue_psk = reject;
+        self
+    }
+
+    pub(crate) fn set_rescue_psk_path_if_unset(&mut self, path: PathBuf) {
+        if self.rescue_psk_path.is_none() {
+            self.rescue_psk_path = Some(path);
+        }
+    }
+
+    /// Load the persisted per-device rescue hotspot PSK from disk (`0600 root:root`), or generate
+    /// and atomically persist a fresh cryptographically random PSK if absent or weak.
+    pub fn load_or_generate_rescue_psk(&self) -> NetworkResult<String> {
+        if let Some(ref override_psk) = self.rescue_psk_override {
+            validate_wifi_psk(override_psk)?;
+            if self.reject_weak_rescue_psk && is_weak_rescue_psk(override_psk) {
+                return Err(NetworkError::Invalid {
+                    message:
+                        "weak_rescue_psk_rejected: default rescue hotspot PSK 12345678 is forbidden"
+                            .to_owned(),
+                });
+            }
+            return Ok(override_psk.clone());
+        }
+
+        let psk_path = self
+            .rescue_psk_path
+            .clone()
+            .unwrap_or_else(|| self.profile_dir.join(RESCUE_HOTSPOT_PSK_FILENAME));
+        if let Some(existing) = read_rescue_psk_file_safe(&psk_path)?
+            && validate_wifi_psk(&existing).is_ok()
+            && (!self.reject_weak_rescue_psk || !is_weak_rescue_psk(&existing))
+        {
+            return Ok(existing);
+        }
+
+        let generated = generate_rescue_hotspot_psk()?;
+        persist_rescue_psk_file_safe(&psk_path, &generated)?;
+        Ok(generated)
     }
 
     pub(crate) fn invalidate_ssid_cache(&self) {
@@ -1596,11 +1895,25 @@ impl NmcliBackend {
                 message: format!("cannot read rescue profile {}: {err}", path.display()),
             })?;
             let inspected = inspect_existing_hotspot_profile(&previous, &ssid);
-            let has_preserved_psk = preserve_existing_psk && inspected.existing_psk.is_some();
+            let existing_psk_acceptable = inspected.existing_psk.as_deref().is_some_and(|psk| {
+                validate_wifi_psk(psk).is_ok()
+                    && (!self.reject_weak_rescue_psk || !is_weak_rescue_psk(psk))
+            });
+            let has_preserved_psk = preserve_existing_psk && existing_psk_acceptable;
 
             if inspected.customized_outside_psk || has_preserved_psk {
-                // Preserve existing PSK and custom fields; ensure autoconnect=false, band=bg, and powersave=2.
+                // Preserve acceptable existing PSK and custom fields; rotate weak legacy PSK,
+                // and enforce autoconnect=false, band=bg, and powersave=2.
                 let mut updated = previous.clone();
+                if !has_preserved_psk {
+                    let fresh_psk = self.load_or_generate_rescue_psk()?;
+                    updated = rewrite_section_key(
+                        &updated,
+                        "[wifi-security]",
+                        "psk",
+                        &keyfile_escape(&fresh_psk),
+                    );
+                }
                 if !inspected.autoconnect_false {
                     updated = rewrite_autoconnect_false(&updated);
                 }
@@ -1626,11 +1939,12 @@ impl NmcliBackend {
                 });
             }
 
+            let fresh_psk = self.load_or_generate_rescue_psk()?;
             let expected = render_nmconnection(
                 &profile_name,
                 &ProfileSpec::Hotspot {
                     ssid: ssid.clone(),
-                    psk: DEFAULT_RESCUE_HOTSPOT_PSK.to_owned(),
+                    psk: fresh_psk,
                     ipv4_cidr: DEFAULT_HOTSPOT_IPV4_CIDR.to_owned(),
                 },
                 &self.wifi_interface,
@@ -1647,12 +1961,13 @@ impl NmcliBackend {
             });
         }
 
-        // First-time creation of rescue hotspot profile.
+        // First-time creation of rescue hotspot profile with a per-device CSPRNG PSK.
+        let fresh_psk = self.load_or_generate_rescue_psk()?;
         self.write_profile(
             &profile_name,
             &ProfileSpec::Hotspot {
                 ssid: ssid.clone(),
-                psk: DEFAULT_RESCUE_HOTSPOT_PSK.to_owned(),
+                psk: fresh_psk,
                 ipv4_cidr: DEFAULT_HOTSPOT_IPV4_CIDR.to_owned(),
             },
         )?;
@@ -1743,8 +2058,9 @@ impl NmcliBackend {
         Ok(())
     }
 
-    /// Inspect link state, active connection, IPv4 addresses, routes, and (for Wi-Fi) SSID/signal.
-    pub fn inspect_device(&self, interface: &str) -> NetworkResult<DeviceLinkSnapshot> {
+    /// Inspect link state, active connection, IPv4 addresses, and routes WITHOUT invoking
+    /// `nmcli device wifi list --rescan no` (saving a subprocess fork when SSID/signal are unused).
+    pub fn inspect_device_link_only(&self, interface: &str) -> NetworkResult<DeviceLinkSnapshot> {
         let out = self.runner.run(
             "nmcli",
             &[
@@ -1796,21 +2112,26 @@ impl NmcliBackend {
         }
 
         let connected = state_code == "100";
-        let (ssid, signal_dbm) = if connected && interface == self.wifi_interface {
-            self.inspect_active_wifi_signal(interface)
-        } else {
-            (None, None)
-        };
-
         Ok(DeviceLinkSnapshot {
             interface: interface.to_owned(),
             connected,
             connection,
             ipv4_addresses,
             routes,
-            ssid,
-            signal_dbm,
+            ssid: None,
+            signal_dbm: None,
         })
+    }
+
+    /// Inspect link state, active connection, IPv4 addresses, routes, and (for Wi-Fi) SSID/signal.
+    pub fn inspect_device(&self, interface: &str) -> NetworkResult<DeviceLinkSnapshot> {
+        let mut snap = self.inspect_device_link_only(interface)?;
+        if snap.connected && interface == self.wifi_interface {
+            let (ssid, signal_dbm) = self.inspect_active_wifi_signal(interface);
+            snap.ssid = ssid;
+            snap.signal_dbm = signal_dbm;
+        }
+        Ok(snap)
     }
 
     fn inspect_active_wifi_signal(&self, interface: &str) -> (Option<String>, Option<i32>) {
@@ -2241,7 +2562,7 @@ impl NmcliBackend {
         spec: &ProfileSpec,
     ) -> NetworkResult<DeviceLinkSnapshot> {
         let iface = spec.interface_name(&self.wifi_interface, &self.ethernet_interface);
-        let snap = self.inspect_device(iface)?;
+        let snap = self.inspect_device_link_only(iface)?;
         if !snap.connected || snap.connection.as_deref() != Some(profile_name) {
             return Err(NetworkError::Backend {
                 message: format!(
@@ -3034,11 +3355,41 @@ mod tests {
         assert!(first.ssid.starts_with(HOTSPOT_SSID_PREFIX));
         assert!(!first.preserved_existing_psk);
 
-        // Simulate operator customizing PSK and setting autoconnect=true.
+        // Generated per-device PSK must NOT be the insecure legacy "12345678", and must be
+        // persisted with mode 0600!
         let path = backend.profile_path(&first.profile_name);
         let original = fs::read_to_string(&path).unwrap();
-        let customized = original
-            .replace("psk=12345678", "psk=CustomOperatorSecret99!")
+        assert!(!original.contains("psk=12345678"));
+        let psk_file = dir.join(RESCUE_HOTSPOT_PSK_FILENAME);
+        assert!(psk_file.is_file());
+        assert_eq!(
+            fs::symlink_metadata(&psk_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let generated_psk = fs::read_to_string(&psk_file).unwrap().trim().to_owned();
+        assert!(!is_weak_rescue_psk(&generated_psk));
+        assert!(original.contains(&format!("psk={generated_psk}\n")));
+
+        // Legacy weak "12345678" PSK in an existing profile MUST be rotated even when
+        // preserve_existing_psk=true.
+        let weakened = original.replace(&format!("psk={generated_psk}"), "psk=12345678");
+        write_bytes_atomic(&path, weakened.as_bytes(), 0o600, true).unwrap();
+        let rotated = backend.ensure_rescue_hotspot("board-001", true).unwrap();
+        assert!(!rotated.preserved_existing_psk);
+        let after_rotate = fs::read_to_string(&path).unwrap();
+        assert!(!after_rotate.contains("psk=12345678"));
+        assert!(after_rotate.contains(&format!("psk={generated_psk}\n")));
+
+        // Simulate operator customizing PSK (strong) and setting autoconnect=true.
+        let customized = after_rotate
+            .replace(
+                &format!("psk={generated_psk}"),
+                "psk=CustomOperatorSecret99!",
+            )
             .replace("autoconnect=false", "autoconnect=true");
         write_bytes_atomic(&path, customized.as_bytes(), 0o600, true).unwrap();
 
@@ -3244,7 +3595,9 @@ mod tests {
         assert!(keyfile.contains("autoconnect=false"));
 
         // SystemCommandRunner bounds output and kills process groups cleanly on timeout.
-        let mut child_out = read_pipe_bounded(std::io::Cursor::new(vec![b'x'; 32]), 10);
+        let mut child_out = Vec::new();
+        let mut cursor = std::io::Cursor::new(vec![b'x'; 32]);
+        assert!(drain_nonblocking_pipe(&mut cursor, &mut child_out, 10));
         assert_eq!(child_out.len(), 10);
         child_out.clear();
 
@@ -3825,6 +4178,76 @@ mod tests {
         )
         .unwrap();
         assert_ne!(fp5, fp4);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn system_command_runner_poll_captures_streams_and_rejects_weak_rescue_psk() {
+        // DEP-03: CSPRNG PSKs are unique, high-entropy, valid WPA2 PSKs, and "12345678" is rejected.
+        let p1 = generate_rescue_hotspot_psk().unwrap();
+        let p2 = generate_rescue_hotspot_psk().unwrap();
+        assert_eq!(p1.len(), 19);
+        assert_ne!(p1, p2);
+        assert!(!is_weak_rescue_psk(&p1));
+        assert!(is_weak_rescue_psk("12345678"));
+        validate_wifi_psk(&p1).unwrap();
+
+        let dir = temp_dir("psk-and-poll");
+        let backend_weak = NmcliBackend::new(Arc::new(SystemCommandRunner), &dir, "wlan0", "eth0")
+            .with_rescue_psk_override("12345678");
+        let err = backend_weak.load_or_generate_rescue_psk().unwrap_err();
+        assert!(err.to_string().contains("weak_rescue_psk_rejected"));
+
+        // DEP-19: Single-thread poll() runner captures both stdout and stderr cleanly.
+        let out = SystemCommandRunner
+            .run(
+                "/bin/sh",
+                &["-c", "printf 'hello-out'; printf 'hello-err' >&2"],
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, "hello-out");
+        assert_eq!(out.stderr, "hello-err");
+
+        // inspect_device_link_only must NEVER spawn `wifi list`.
+        struct LinkOnlyCheckRunner {
+            wifi_list_seen: std::sync::atomic::AtomicBool,
+        }
+        impl CommandRunner for LinkOnlyCheckRunner {
+            fn run(
+                &self,
+                _program: &str,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                if args.contains(&"wifi") && args.contains(&"list") {
+                    self.wifi_list_seen
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: "GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:miro-ego-hotspot-rescue-abc\nIP4.ADDRESS[1]:10.42.0.1/24\n".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let check_runner = Arc::new(LinkOnlyCheckRunner {
+            wifi_list_seen: std::sync::atomic::AtomicBool::new(false),
+        });
+        let backend_link = NmcliBackend::new(check_runner.clone(), &dir, "wlan0", "eth0");
+        let snap = backend_link.inspect_device_link_only("wlan0").unwrap();
+        assert!(snap.connected);
+        assert_eq!(
+            snap.connection.as_deref(),
+            Some("miro-ego-hotspot-rescue-abc")
+        );
+        assert!(
+            !check_runner
+                .wifi_list_seen
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }

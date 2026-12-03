@@ -10,8 +10,9 @@ use crate::bundle::{default_release_public_key, validate_commit_sha, verify_bund
 use crate::manager::{DeploymentStatus, HeldDeployLocks, ReleaseManager};
 use crate::ota::{
     CurlOtaTransport, DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT, OtaTransport,
-    configured_manifest_url, download_and_verify_ota_bundle, fetch_remote_release_manifest,
-    parse_semver_tuple,
+    configured_manifest_url, download_and_verify_ota_bundle_with_extract_root,
+    fetch_remote_release_manifest_cancellable, sweep_stale_ota_staging_dirs,
+    verify_updates_root_mounted,
 };
 use crate::{DeployError, DeployResult};
 use miro_ego_core::ids::{hex_encode, new_uuid_v4};
@@ -321,6 +322,7 @@ impl Drop for ActiveTaskDropGuard {
         let _ = self.coord.persist_task_state(&persisted);
         self.coord.bump_activity();
         self.coord.idle_cv.notify_all();
+        self.coord.wake_fd.wake();
     }
 }
 
@@ -331,8 +333,11 @@ struct ActiveConnDropGuard {
 
 impl Drop for ActiveConnDropGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.counter.fetch_sub(1, Ordering::AcqRel);
         self.coord.idle_cv.notify_all();
+        if prev == 1 {
+            self.coord.wake_fd.wake();
+        }
     }
 }
 
@@ -341,6 +346,8 @@ struct DeployTaskCoordinator {
     allowed_updates_root: PathBuf,
     ota_manifest_url: Option<String>,
     ota_transport: Arc<dyn OtaTransport>,
+    cancel: Arc<AtomicBool>,
+    wake_fd: Arc<WakeEventFd>,
     state: Mutex<TaskState>,
     idle_cv: Condvar,
     flushed_cv: Condvar,
@@ -353,7 +360,23 @@ impl DeployTaskCoordinator {
         allowed_updates_root: PathBuf,
         ota_manifest_url: Option<String>,
         ota_transport: Arc<dyn OtaTransport>,
+        cancel: Arc<AtomicBool>,
+        wake_fd: Arc<WakeEventFd>,
     ) -> Arc<Self> {
+        // Best-effort non-blocking startup sweep of stale `.ota-*` staging directories left by a
+        // previously killed OTA worker. Only sweeps when `deployment.lock` is exclusively acquired.
+        if fs::create_dir_all(&manager.paths().run_dir).is_ok()
+            && let Ok(_lock) = acquire_flock(
+                manager.paths().deployment_lock_file(),
+                LockMode::Exclusive,
+                true,
+            )
+        {
+            sweep_stale_ota_staging_dirs(&manager.paths().deploy_state_root);
+            if verify_updates_root_mounted(&allowed_updates_root).is_ok() {
+                sweep_stale_ota_staging_dirs(&allowed_updates_root);
+            }
+        }
         let initial = load_initial_task_state(&manager);
         manager.sync_public_firmware_status(Some(initial.latest_task.clone()));
         let now_ns = monotonic_now_ns();
@@ -362,6 +385,8 @@ impl DeployTaskCoordinator {
             allowed_updates_root,
             ota_manifest_url,
             ota_transport,
+            cancel,
+            wake_fd,
             state: Mutex::new(TaskState {
                 active: false,
                 response_flushed: false,
@@ -413,15 +438,13 @@ impl DeployTaskCoordinator {
                 })?;
             }
         }
-        let mut raw = serde_json::to_vec_pretty(state).map_err(|err| DeployError::Failed {
-            message: format!("failed serializing firmware-task.json: {err}"),
-        })?;
-        raw.push(b'\n');
+        let mut bounded = state.clone();
+        let raw = serialize_bounded_task_state(&mut bounded)?;
         write_bytes_atomic(&path, &raw, 0o600, true).map_err(|err| DeployError::Failed {
             message: format!("failed writing {}: {err}", path.display()),
         })?;
         self.manager
-            .sync_public_firmware_status(Some(state.latest_task.clone()));
+            .sync_public_firmware_status(Some(bounded.latest_task.clone()));
         Ok(())
     }
 
@@ -562,6 +585,7 @@ impl DeployTaskCoordinator {
             }
         }
 
+        verify_updates_root_mounted(&self.allowed_updates_root)?;
         validate_bundle_under_updates_root(&self.allowed_updates_root, &bundle_dir)?;
 
         {
@@ -587,13 +611,18 @@ impl DeployTaskCoordinator {
                 ),
             });
         }
+        self.manager
+            .check_anti_downgrade(verified.version(), &expected_commit, false)?;
 
         let task = FirmwareTaskSnapshot {
             id: new_uuid_v4(),
             action: FirmwareTaskAction::Update,
             target_commit: expected_commit,
             status: FirmwareTaskStatus::Accepted,
-            message: format!("accepted firmware update {}", verified.version()),
+            message: truncate_msg(
+                &format!("accepted firmware update {}", verified.version()),
+                1024,
+            ),
             started_at: unix_now_secs(),
             finished_at: None,
         };
@@ -656,13 +685,21 @@ impl DeployTaskCoordinator {
         let coord_for_progress = Arc::clone(self);
         let transport = Arc::clone(&self.ota_transport);
         let updates_root = self.allowed_updates_root.clone();
+        let cancel = Arc::clone(&self.cancel);
         let (started, replayed) =
             self.spawn_worker(task, idem_meta, locks, move |mgr, held_locks| {
+                // Sweep any stale `.ota-*` directories while holding `deployment.lock`.
+                sweep_stale_ota_staging_dirs(&mgr.paths().deploy_state_root);
+                if verify_updates_root_mounted(&updates_root).is_ok() {
+                    sweep_stale_ota_staging_dirs(&updates_root);
+                }
+
                 coord_for_progress.update_task_message(&task_id, "正在获取固件发布清单…");
-                let manifest = fetch_remote_release_manifest(
+                let manifest = fetch_remote_release_manifest_cancellable(
                     transport.as_ref(),
                     &manifest_url,
                     DEFAULT_MANIFEST_TIMEOUT,
+                    Some(cancel.as_ref()),
                 )?;
                 if manifest.commit != expected_commit {
                     return Err(DeployError::InvalidBundle {
@@ -672,36 +709,17 @@ impl DeployTaskCoordinator {
                         ),
                     });
                 }
-                let current_status = mgr.status()?;
-                if current_status.current.as_deref() == Some(expected_commit.as_str()) {
-                    return Err(DeployError::Blocked {
-                        message: format!(
-                            "already_installed: commit {expected_commit} is already active"
-                        ),
-                    });
-                }
-                if let Some(ref cur_ver) = current_status.current_version {
-                    let cur_tuple = parse_semver_tuple(cur_ver);
-                    let target_tuple = parse_semver_tuple(&manifest.version);
-                    if let (Some(cur_t), Some(target_t)) = (cur_tuple, target_tuple)
-                        && target_t < cur_t
-                    {
-                        return Err(DeployError::Blocked {
-                            message: format!(
-                                "downgrade_rejected: remote version {} is older than installed {cur_ver}",
-                                manifest.version
-                            ),
-                        });
-                    }
-                }
+                mgr.check_anti_downgrade(&manifest.version, &expected_commit, false)?;
                 let pubkey = default_release_public_key();
-                let (verified, _cleanup_guard) = download_and_verify_ota_bundle(
+                let (verified, _cleanup_guard) = download_and_verify_ota_bundle_with_extract_root(
                     transport.as_ref(),
                     &manifest,
                     &expected_commit,
                     &updates_root,
+                    &mgr.paths().deploy_state_root,
                     &pubkey,
                     DEFAULT_DOWNLOAD_TIMEOUT,
+                    Some(cancel.as_ref()),
                     |stage_msg| coord_for_progress.update_task_message(&task_id, stage_msg),
                 )?;
                 mgr.offline_hook().pre_install_verify(&verified)?;
@@ -943,6 +961,7 @@ impl DeployTaskCoordinator {
                 active_guard.completed_cleanly = true;
                 coord.bump_activity();
                 coord.idle_cv.notify_all();
+                coord.wake_fd.wake();
             });
 
         match spawn_res {
@@ -957,7 +976,8 @@ impl DeployTaskCoordinator {
                     guard.active = false;
                     if let Some(cur) = guard.latest_task.as_mut() {
                         cur.status = FirmwareTaskStatus::Failed;
-                        cur.message = format!("failed spawning deploy worker: {err}");
+                        cur.message =
+                            truncate_msg(&format!("failed spawning deploy worker: {err}"), 1024);
                         cur.finished_at = Some(unix_now_secs());
                     }
                     if let Some(snap) = guard.latest_task.clone() {
@@ -968,6 +988,7 @@ impl DeployTaskCoordinator {
                         }
                     }
                     self.idle_cv.notify_all();
+                    self.wake_fd.wake();
                     PersistedFirmwareTaskState {
                         schema: FIRMWARE_TASK_STATE_SCHEMA.to_owned(),
                         latest_task: guard.latest_task.clone(),
@@ -1013,12 +1034,57 @@ fn load_initial_task_state(manager: &ReleaseManager) -> PersistedFirmwareTaskSta
         }
     }
     if dirty {
-        if let Ok(mut raw) = serde_json::to_vec_pretty(&loaded) {
-            raw.push(b'\n');
+        if let Ok(raw) = serialize_bounded_task_state(&mut loaded) {
             let _ = write_bytes_atomic(&path, &raw, 0o600, true);
         }
     }
     loaded
+}
+
+fn serialize_bounded_task_state(state: &mut PersistedFirmwareTaskState) -> DeployResult<Vec<u8>> {
+    if state.idempotency.len() > MAX_DEPLOY_IDEMPOTENCY_ENTRIES {
+        let excess = state.idempotency.len() - MAX_DEPLOY_IDEMPOTENCY_ENTRIES;
+        state.idempotency.drain(0..excess);
+    }
+    if let Some(cur) = state.latest_task.as_mut() {
+        cur.message = truncate_msg(&cur.message, 1024);
+    }
+    for entry in &mut state.idempotency {
+        entry.task.message = truncate_msg(&entry.task.message, 1024);
+    }
+
+    loop {
+        let mut raw = serde_json::to_vec_pretty(state).map_err(|err| DeployError::Failed {
+            message: format!("failed serializing firmware-task.json: {err}"),
+        })?;
+        raw.push(b'\n');
+        if raw.len() <= MAX_DEPLOY_TASK_STATE_BYTES {
+            return Ok(raw);
+        }
+        if !state.idempotency.is_empty() {
+            let latest_id = state.latest_task.as_ref().map(|t| t.id.as_str());
+            let evict_idx = state
+                .idempotency
+                .iter()
+                .position(|entry| Some(entry.task.id.as_str()) != latest_id)
+                .unwrap_or(0);
+            state.idempotency.remove(evict_idx);
+            continue;
+        }
+        if let Some(cur) = state.latest_task.as_mut()
+            && cur.message.len() > 256
+        {
+            let next_len = (cur.message.len() / 2).max(256);
+            cur.message = truncate_msg(&cur.message, next_len);
+            continue;
+        }
+        return Err(DeployError::Failed {
+            message: format!(
+                "firmware-task.json exceeded maximum size ({} > {MAX_DEPLOY_TASK_STATE_BYTES} bytes)",
+                raw.len()
+            ),
+        });
+    }
 }
 
 /// Verify that `allowed_updates_root` and `bundle_dir` are normalized absolute paths with zero
@@ -1107,6 +1173,7 @@ pub struct DeployRpcServer {
     socket_path: Option<PathBuf>,
     stop: Arc<AtomicBool>,
     idle_exited: Arc<AtomicBool>,
+    wake_fd: Arc<WakeEventFd>,
     accept_thread: Option<JoinHandle<()>>,
     active_workers: Arc<AtomicUsize>,
     coordinator: Arc<DeployTaskCoordinator>,
@@ -1217,17 +1284,21 @@ impl DeployRpcServer {
 
         let stop = Arc::new(AtomicBool::new(false));
         let idle_exited = Arc::new(AtomicBool::new(false));
+        let wake_fd = Arc::new(WakeEventFd::new()?);
         let active_workers = Arc::new(AtomicUsize::new(0));
         let coordinator = DeployTaskCoordinator::new(
             manager,
             config.allowed_updates_root.clone(),
             config.ota_manifest_url.clone(),
             Arc::clone(&config.ota_transport),
+            Arc::clone(&stop),
+            Arc::clone(&wake_fd),
         );
         let mutation_lock = Arc::new(Mutex::new(()));
 
         let stop_loop = Arc::clone(&stop);
         let idle_exited_loop = Arc::clone(&idle_exited);
+        let wake_loop = Arc::clone(&wake_fd);
         let workers_loop = Arc::clone(&active_workers);
         let coord_loop = Arc::clone(&coordinator);
         let accept_thread = thread::Builder::new()
@@ -1290,7 +1361,7 @@ impl DeployRpcServer {
                             );
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                            let mut poll_wait = Duration::from_millis(20);
+                            let mut poll_wait: Option<Duration> = None;
                             if let Some(idle_limit) = config.idle_timeout {
                                 if coord_loop.is_active() {
                                     coord_loop.bump_activity();
@@ -1331,7 +1402,7 @@ impl DeployRpcServer {
                                             Err(_) => {}
                                         }
                                     } else {
-                                        poll_wait = poll_wait.min(
+                                        poll_wait = Some(
                                             idle_limit
                                                 .saturating_sub(elapsed)
                                                 .max(Duration::from_millis(1)),
@@ -1339,13 +1410,17 @@ impl DeployRpcServer {
                                     }
                                 }
                             }
-                            poll_listener_readable(listener.as_raw_fd(), poll_wait);
+                            poll_listener_or_wake(listener.as_raw_fd(), &wake_loop, poll_wait);
                         }
                         Err(_) => {
                             if stop_loop.load(Ordering::Acquire) {
                                 break;
                             }
-                            poll_listener_readable(listener.as_raw_fd(), Duration::from_millis(20));
+                            poll_listener_or_wake(
+                                listener.as_raw_fd(),
+                                &wake_loop,
+                                Some(Duration::from_millis(50)),
+                            );
                         }
                     }
                 }
@@ -1372,6 +1447,7 @@ impl DeployRpcServer {
             socket_path,
             stop,
             idle_exited,
+            wake_fd,
             accept_thread: Some(accept_thread),
             active_workers,
             coordinator,
@@ -1418,15 +1494,16 @@ impl DeployRpcServer {
                 self.idle_exited.store(true, Ordering::Release);
                 self.stop.store(true, Ordering::Release);
                 self.coordinator.idle_cv.notify_all();
+                self.wake_fd.wake();
                 break;
             }
             let wait_for = if self.is_idle() {
                 idle_timeout
                     .saturating_sub(self.idle_elapsed())
-                    .min(Duration::from_millis(25))
+                    .min(Duration::from_millis(250))
                     .max(Duration::from_millis(1))
             } else {
-                Duration::from_millis(25)
+                Duration::from_millis(250)
             };
             let guard = self
                 .coordinator
@@ -1450,6 +1527,8 @@ impl DeployRpcServer {
 
     fn shutdown_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.wake_fd.wake();
+        self.coordinator.idle_cv.notify_all();
         self.coordinator.notify_response_flushed();
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
@@ -1858,12 +1937,29 @@ fn error_from_deploy_error(op: &str, err: &DeployError) -> DeployRpcResponse {
                 "idempotency_conflict"
             } else if message.contains("rollback_unavailable") {
                 "rollback_unavailable"
+            } else if message.contains("downgrade_rejected") {
+                "downgrade_rejected"
+            } else if message.contains("already_installed") {
+                "already_installed"
+            } else if message.contains("update_not_staged") {
+                "update_not_staged"
+            } else if message.contains("data_volume_unmounted") {
+                "data_volume_unmounted"
+            } else if message.contains("ota_cancelled") {
+                "ota_cancelled"
             } else if message.contains("maintenance_busy") {
                 "maintenance_busy"
             } else {
                 "deployment_busy"
             };
-            let retryable = !matches!(code, "rollback_unavailable" | "idempotency_conflict");
+            let retryable = !matches!(
+                code,
+                "rollback_unavailable"
+                    | "idempotency_conflict"
+                    | "downgrade_rejected"
+                    | "already_installed"
+                    | "update_not_staged"
+            );
             DeployRpcResponse::error(code, message.clone(), Some(op), retryable)
         }
         DeployError::Failed { message } => {
@@ -2116,7 +2212,12 @@ fn extract_body(resp: DeployRpcResponse) -> DeployResult<Value> {
             "deployment_busy"
             | "maintenance_busy"
             | "rollback_unavailable"
-            | "idempotency_conflict" => Err(DeployError::Blocked { message: formatted }),
+            | "idempotency_conflict"
+            | "downgrade_rejected"
+            | "already_installed"
+            | "update_not_staged"
+            | "data_volume_unmounted"
+            | "ota_cancelled" => Err(DeployError::Blocked { message: formatted }),
             _ => Err(DeployError::Failed { message: formatted }),
         };
     }
@@ -2269,15 +2370,90 @@ pub fn send_systemd_notify(state: &str) -> bool {
     send_systemd_notify_to(&notify_socket, state)
 }
 
-fn poll_listener_readable(fd: libc::c_int, timeout: Duration) {
-    let timeout_ms = i32::try_from(timeout.as_millis().min(1000)).unwrap_or(20);
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
+struct WakeEventFd {
+    fd: libc::c_int,
+}
+
+impl WakeEventFd {
+    fn new() -> DeployResult<Self> {
+        // SAFETY: `eventfd` is a standard Linux syscall returning a new fd or -1.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(DeployError::Failed {
+                message: format!(
+                    "failed creating deploy RPC wake eventfd: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+        Ok(Self { fd })
+    }
+
+    fn as_raw_fd(&self) -> libc::c_int {
+        self.fd
+    }
+
+    fn wake(&self) {
+        let val: u64 = 1;
+        // SAFETY: writing an 8-byte u64 counter increment to a valid nonblocking eventfd.
+        let _ = unsafe {
+            libc::write(
+                self.fd,
+                (&raw const val).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+    }
+
+    fn drain(&self) {
+        let mut buf: u64 = 0;
+        loop {
+            // SAFETY: reading an 8-byte u64 counter from a valid nonblocking eventfd.
+            let rc = unsafe {
+                libc::read(
+                    self.fd,
+                    (&raw mut buf).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if rc <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for WakeEventFd {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` is owned exclusively by this `WakeEventFd`.
+        unsafe {
+            let _ = libc::close(self.fd);
+        }
+    }
+}
+
+fn poll_listener_or_wake(listener_fd: libc::c_int, wake: &WakeEventFd, timeout: Option<Duration>) {
+    let timeout_ms: libc::c_int = match timeout {
+        None => -1,
+        Some(dur) => i32::try_from(dur.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX),
     };
-    // SAFETY: `pfd` is a valid stack `pollfd` referencing an open `UnixListener` fd.
-    let _ = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+    let mut pfds = [
+        libc::pollfd {
+            fd: listener_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    // SAFETY: `pfds` is a valid stack array referencing open listener and eventfd descriptors.
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+    if rc > 0 && (pfds[1].revents & libc::POLLIN) != 0 {
+        wake.drain();
+    }
 }
 
 fn unix_now_secs() -> u64 {
@@ -2290,8 +2466,15 @@ fn monotonic_now_ns() -> u64 {
     miro_ego_core::sys::clock::monotonic_ns().unwrap_or(0)
 }
 
-fn truncate_msg(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
+fn truncate_msg(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
 }
 
 fn chmod_socket_nofollow(path: &Path, mode: u32) -> DeployResult<()> {
@@ -2630,6 +2813,158 @@ mod tests {
             .unwrap();
         assert!(server2.has_exited_idle());
         server2.shutdown();
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rpc_enforces_anti_downgrade_sweeps_stale_ota_and_shuts_down_via_eventfd() {
+        let (root, paths) = temp_env("anti-downgrade-eventfd");
+        let updates_dir = root.join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+        fs::create_dir_all(&paths.deploy_state_root).unwrap();
+
+        // Seed stale `.ota-*` dirs in both updates_dir and deploy_state_root before bind().
+        let stale_dl = updates_dir.join(".ota-stale-dl");
+        let stale_ex = paths.deploy_state_root.join(".ota-stale-extract");
+        fs::create_dir_all(&stale_dl).unwrap();
+        fs::create_dir_all(&stale_ex).unwrap();
+        fs::write(stale_dl.join("orphan.tar.gz"), b"stale").unwrap();
+        fs::write(stale_ex.join("orphan.bin"), b"stale").unwrap();
+
+        let sock = paths.run_dir.join("deploy-control.sock");
+        let mgr = Arc::new(ReleaseManager::new(
+            paths.clone(),
+            Arc::new(NoopSystemctl),
+            Arc::new(OkHealth),
+        ));
+        let cfg = DeployRpcServerConfig::default().with_allowed_updates_root(&updates_dir);
+        let server = DeployRpcServer::bind(&sock, Arc::clone(&mgr), cfg).unwrap();
+
+        // Startup sweep cleaned stale `.ota-*` staging directories.
+        assert!(!stale_dl.exists());
+        assert!(!stale_ex.exists());
+
+        let client = DeployRpcClient::new(&sock);
+        let c030 = "a".repeat(40);
+        let c029 = "b".repeat(40);
+        let c030_other = "c".repeat(40);
+        let c_bad = "d".repeat(40);
+        let b030 = updates_dir.join("v030");
+        let b029 = updates_dir.join("v029");
+        let b030_other = updates_dir.join("v030-other");
+        let b_bad = updates_dir.join("vbad");
+        build_valid_bundle(&b030, "0.3.0", &c030, &[]);
+        build_valid_bundle(&b029, "0.2.9", &c029, &[]);
+        build_valid_bundle(&b030_other, "0.3.0", &c030_other, &[]);
+        build_valid_bundle(&b_bad, "not-a-semver", &c_bad, &[]);
+
+        client.install(&b030, &c030, true).unwrap();
+        let done = server
+            .wait_for_idle(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.status, FirmwareTaskStatus::Succeeded);
+
+        // Offline RPC must reject older semver, same-version different commit, unparseable semver,
+        // and same-commit non-replay synchronously as Blocked.
+        let err_old = client.install(&b029, &c029, true).unwrap_err();
+        assert!(
+            matches!(err_old, DeployError::Blocked { ref message } if message.contains("downgrade_rejected")),
+            "unexpected error: {err_old:?}"
+        );
+        let err_replay = client.install(&b030_other, &c030_other, true).unwrap_err();
+        assert!(
+            matches!(err_replay, DeployError::Blocked { ref message } if message.contains("downgrade_rejected")),
+            "unexpected error: {err_replay:?}"
+        );
+        let err_bad = client.install(&b_bad, &c_bad, true).unwrap_err();
+        assert!(
+            matches!(err_bad, DeployError::Blocked { ref message } if message.contains("downgrade_rejected")),
+            "unexpected error: {err_bad:?}"
+        );
+        let err_same = client.install(&b030, &c030, true).unwrap_err();
+        assert!(
+            matches!(err_same, DeployError::Blocked { ref message } if message.contains("already_installed")),
+            "unexpected error: {err_same:?}"
+        );
+
+        // Eventfd shutdown with `idle_timeout: None` must wake and exit promptly (< 500ms).
+        let started_shutdown = Instant::now();
+        server.shutdown();
+        assert!(
+            started_shutdown.elapsed() < Duration::from_millis(500),
+            "eventfd shutdown took too long: {:?}",
+            started_shutdown.elapsed()
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn task_state_persistence_bounds_utf8_bytes_and_reloads_cleanly() {
+        let (root, paths) = temp_env("bounded-utf8");
+        let mgr = Arc::new(ReleaseManager::new(
+            paths.clone(),
+            Arc::new(NoopSystemctl),
+            Arc::new(OkHealth),
+        ));
+
+        // 1000 Chinese chars = 3000 UTF-8 bytes; truncate_msg must cap <= 1024 bytes on a valid
+        // char boundary.
+        let long_cn = "固件更新错误".repeat(200);
+        let truncated = truncate_msg(&long_cn, 1024);
+        assert!(truncated.len() <= 1024);
+        assert!(!truncated.is_empty());
+
+        // Populate 256 idempotency entries with 1024-byte Chinese messages (naive serialization
+        // would exceed 256 KiB and fail to reload on restart!).
+        let mut state = PersistedFirmwareTaskState::default();
+        let latest_id = "task-latest".to_owned();
+        for i in 0..MAX_DEPLOY_IDEMPOTENCY_ENTRIES {
+            let tid = if i + 1 == MAX_DEPLOY_IDEMPOTENCY_ENTRIES {
+                latest_id.clone()
+            } else {
+                format!("task-{i:03}")
+            };
+            let snap = FirmwareTaskSnapshot {
+                id: tid,
+                action: FirmwareTaskAction::Update,
+                target_commit: "1".repeat(40),
+                status: FirmwareTaskStatus::Failed,
+                message: long_cn.clone(),
+                started_at: 1_700_000_000 + i as u64,
+                finished_at: Some(1_700_000_010 + i as u64),
+            };
+            state.idempotency.push(PersistedDeployIdempotencyEntry {
+                scope: format!("scope-{i:03}-{}", "a".repeat(50)),
+                request_hash: "b".repeat(64),
+                recorded_at: snap.started_at,
+                task: snap.clone(),
+            });
+            state.latest_task = Some(snap);
+        }
+
+        let raw = serialize_bounded_task_state(&mut state).unwrap();
+        assert!(
+            raw.len() <= MAX_DEPLOY_TASK_STATE_BYTES,
+            "serialized task state {} exceeded max {}",
+            raw.len(),
+            MAX_DEPLOY_TASK_STATE_BYTES
+        );
+        assert!(
+            state.idempotency.iter().any(|e| e.task.id == latest_id),
+            "latest task idempotency entry must be preserved during eviction"
+        );
+
+        fs::create_dir_all(&paths.deploy_state_root).unwrap();
+        write_bytes_atomic(&paths.firmware_task_file(), &raw, 0o600, true).unwrap();
+        let reloaded = load_initial_task_state(&mgr);
+        assert_eq!(
+            reloaded.latest_task.as_ref().map(|t| t.id.as_str()),
+            Some(latest_id.as_str())
+        );
+        assert!(!reloaded.idempotency.is_empty());
 
         fs::remove_dir_all(root).unwrap();
     }
