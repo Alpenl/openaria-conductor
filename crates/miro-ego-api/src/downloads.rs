@@ -210,6 +210,7 @@ pub(crate) struct DeleteExecutionGuard {
     idem_key: (String, String),
     canonical_body: Vec<u8>,
     target_sids: Vec<String>,
+    cache_completed: bool,
     tx: Option<watch::Sender<Option<ApiResult<CommandOutcome>>>>,
 }
 
@@ -220,7 +221,9 @@ impl DeleteExecutionGuard {
                 guard.deleting_sessions.remove(sid);
             }
             guard.in_flight_deletes.remove(&self.idem_key);
-            if let Ok(outcome) = result {
+            if self.cache_completed
+                && let Ok(outcome) = result
+            {
                 while guard.completed_replays.len() >= DELETE_REPLAY_CACHE_CAPACITY {
                     if let Some(oldest) = guard.completed_order.pop_front() {
                         guard.completed_replays.remove(&oldest);
@@ -316,13 +319,14 @@ impl ArtifactDeleteGate {
         principal_id: &str,
         idempotency_key: &str,
         canonical_body: &[u8],
+        consult_completed_cache: bool,
     ) -> ApiResult<DeleteReplayLookup> {
         let mut guard = self.inner.lock().map_err(|_| {
             ApiError::internal("state_poisoned", "artifact delete gate mutex poisoned")
         })?;
         prune_expired_replays(&mut guard);
         let key = (principal_id.to_owned(), idempotency_key.to_owned());
-        if let Some(done) = guard.completed_replays.get(&key) {
+        if consult_completed_cache && let Some(done) = guard.completed_replays.get(&key) {
             if done.canonical_body == canonical_body {
                 let mut replayed = done.outcome.clone();
                 replayed.replayed = true;
@@ -353,13 +357,14 @@ impl ArtifactDeleteGate {
         idempotency_key: &str,
         canonical_body: Vec<u8>,
         target_sids: &[String],
+        cache_completed: bool,
     ) -> ApiResult<DeleteBeginResult> {
         let mut guard = self.inner.lock().map_err(|_| {
             ApiError::internal("state_poisoned", "artifact delete gate mutex poisoned")
         })?;
         prune_expired_replays(&mut guard);
         let key = (principal_id.to_owned(), idempotency_key.to_owned());
-        if let Some(done) = guard.completed_replays.get(&key) {
+        if cache_completed && let Some(done) = guard.completed_replays.get(&key) {
             if done.canonical_body == canonical_body {
                 let mut replayed = done.outcome.clone();
                 replayed.replayed = true;
@@ -420,6 +425,7 @@ impl ArtifactDeleteGate {
                 idem_key: key,
                 canonical_body,
                 target_sids: target_sids.to_vec(),
+                cache_completed,
                 tx: Some(tx),
             },
             rx,

@@ -196,17 +196,32 @@ pub async fn start_capture(
         canonical_body: canonical.clone(),
     };
     let backend = Arc::clone(&state.backend);
-    let res = state
-        .idempotency_coalescer
-        .execute(
-            &principal_id,
-            "startCapture",
-            "startCapture",
-            &key,
-            &canonical,
-            || async move { backend.start_capture(cmd).await },
-        )
-        .await;
+    let owns_completed = backend.owns_completed_idempotency();
+    let res = if owns_completed {
+        state
+            .idempotency_coalescer
+            .execute_inflight_only(
+                &principal_id,
+                "startCapture",
+                "startCapture",
+                &key,
+                &canonical,
+                || async move { backend.start_capture(cmd).await },
+            )
+            .await
+    } else {
+        state
+            .idempotency_coalescer
+            .execute(
+                &principal_id,
+                "startCapture",
+                "startCapture",
+                &key,
+                &canonical,
+                || async move { backend.start_capture(cmd).await },
+            )
+            .await
+    };
     match res {
         Ok(outcome) => {
             let headers = if outcome.replayed {
@@ -357,23 +372,44 @@ async fn handle_pause_resume(
         canonical_body: canonical.clone(),
     };
     let backend = Arc::clone(&state.backend);
-    let res = state
-        .idempotency_coalescer
-        .execute(
-            &principal_id,
-            op_id,
-            op_id,
-            &key,
-            &canonical,
-            || async move {
-                if pause {
-                    backend.pause_capture(cmd).await
-                } else {
-                    backend.resume_capture(cmd).await
-                }
-            },
-        )
-        .await;
+    let owns_completed = backend.owns_completed_idempotency();
+    let res = if owns_completed {
+        state
+            .idempotency_coalescer
+            .execute_inflight_only(
+                &principal_id,
+                op_id,
+                op_id,
+                &key,
+                &canonical,
+                || async move {
+                    if pause {
+                        backend.pause_capture(cmd).await
+                    } else {
+                        backend.resume_capture(cmd).await
+                    }
+                },
+            )
+            .await
+    } else {
+        state
+            .idempotency_coalescer
+            .execute(
+                &principal_id,
+                op_id,
+                op_id,
+                &key,
+                &canonical,
+                || async move {
+                    if pause {
+                        backend.pause_capture(cmd).await
+                    } else {
+                        backend.resume_capture(cmd).await
+                    }
+                },
+            )
+            .await
+    };
     match res {
         Ok(outcome) => {
             let headers = if outcome.replayed {
@@ -431,17 +467,32 @@ pub async fn stop_capture(
         canonical_body: canonical.clone(),
     };
     let backend = Arc::clone(&state.backend);
-    let res = state
-        .idempotency_coalescer
-        .execute(
-            &principal_id,
-            "stopCapture",
-            "stopCapture",
-            &key,
-            &canonical,
-            || async move { backend.stop_capture(cmd).await },
-        )
-        .await;
+    let owns_completed = backend.owns_completed_idempotency();
+    let res = if owns_completed {
+        state
+            .idempotency_coalescer
+            .execute_inflight_only(
+                &principal_id,
+                "stopCapture",
+                "stopCapture",
+                &key,
+                &canonical,
+                || async move { backend.stop_capture(cmd).await },
+            )
+            .await
+    } else {
+        state
+            .idempotency_coalescer
+            .execute(
+                &principal_id,
+                "stopCapture",
+                "stopCapture",
+                &key,
+                &canonical,
+                || async move { backend.stop_capture(cmd).await },
+            )
+            .await
+    };
     match res {
         Ok(outcome) => {
             let headers = if outcome.replayed {
@@ -536,17 +587,32 @@ pub async fn set_camera_focus(
         canonical_body: canonical.clone(),
     };
     let backend = Arc::clone(&state.backend);
-    let res = state
-        .idempotency_coalescer
-        .execute(
-            &principal_id,
-            "setCameraFocus",
-            "setCameraFocus",
-            &key,
-            &canonical,
-            || async move { backend.set_camera_focus(cmd).await },
-        )
-        .await;
+    let owns_completed = backend.owns_completed_idempotency();
+    let res = if owns_completed {
+        state
+            .idempotency_coalescer
+            .execute_inflight_only(
+                &principal_id,
+                "setCameraFocus",
+                "setCameraFocus",
+                &key,
+                &canonical,
+                || async move { backend.set_camera_focus(cmd).await },
+            )
+            .await
+    } else {
+        state
+            .idempotency_coalescer
+            .execute(
+                &principal_id,
+                "setCameraFocus",
+                "setCameraFocus",
+                &key,
+                &canonical,
+                || async move { backend.set_camera_focus(cmd).await },
+            )
+            .await
+    };
     match res {
         Ok(outcome) => {
             let headers = if outcome.replayed {

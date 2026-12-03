@@ -34,6 +34,7 @@ impl CaptureCoordinator {
         principal_id: &str,
     ) -> StorageResult<Option<DeleteSessionsResult>> {
         validate_idempotency_key(idempotency_key)?;
+        self.sync_volume_binding_before_idempotency();
         let volume_writable_hint = self.volume.is_mounted_and_writable();
         let req_hash = request_fingerprint(req)?;
         let Some(cached) = self.receipts.lookup_idempotency(
@@ -100,6 +101,7 @@ impl CaptureCoordinator {
             }
         }
 
+        self.sync_volume_binding_before_idempotency();
         let volume_writable_hint = self.volume.is_mounted_and_writable();
         let req_hash = request_fingerprint(&req)?;
         if let Some(cached) = self.receipts.lookup_idempotency(
@@ -158,6 +160,8 @@ impl CaptureCoordinator {
         };
 
         let mut trash_dirs_to_unlink: Vec<PathBuf> = Vec::new();
+        let mut phase_c_maintenance_lock = None;
+        let mut phase_c_volume_lease = None;
         let run_res: StorageResult<(DeleteSessionsResult, Value)> =
             (|| {
                 let maintenance_lock = self.acquire_shared_maintenance_lock()?;
@@ -187,6 +191,12 @@ impl CaptureCoordinator {
                     &mut trash_dirs_to_unlink,
                 );
 
+                // Acquire a `VolumeHandleLease` before leaving `Deleting` so a concurrent
+                // `SafeSwap` cannot declare `/data` released while Phase C unlinks trash dirs.
+                if delete_outcome.is_ok() && !trash_dirs_to_unlink.is_empty() {
+                    phase_c_volume_lease = self.try_acquire_open_handle_lease();
+                }
+
                 {
                     let mut guard = self.state.lock().map_err(|_| {
                         StorageError::Core(CoreError::poisoned("coordinator_state"))
@@ -196,7 +206,11 @@ impl CaptureCoordinator {
                         self.phase_cv.notify_all();
                     }
                 }
-                drop(maintenance_lock);
+                if delete_outcome.is_ok() && !trash_dirs_to_unlink.is_empty() {
+                    phase_c_maintenance_lock = Some(maintenance_lock);
+                } else {
+                    drop(maintenance_lock);
+                }
 
                 delete_outcome
             })();
@@ -204,21 +218,32 @@ impl CaptureCoordinator {
         let (result, json_val) = match run_res {
             Ok(pair) => pair,
             Err(err) => {
+                drop(phase_c_volume_lease);
+                drop(phase_c_maintenance_lock);
                 inflight_leader.fail(&err);
                 return Err(err);
             }
         };
 
-        // Phase C: physically unlink `.miro-ego/deleting/<sid>` outside `Deleting` phase & catalog lock!
-        // Because `catalog.forget_paths` and `commit_delete_sessions_bundle` already committed on disk,
-        // any crash mid-unlink replays the `200 OK` receipt and sweeps `.miro-ego/deleting/` on recovery.
-        for trash_path in trash_dirs_to_unlink {
-            let _ = fs::remove_dir_all(&trash_path);
+        // Phase C: physically unlink `.miro-ego/deleting/<sid>` outside `Deleting` phase & catalog
+        // lock, while STILL holding `VolumeHandleLease` and shared `maintenance.lock` so `SafeSwap`
+        // and exclusive deploy/maintenance operations cannot race `/data` unlinks.
+        if phase_c_volume_lease.is_some() && !self.volume.is_volume_released() {
+            for trash_path in trash_dirs_to_unlink {
+                if self.volume.is_volume_released() {
+                    break;
+                }
+                let _ = fs::remove_dir_all(&trash_path);
+            }
+            if !self.volume.is_volume_released() {
+                let deleting_root = self.volume.paths().deleting_dir();
+                if deleting_root.is_dir() {
+                    let _ = fsync_directory(&deleting_root);
+                }
+            }
         }
-        let deleting_root = self.volume.paths().deleting_dir();
-        if deleting_root.is_dir() {
-            let _ = fsync_directory(&deleting_root);
-        }
+        drop(phase_c_volume_lease);
+        drop(phase_c_maintenance_lock);
 
         inflight_leader.succeed(json_val);
         Ok(IdempotentOutcome {

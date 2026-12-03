@@ -381,14 +381,19 @@ impl ProductionGatewayBackend {
         })
     }
 
-    fn write_storage_audit_event(&self, storage_event: &ApiAuditEvent) -> ApiResult<bool> {
-        let target = match tokio::runtime::Handle::try_current() {
+    fn run_audit_blocking<R>(&self, f: impl FnOnce() -> R) -> R {
+        match tokio::runtime::Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| self.audit.record(storage_event))
+                tokio::task::block_in_place(f)
             }
-            _ => self.audit.record(storage_event),
+            _ => f(),
         }
-        .map_err(map_storage_error)?;
+    }
+
+    fn write_storage_audit_event(&self, storage_event: &ApiAuditEvent) -> ApiResult<bool> {
+        let target = self
+            .run_audit_blocking(|| self.audit.record(storage_event))
+            .map_err(map_storage_error)?;
         match target {
             AuditWriteTarget::Disk => Ok(true),
             AuditWriteTarget::MemoryFallback => Ok(false),
@@ -411,6 +416,10 @@ impl ProductionGatewayBackend {
     }
 
     fn flush_expired_coalesced_audit_at(&self, now: Instant) -> usize {
+        self.run_audit_blocking(|| self.flush_expired_coalesced_audit_at_inner(now))
+    }
+
+    fn flush_expired_coalesced_audit_at_inner(&self, now: Instant) -> usize {
         let _write_guard = self
             .audit_write_lock
             .lock()
@@ -478,34 +487,36 @@ impl ProductionGatewayBackend {
     /// Flush ALL pending coalesced read-only status poll audit events to `AuditLogger`
     /// (called on SafeSwap volume release and graceful daemon shutdown).
     pub fn flush_all_coalesced_audit(&self) {
-        let _write_guard = self
-            .audit_write_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let to_flush: Vec<ApiAuditEvent> = self
-            .audit_coalescer
-            .lock()
-            .ok()
-            .map(|mut guard| {
-                guard.seen_initial.clear();
-                Self::drain_all_pending_sorted(&mut guard.pending)
-            })
-            .unwrap_or_default();
-        if !to_flush.is_empty() {
-            let mut durable = !self.volume.is_volume_released();
-            for ev in &to_flush {
-                match self.audit.record(ev) {
-                    Ok(target) => durable = durable && (target == AuditWriteTarget::Disk),
-                    Err(_) => durable = false,
-                }
-            }
-            if let Ok(mut guard) = self.audit_coalescer.lock() {
-                guard.last_write_durable = durable;
-                if !durable {
+        self.run_audit_blocking(|| {
+            let _write_guard = self
+                .audit_write_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let to_flush: Vec<ApiAuditEvent> = self
+                .audit_coalescer
+                .lock()
+                .ok()
+                .map(|mut guard| {
                     guard.seen_initial.clear();
+                    Self::drain_all_pending_sorted(&mut guard.pending)
+                })
+                .unwrap_or_default();
+            if !to_flush.is_empty() {
+                let mut durable = !self.volume.is_volume_released();
+                for ev in &to_flush {
+                    match self.audit.record(ev) {
+                        Ok(target) => durable = durable && (target == AuditWriteTarget::Disk),
+                        Err(_) => durable = false,
+                    }
+                }
+                if let Ok(mut guard) = self.audit_coalescer.lock() {
+                    guard.last_write_durable = durable;
+                    if !durable {
+                        guard.seen_initial.clear();
+                    }
                 }
             }
-        }
+        });
     }
 
     /// Alias for [`Self::flush_all_coalesced_audit`].
@@ -514,6 +525,10 @@ impl ProductionGatewayBackend {
     }
 
     fn record_audit_durable_at(&self, event: AuditEvent, now: Instant) -> ApiResult<bool> {
+        self.run_audit_blocking(|| self.record_audit_durable_at_inner(event, now))
+    }
+
+    fn record_audit_durable_at_inner(&self, event: AuditEvent, now: Instant) -> ApiResult<bool> {
         let storage_event = ApiAuditEvent {
             schema: event.schema,
             recorded_at: event.recorded_at,
@@ -1076,6 +1091,10 @@ impl GatewayBackend for ProductionGatewayBackend {
         .await
     }
 
+    fn owns_completed_idempotency(&self) -> bool {
+        true
+    }
+
     async fn capture_status(&self) -> ApiResult<Value> {
         let coordinator = Arc::clone(&self.coordinator);
         run_blocking(move || {
@@ -1279,7 +1298,13 @@ impl GatewayBackend for ProductionGatewayBackend {
 
     async fn list_sessions(&self, query: ListSessionsQuery) -> ApiResult<Value> {
         let catalog = Arc::clone(&self.catalog);
+        let coordinator = Arc::clone(&self.coordinator);
         run_blocking(move || {
+            let Some(_lease) = coordinator.try_acquire_open_handle_lease() else {
+                return Err(ApiError::storage_unavailable(
+                    "recording volume has been released for safe swap",
+                ));
+            };
             let page = catalog
                 .list_sessions_page(
                     Some(query.limit),
@@ -3033,6 +3058,17 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(list_logs_err.code, "storage_unavailable");
+
+        let list_sessions_err = backend
+            .list_sessions(ListSessionsQuery {
+                cursor: None,
+                limit: 50,
+                take_id: None,
+                include_recovery: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(list_sessions_err.code, "storage_unavailable");
 
         let fw_check = backend.firmware_check(true).await.unwrap();
         assert_eq!(fw_check["has_update"], false);

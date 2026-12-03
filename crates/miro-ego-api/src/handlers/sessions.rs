@@ -448,12 +448,14 @@ pub async fn delete_sessions(
         return ctx.error_response(ApiError::audit_unavailable());
     }
 
+    let cache_completed_in_gate = !state.backend.owns_completed_idempotency();
     // 1. Check gateway-level idempotency replay / in-flight duplicate coalescing BEFORE
     // checking `open_downloads` so retries never falsely fail with `409 open_downloads`.
     match state.artifact_delete_gate.lookup_replay_or_inflight(
         principal.principal_id(),
         &key,
         &canonical,
+        cache_completed_in_gate,
     ) {
         Ok(DeleteReplayLookup::Replay(outcome)) => {
             return render_delete_outcome(&ctx, outcome);
@@ -486,6 +488,7 @@ pub async fn delete_sessions(
         &key,
         canonical,
         &target_sids,
+        cache_completed_in_gate,
     ) {
         Ok(DeleteBeginResult::Replay(outcome)) => {
             return render_delete_outcome(&ctx, outcome);

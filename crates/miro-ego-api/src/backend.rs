@@ -122,6 +122,15 @@ pub trait GatewayBackend: Send + Sync + 'static {
     // --- Device ---
     async fn device_info(&self, security_profile: SecurityProfile) -> ApiResult<Value>;
 
+    /// Return `true` when the backend implements its own durable volume-bound completed
+    /// idempotency store (such as `ReceiptStore`) for capture, focus, and session-deletion
+    /// mutations. When `true`, the HTTP gateway coalesces concurrent in-flight retries only and
+    /// delegates post-completion replay solely to the backend so unannounced SD swaps and
+    /// SafeSwap volume releases never replay stale RAM receipts from an ejected card.
+    fn owns_completed_idempotency(&self) -> bool {
+        false
+    }
+
     // --- Capture ---
     async fn capture_status(&self) -> ApiResult<Value>;
     async fn capture_snapshot_event(&self) -> ApiResult<Value>;

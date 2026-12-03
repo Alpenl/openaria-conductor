@@ -678,6 +678,7 @@ impl StagingRecoveryManager {
             )
         })?;
 
+        let recovered_logs = collect_recovered_fmp4_calibration_logs(partial_path)?;
         let planned_discarded_tail_files = count_fmp4_stray_files(partial_path)?
             .saturating_add(usize::from(scan.truncated_tail_bytes > 0));
 
@@ -812,7 +813,7 @@ impl StagingRecoveryManager {
                 "count": scan.frame_count,
             },
             "audio": audio_json,
-            "logs": [],
+            "logs": recovered_logs,
             "integrity": {
                 "verified_at": now,
                 "dropped_frames": 0,
@@ -3085,7 +3086,9 @@ fn read_box_header_at(file: &File, offset: u64, file_len: u64) -> StorageResult<
         read_at_exact(file, &mut ext, offset + 8, "read mp4 ext box size")?;
         (16_u64, u64::from_be_bytes(ext))
     } else if size32 == 0 {
-        (8_u64, file_len.saturating_sub(offset))
+        // Miro-Ego never emits open-ended (`size32 == 0`) ISO-BMFF boxes; treat a zeroed size
+        // header as a torn/incomplete tail so recovery truncates cleanly before appending `mfra`.
+        return Ok(None);
     } else {
         (8_u64, u64::from(size32))
     };
@@ -3562,7 +3565,10 @@ fn scan_and_repair_partial_fmp4(
                 parse_ok = false;
                 break;
             };
-            let idx = pt.track_id.saturating_sub(1) as usize;
+            let Some(idx) = pt.track_id.checked_sub(1).map(|v| v as usize) else {
+                parse_ok = false;
+                break;
+            };
             if idx >= layout.num_tracks || trafs[idx].is_some() {
                 parse_ok = false;
                 break;
@@ -3712,6 +3718,47 @@ fn scan_and_repair_partial_fmp4(
     }))
 }
 
+fn fmp4_calibration_log_role(file_name: &str) -> Option<&'static str> {
+    match file_name {
+        "clock-calibration.json" => Some("log.clock-calibration"),
+        "camera-calibration.json" => Some("log.camera-calibration"),
+        _ => None,
+    }
+}
+
+fn collect_recovered_fmp4_calibration_logs(partial_path: &Path) -> StorageResult<Vec<Value>> {
+    let logs_dir = partial_path.join("logs");
+    if !fs::symlink_metadata(&logs_dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+        return Ok(Vec::new());
+    }
+    let mut entries: Vec<Value> = Vec::new();
+    for file_name in ["clock-calibration.json", "camera-calibration.json"] {
+        let Some(role) = fmp4_calibration_log_role(file_name) else {
+            continue;
+        };
+        let path = logs_dir.join(file_name);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let sha256 = sha256_hex(&bytes);
+        entries.push(json!({
+            "artifact_id": sha256,
+            "role": role,
+            "path": format!("logs/{file_name}"),
+            "media_type": "application/json",
+            "bytes": bytes.len() as u64,
+            "sha256": sha256,
+        }));
+    }
+    Ok(entries)
+}
+
 fn collect_fmp4_stray_files(partial_path: &Path) -> StorageResult<Vec<(PathBuf, String)>> {
     let mut stray_files = Vec::new();
     for entry in fs::read_dir(partial_path)
@@ -3736,7 +3783,14 @@ fn collect_fmp4_stray_files(partial_path: &Path) -> StorageResult<Vec<(PathBuf, 
                 .flatten()
             {
                 if let Ok(sname) = sub.file_name().into_string() {
-                    if !(name == "audio" && is_audio_checkpoint_control_name(&sname)) {
+                    let is_preserved_cal_log = name == "logs"
+                        && fmp4_calibration_log_role(&sname).is_some()
+                        && fs::symlink_metadata(sub.path()).is_ok_and(|m| {
+                            m.is_file() && !m.file_type().is_symlink() && m.len() > 0
+                        });
+                    if !is_preserved_cal_log
+                        && (name != "audio" || !is_audio_checkpoint_control_name(&sname))
+                    {
                         stray_files.push((sub.path(), format!("{name}_{sname}")));
                     }
                 }

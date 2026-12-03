@@ -726,9 +726,11 @@ impl BinarySessionCatalog {
     }
 
     /// Fast startup open: when `/data/.miro-ego/index/mount-clean.marker` is present, no
-    /// `.partial` staging or interrupted `deleting/` directories exist, and `catalog.bin`
-    /// (+ `catalog.wal`) decodes cleanly, binds the index in $O(N)$ without walking the entire
-    /// `/data/recordings/` filesystem tree. Returns `(catalog, skipped_full_scan)`.
+    /// `.partial` staging or interrupted `deleting/` directories exist, `catalog.bin` (+
+    /// `catalog.wal`) decodes cleanly, AND the on-disk `/data/recordings/<date>/<session>`
+    /// directory set still matches the indexed entries (detecting offline SD card edits made on
+    /// another host), binds the index without opening or parsing every `manifest.json`.
+    /// Returns `(catalog, skipped_full_scan)`.
     pub fn open_fast_if_clean(paths: DataVolumePaths) -> StorageResult<(Self, bool)> {
         let is_clean_hint = paths.mount_clean_marker_file().is_file()
             && !dir_has_entries(&paths.staging_dir(), Some(".partial"))
@@ -744,6 +746,8 @@ impl BinarySessionCatalog {
             if let Ok((loaded, wal_count, torn_wal)) =
                 catalog.load_snapshot_and_wal_from_disk(false)
                 && !torn_wal
+                && loaded.diagnostics_by_path.is_empty()
+                && recordings_tree_matches_index(&paths.recordings_dir(), &loaded)
             {
                 drop(_flock);
                 catalog.mark_mount_dirty();
@@ -1785,6 +1789,67 @@ fn dir_has_entries(dir: &Path, required_suffix: Option<&str>) -> bool {
         }
     }
     false
+}
+
+/// Fast O(directories) directory-entry check confirming that the set of
+/// `<date>/<session>` directories under `/data/recordings/` matches `loaded.by_id`.
+///
+/// Catches offline deletions (which would otherwise leave ghost catalog entries) and offline
+/// additions made while the SD card was mounted on another host, without opening or parsing
+/// any `manifest.json` files on the clean-boot fast path.
+fn recordings_tree_matches_index(recordings_dir: &Path, loaded: &CatalogIndex) -> bool {
+    let mut disk_dirs: HashSet<String> = HashSet::with_capacity(loaded.by_id.len());
+    match fs::read_dir(recordings_dir) {
+        Ok(date_entries) => {
+            for date_res in date_entries {
+                let Ok(date_entry) = date_res else {
+                    return false;
+                };
+                let Ok(date_name) = date_entry.file_name().into_string() else {
+                    return false;
+                };
+                if date_name.starts_with('.') {
+                    continue;
+                }
+                let Ok(date_ft) = date_entry.file_type() else {
+                    return false;
+                };
+                if !date_ft.is_dir() || date_ft.is_symlink() {
+                    continue;
+                }
+                let Ok(session_entries) = fs::read_dir(date_entry.path()) else {
+                    return false;
+                };
+                for sess_res in session_entries {
+                    let Ok(sess_entry) = sess_res else {
+                        return false;
+                    };
+                    let Ok(sess_name) = sess_entry.file_name().into_string() else {
+                        return false;
+                    };
+                    if sess_name.starts_with('.') {
+                        continue;
+                    }
+                    let Ok(sess_ft) = sess_entry.file_type() else {
+                        return false;
+                    };
+                    if !sess_ft.is_dir() || sess_ft.is_symlink() {
+                        continue;
+                    }
+                    disk_dirs.insert(format!("{date_name}/{sess_name}"));
+                }
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return loaded.by_id.is_empty();
+        }
+        Err(_) => return false,
+    }
+    disk_dirs.len() == loaded.by_id.len()
+        && loaded
+            .by_id
+            .values()
+            .all(|sess| disk_dirs.contains(&sess.relative_dir))
 }
 
 /// Encode a `CatalogSnapshotPayload` into the framed `MEGOCAT1` compact binary v2 format with CRC32.
@@ -4437,6 +4502,57 @@ mod tests {
         let ro3 = BinarySessionCatalog::open_read_only(paths).unwrap();
         assert!(ro3.get_indexed_session(&s3.session_id).unwrap().is_some());
         assert!(ro3.get_indexed_session(&s4.session_id).unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_fast_if_clean_falls_back_when_recordings_modified_offline() {
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-cat-offline-mod-{}",
+            miro_ego_core::ids::new_uuid_v4()
+        ));
+        let paths = DataVolumePaths::new(&root);
+        fs::create_dir_all(paths.recordings_dir()).unwrap();
+        fs::create_dir_all(paths.index_dir()).unwrap();
+
+        let s1 = sample_indexed_session("2026-12-03/10-00-00", "2026-12-03T10:00:00Z");
+        let s1_dir = paths.recordings_dir().join(&s1.relative_dir);
+        fs::create_dir_all(&s1_dir).unwrap();
+        let cat = BinarySessionCatalog::open(paths.clone()).unwrap();
+        cat.admit_indexed_session(s1.clone()).unwrap();
+        cat.mark_mount_clean();
+
+        // Matching directory set uses fast path.
+        let (fast1, skipped1) = BinarySessionCatalog::open_fast_if_clean(paths.clone()).unwrap();
+        assert!(skipped1, "matching tree should take fast path");
+        assert!(fast1.get_indexed_session(&s1.session_id).unwrap().is_some());
+        fast1.mark_mount_clean();
+
+        // Offline deletion on another host must invalidate clean-mount fast path and prune ghost!
+        fs::remove_dir_all(&s1_dir).unwrap();
+        let (reconciled, skipped2) =
+            BinarySessionCatalog::open_fast_if_clean(paths.clone()).unwrap();
+        assert!(
+            !skipped2,
+            "offline deletion under /data/recordings must force full reconciliation"
+        );
+        assert!(
+            reconciled
+                .get_indexed_session(&s1.session_id)
+                .unwrap()
+                .is_none(),
+            "ghost session must be pruned after offline deletion"
+        );
+
+        // Offline addition of an unindexed directory must also force full scan!
+        reconciled.mark_mount_clean();
+        fs::create_dir_all(paths.recordings_dir().join("2026-12-03/11-00-00")).unwrap();
+        let (_reconciled2, skipped3) = BinarySessionCatalog::open_fast_if_clean(paths).unwrap();
+        assert!(
+            !skipped3,
+            "offline addition under /data/recordings must force full reconciliation"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

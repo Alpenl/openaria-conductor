@@ -3330,9 +3330,14 @@ fn v2_synced_fmp4_recovery_trims_partial_tail_writes_mfra_and_quarantines_empty(
         .paths()
         .staging_dir()
         .join(format!("{good_sid}.partial"));
-    fs::create_dir_all(&good_dir).unwrap();
+    fs::create_dir_all(good_dir.join("logs")).unwrap();
     let mp4_bytes = build_test_partial_synced_fmp4(2, true, true);
     fs::write(good_dir.join("session.mp4"), &mp4_bytes).unwrap();
+    fs::write(
+        good_dir.join("logs/clock-calibration.json"),
+        b"{\"schema\":\"miro-ego.clock-calibration.v1\",\"synced\":true}\n",
+    )
+    .unwrap();
     fs::write(
         good_dir.join("capture.json"),
         json!({"session_id": good_sid, "capture_mode": "production", "audio_requested_mode": "enabled"}).to_string(),
@@ -3385,6 +3390,18 @@ fn v2_synced_fmp4_recovery_trims_partial_tail_writes_mfra_and_quarantines_empty(
             assert_eq!(man.parsed["audio"]["state"], "recorded");
             assert_eq!(man.parsed["audio"]["codec"], "flac");
             assert_eq!(man.parsed["audio"]["sample_count"], 3200);
+            let logs = man.parsed["logs"].as_array().unwrap();
+            assert_eq!(
+                logs.len(),
+                1,
+                "calibration log must be preserved on v2 recovery"
+            );
+            assert_eq!(logs[0]["role"], "log.clock-calibration");
+            assert_eq!(logs[0]["path"], "logs/clock-calibration.json");
+            assert!(
+                rec_dir.join("logs/clock-calibration.json").is_file(),
+                "logs/clock-calibration.json must not be quarantined on v2 recovery"
+            );
             assert_eq!(
                 man.parsed["capture_audit"]["recovery"]["recovered_prefix"],
                 true

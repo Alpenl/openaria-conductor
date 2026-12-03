@@ -91,6 +91,7 @@ impl CaptureCoordinator {
         let mut inflight_guard = None;
         if let Some(key) = idempotency_key {
             validate_idempotency_key(key)?;
+            self.sync_volume_binding_before_idempotency();
             if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                 principal_id,
                 "stop_capture",
@@ -194,6 +195,7 @@ impl CaptureCoordinator {
         let mut inflight_guard = None;
         if let Some(key) = idempotency_key {
             validate_idempotency_key(key)?;
+            self.sync_volume_binding_before_idempotency();
             if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                 principal_id,
                 "stop_capture",
