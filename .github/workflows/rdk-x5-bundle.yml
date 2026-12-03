@@ -20,6 +20,8 @@ on:
       - "refactor/0.3.0"
     paths:
       - ".github/workflows/rdk-x5-bundle.yml"
+      - ".github/workflows/requirements-cross.txt"
+      - ".github/workflows/requirements-oss.txt"
       - "Cargo.lock"
       - "Cargo.toml"
       - "crates/**"
@@ -55,12 +57,11 @@ jobs:
       run_full_checks: ${{ steps.identity.outputs.run_full_checks }}
       tag_name: ${{ steps.identity.outputs.tag_name }}
     steps:
-      # TODO(pin-sha): pin all GitHub Actions in this workflow to immutable 40-char commit SHAs when online.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
-      - uses: astral-sh/setup-uv@v10.0.1
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
@@ -107,7 +108,7 @@ jobs:
 
       - name: Upload verified tag release notes
         if: steps.identity.outputs.publish_release == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: miro-ego-release-notes-${{ github.sha }}
           path: release-notes.txt
@@ -121,9 +122,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: astral-sh/setup-uv@v10.0.1
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
@@ -144,7 +145,7 @@ jobs:
             sudo apt-get install -y "${missing_pkgs[@]}"
           fi
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run full hardware-free checks
         run: |
@@ -159,26 +160,25 @@ jobs:
     outputs:
       mock_sdk: ${{ steps.compile_encoder.outputs.mock_sdk }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: astral-sh/setup-uv@v10.0.1
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
 
       - name: Cache AArch64 zig cross-compilation toolchain
         id: cross-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/miro-ego-cross
-          key: ${{ runner.os }}-miro-ego-cross-zig-0.16.0-czb-0.23.4
+          key: ${{ runner.os }}-miro-ego-cross-${{ hashFiles('.github/workflows/requirements-cross.txt') }}
 
       - name: Install zig and cargo-zigbuild for AArch64 cross-compilation
         run: |
           if [ ! -x /tmp/miro-ego-cross/bin/cargo-zigbuild ]; then
             uv venv --no-project /tmp/miro-ego-cross
-            # TODO(pin-hashes): lock ziglang/cargo-zigbuild wheel hashes via requirements-cross.txt when online.
-            uv pip install --python /tmp/miro-ego-cross/bin/python 'ziglang==0.16.0' 'cargo-zigbuild==0.23.4'
+            uv pip install --require-hashes --no-deps --python /tmp/miro-ego-cross/bin/python -r .github/workflows/requirements-cross.txt
           fi
           zig_dir="$(
             /tmp/miro-ego-cross/bin/python - <<'PY'
@@ -314,7 +314,7 @@ jobs:
             echo "mock_sdk=1" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: miro-ego-encoder-aarch64-${{ github.sha }}
           path: dist-aarch64/miro-ego-encoder
@@ -333,9 +333,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: astral-sh/setup-uv@v10.0.1
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
@@ -349,22 +349,22 @@ jobs:
             sudo apt-get install -y shellcheck
           fi
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: aarch64-smoke
 
       - name: Cache AArch64 zig cross-compilation toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/miro-ego-cross
-          key: ${{ runner.os }}-miro-ego-cross-zig-0.16.0-czb-0.23.4
+          key: ${{ runner.os }}-miro-ego-cross-${{ hashFiles('.github/workflows/requirements-cross.txt') }}
 
       - name: Prepare AArch64 zig cross-compilation toolchain
         run: |
           uv sync --frozen --extra dev
           if [ ! -x /tmp/miro-ego-cross/bin/cargo-zigbuild ]; then
             uv venv --no-project /tmp/miro-ego-cross
-            uv pip install --python /tmp/miro-ego-cross/bin/python 'ziglang==0.16.0' 'cargo-zigbuild==0.23.4'
+            uv pip install --require-hashes --no-deps --python /tmp/miro-ego-cross/bin/python -r .github/workflows/requirements-cross.txt
           fi
           zig_dir="$(
             /tmp/miro-ego-cross/bin/python - <<'PY'
@@ -377,7 +377,7 @@ jobs:
           echo "$zig_dir" >> "$GITHUB_PATH"
 
       - name: Download cross-compiled C encoder
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: miro-ego-encoder-aarch64-${{ github.sha }}
           path: dist-aarch64
@@ -446,7 +446,7 @@ jobs:
           sh -n dist-oss-release/install.sh
           shellcheck dist-oss-release/install.sh
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ env.MIRO_EGO_ARTIFACT_NAME }}
           path: dist-rdk-x5/
@@ -482,11 +482,11 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
-      - uses: astral-sh/setup-uv@v10.0.1
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
@@ -500,22 +500,22 @@ jobs:
             sudo apt-get install -y shellcheck
           fi
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: aarch64-release
 
       - name: Cache AArch64 zig cross-compilation toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/miro-ego-cross
-          key: ${{ runner.os }}-miro-ego-cross-zig-0.16.0-czb-0.23.4
+          key: ${{ runner.os }}-miro-ego-cross-${{ hashFiles('.github/workflows/requirements-cross.txt') }}
 
       - name: Pre-install build and OSS publish dependencies (before credentialed steps)
         run: |
           uv sync --frozen --extra dev
           if [ ! -x /tmp/miro-ego-cross/bin/cargo-zigbuild ]; then
             uv venv --no-project /tmp/miro-ego-cross
-            uv pip install --python /tmp/miro-ego-cross/bin/python 'ziglang==0.16.0' 'cargo-zigbuild==0.23.4'
+            uv pip install --require-hashes --no-deps --python /tmp/miro-ego-cross/bin/python -r .github/workflows/requirements-cross.txt
           fi
           zig_dir="$(
             /tmp/miro-ego-cross/bin/python - <<'PY'
@@ -528,12 +528,11 @@ jobs:
           echo "$zig_dir" >> "$GITHUB_PATH"
 
           # Pre-install oss2 in an isolated venv with NO production credentials in the environment.
-          # TODO(pin-hashes): lock oss2 + transitive hashes via requirements-oss.txt when online.
           uv venv --no-project /tmp/miro-ego-oss-venv
-          uv pip install --python /tmp/miro-ego-oss-venv/bin/python 'oss2==2.19.1'
+          uv pip install --require-hashes --no-deps --python /tmp/miro-ego-oss-venv/bin/python -r .github/workflows/requirements-oss.txt
 
       - name: Download cross-compiled C encoder
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: miro-ego-encoder-aarch64-${{ github.sha }}
           path: dist-aarch64
@@ -617,14 +616,14 @@ jobs:
             --tag "$GITHUB_REF_NAME" \
             --publish
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: miro-ego-rdk-x5-${{ github.sha }}
           path: dist-rdk-x5/
           if-no-files-found: error
           retention-days: 14
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: miro-ego-oss-release-${{ github.sha }}
           path: dist-oss-release/
@@ -641,12 +640,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: miro-ego-oss-release-${{ github.sha }}
           path: dist-oss-release
 
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
           name: miro-ego-release-notes-${{ github.sha }}
           path: .

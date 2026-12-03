@@ -39,9 +39,9 @@ extern int32_t hb_mem_flush_buf_with_vaddr(uint64_t virt_addr, uint64_t size)
 #endif
 
 #define DECODER_INPUT_TIMEOUT_MS 200
-#define DECODER_OUTPUT_TIMEOUT_MS 50
+#define DECODER_OUTPUT_TIMEOUT_MS 35
 #define ENCODER_INPUT_TIMEOUT_MS 200
-#define ENCODER_OUTPUT_TIMEOUT_MS 50
+#define ENCODER_OUTPUT_TIMEOUT_MS 35
 #define DRAIN_TIMEOUT_NS 5000000000ULL /* 5s ceiling on a stuck JPU/VPU drain */
 #define DEFAULT_INPUT_STALL_TIMEOUT_MS 5000 /* 5s continuous input backpressure ceiling */
 #define INPUT_RETRY_MIN_BACKOFF_NS 2000000ULL /* 2ms sleep floor when SDK returns immediately */

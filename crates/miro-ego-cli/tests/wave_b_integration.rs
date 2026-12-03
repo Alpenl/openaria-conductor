@@ -4026,8 +4026,8 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
     elf_miro[16..18].copy_from_slice(&3u16.to_le_bytes());
     elf_miro[18..20].copy_from_slice(&183u16.to_le_bytes());
     let mut elf_enc = elf_miro.clone();
-    elf_miro.extend_from_slice(b"miro-ego-0.3.1");
-    elf_enc.extend_from_slice(b"miro-ego-encoder-0.3.1");
+    elf_miro.extend_from_slice(b"miro-ego-0.3.99");
+    elf_enc.extend_from_slice(b"miro-ego-encoder-0.3.99");
     let wav = b"RIFF$\x00\x00\x00WAVEfmt ";
     fs::write(src_bundle.join("bin/miro-ego"), &elf_miro).unwrap();
     fs::write(src_bundle.join("bin/miro-ego-encoder"), &elf_enc).unwrap();
@@ -4037,7 +4037,7 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
     let b_manifest = BundleManifest {
         schema: BUNDLE_SCHEMA.to_owned(),
         platform: TARGET_PLATFORM.to_owned(),
-        version: "0.3.1".to_owned(),
+        version: "0.3.99".to_owned(),
         commit: new_commit.clone(),
         binaries: vec![
             BundleFileEntry {
@@ -4087,9 +4087,9 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
     let remote_manifest = serde_json::to_vec(&json!({
         "schema": RELEASE_MANIFEST_SCHEMA,
         "platform": TARGET_PLATFORM,
-        "version": "0.3.1",
+        "version": "0.3.99",
         "commit": new_commit,
-        "release_notes": "Online OTA 0.3.1 test notes",
+        "release_notes": "Online OTA 0.3.99 test notes",
         "published_at": "2026-12-03T12:00:00Z",
         "bundle": {
             "url": format!("https://updates.example.invalid/rdk-x5/releases/{new_commit}/{archive_sha}.tar.gz"),
@@ -4138,7 +4138,7 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
         .await
     });
 
-    // 1. Online check discovers remote 0.3.1 release with release notes.
+    // 1. Online check discovers remote 0.3.99 release with release notes.
     let (chk_code, _, chk_body) = http_request(
         addr,
         Method::GET,
@@ -4150,11 +4150,11 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
     assert_eq!(chk_code, 200);
     let chk_doc: Value = serde_json::from_slice(&chk_body).unwrap();
     assert_eq!(chk_doc["has_update"], true);
-    assert_eq!(chk_doc["available"]["version"], "0.3.1");
+    assert_eq!(chk_doc["available"]["version"], "0.3.99");
     assert_eq!(chk_doc["available"]["commit"], new_commit);
     assert_eq!(
         chk_doc["available"]["release_notes"],
-        "Online OTA 0.3.1 test notes"
+        "Online OTA 0.3.99 test notes"
     );
 
     // 2. Trigger online OTA update (no pre-staged /data/updates/<commit> directory exists).
@@ -4182,7 +4182,7 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
         assert_eq!(st_code, 200);
         let st_doc: Value = serde_json::from_slice(&st_body).unwrap();
         if st_doc["task"]["status"] == "succeeded" {
-            assert_eq!(st_doc["current"]["version"], "0.3.1");
+            assert_eq!(st_doc["current"]["version"], "0.3.99");
             assert_eq!(st_doc["current"]["commit"], new_commit);
             break;
         }

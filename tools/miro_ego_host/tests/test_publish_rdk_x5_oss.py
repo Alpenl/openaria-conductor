@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -661,13 +662,23 @@ class TestPublishRdkX5Oss(unittest.TestCase):
             prepare_run,
         )
 
-        # REL-20: CI caches enabled (setup-uv, rust-cache, cross-tool cache) & guarded apt-get.
+        # REL-05 & REL-20: immutable 40-char Action SHA pinning, hashed pip lockfiles & CI caches.
         self.assertIn("enable-cache: true", ci_raw)
-        self.assertIn("Swatinem/rust-cache@v2", ci_raw)
+        self.assertRegex(ci_raw, r"Swatinem/rust-cache@[0-9a-f]{40}")
         self.assertIn("enable-cache: true", bundle_raw)
-        self.assertIn("Swatinem/rust-cache@v2", bundle_raw)
+        self.assertRegex(bundle_raw, r"Swatinem/rust-cache@[0-9a-f]{40}")
         self.assertIn("/tmp/miro-ego-cross", bundle_raw)
         self.assertIn("command -v shellcheck", ci_raw)
+        self.assertIn("--require-hashes --no-deps", bundle_raw)
+        self.assertIn("requirements-cross.txt", bundle_raw)
+        self.assertIn("requirements-oss.txt", bundle_raw)
+        for wf_name, wf_text in (("ci.yml", ci_raw), ("rdk-x5-bundle.yml", bundle_raw)):
+            for match in re.finditer(r"^\s*-?\s*uses:\s*([^\s#]+)", wf_text, re.MULTILINE):
+                self.assertRegex(
+                    match.group(1),
+                    r"^[^@]+@[0-9a-f]{40}\Z",
+                    f"{wf_name} action not pinned to 40-char SHA: {match.group(1)}",
+                )
 
         # REL-23: Cargo.toml sets strip="symbols" + lto="thin"; C cross-compile strips & GCs.
         cargo_doc = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))

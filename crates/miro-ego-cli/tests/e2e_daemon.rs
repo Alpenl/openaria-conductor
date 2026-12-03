@@ -897,7 +897,8 @@ fn cli_binary_subcommands_e2e() {
     let out = Command::new(bin).arg("--version").output().unwrap();
     assert!(out.status.success());
     let ver_str = String::from_utf8_lossy(&out.stdout);
-    assert!(ver_str.contains("miro-ego 0.3.0"), "got: {ver_str}");
+    let expected_ver_prefix = format!("miro-ego {}", env!("CARGO_PKG_VERSION"));
+    assert!(ver_str.contains(&expected_ver_prefix), "got: {ver_str}");
     assert!(ver_str.contains("shm=v1"), "got: {ver_str}");
     assert!(ver_str.contains("catalog=v1"), "got: {ver_str}");
 
@@ -1163,7 +1164,7 @@ fn cli_binary_subcommands_e2e() {
         .unwrap();
     assert!(out.status.success());
     let status_doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(status_doc["version"], "0.3.0");
+    assert_eq!(status_doc["version"], env!("CARGO_PKG_VERSION"));
     assert!(status_doc["network"].is_object());
 
     net_srv.shutdown();

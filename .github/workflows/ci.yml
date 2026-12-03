@@ -18,10 +18,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      # TODO(pin-sha): pin all GitHub Actions below to immutable 40-char commit SHAs when online.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: astral-sh/setup-uv@v10.0.1
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
@@ -42,7 +41,7 @@ jobs:
             sudo apt-get install -y "${missing_pkgs[@]}"
           fi
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Sync host tooling and verification environment
         run: uv sync --frozen --extra dev
@@ -71,7 +70,7 @@ jobs:
           cp target/release/miro-ego dist/miro-ego
           printf '%s\n' "$build_info" > dist/build-info.txt
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: miro-ego-linux-x86_64-${{ github.sha }}
           path: dist/
