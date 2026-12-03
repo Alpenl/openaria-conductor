@@ -88,6 +88,13 @@ const fn parse_compile_time_pubkey_hex(raw: Option<&str>) -> Option<[u8; 32]> {
 const COMPILED_RELEASE_PUBLIC_KEY: Option<[u8; 32]> =
     parse_compile_time_pubkey_hex(option_env!("MIRO_EGO_RELEASE_PUBLIC_KEY_HEX"));
 
+/// Returns `true` when this binary was built without a pinned compile-time
+/// `MIRO_EGO_RELEASE_PUBLIC_KEY_HEX` and is falling back to the publicly-known
+/// default development Ed25519 release signing key.
+pub const fn is_using_default_dev_signing_key() -> bool {
+    COMPILED_RELEASE_PUBLIC_KEY.is_none()
+}
+
 /// Derive the default deterministic 32-byte Ed25519 signing seed used when
 /// `MIRO_EGO_RELEASE_PUBLIC_KEY_HEX` is not overridden at compile time.
 pub fn default_release_signing_seed() -> [u8; 32] {

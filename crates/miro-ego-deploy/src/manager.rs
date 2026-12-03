@@ -766,7 +766,12 @@ impl HealthChecker for LocalHttpHealthChecker {
             };
             match target_res.and_then(|t| self.probe_once_with_target(t)) {
                 Ok(()) => return Ok(()),
-                Err(err) => last_err = err,
+                Err(err) => {
+                    last_err = err;
+                    // Invalidate cached target on probe failure so profile/TLS/port changes
+                    // written during service startup or upgrade are re-read on the next poll.
+                    cached_target = None;
+                }
             }
             std::thread::sleep(self.poll_interval);
         }
@@ -843,6 +848,60 @@ pub struct InstallTransaction {
     pub old_previous: Option<String>,
     pub new_current: String,
     pub state: TransactionState,
+    /// When replacing the live commit in-place (`old_current == Some(new_current)`), records the
+    /// basename of `releases/.<commit>.backup-<uuid>` so crash recovery restores it instead of
+    /// deleting it as an orphan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_dir_name: Option<String>,
+}
+
+/// Per-subsystem dirty flags returned by [`ReleaseManager::sync_assets_between_releases`] so live
+/// upgrades skip redundant `systemctl daemon-reload`, `udevadm`, `systemd-sysusers`,
+/// `systemd-tmpfiles`, `nmcli`, `miro-ego-device-login`, and `systemd-journald` restarts when
+/// their managed assets are byte-and-mode identical on disk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AssetSyncChanges {
+    systemd_units: bool,
+    sysusers: bool,
+    tmpfiles: bool,
+    udev_rules: bool,
+    nm_conf: bool,
+    journald: bool,
+    device_login: bool,
+}
+
+impl AssetSyncChanges {
+    const fn all() -> Self {
+        Self {
+            systemd_units: true,
+            sysusers: true,
+            tmpfiles: true,
+            udev_rules: true,
+            nm_conf: true,
+            journald: true,
+            device_login: true,
+        }
+    }
+
+    fn record_dest(&mut self, dest_rel: &str) {
+        if dest_rel.starts_with("usr/lib/systemd/system/")
+            || dest_rel.starts_with("etc/systemd/system/")
+        {
+            self.systemd_units = true;
+        } else if dest_rel == "usr/lib/sysusers.d/miro-ego.conf" {
+            self.sysusers = true;
+        } else if dest_rel == "usr/lib/tmpfiles.d/miro-ego.conf" {
+            self.tmpfiles = true;
+        } else if dest_rel == "etc/udev/rules.d/90-miro-ego-leds.rules" {
+            self.udev_rules = true;
+        } else if dest_rel.starts_with("etc/NetworkManager/conf.d/") {
+            self.nm_conf = true;
+        } else if dest_rel.starts_with("etc/systemd/journald.conf.d/") {
+            self.journald = true;
+        } else if dest_rel == "usr/local/sbin/miro-ego-device-login" {
+            self.device_login = true;
+        }
+    }
 }
 
 /// Persisted activation failure diagnostic written at `/var/lib/miro-ego/activation-failure.json`.
@@ -947,6 +1006,7 @@ pub struct ReleaseManager {
     systemctl: Arc<dyn SystemctlRunner>,
     health: Arc<dyn HealthChecker>,
     offline_hook: Arc<dyn OfflinePackageHook>,
+    enforce_pinned_key_in_customer_profile: bool,
 }
 
 impl ReleaseManager {
@@ -960,7 +1020,15 @@ impl ReleaseManager {
             systemctl,
             health,
             offline_hook: Arc::new(DefaultOfflinePackageHook),
+            enforce_pinned_key_in_customer_profile: !cfg!(test),
         }
+    }
+
+    /// Override whether `customer` security profile installations reject binaries compiled without
+    /// a pinned `MIRO_EGO_RELEASE_PUBLIC_KEY_HEX`. Production builds always enforce this (`true`).
+    pub fn with_enforce_pinned_key_in_customer_profile(mut self, enforce: bool) -> Self {
+        self.enforce_pinned_key_in_customer_profile = enforce;
+        self
     }
 
     pub fn with_offline_hook(mut self, hook: Arc<dyn OfflinePackageHook>) -> Self {
@@ -1031,6 +1099,16 @@ impl ReleaseManager {
         self.ensure_layout()?;
         let _ = self.recover_locked()?;
 
+        if self.enforce_pinned_key_in_customer_profile
+            && crate::bundle::is_using_default_dev_signing_key()
+            && self.is_customer_tls_configured()
+            && std::env::var_os("MIRO_EGO_ALLOW_DEV_SIGNING_KEY").is_none()
+        {
+            return Err(DeployError::Failed {
+                message: "refusing to install firmware bundle in customer security profile using the default development Ed25519 signing key; rebuild with MIRO_EGO_RELEASE_PUBLIC_KEY_HEX".to_owned(),
+            });
+        }
+
         self.offline_hook.pre_install_verify(verified)?;
 
         let old_current = self.read_link_commit("current")?;
@@ -1073,6 +1151,11 @@ impl ReleaseManager {
                 }
             },
         };
+        let backup_dir_name = backup_dir
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(str::to_owned);
         let tx = InstallTransaction {
             schema: INSTALL_TRANSACTION_SCHEMA.to_owned(),
             transaction_id: new_uuid_v4(),
@@ -1081,6 +1164,7 @@ impl ReleaseManager {
             old_previous: old_previous.clone(),
             new_current: new_commit.clone(),
             state: TransactionState::Prepared,
+            backup_dir_name,
         };
         self.write_transaction(&tx)?;
 
@@ -1089,10 +1173,18 @@ impl ReleaseManager {
             .filter(|&old| old != &new_commit)
             .map(|old| self.paths.releases_dir().join(old));
 
-        let switch_res = (|| -> DeployResult<()> {
-            self.sync_assets_between_releases(old_release_dir.as_deref(), &release_dir)?;
-            self.systemctl.run_systemctl(&["daemon-reload"])?;
-            self.bootstrap_system()?;
+        let switch_res = (|| -> DeployResult<AssetSyncChanges> {
+            let raw_changes =
+                self.sync_assets_between_releases(old_release_dir.as_deref(), &release_dir)?;
+            let effective_changes = if old_current.is_some() {
+                raw_changes
+            } else {
+                AssetSyncChanges::all()
+            };
+            if effective_changes.systemd_units {
+                self.systemctl.run_systemctl(&["daemon-reload"])?;
+            }
+            self.bootstrap_system_for(&effective_changes)?;
             if release_changed {
                 self.switch_current_for_transaction(&tx)?;
             } else {
@@ -1101,28 +1193,32 @@ impl ReleaseManager {
                 switched.state = TransactionState::Switched;
                 self.write_transaction(&switched)?;
             }
-            Ok(())
+            Ok(effective_changes)
         })();
 
-        if let Err(err) = switch_res {
-            if let Some(bak) = backup_dir {
-                let _ = fs::remove_dir_all(&release_dir);
-                let _ = fs::rename(&bak, &release_dir);
-                let _ = fsync_directory(&self.paths.releases_dir());
+        let effective_changes = match switch_res {
+            Ok(changes) => changes,
+            Err(err) => {
+                if let Some(bak) = backup_dir {
+                    let _ = fs::remove_dir_all(&release_dir);
+                    let _ = fs::rename(&bak, &release_dir);
+                    let _ = fsync_directory(&self.paths.releases_dir());
+                }
+                if let Some(old) = &old_current {
+                    let old_dir = self.paths.releases_dir().join(old);
+                    let _ = self.sync_assets_between_releases(Some(&release_dir), &old_dir);
+                }
+                let _ =
+                    self.revert_to_previous_links(old_current.as_deref(), old_previous.as_deref());
+                if quiesced {
+                    locks.drop_maintenance();
+                    let _ = self.systemctl.run_systemctl(&["daemon-reload"]);
+                    let _ = self.bootstrap_system();
+                    let _ = self.start_services(false);
+                }
+                return Err(err);
             }
-            if let Some(old) = &old_current {
-                let old_dir = self.paths.releases_dir().join(old);
-                let _ = self.sync_assets_between_releases(Some(&release_dir), &old_dir);
-            }
-            let _ = self.revert_to_previous_links(old_current.as_deref(), old_previous.as_deref());
-            if quiesced {
-                locks.drop_maintenance();
-                let _ = self.systemctl.run_systemctl(&["daemon-reload"]);
-                let _ = self.bootstrap_system();
-                let _ = self.start_services(false);
-            }
-            return Err(err);
-        }
+        };
 
         let committed_previous = if release_changed {
             old_current.as_deref()
@@ -1142,6 +1238,7 @@ impl ReleaseManager {
                 committed_previous,
                 &new_commit,
                 backup_dir.as_deref(),
+                effective_changes.journald,
             )?;
         } else {
             self.finalize_verified_switch(&new_commit, committed_previous)?;
@@ -1189,6 +1286,7 @@ impl ReleaseManager {
             old_previous: Some(previous.clone()),
             new_current: previous.clone(),
             state: TransactionState::Prepared,
+            backup_dir_name: None,
         };
         self.write_transaction(&tx)?;
 
@@ -1223,6 +1321,7 @@ impl ReleaseManager {
                 committed_previous,
                 &previous,
                 None,
+                true,
             )?;
         } else {
             self.finalize_verified_switch(&previous, committed_previous)?;
@@ -1350,10 +1449,48 @@ impl ReleaseManager {
                     // An uncommitted `Install` transaction on disk (`Prepared` or `Switched`)
                     // never completed post-activation health verification: always revert safely
                     // back to `old_current` + `old_previous`!
+                    // If this was a same-commit in-place replacement (`old_current == new_current`)
+                    // with a recorded `.backup-*` directory, restore the backup directory BEFORE
+                    // syncing assets or sweeping orphaned `.backup-*` entries!
                     if let Some(old) = &tx.old_current {
                         let old_dir = self.paths.releases_dir().join(old);
+                        let restored_same_commit_backup = if old == &tx.new_current {
+                            if let Some(bak_name) = tx.backup_dir_name.as_deref().filter(|n| {
+                                n.starts_with('.')
+                                    && n.contains(".backup-")
+                                    && !n.contains('/')
+                                    && !n.contains('\\')
+                            }) {
+                                let bak_path = self.paths.releases_dir().join(bak_name);
+                                if bak_path.is_dir() {
+                                    let _ = fs::remove_dir_all(&old_dir);
+                                    fs::rename(&bak_path, &old_dir).map_err(|err| {
+                                        DeployError::Failed {
+                                            message: format!(
+                                                "failed restoring same-commit backup {} -> {}: {err}",
+                                                bak_path.display(),
+                                                old_dir.display()
+                                            ),
+                                        }
+                                    })?;
+                                    let _ = fsync_directory(&self.paths.releases_dir());
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
                         if self.release_is_complete(old) {
-                            self.sync_assets_between_releases(Some(&new_dir), &old_dir)?;
+                            let from_dir = if restored_same_commit_backup {
+                                None
+                            } else {
+                                Some(new_dir.as_path())
+                            };
+                            self.sync_assets_between_releases(from_dir, &old_dir)?;
                             assets_restored = true;
                             self.revert_to_previous_links(
                                 Some(old.as_str()),
@@ -1430,8 +1567,9 @@ impl ReleaseManager {
         committed_previous: Option<&str>,
         new_current: &str,
         backup_dir: Option<&Path>,
+        restart_journald: bool,
     ) -> DeployResult<()> {
-        match self.start_services(true) {
+        match self.start_services_with_journald(true, restart_journald) {
             Ok(()) => {
                 self.finalize_verified_switch(new_current, committed_previous)?;
                 if let Some(bak) = backup_dir {
@@ -1636,12 +1774,12 @@ impl ReleaseManager {
         &self,
         from_release_dir: Option<&Path>,
         to_release_dir: &Path,
-    ) -> DeployResult<()> {
+    ) -> DeployResult<AssetSyncChanges> {
         let from_assets = match from_release_dir {
             Some(dir) => self.collect_release_owned_assets(dir),
             None => HashSet::new(),
         };
-        let to_installed = self.install_assets_from_release(to_release_dir)?;
+        let (to_installed, mut changes) = self.install_assets_from_release(to_release_dir)?;
         let to_set: HashSet<String> = to_installed.into_iter().collect();
 
         for stale_rel in from_assets {
@@ -1656,10 +1794,11 @@ impl ReleaseManager {
                         target.display()
                     ),
                 })?;
+                changes.record_dest(&stale_rel);
                 self.cleanup_empty_dropin_parent(&target);
             }
         }
-        Ok(())
+        Ok(changes)
     }
 
     fn cleanup_empty_dropin_parent(&self, removed_file: &Path) {
@@ -1733,11 +1872,15 @@ impl ReleaseManager {
     /// Install systemd units, drop-ins, and scripts from `<release>/deploy/miro-ego/` with explicit
     /// `0755`/`0700`/`0644` permissions (immune to `UMask=0077`), dynamically rendering
     /// `/etc/avahi/services/miro-ego.service` when `device.json` exists in `config_root`.
-    fn install_assets_from_release(&self, release_dir: &Path) -> DeployResult<Vec<String>> {
+    fn install_assets_from_release(
+        &self,
+        release_dir: &Path,
+    ) -> DeployResult<(Vec<String>, AssetSyncChanges)> {
         let deploy_dir = release_dir.join("deploy/miro-ego");
         let dynamic_avahi = self.render_dynamic_avahi_from_device_config();
         let mut installed_dest_paths: Vec<String> = Vec::new();
         let mut seen_dest: HashSet<String> = HashSet::new();
+        let mut changes = AssetSyncChanges::default();
 
         if deploy_dir.is_dir() {
             let customer_tls = self.is_customer_tls_configured();
@@ -1766,13 +1909,16 @@ impl ReleaseManager {
                     continue;
                 }
 
-                self.write_system_asset(
+                let changed = self.write_system_asset(
                     &dest_path,
                     &fs::read(&src_path).map_err(|err| DeployError::Failed {
                         message: format!("failed reading release asset {source_name}: {err}"),
                     })?,
                     asset.mode,
                 )?;
+                if changed {
+                    changes.record_dest(asset.dest_relative);
+                }
 
                 if !asset.preserve_if_exists && seen_dest.insert(asset.dest_relative.to_owned()) {
                     installed_dest_paths.push(asset.dest_relative.to_owned());
@@ -1795,7 +1941,9 @@ impl ReleaseManager {
                         src_path.display()
                     ),
                 })?;
-                self.write_system_asset(&dest_path, &payload, 0o644)?;
+                if self.write_system_asset(&dest_path, &payload, 0o644)? {
+                    changes.record_dest(&dest_rel);
+                }
                 if !preserve && seen_dest.insert(dest_rel.clone()) {
                     installed_dest_paths.push(dest_rel);
                 }
@@ -1805,7 +1953,9 @@ impl ReleaseManager {
         if let Some(avahi_xml) = dynamic_avahi {
             let avahi_rel = "etc/avahi/services/miro-ego.service";
             let avahi_dest = self.paths.system_root.join(avahi_rel);
-            self.write_system_asset(&avahi_dest, &avahi_xml, 0o644)?;
+            if self.write_system_asset(&avahi_dest, &avahi_xml, 0o644)? {
+                changes.record_dest(avahi_rel);
+            }
             if seen_dest.insert(avahi_rel.to_owned()) {
                 installed_dest_paths.push(avahi_rel.to_owned());
             }
@@ -1813,10 +1963,15 @@ impl ReleaseManager {
 
         installed_dest_paths.sort();
         let _ = self.write_installed_assets_ledger(release_dir, &installed_dest_paths);
-        Ok(installed_dest_paths)
+        Ok((installed_dest_paths, changes))
     }
 
-    fn write_system_asset(&self, dest_path: &Path, payload: &[u8], mode: u32) -> DeployResult<()> {
+    fn write_system_asset(
+        &self,
+        dest_path: &Path,
+        payload: &[u8],
+        mode: u32,
+    ) -> DeployResult<bool> {
         if let Some(parent) = dest_path.parent() {
             let dir_mode = if parent == self.paths.system_root.join("etc/miro-ego") {
                 0o750
@@ -1833,11 +1988,12 @@ impl ReleaseManager {
             && meta.len() == payload.len() as u64
             && fs::read(dest_path).ok().as_deref() == Some(payload)
         {
-            return Ok(());
+            return Ok(false);
         }
         write_bytes_atomic(dest_path, payload, mode, true).map_err(|err| DeployError::Failed {
             message: format!("failed installing asset {}: {err}", dest_path.display()),
-        })
+        })?;
+        Ok(true)
     }
 
     /// Dynamically render `/etc/avahi/services/miro-ego.service` when `device.json` exists in
@@ -1998,11 +2154,15 @@ impl ReleaseManager {
     }
 
     fn bootstrap_system(&self) -> DeployResult<()> {
+        self.bootstrap_system_for(&AssetSyncChanges::all())
+    }
+
+    fn bootstrap_system_for(&self, changes: &AssetSyncChanges) -> DeployResult<()> {
         let sysusers_conf = self
             .paths
             .system_root
             .join("usr/lib/sysusers.d/miro-ego.conf");
-        if sysusers_conf.is_file() {
+        if changes.sysusers && sysusers_conf.is_file() {
             let arg = sysusers_conf.to_string_lossy().into_owned();
             self.systemctl
                 .run_bootstrap_command("systemd-sysusers", &[&arg])?;
@@ -2012,7 +2172,7 @@ impl ReleaseManager {
             .paths
             .system_root
             .join("usr/lib/tmpfiles.d/miro-ego.conf");
-        if tmpfiles_conf.is_file() {
+        if changes.tmpfiles && tmpfiles_conf.is_file() {
             let arg = tmpfiles_conf.to_string_lossy().into_owned();
             self.systemctl
                 .run_bootstrap_command("systemd-tmpfiles", &["--create", &arg])?;
@@ -2024,7 +2184,7 @@ impl ReleaseManager {
             .paths
             .system_root
             .join("etc/udev/rules.d/90-miro-ego-leds.rules");
-        if udev_rules.is_file() {
+        if changes.udev_rules && udev_rules.is_file() {
             self.systemctl
                 .run_bootstrap_command("udevadm", &["control", "--reload-rules"])?;
             let _ = self
@@ -2036,7 +2196,7 @@ impl ReleaseManager {
             .paths
             .system_root
             .join("etc/NetworkManager/conf.d/zz-miro-ego-wifi-powersave.conf");
-        if nm_powersave_conf.is_file() {
+        if changes.nm_conf && nm_powersave_conf.is_file() {
             let _ = self
                 .systemctl
                 .run_bootstrap_command("nmcli", &["general", "reload", "conf"]);
@@ -2058,7 +2218,7 @@ impl ReleaseManager {
             .paths
             .system_root
             .join("usr/local/sbin/miro-ego-device-login");
-        if device_login.is_file() {
+        if changes.device_login && device_login.is_file() {
             let prog = device_login.to_string_lossy().into_owned();
             self.systemctl.run_bootstrap_command(&prog, &[])?;
         }
@@ -2176,8 +2336,18 @@ impl ReleaseManager {
     }
 
     fn start_services(&self, check_health: bool) -> DeployResult<()> {
-        self.systemctl
-            .run_systemctl(&["try-restart", "systemd-journald.service"])?;
+        self.start_services_with_journald(check_health, true)
+    }
+
+    fn start_services_with_journald(
+        &self,
+        check_health: bool,
+        restart_journald: bool,
+    ) -> DeployResult<()> {
+        if restart_journald {
+            self.systemctl
+                .run_systemctl(&["try-restart", "systemd-journald.service"])?;
+        }
         if self.unit_exists("logrotate.timer")? {
             self.systemctl
                 .run_systemctl(&["enable", "--now", "logrotate.timer"])?;
@@ -2863,12 +3033,14 @@ mod tests {
 
     struct MockSystemctl {
         commands: Mutex<Vec<Vec<String>>>,
+        bootstrap_commands: Mutex<Vec<(String, Vec<String>)>>,
     }
 
     impl MockSystemctl {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 commands: Mutex::new(Vec::new()),
+                bootstrap_commands: Mutex::new(Vec::new()),
             })
         }
 
@@ -2888,6 +3060,14 @@ mod tests {
 
         fn unit_load_state(&self, _unit: &str) -> DeployResult<String> {
             Ok("loaded".to_owned())
+        }
+
+        fn run_bootstrap_command(&self, program: &str, args: &[&str]) -> DeployResult<()> {
+            self.bootstrap_commands.lock().unwrap().push((
+                program.to_owned(),
+                args.iter().map(|s| (*s).to_owned()).collect(),
+            ));
+            Ok(())
         }
     }
 
@@ -3095,6 +3275,7 @@ mod tests {
             old_previous: Some(commit_v0.clone()),
             new_current: commit_v2.clone(),
             state: TransactionState::Switched,
+            backup_dir_name: None,
         };
         mgr.switch_symlink("current", Some(&commit_v2)).unwrap();
         mgr.write_transaction(&crashed_tx).unwrap();
@@ -3127,6 +3308,7 @@ mod tests {
             old_previous: Some(commit_v0.clone()),
             new_current: commit_v0.clone(),
             state: TransactionState::Prepared,
+            backup_dir_name: None,
         };
         mgr.write_transaction(&rollback_tx).unwrap();
         let settled_rb = mgr.recover(false).unwrap();
@@ -3839,6 +4021,157 @@ mod tests {
                 .mode()
                 & 0o7777,
             0o2750
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recover_restores_same_commit_backup_dir_instead_of_deleting_it() {
+        let (root, paths) = temp_env("same-commit-backup-recover");
+        let health = Arc::new(ToggleHealth {
+            healthy: AtomicBool::new(true),
+        });
+        let mgr = ReleaseManager::new(paths.clone(), MockSystemctl::new(), health);
+
+        let commit = "d".repeat(40);
+        let b_old = root.join("bundles/old");
+        build_valid_bundle(
+            &b_old,
+            "0.3.0",
+            &commit,
+            &[("miro-ego.service", b"[Unit]\nDescription=old-good\n", false)],
+        );
+        mgr.install(&b_old, true).unwrap();
+
+        // Simulate a crashed same-commit in-place replace where `old` was moved to `.d...backup-*`
+        // and replaced by a broken `releases/<commit>` before crash recovery runs.
+        let release_dir = paths.releases_dir().join(&commit);
+        let bak_name = format!(".{commit}.backup-{}", "1".repeat(32));
+        let bak_dir = paths.releases_dir().join(&bak_name);
+        fs::rename(&release_dir, &bak_dir).unwrap();
+        fs::create_dir_all(&release_dir).unwrap();
+        fs::write(release_dir.join("broken.marker"), b"corrupt").unwrap();
+
+        let tx = InstallTransaction {
+            schema: INSTALL_TRANSACTION_SCHEMA.to_owned(),
+            transaction_id: new_uuid_v4(),
+            action: TransactionAction::Install,
+            old_current: Some(commit.clone()),
+            old_previous: None,
+            new_current: commit.clone(),
+            state: TransactionState::Switched,
+            backup_dir_name: Some(bak_name),
+        };
+        mgr.write_transaction(&tx).unwrap();
+
+        let recovered = mgr.recover(false).unwrap();
+        assert_eq!(recovered.current.as_deref(), Some(commit.as_str()));
+        assert!(!recovered.transaction_pending);
+        assert!(!bak_dir.exists(), "backup dir should be moved back");
+        assert!(
+            !release_dir.join("broken.marker").exists(),
+            "corrupt replacement should be discarded"
+        );
+        assert!(
+            fs::read_to_string(root.join("usr/lib/systemd/system/miro-ego.service"))
+                .unwrap()
+                .contains("old-good")
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn customer_profile_rejects_default_dev_signing_key_when_enforced() {
+        let (root, paths) = temp_env("customer-dev-key-reject");
+        let health = Arc::new(ToggleHealth {
+            healthy: AtomicBool::new(true),
+        });
+        let mgr = ReleaseManager::new(paths.clone(), MockSystemctl::new(), health)
+            .with_enforce_pinned_key_in_customer_profile(true);
+
+        fs::create_dir_all(&paths.config_root).unwrap();
+        fs::write(
+            paths.config_root.join("device.json"),
+            b"{\"security\":{\"profile\":\"customer\"}}\n",
+        )
+        .unwrap();
+
+        let commit = "f".repeat(40);
+        let b = root.join("bundles/v1");
+        build_valid_bundle(&b, "0.3.0", &commit, &[]);
+
+        if crate::bundle::is_using_default_dev_signing_key() {
+            let err = mgr.install(&b, true).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("default development Ed25519 signing key"),
+                "unexpected error: {err}"
+            );
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn live_upgrade_skips_unchanged_subsystem_reloads() {
+        let (root, paths) = temp_env("skip-unchanged-bootstrap");
+        let sysctl = MockSystemctl::new();
+        let health = Arc::new(ToggleHealth {
+            healthy: AtomicBool::new(true),
+        });
+        let mgr = ReleaseManager::new(paths.clone(), sysctl.clone(), health);
+
+        let assets: &[(&str, &[u8], bool)] = &[
+            ("miro-ego.service", b"[Unit]\nDescription=same\n", false),
+            ("miro-ego.sysusers", b"u miro-ego -\n", false),
+            (
+                "miro-ego.tmpfiles",
+                b"d /run/miro-ego 2750 root miro-ego -\n",
+                false,
+            ),
+            ("90-miro-ego-leds.rules", b"SUBSYSTEM==\"leds\"\n", false),
+            (
+                "miro-ego-journal.conf",
+                b"[Journal]\nSystemMaxUse=64M\n",
+                false,
+            ),
+        ];
+
+        let c1 = "1".repeat(40);
+        let b1 = root.join("bundles/v1");
+        build_valid_bundle(&b1, "0.3.0", &c1, assets);
+        mgr.install(&b1, true).unwrap();
+
+        // Clear recorded calls after first install, then upgrade to a new commit with identical
+        // system assets: daemon-reload, sysusers, tmpfiles, udevadm, and journald restart must all
+        // be skipped.
+        sysctl.commands.lock().unwrap().clear();
+        sysctl.bootstrap_commands.lock().unwrap().clear();
+
+        let c2 = "2".repeat(40);
+        let b2 = root.join("bundles/v2");
+        build_valid_bundle(&b2, "0.3.0", &c2, assets);
+        mgr.install(&b2, true).unwrap();
+
+        let sc_calls = sysctl.commands.lock().unwrap().clone();
+        let bs_calls = sysctl.bootstrap_commands.lock().unwrap().clone();
+        assert!(
+            !sc_calls
+                .iter()
+                .any(|c| c.first().map(String::as_str) == Some("daemon-reload")),
+            "daemon-reload should be skipped when unit files are unchanged: {sc_calls:?}"
+        );
+        assert!(
+            !sc_calls
+                .iter()
+                .any(|c| c.iter().any(|a| a == "systemd-journald.service")),
+            "journald try-restart should be skipped when journald conf is unchanged: {sc_calls:?}"
+        );
+        assert!(
+            bs_calls.is_empty(),
+            "bootstrap subprocesses should be skipped when assets are unchanged: {bs_calls:?}"
         );
 
         fs::remove_dir_all(root).unwrap();

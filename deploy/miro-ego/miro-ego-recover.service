@@ -9,7 +9,7 @@ RemainAfterExit=yes
 User=root
 Group=root
 Environment=RUST_LOG=info
-ExecStart=/opt/miro-ego/current/bin/miro-ego deploy recover --service-start
+ExecStart=/bin/sh -ec 'tx=/var/lib/miro-ego-deploy/install-transaction.json; if [ -f "$tx" ]; then bak=$(sed -n "s/.*\"backup_dir_name\"[[:space:]]*:[[:space:]]*\"\\(\\.[0-9a-f]\\{40\\}\\.backup-[0-9a-f]\\{32\\}\\)\".*/\\1/p" "$tx" 2>/dev/null | head -n 1); if [ -n "$bak" ] && [ -x "/opt/miro-ego/releases/$bak/bin/miro-ego" ]; then "/opt/miro-ego/releases/$bak/bin/miro-ego" deploy recover --service-start && exit 0; fi; old=$(sed -n "s/.*\"old_current\"[[:space:]]*:[[:space:]]*\"\\([0-9a-f]\\{40\\}\\)\".*/\\1/p" "$tx" 2>/dev/null | head -n 1); if [ -n "$old" ] && [ -x "/opt/miro-ego/releases/$old/bin/miro-ego" ]; then "/opt/miro-ego/releases/$old/bin/miro-ego" deploy recover --service-start && exit 0; fi; if [ -x /opt/miro-ego/previous/bin/miro-ego ]; then /opt/miro-ego/previous/bin/miro-ego deploy recover --service-start && exit 0; fi; fi; if [ -x /opt/miro-ego/current/bin/miro-ego ]; then /opt/miro-ego/current/bin/miro-ego deploy recover --service-start && exit 0; fi; if [ -x /opt/miro-ego/previous/bin/miro-ego ]; then exec /opt/miro-ego/previous/bin/miro-ego deploy recover --service-start; fi; exit 1'
 LimitCORE=0
 StandardOutput=journal
 StandardError=journal

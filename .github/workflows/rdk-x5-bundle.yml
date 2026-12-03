@@ -77,7 +77,7 @@ jobs:
       - name: Install zig and cargo-zigbuild for AArch64 cross-compilation
         run: |
           uv venv --no-project /tmp/miro-ego-cross
-          uv pip install --python /tmp/miro-ego-cross/bin/python 'ziglang==0.16.0' 'cargo-zigbuild==0.20.1'
+          uv pip install --python /tmp/miro-ego-cross/bin/python 'ziglang==0.16.0' 'cargo-zigbuild==0.23.4'
           zig_dir="$(
             /tmp/miro-ego-cross/bin/python - <<'PY'
           from pathlib import Path
@@ -112,6 +112,10 @@ jobs:
             export MIRO_EGO_RELEASE_PUBLIC_KEY_HEX
             echo "MIRO_EGO_RELEASE_PUBLIC_KEY_HEX=${MIRO_EGO_RELEASE_PUBLIC_KEY_HEX}" >> "$GITHUB_ENV"
           else
+            if [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "::error::Refusing to build release tag ${GITHUB_REF:-unknown} without a pinned Ed25519 release key (configure MIRO_EGO_RELEASE_SIGNING_SEED_HEX or MIRO_EGO_RELEASE_PUBLIC_KEY_HEX)." >&2
+              exit 1
+            fi
             unset MIRO_EGO_RELEASE_PUBLIC_KEY_HEX
           fi
           unset MIRO_EGO_RELEASE_SIGNING_SEED_HEX
@@ -266,6 +270,10 @@ jobs:
           if [[ -n "${MIRO_EGO_RELEASE_SIGNING_SEED_HEX}" ]]; then
             signing_args+=(--signing-seed-hex "${MIRO_EGO_RELEASE_SIGNING_SEED_HEX}")
           else
+            if [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "::error::Refusing to sign release tag ${GITHUB_REF:-unknown} with the publicly-known default development seed: MIRO_EGO_RELEASE_SIGNING_SEED_HEX is required." >&2
+              exit 1
+            fi
             unset MIRO_EGO_RELEASE_SIGNING_SEED_HEX
           fi
           bundle_args=()

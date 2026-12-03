@@ -29,7 +29,7 @@ FAILURE_FILE=$RUNTIME_DIRECTORY/failures
 LOCK_FILE=$RUNTIME_DIRECTORY/lock
 RESCUE_IDLE_SINCE_FILE=$RUNTIME_DIRECTORY/rescue-ap-idle-since
 LAST_RESCUE_RECONNECT_FILE=$RUNTIME_DIRECTORY/last-rescue-reconnect-epoch
-LAST_RECOVERY_FILE=$STATE_DIRECTORY/last-recovery-epoch
+LAST_RECOVERY_FILE=$RUNTIME_DIRECTORY/last-recovery-monotonic
 LAST_REBOOT_FILE=$STATE_DIRECTORY/last-automatic-reboot-epoch
 
 log()
@@ -353,16 +353,16 @@ recovery_is_in_cooldown()
     case "$last" in
         ''|*[!0-9]*) return 1 ;;
     esac
-    now=$(date +%s)
+    now=$(monotonic_secs)
     if [ "$now" -lt "$last" ]; then
-        return 0
+        return 1
     fi
     [ $((now - last)) -lt "$RECOVERY_COOLDOWN" ]
 }
 
 mark_recovery()
 {
-    date +%s >"$LAST_RECOVERY_FILE"
+    monotonic_secs >"$LAST_RECOVERY_FILE"
     chmod 0600 "$LAST_RECOVERY_FILE"
 }
 
