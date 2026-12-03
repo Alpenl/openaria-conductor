@@ -704,8 +704,9 @@ impl ExfatVolumeManager {
     }
 
     /// Probe raw volume capacity/mount identity (ignoring `released` and policy writability errors)
-    /// so supervisor loops can observe unmount -> remount transitions.
+    /// so supervisor loops can observe unmount -> remount transitions without stale mountinfo.
     pub fn probe_raw_volume(&self) -> Option<FsCapacity> {
+        clear_mountinfo_cache();
         let mountpoint = self.paths.mountpoint();
         let lstat = fs::symlink_metadata(mountpoint).ok()?;
         if lstat.file_type().is_symlink() || !lstat.is_dir() {
@@ -726,10 +727,22 @@ impl ExfatVolumeManager {
     }
 
     fn verify_physical_identity(&self, device_id: u64) -> StorageResult<PhysicalVolumeIdentity> {
+        let strict_physical_mount = self.policy.require_exfat || self.policy.require_mountpoint;
+        if !strict_physical_mount
+            && self.policy.expected_uuid.is_none()
+            && self.policy.expected_partuuid.is_none()
+        {
+            // Relaxed local-directory mode (`--relaxed-volume` / hermetic tests): the backing
+            // host filesystem (e.g. GitHub Actions ext4 rootfs labeled `cloudimg-rootfs`) is not a
+            // dedicated `MIRO-EGO` exFAT mountpoint, so do not enforce host rootfs labels or leak
+            // host UUID/PARTUUID into temp `volume.json`.
+            return Ok(PhysicalVolumeIdentity::default());
+        }
         let phys = self
             .probe
             .probe_physical_identity(self.paths.mountpoint(), device_id);
-        if let Some(ref obs_label) = phys.label
+        if strict_physical_mount
+            && let Some(ref obs_label) = phys.label
             && obs_label != &self.policy.expected_label
         {
             return Err(StorageError::VolumeInvalid {
@@ -1732,6 +1745,54 @@ mod tests {
             "volume_invalid"
         );
         assert_eq!(probe.physical_probe_count(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn physical_label_enforced_in_production_and_ignored_in_relaxed_local_mode() {
+        let seq = VOL_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-vol-label-policy-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let paths = DataVolumePaths::new(&root);
+        let probe = Arc::new(CountingProbe::new(&root, 16 * 1024 * 1024 * 1024));
+        *probe.phys.lock().unwrap() = PhysicalVolumeIdentity {
+            label: Some("cloudimg-rootfs".to_owned()),
+            uuid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
+            partuuid: Some("aaaaaaaa-01".to_owned()),
+        };
+
+        // Strict production policy MUST fail closed on mismatched physical filesystem label.
+        let mut prod_policy = VolumePolicy::production(2 * 1024 * 1024 * 1024, 1024);
+        prod_policy.system_state_root = None;
+        let prod_mgr = ExfatVolumeManager::with_probe(
+            paths.clone(),
+            prod_policy,
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        );
+        assert_eq!(
+            prod_mgr.ensure_layout().unwrap_err().code(),
+            "volume_invalid"
+        );
+
+        // Relaxed local-directory policy MUST succeed on labeled host filesystems (e.g. CI runners)
+        // and MUST NOT leak host rootfs UUID/PARTUUID into temp `volume.json`.
+        let relaxed_mgr = ExfatVolumeManager::with_probe(
+            paths,
+            VolumePolicy::relaxed_for_tests(0),
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        );
+        let _ = relaxed_mgr.ensure_layout().unwrap();
+        let meta = relaxed_mgr.read_metadata().unwrap();
+        assert_eq!(meta.label, RECORDING_VOLUME_LABEL);
+        assert_eq!(meta.uuid, None);
+        assert_eq!(meta.partuuid, None);
+        assert!(relaxed_mgr.admit(None).is_ok());
 
         let _ = fs::remove_dir_all(&root);
     }

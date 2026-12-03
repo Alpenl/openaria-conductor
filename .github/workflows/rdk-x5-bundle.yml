@@ -185,7 +185,8 @@ jobs:
             csrc/miro-ego-encoder/miro_ego_shm_ring.c
             csrc/miro-ego-encoder/miro_ego_sha256.c
             csrc/miro-ego-encoder/miro_ego_split.c
-            csrc/miro-ego-encoder/miro_ego_mp4_meta.c
+            csrc/miro-ego-encoder/miro_ego_flac.c
+            csrc/miro-ego-encoder/miro_ego_fmp4.c
           )
           if [[ -n "${HB_SDK_ROOT:-}" && -z "${HOBOT_SDK_INCLUDE:-}" && -z "${HOBOT_SDK_LIB:-}" ]]; then
             if [[ -d "${HB_SDK_ROOT}/include" && -f "${HB_SDK_ROOT}/lib/libmultimedia.so" ]]; then
