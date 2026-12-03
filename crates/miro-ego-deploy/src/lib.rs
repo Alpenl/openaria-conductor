@@ -4,6 +4,7 @@
 
 pub mod bundle;
 pub mod manager;
+pub mod ota;
 pub mod rpc;
 
 use miro_ego_core::CoreError;
@@ -30,6 +31,14 @@ pub use manager::{
     PUBLIC_FIRMWARE_STATUS_SCHEMA, PublicFirmwareStatusMirror, RELEASE_METADATA_SCHEMA,
     RealSystemctlRunner, ReleaseManager, ReleaseManagerPaths, SYSTEM_DEPLOY_STATE_DIR,
     SystemctlRunner, TransactionAction, TransactionState, UninstallReport,
+};
+pub use ota::{
+    CurlOtaTransport, DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT,
+    DEFAULT_RELEASE_MANIFEST_URL, MAX_RELEASE_NOTES_BYTES, MAX_REMOTE_MANIFEST_BYTES, OtaTransport,
+    RELEASE_MANIFEST_SCHEMA, RemoteBundleAsset, RemoteReleaseManifest, StagingCleanupGuard,
+    configured_manifest_url, download_and_verify_ota_bundle, extract_bundle_archive_safe,
+    fetch_remote_release_manifest, is_newer_version, parse_and_validate_remote_manifest,
+    parse_semver_tuple, validate_https_url,
 };
 pub use rpc::{
     DEFAULT_ALLOWED_UPDATES_ROOT, DEFAULT_DEPLOY_CLIENT_TIMEOUT, DEFAULT_DEPLOY_IDLE_TIMEOUT,

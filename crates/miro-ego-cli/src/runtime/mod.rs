@@ -35,8 +35,8 @@ use miro_ego_core::ids::hex_encode;
 use miro_ego_core::paths::{DataVolumePaths, SYSTEM_ENCODER_BIN, SYSTEM_RUN_DIR};
 use miro_ego_core::sys::fs::read_bounded_bytes;
 use miro_ego_deploy::{
-    DEFAULT_DEPLOY_SOCKET_PATH, DeployResult, HealthChecker, ReleaseManager, ReleaseManagerPaths,
-    SystemctlRunner,
+    CurlOtaTransport, DEFAULT_DEPLOY_SOCKET_PATH, DeployResult, HealthChecker, OtaTransport,
+    ReleaseManager, ReleaseManagerPaths, SystemctlRunner, configured_manifest_url,
 };
 use miro_ego_hw::{SysfsLedController, VoiceController};
 use miro_ego_network::NetworkRpcClient;
@@ -191,6 +191,8 @@ pub struct DaemonServeOptions {
     pub run_dir: Option<PathBuf>,
     pub voice_controller: Option<Arc<VoiceController>>,
     pub indicator: Option<Arc<SysfsLedController>>,
+    pub ota_manifest_url: Option<String>,
+    pub ota_transport: Option<Arc<dyn OtaTransport>>,
     pub reserve_poll_interval: Duration,
     pub timer_poll_interval: Duration,
 }
@@ -237,6 +239,12 @@ impl DaemonServeOptions {
             run_dir,
             voice_controller: None,
             indicator: None,
+            ota_manifest_url: if mock {
+                None
+            } else {
+                configured_manifest_url()
+            },
+            ota_transport: None,
             reserve_poll_interval: DEFAULT_RESERVE_POLL_INTERVAL,
             timer_poll_interval: DEFAULT_TIMER_POLL_INTERVAL,
         }
@@ -507,6 +515,10 @@ pub async fn bind_daemon(options: DaemonServeOptions) -> Result<BoundDaemon, Str
     backend_cfg.mock_mode = options.mock_mode;
     backend_cfg.voice_controller = options.voice_controller;
     backend_cfg.indicator = options.indicator;
+    backend_cfg.ota_manifest_url = options.ota_manifest_url;
+    backend_cfg.ota_transport = options
+        .ota_transport
+        .unwrap_or_else(|| Arc::new(CurlOtaTransport::default()));
 
     let backend = Arc::new(
         ProductionGatewayBackend::new_with_clock(

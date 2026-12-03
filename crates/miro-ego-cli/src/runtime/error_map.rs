@@ -293,6 +293,12 @@ pub fn map_deploy_error(err: DeployError) -> ApiError {
                 ApiError::conflict("rollback_unavailable", message).with_error_code_header()
             } else if message.contains("idempotency_conflict") {
                 ApiError::conflict("idempotency_conflict", message).with_error_code_header()
+            } else if message.contains("update_not_staged") {
+                ApiError::conflict("update_not_staged", message).with_error_code_header()
+            } else if message.contains("downgrade_rejected") {
+                ApiError::conflict("downgrade_rejected", message).with_error_code_header()
+            } else if message.contains("already_installed") {
+                ApiError::conflict("already_installed", message).with_error_code_header()
             } else if message.contains("maintenance_busy")
                 || message.contains("server is busy")
                 || message.contains("controller_busy")

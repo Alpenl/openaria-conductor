@@ -6,8 +6,13 @@
 //! bounded idempotency & task state to `<state_root>/firmware-task.json`, enforcing
 //! `allowed_updates_root` (`/data/updates`), and supporting clean idle auto-exit.
 
-use crate::bundle::{validate_commit_sha, verify_bundle_manifest};
+use crate::bundle::{default_release_public_key, validate_commit_sha, verify_bundle_manifest};
 use crate::manager::{DeploymentStatus, HeldDeployLocks, ReleaseManager};
+use crate::ota::{
+    CurlOtaTransport, DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT, OtaTransport,
+    configured_manifest_url, download_and_verify_ota_bundle, fetch_remote_release_manifest,
+    parse_semver_tuple,
+};
 use crate::{DeployError, DeployResult};
 use miro_ego_core::ids::{hex_encode, new_uuid_v4};
 use miro_ego_core::locks::{LockMode, acquire_flock, acquire_maintenance_lock};
@@ -172,7 +177,7 @@ impl DeployRpcResponse {
 }
 
 /// Configuration for [`DeployRpcServer`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DeployRpcServerConfig {
     pub max_line_bytes: usize,
     pub read_timeout: Duration,
@@ -180,6 +185,25 @@ pub struct DeployRpcServerConfig {
     pub max_concurrent_connections: usize,
     pub allowed_updates_root: PathBuf,
     pub idle_timeout: Option<Duration>,
+    pub ota_manifest_url: Option<String>,
+    pub ota_transport: Arc<dyn OtaTransport>,
+}
+
+impl std::fmt::Debug for DeployRpcServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeployRpcServerConfig")
+            .field("max_line_bytes", &self.max_line_bytes)
+            .field("read_timeout", &self.read_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .field(
+                "max_concurrent_connections",
+                &self.max_concurrent_connections,
+            )
+            .field("allowed_updates_root", &self.allowed_updates_root)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("ota_manifest_url", &self.ota_manifest_url)
+            .finish()
+    }
 }
 
 /// Alias matching [`DeployRpcServerConfig`].
@@ -194,6 +218,8 @@ impl Default for DeployRpcServerConfig {
             max_concurrent_connections: DEFAULT_DEPLOY_MAX_CONNS,
             allowed_updates_root: PathBuf::from(DEFAULT_ALLOWED_UPDATES_ROOT),
             idle_timeout: None,
+            ota_manifest_url: configured_manifest_url(),
+            ota_transport: Arc::new(CurlOtaTransport::default()),
         }
     }
 }
@@ -206,6 +232,16 @@ impl DeployRpcServerConfig {
 
     pub fn with_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.idle_timeout = timeout;
+        self
+    }
+
+    pub fn with_ota_manifest_url(mut self, url: Option<String>) -> Self {
+        self.ota_manifest_url = url;
+        self
+    }
+
+    pub fn with_ota_transport(mut self, transport: Arc<dyn OtaTransport>) -> Self {
+        self.ota_transport = transport;
         self
     }
 }
@@ -303,6 +339,8 @@ impl Drop for ActiveConnDropGuard {
 struct DeployTaskCoordinator {
     manager: Arc<ReleaseManager>,
     allowed_updates_root: PathBuf,
+    ota_manifest_url: Option<String>,
+    ota_transport: Arc<dyn OtaTransport>,
     state: Mutex<TaskState>,
     idle_cv: Condvar,
     flushed_cv: Condvar,
@@ -310,13 +348,20 @@ struct DeployTaskCoordinator {
 }
 
 impl DeployTaskCoordinator {
-    fn new(manager: Arc<ReleaseManager>, allowed_updates_root: PathBuf) -> Arc<Self> {
+    fn new(
+        manager: Arc<ReleaseManager>,
+        allowed_updates_root: PathBuf,
+        ota_manifest_url: Option<String>,
+        ota_transport: Arc<dyn OtaTransport>,
+    ) -> Arc<Self> {
         let initial = load_initial_task_state(&manager);
         manager.sync_public_firmware_status(Some(initial.latest_task.clone()));
         let now_ns = monotonic_now_ns();
         Arc::new(Self {
             manager,
             allowed_updates_root,
+            ota_manifest_url,
+            ota_transport,
             state: Mutex::new(TaskState {
                 active: false,
                 response_flushed: false,
@@ -328,6 +373,31 @@ impl DeployTaskCoordinator {
             flushed_cv: Condvar::new(),
             last_activity_mono_ns: AtomicU64::new(now_ns),
         })
+    }
+
+    fn update_task_message(&self, task_id: &str, message: &str) {
+        let persisted = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(cur) = guard.latest_task.as_mut() {
+                if cur.id == task_id && !cur.status.is_terminal() {
+                    cur.message = truncate_msg(message, 1024);
+                }
+            }
+            if let Some(snap) = guard.latest_task.clone() {
+                for entry in &mut guard.idempotency {
+                    if entry.task.id == snap.id {
+                        entry.task = snap.clone();
+                    }
+                }
+            }
+            PersistedFirmwareTaskState {
+                schema: FIRMWARE_TASK_STATE_SCHEMA.to_owned(),
+                latest_task: guard.latest_task.clone(),
+                idempotency: guard.idempotency.clone(),
+            }
+        };
+        let _ = self.persist_task_state(&persisted);
+        self.bump_activity();
     }
 
     fn task_state_path(&self) -> PathBuf {
@@ -530,6 +600,115 @@ impl DeployTaskCoordinator {
 
         let (started, replayed) =
             self.spawn_worker(task, idem_meta, locks, move |mgr, held_locks| {
+                mgr.install_verified_with_locks(&verified, activate, held_locks)
+            })?;
+        Ok(DeployMutationOutcome {
+            task: started,
+            replayed,
+        })
+    }
+
+    fn start_ota_update(
+        self: &Arc<Self>,
+        expected_commit: String,
+        activate: bool,
+        idem_meta: Option<(String, String)>,
+    ) -> DeployResult<DeployMutationOutcome> {
+        self.bump_activity();
+        validate_commit_sha(&expected_commit)?;
+
+        if let Some((ref scope, ref req_hash)) = idem_meta {
+            if let Some(replayed_task) = self.check_idempotency_replay(scope, req_hash)? {
+                return Ok(DeployMutationOutcome {
+                    task: replayed_task,
+                    replayed: true,
+                });
+            }
+        }
+
+        let Some(manifest_url) = self.ota_manifest_url.clone() else {
+            return Err(DeployError::Blocked {
+                message: "update_not_staged: online OTA release channel is disabled".to_owned(),
+            });
+        };
+
+        {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.active {
+                return Err(DeployError::Blocked {
+                    message: "deployment_busy: another firmware task is already active".to_owned(),
+                });
+            }
+        }
+        let locks = self.acquire_task_locks()?;
+
+        let task_id = new_uuid_v4();
+        let task = FirmwareTaskSnapshot {
+            id: task_id.clone(),
+            action: FirmwareTaskAction::Update,
+            target_commit: expected_commit.clone(),
+            status: FirmwareTaskStatus::Accepted,
+            message: "accepted online firmware update".to_owned(),
+            started_at: unix_now_secs(),
+            finished_at: None,
+        };
+
+        let coord_for_progress = Arc::clone(self);
+        let transport = Arc::clone(&self.ota_transport);
+        let updates_root = self.allowed_updates_root.clone();
+        let (started, replayed) =
+            self.spawn_worker(task, idem_meta, locks, move |mgr, held_locks| {
+                coord_for_progress.update_task_message(&task_id, "正在获取固件发布清单…");
+                let manifest = fetch_remote_release_manifest(
+                    transport.as_ref(),
+                    &manifest_url,
+                    DEFAULT_MANIFEST_TIMEOUT,
+                )?;
+                if manifest.commit != expected_commit {
+                    return Err(DeployError::InvalidBundle {
+                        message: format!(
+                            "commit_mismatch: remote channel commit {} does not match requested {expected_commit}",
+                            manifest.commit
+                        ),
+                    });
+                }
+                let current_status = mgr.status()?;
+                if current_status.current.as_deref() == Some(expected_commit.as_str()) {
+                    return Err(DeployError::Blocked {
+                        message: format!(
+                            "already_installed: commit {expected_commit} is already active"
+                        ),
+                    });
+                }
+                if let Some(ref cur_ver) = current_status.current_version {
+                    let cur_tuple = parse_semver_tuple(cur_ver);
+                    let target_tuple = parse_semver_tuple(&manifest.version);
+                    if let (Some(cur_t), Some(target_t)) = (cur_tuple, target_tuple)
+                        && target_t < cur_t
+                    {
+                        return Err(DeployError::Blocked {
+                            message: format!(
+                                "downgrade_rejected: remote version {} is older than installed {cur_ver}",
+                                manifest.version
+                            ),
+                        });
+                    }
+                }
+                let pubkey = default_release_public_key();
+                let (verified, _cleanup_guard) = download_and_verify_ota_bundle(
+                    transport.as_ref(),
+                    &manifest,
+                    &expected_commit,
+                    &updates_root,
+                    &pubkey,
+                    DEFAULT_DOWNLOAD_TIMEOUT,
+                    |stage_msg| coord_for_progress.update_task_message(&task_id, stage_msg),
+                )?;
+                mgr.offline_hook().pre_install_verify(&verified)?;
+                coord_for_progress.update_task_message(
+                    &task_id,
+                    &format!("正在安装固件 v{} 并重启服务…", verified.version()),
+                );
                 mgr.install_verified_with_locks(&verified, activate, held_locks)
             })?;
         Ok(DeployMutationOutcome {
@@ -1039,7 +1218,12 @@ impl DeployRpcServer {
         let stop = Arc::new(AtomicBool::new(false));
         let idle_exited = Arc::new(AtomicBool::new(false));
         let active_workers = Arc::new(AtomicUsize::new(0));
-        let coordinator = DeployTaskCoordinator::new(manager, config.allowed_updates_root.clone());
+        let coordinator = DeployTaskCoordinator::new(
+            manager,
+            config.allowed_updates_root.clone(),
+            config.ota_manifest_url.clone(),
+            Arc::clone(&config.ota_transport),
+        );
         let mutation_lock = Arc::new(Mutex::new(()));
 
         let stop_loop = Arc::clone(&stop);
@@ -1390,7 +1574,7 @@ fn handle_connection(
         && response.replayed == Some(false)
         && matches!(
             response.operation.as_deref(),
-            Some("install" | "update" | "rollback")
+            Some("install" | "update" | "ota_update" | "rollback")
         )
     {
         coordinator.notify_response_flushed();
@@ -1482,7 +1666,7 @@ fn dispatch_raw_payload(
             200,
             json!({
                 "ok": true,
-                "operations": ["status", "install", "update", "rollback"],
+                "operations": ["status", "install", "update", "ota_update", "rollback"],
             }),
         ),
         "status" => match coordinator.status() {
@@ -1547,6 +1731,44 @@ fn dispatch_raw_payload(
                 idem_meta,
             ) {
                 Ok(out) => serialize_ok(op, 202, &out.task, Some(out.replayed)),
+                Err(err) => error_from_deploy_error(op, &err),
+            }
+        }
+        "ota_update" => {
+            let _guard = mutation_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(body) = &request.body else {
+                return DeployRpcResponse::error(
+                    "request_invalid",
+                    "missing body",
+                    Some(op),
+                    false,
+                );
+            };
+            let Some(expected_commit) = body.get("expected_commit").and_then(Value::as_str) else {
+                return DeployRpcResponse::error(
+                    "request_invalid",
+                    "ota_update requires expected_commit",
+                    Some(op),
+                    false,
+                );
+            };
+            let activate = body
+                .get("activate")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let idem_meta = match extract_idempotency_meta(
+                "ota_update",
+                &request,
+                &json!({
+                    "expected_commit": expected_commit,
+                    "activate": activate,
+                }),
+            ) {
+                Ok(m) => m,
+                Err(err) => return error_from_deploy_error(op, &err),
+            };
+            match coordinator.start_ota_update(expected_commit.to_owned(), activate, idem_meta) {
+                Ok(out) => serialize_ok("ota_update", 202, &out.task, Some(out.replayed)),
                 Err(err) => error_from_deploy_error(op, &err),
             }
         }
@@ -1808,6 +2030,30 @@ impl DeployRpcClient {
             request_hash: request_hash.map(str::to_owned),
             body: Some(json!({
                 "bundle_dir": bundle_dir.to_string_lossy(),
+                "expected_commit": expected_commit,
+                "activate": activate,
+            })),
+        })?;
+        let replayed = resp.replayed.unwrap_or(false);
+        let task = decode_body(resp)?;
+        Ok(DeployMutationOutcome { task, replayed })
+    }
+
+    pub fn ota_update_idempotent(
+        &self,
+        expected_commit: &str,
+        activate: bool,
+        principal_id: Option<&str>,
+        idempotency_key: Option<&str>,
+        request_hash: Option<&str>,
+    ) -> DeployResult<DeployMutationOutcome> {
+        let resp = self.send(&DeployRpcRequest {
+            schema: DEPLOY_REQUEST_SCHEMA.to_owned(),
+            operation: "ota_update".to_owned(),
+            principal_id: principal_id.map(str::to_owned),
+            idempotency_key: idempotency_key.map(str::to_owned),
+            request_hash: request_hash.map(str::to_owned),
+            body: Some(json!({
                 "expected_commit": expected_commit,
                 "activate": activate,
             })),

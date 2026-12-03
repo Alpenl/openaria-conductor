@@ -25,8 +25,9 @@ use miro_ego_api::{
 use miro_ego_core::config::{DeviceConfig, SecurityConfig};
 use miro_ego_core::ids::hex_encode;
 use miro_ego_deploy::{
-    DefaultOfflinePackageHook, DeployError, DeployRpcClient, OfflinePackageHook, ReleaseManager,
-    ReleaseManagerPaths, validate_commit_sha,
+    CurlOtaTransport, DEFAULT_MANIFEST_TIMEOUT, DefaultOfflinePackageHook, DeployError,
+    DeployRpcClient, OfflinePackageHook, OtaTransport, ReleaseManager, ReleaseManagerPaths,
+    fetch_remote_release_manifest, is_newer_version, parse_semver_tuple, validate_commit_sha,
 };
 use miro_ego_hw::{SysfsLedController, VoiceController, VoiceCue, VoiceFeedback};
 use miro_ego_network::{
@@ -128,6 +129,8 @@ pub struct ProductionBackendConfig {
     pub mock_mode: bool,
     pub voice_controller: Option<Arc<VoiceController>>,
     pub indicator: Option<Arc<SysfsLedController>>,
+    pub ota_manifest_url: Option<String>,
+    pub ota_transport: Arc<dyn OtaTransport>,
 }
 
 impl ProductionBackendConfig {
@@ -148,6 +151,8 @@ impl ProductionBackendConfig {
             mock_mode: false,
             voice_controller: None,
             indicator: None,
+            ota_manifest_url: None,
+            ota_transport: Arc::new(CurlOtaTransport::default()),
         }
     }
 
@@ -2129,6 +2134,8 @@ impl GatewayBackend for ProductionGatewayBackend {
         let deploy_client = self.deploy_status_client.clone();
         let release_manager = Arc::clone(&self.release_manager);
         let fallback_commit = self.config.software_commit.clone();
+        let ota_manifest_url = self.config.ota_manifest_url.clone();
+        let ota_transport = Arc::clone(&self.config.ota_transport);
 
         let (discovered_available, deploy, rpc_task) = run_blocking(move || {
             let (deploy, rpc_task) =
@@ -2137,6 +2144,11 @@ impl GatewayBackend for ProductionGatewayBackend {
                 .as_ref()
                 .and_then(|d| d.current.clone())
                 .unwrap_or_else(|| fallback_commit.clone());
+            let current_version = deploy
+                .as_ref()
+                .and_then(|d| d.current_version.clone())
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+
             let packages = if let Some(_lease) = coordinator.try_acquire_open_handle_lease() {
                 if volume.is_mounted_and_writable() {
                     DefaultOfflinePackageHook
@@ -2148,15 +2160,63 @@ impl GatewayBackend for ProductionGatewayBackend {
             } else {
                 Vec::new()
             };
-            let next_pkg = packages
+            let offline_pkg = packages
                 .into_iter()
-                .find(|pkg| pkg.commit != current_commit)
-                .map(|pkg| {
-                    json!({
-                        "version": pkg.version,
-                        "commit": pkg.commit,
-                    })
-                });
+                .find(|pkg| pkg.commit != current_commit);
+
+            let remote_pkg = ota_manifest_url.as_deref().and_then(|url| {
+                match fetch_remote_release_manifest(
+                    ota_transport.as_ref(),
+                    url,
+                    DEFAULT_MANIFEST_TIMEOUT,
+                ) {
+                    Ok(remote)
+                        if remote.commit != current_commit
+                            && is_newer_version(&remote.version, &current_version) =>
+                    {
+                        Some(remote)
+                    }
+                    Ok(_) => None,
+                    Err(err) => {
+                        eprintln!("miro-ego: warning: online firmware check failed ({url}): {err}");
+                        None
+                    }
+                }
+            });
+
+            let format_remote = |remote: miro_ego_deploy::RemoteReleaseManifest| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("version".to_owned(), json!(remote.version));
+                obj.insert("commit".to_owned(), json!(remote.commit));
+                if let Some(notes) = remote.release_notes {
+                    obj.insert("release_notes".to_owned(), json!(notes));
+                }
+                if let Some(published) = remote.published_at {
+                    obj.insert("published_at".to_owned(), json!(published));
+                }
+                Value::Object(obj)
+            };
+
+            let next_pkg = match (offline_pkg, remote_pkg) {
+                (Some(off), Some(rem)) => {
+                    let off_v = parse_semver_tuple(&off.version);
+                    let rem_v = parse_semver_tuple(&rem.version);
+                    if off_v > rem_v && off.commit != rem.commit {
+                        Some(json!({
+                            "version": off.version,
+                            "commit": off.commit,
+                        }))
+                    } else {
+                        Some(format_remote(rem))
+                    }
+                }
+                (Some(off), None) => Some(json!({
+                    "version": off.version,
+                    "commit": off.commit,
+                })),
+                (None, Some(rem)) => Some(format_remote(rem)),
+                (None, None) => None,
+            };
             Ok((next_pkg, deploy, rpc_task))
         })
         .await?;
@@ -2216,6 +2276,7 @@ impl GatewayBackend for ProductionGatewayBackend {
 
         let volume = Arc::clone(&self.volume);
         let staged_bundle = self.volume.paths().updates_dir().join(&commit);
+        let ota_enabled = self.config.ota_manifest_url.is_some();
         let commit_for_task = commit.clone();
         let principal_for_rpc = cmd.principal_id.clone();
         let idem_for_rpc = cmd.idempotency_key.clone();
@@ -2230,38 +2291,56 @@ impl GatewayBackend for ProductionGatewayBackend {
                 )
             })?;
             let bundle_meta = fs::symlink_metadata(&staged_bundle);
-            if let Ok(ref meta) = bundle_meta {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(ApiError::unprocessable(
-                        "invalid_firmware_bundle",
-                        "staged firmware bundle path must be a non-symlink directory",
-                    )
-                    .with_error_code_header());
+            let use_online_ota = match &bundle_meta {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(ApiError::unprocessable(
+                            "invalid_firmware_bundle",
+                            "staged firmware bundle path must be a non-symlink directory",
+                        )
+                        .with_error_code_header());
+                    }
+                    false
                 }
-            } else if volume.is_volume_released() || !volume.is_mounted_and_writable() {
-                return Err(ApiError::storage_unavailable(
-                    "recording volume is unavailable or released for safe swap",
-                ));
-            }
-            let out = match rpc.install_idempotent(
-                &staged_bundle,
-                &commit_for_task,
-                true,
-                Some(&principal_for_rpc),
-                Some(&idem_for_rpc),
-                Some(&req_hash),
-            ) {
-                Ok(out) => out,
-                Err(DeployError::InvalidBundle { .. }) if bundle_meta.is_err() => {
-                    return Err(ApiError::conflict(
-                        "update_not_staged",
-                        format!(
-                            "offline firmware bundle for commit {commit_for_task} is not staged under /data/updates/"
-                        ),
-                    )
-                    .with_error_code_header());
+                Err(_) => {
+                    if volume.is_volume_released() || !volume.is_mounted_and_writable() {
+                        return Err(ApiError::storage_unavailable(
+                            "recording volume is unavailable or released for safe swap",
+                        ));
+                    }
+                    ota_enabled
                 }
-                Err(err) => return Err(map_deploy_error(err)),
+            };
+            let out = if use_online_ota {
+                rpc.ota_update_idempotent(
+                    &commit_for_task,
+                    true,
+                    Some(&principal_for_rpc),
+                    Some(&idem_for_rpc),
+                    Some(&req_hash),
+                )
+                .map_err(map_deploy_error)?
+            } else {
+                match rpc.install_idempotent(
+                    &staged_bundle,
+                    &commit_for_task,
+                    true,
+                    Some(&principal_for_rpc),
+                    Some(&idem_for_rpc),
+                    Some(&req_hash),
+                ) {
+                    Ok(out) => out,
+                    Err(DeployError::InvalidBundle { .. }) if bundle_meta.is_err() => {
+                        return Err(ApiError::conflict(
+                            "update_not_staged",
+                            format!(
+                                "offline firmware bundle for commit {commit_for_task} is not staged under /data/updates/"
+                            ),
+                        )
+                        .with_error_code_header());
+                    }
+                    Err(err) => return Err(map_deploy_error(err)),
+                }
             };
             let val = serde_json::to_value(out.task).map_err(|err| {
                 ApiError::internal("serialize_failed", format!("serialize firmware task: {err}"))

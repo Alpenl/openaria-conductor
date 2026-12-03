@@ -26,6 +26,8 @@ _LEGACY_TERMS: tuple[str, ...] = (
     "".join(("open", "aria")),
 )
 _LEGACY_RE = re.compile("|".join(re.escape(term) for term in _LEGACY_TERMS), re.IGNORECASE)
+# Immutable Alibaba Cloud OSS bucket name shared across RDK X5 firmware releases.
+_LEGACY_ALLOWLIST: tuple[str, ...] = ("".join(("open", "aria", "-firmware-cn")),)
 _UNWRAP_RE = re.compile(r"\.(unwrap|expect)\s*\(")
 _IGNORED_DIR_NAMES = frozenset({"__pycache__", "target", ".git", ".venv"})
 _IGNORED_REL_PREFIXES = ("csrc/miro-ego-encoder/tests/build/",)
@@ -227,7 +229,10 @@ def _check_zero_legacy_naming() -> None:
         rel = path.relative_to(ROOT).as_posix()
         text = path.read_text(encoding="utf-8", errors="ignore")
         for line_no, line in enumerate(text.splitlines(), 1):
-            if _LEGACY_RE.search(line):
+            sanitized = line
+            for allowed in _LEGACY_ALLOWLIST:
+                sanitized = re.sub(re.escape(allowed), "", sanitized, flags=re.IGNORECASE)
+            if _LEGACY_RE.search(sanitized):
                 hits.append(f"{rel}:{line_no}: {line.strip()[:120]}")
     if hits:
         preview = "\n".join(hits[:25])

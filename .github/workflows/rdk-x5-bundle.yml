@@ -2,6 +2,12 @@ name: Miro-Ego RDK X5 Native Bundle
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_oss:
+        description: "Publish signed RDK X5 bundle to Alibaba Cloud OSS and GitHub Release (tags only)"
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - "v*"
@@ -19,6 +25,7 @@ on:
       - "crates/**"
       - "csrc/**"
       - "deploy/miro-ego/**"
+      - "deploy/oss-release.json"
       - "share/voice/**"
       - "contracts/miro-ego-*"
       - "contracts/schemas/miro-ego-*"
@@ -26,10 +33,11 @@ on:
       - "uv.lock"
       - "scripts/build_rdk_x5_bundle.py"
       - "scripts/check.py"
+      - "scripts/publish_rdk_x5_oss.py"
       - "scripts/release_version.py"
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: miro-ego-rdk-x5-bundle-${{ github.ref }}
@@ -50,8 +58,16 @@ jobs:
       - name: Resolve and validate Miro-Ego version identity
         run: |
           uv sync --frozen --extra dev
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            version="$(uv run --extra dev python scripts/release_version.py --tag "$GITHUB_REF_NAME")"
+          publish_release="0"
+          if [[ "$GITHUB_REF" == refs/tags/v* || "${{ github.event_name == 'workflow_dispatch' && inputs.publish_oss }}" == "true" ]]; then
+            if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+              echo "::error::OSS release publishing requires an annotated v0.3.x Git tag ref (got ${GITHUB_REF})." >&2
+              exit 1
+            fi
+            version="$(uv run --extra dev python scripts/release_version.py --tag "$GITHUB_REF_NAME" --notes-file release-notes.txt)"
+            publish_release="1"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            version="$(uv run --extra dev python scripts/release_version.py --tag "$GITHUB_REF_NAME" --notes-file release-notes.txt)"
           else
             version="$(uv run --extra dev python scripts/release_version.py)"
           fi
@@ -60,8 +76,9 @@ jobs:
             echo "MIRO_EGO_VERSION=${version}"
             echo "MIRO_EGO_COMMIT=${commit}"
             echo "MIRO_EGO_GIT_COMMIT=${commit}"
+            echo "MIRO_EGO_PUBLISH_RELEASE=${publish_release}"
           } >> "$GITHUB_ENV"
-          echo "Resolved Miro-Ego ${version} (${commit})"
+          echo "Resolved Miro-Ego ${version} (${commit}), publish_release=${publish_release}"
 
       - name: Install Rust toolchain (aarch64 target), GCC, and shellcheck
         run: |
@@ -306,9 +323,23 @@ jobs:
           from miro_ego_host.factory_recovery.provision import require_native_bundle
 
           archive = Path("dist-rdk-x5") / os.environ["MIRO_EGO_ARCHIVE_NAME"]
-          require_native_bundle(archive)
+          pub_key = os.environ.get("MIRO_EGO_RELEASE_PUBLIC_KEY_HEX") or None
+          require_native_bundle(archive, trusted_public_key_hex=pub_key)
           print(f"Host provision.require_native_bundle({archive}) verification PASSED")
           PY
+
+      - name: Prepare OSS release archive, manifest, and install script (dry run)
+        if: env.MIRO_EGO_PUBLISH_RELEASE != '1'
+        run: |
+          extra_args=()
+          if [[ "${MIRO_EGO_MOCK_SDK}" == "1" ]]; then
+            extra_args+=(--allow-mock-encoder)
+          fi
+          uv run --extra dev python scripts/publish_rdk_x5_oss.py \
+            --bundle-dir dist-rdk-x5/bundle \
+            --output dist-oss-release \
+            "${extra_args[@]}"
+          sh -n dist-oss-release/install.sh
 
       - uses: actions/upload-artifact@v7
         with:
@@ -316,3 +347,42 @@ jobs:
           path: dist-rdk-x5/
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish signed release to Alibaba Cloud OSS
+        if: env.MIRO_EGO_PUBLISH_RELEASE == '1'
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          MIRO_EGO_RELEASE_PUBLIC_KEY_HEX: ${{ env.MIRO_EGO_RELEASE_PUBLIC_KEY_HEX }}
+        run: |
+          if [[ -z "${OSS_ACCESS_KEY_ID}" || -z "${OSS_ACCESS_KEY_SECRET}" ]]; then
+            echo "::error::OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET are required to publish release tag ${GITHUB_REF_NAME}." >&2
+            exit 1
+          fi
+          uv run scripts/publish_rdk_x5_oss.py \
+            --bundle-dir dist-rdk-x5/bundle \
+            --output dist-oss-release \
+            --tag "$GITHUB_REF_NAME" \
+            --publish
+          sh -n dist-oss-release/install.sh
+
+      - name: Publish GitHub Release
+        if: env.MIRO_EGO_PUBLISH_RELEASE == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              dist-oss-release/bundle.tar.gz \
+              dist-oss-release/latest.json \
+              dist-oss-release/install.sh \
+              --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --verify-tag \
+              --title "Miro-Ego $GITHUB_REF_NAME" \
+              --notes-file release-notes.txt \
+              dist-oss-release/bundle.tar.gz \
+              dist-oss-release/latest.json \
+              dist-oss-release/install.sh
+          fi

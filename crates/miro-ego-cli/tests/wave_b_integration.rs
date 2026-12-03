@@ -3949,3 +3949,276 @@ async fn voice_cues_cover_clock_calibration_start_stop_safeswap_and_failures_wit
     task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_signed_release() {
+    use miro_ego_deploy::{
+        BUNDLE_SCHEMA, BUNDLE_SIGNATURE_FILENAME, BundleFileEntry, BundleManifest, DeployResult,
+        DeployRpcServer, DeployRpcServerConfig, HealthChecker, OtaTransport,
+        RELEASE_MANIFEST_SCHEMA, ReleaseManager, ReleaseManagerPaths, SystemctlRunner,
+        TARGET_PLATFORM, default_release_signing_seed, sign_bundle_manifest_with_seed,
+    };
+    use sha2::{Digest, Sha256};
+
+    struct NoopSysctl;
+    impl SystemctlRunner for NoopSysctl {
+        fn run_systemctl(&self, _args: &[&str]) -> DeployResult<()> {
+            Ok(())
+        }
+        fn unit_load_state(&self, _unit: &str) -> DeployResult<String> {
+            Ok("loaded".to_owned())
+        }
+    }
+    struct NoopHealth;
+    impl HealthChecker for NoopHealth {
+        fn check_health(&self) -> DeployResult<()> {
+            Ok(())
+        }
+    }
+    struct StaticOtaTransport {
+        manifest_bytes: Vec<u8>,
+        archive_bytes: Vec<u8>,
+    }
+    impl OtaTransport for StaticOtaTransport {
+        fn fetch_bytes(
+            &self,
+            _url: &str,
+            _max_bytes: usize,
+            _timeout: Duration,
+        ) -> DeployResult<Vec<u8>> {
+            Ok(self.manifest_bytes.clone())
+        }
+        fn download_to_file(
+            &self,
+            _url: &str,
+            dest: &Path,
+            _max_bytes: u64,
+            _timeout: Duration,
+        ) -> DeployResult<()> {
+            fs::write(dest, &self.archive_bytes).map_err(|err| {
+                miro_ego_deploy::DeployError::Failed {
+                    message: err.to_string(),
+                }
+            })
+        }
+    }
+
+    let root = temp_test_dir("online-ota-e2e");
+    let data_dir = root.join("data");
+    let state_dir = root.join("state");
+    let run_dir = root.join("run");
+    let sys_root = root.join("sysroot");
+    for d in [&data_dir, &state_dir, &run_dir, &sys_root] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let _ = init_test_volume(&data_dir);
+
+    let new_commit = "9".repeat(40);
+    let src_bundle = root.join("src-bundle");
+    fs::create_dir_all(src_bundle.join("bin")).unwrap();
+    fs::create_dir_all(src_bundle.join("share/voice")).unwrap();
+    let mut elf_miro = vec![0u8; 64];
+    elf_miro[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    elf_miro[4] = 2;
+    elf_miro[5] = 1;
+    elf_miro[16..18].copy_from_slice(&3u16.to_le_bytes());
+    elf_miro[18..20].copy_from_slice(&183u16.to_le_bytes());
+    let mut elf_enc = elf_miro.clone();
+    elf_miro.extend_from_slice(b"miro-ego-0.3.1");
+    elf_enc.extend_from_slice(b"miro-ego-encoder-0.3.1");
+    let wav = b"RIFF$\x00\x00\x00WAVEfmt ";
+    fs::write(src_bundle.join("bin/miro-ego"), &elf_miro).unwrap();
+    fs::write(src_bundle.join("bin/miro-ego-encoder"), &elf_enc).unwrap();
+    fs::write(src_bundle.join("share/voice/device_ready.wav"), wav).unwrap();
+
+    let sha_hex = |b: &[u8]| miro_ego_core::ids::hex_encode(Sha256::digest(b).as_slice());
+    let b_manifest = BundleManifest {
+        schema: BUNDLE_SCHEMA.to_owned(),
+        platform: TARGET_PLATFORM.to_owned(),
+        version: "0.3.1".to_owned(),
+        commit: new_commit.clone(),
+        binaries: vec![
+            BundleFileEntry {
+                path: "bin/miro-ego".to_owned(),
+                bytes: elf_miro.len() as u64,
+                sha256: sha_hex(&elf_miro),
+                executable: true,
+            },
+            BundleFileEntry {
+                path: "bin/miro-ego-encoder".to_owned(),
+                bytes: elf_enc.len() as u64,
+                sha256: sha_hex(&elf_enc),
+                executable: true,
+            },
+        ],
+        assets: vec![BundleFileEntry {
+            path: "share/voice/device_ready.wav".to_owned(),
+            bytes: wav.len() as u64,
+            sha256: sha_hex(wav),
+            executable: false,
+        }],
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&b_manifest).unwrap();
+    fs::write(src_bundle.join("bundle.json"), &manifest_bytes).unwrap();
+    let sig = sign_bundle_manifest_with_seed(&manifest_bytes, &default_release_signing_seed());
+    fs::write(
+        src_bundle.join(BUNDLE_SIGNATURE_FILENAME),
+        format!("{sig}\n"),
+    )
+    .unwrap();
+
+    let archive_path = root.join("bundle.tar.gz");
+    let tar_ok = std::process::Command::new("tar")
+        .args(["-czf"])
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&src_bundle)
+        .arg(".")
+        .status()
+        .unwrap()
+        .success();
+    assert!(tar_ok);
+    let archive_bytes = fs::read(&archive_path).unwrap();
+    let archive_sha = sha_hex(&archive_bytes);
+
+    let manifest_url = "https://updates.example.invalid/rdk-x5/latest.json".to_owned();
+    let remote_manifest = serde_json::to_vec(&json!({
+        "schema": RELEASE_MANIFEST_SCHEMA,
+        "platform": TARGET_PLATFORM,
+        "version": "0.3.1",
+        "commit": new_commit,
+        "release_notes": "Online OTA 0.3.1 test notes",
+        "published_at": "2026-12-03T12:00:00Z",
+        "bundle": {
+            "url": format!("https://updates.example.invalid/rdk-x5/releases/{new_commit}/{archive_sha}.tar.gz"),
+            "bytes": archive_bytes.len() as u64,
+            "sha256": archive_sha,
+        }
+    }))
+    .unwrap();
+    let transport: Arc<dyn OtaTransport> = Arc::new(StaticOtaTransport {
+        manifest_bytes: remote_manifest,
+        archive_bytes,
+    });
+
+    let rel_paths = ReleaseManagerPaths::for_system_root(&sys_root);
+    let mgr = Arc::new(ReleaseManager::new(
+        rel_paths.clone(),
+        Arc::new(NoopSysctl),
+        Arc::new(NoopHealth),
+    ));
+    let deploy_sock = run_dir.join("deploy-control.sock");
+    let updates_dir = data_dir.join("updates");
+    let rpc_cfg = DeployRpcServerConfig::default()
+        .with_allowed_updates_root(&updates_dir)
+        .with_ota_manifest_url(Some(manifest_url.clone()))
+        .with_ota_transport(Arc::clone(&transport));
+    let rpc_server = DeployRpcServer::bind(&deploy_sock, Arc::clone(&mgr), rpc_cfg).unwrap();
+
+    let cfg = make_lab_device_config(&data_dir, &state_dir);
+    let mut opts = DaemonServeOptions::from_device_config(cfg, true);
+    opts.listen_override = Some("127.0.0.1:0".parse().unwrap());
+    opts.network_socket = None;
+    opts.deploy_socket = Some(deploy_sock);
+    opts.release_paths = rel_paths.clone();
+    opts.run_dir = Some(run_dir);
+    opts.ota_manifest_url = Some(manifest_url);
+    opts.ota_transport = Some(Arc::clone(&transport));
+
+    let bound = bind_daemon(opts).await.unwrap();
+    let addr = bound.server.local_addr();
+    let origin = format!("http://{addr}");
+    let (sd_tx, sd_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        run_bound_daemon_with_shutdown(bound, async {
+            let _ = sd_rx.await;
+        })
+        .await
+    });
+
+    // 1. Online check discovers remote 0.3.1 release with release notes.
+    let (chk_code, _, chk_body) = http_request(
+        addr,
+        Method::GET,
+        "/api/v1/firmware/check?force=true",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(chk_code, 200);
+    let chk_doc: Value = serde_json::from_slice(&chk_body).unwrap();
+    assert_eq!(chk_doc["has_update"], true);
+    assert_eq!(chk_doc["available"]["version"], "0.3.1");
+    assert_eq!(chk_doc["available"]["commit"], new_commit);
+    assert_eq!(
+        chk_doc["available"]["release_notes"],
+        "Online OTA 0.3.1 test notes"
+    );
+
+    // 2. Trigger online OTA update (no pre-staged /data/updates/<commit> directory exists).
+    let (upd_code, _, upd_body) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/firmware/update",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(serde_json::to_vec(&json!({ "commit": new_commit })).unwrap()),
+    )
+    .await;
+    assert_eq!(upd_code, 202);
+    let upd_doc: Value = serde_json::from_slice(&upd_body).unwrap();
+    assert_eq!(upd_doc["target_commit"], new_commit);
+
+    // Wait for background OTA download + verify + install task to succeed.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (st_code, _, st_body) =
+            http_request(addr, Method::GET, "/api/v1/firmware", &[], None).await;
+        assert_eq!(st_code, 200);
+        let st_doc: Value = serde_json::from_slice(&st_body).unwrap();
+        if st_doc["task"]["status"] == "succeeded" {
+            assert_eq!(st_doc["current"]["version"], "0.3.1");
+            assert_eq!(st_doc["current"]["commit"], new_commit);
+            break;
+        }
+        assert_ne!(
+            st_doc["task"]["status"], "failed",
+            "OTA task failed unexpectedly: {st_doc}"
+        );
+        assert!(Instant::now() < deadline, "OTA task timed out: {st_doc}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 3. Re-check now reports up-to-date, and temporary `.ota-*` staging dir was cleaned up.
+    let (chk2_code, _, chk2_body) = http_request(
+        addr,
+        Method::GET,
+        "/api/v1/firmware/check?force=true",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(chk2_code, 200);
+    let chk2_doc: Value = serde_json::from_slice(&chk2_body).unwrap();
+    assert_eq!(chk2_doc["has_update"], false);
+    assert!(chk2_doc["available"].is_null());
+
+    if updates_dir.is_dir() {
+        let leftover: Vec<_> = fs::read_dir(&updates_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "temporary OTA staging directories must be cleaned up: {leftover:?}"
+        );
+    }
+
+    let _ = sd_tx.send(());
+    task.await.unwrap().unwrap();
+    rpc_server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
