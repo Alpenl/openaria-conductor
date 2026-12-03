@@ -211,15 +211,31 @@ void miro_ego_bbuf_free(miro_ego_bbuf_t *buf)
     memset(buf, 0, sizeof(*buf));
 }
 
-static size_t annexb_start_code_len(const uint8_t *p, size_t remaining)
+static int find_annexb_start_code(const uint8_t *buf, size_t len, size_t from,
+                                  size_t *out_pos, size_t *out_sc_len)
 {
-    if (remaining >= 4u && p[0] == 0u && p[1] == 0u && p[2] == 0u && p[3] == 1u) {
-        return 4u;
+    /* Every Annex-B start code (`00 00 01` or `00 00 00 01`) ends with 0x01 at >= from + 2.
+     * Using memchr leverages glibc AArch64 NEON SIMD scanning instead of byte-by-byte loops. */
+    size_t search = from + 2u;
+    while (search < len) {
+        const uint8_t *hit = (const uint8_t *)memchr(buf + search, 0x01, len - search);
+        if (hit == NULL) {
+            return 0;
+        }
+        size_t idx = (size_t)(hit - buf);
+        if (buf[idx - 1u] == 0u && buf[idx - 2u] == 0u) {
+            if (idx >= from + 3u && buf[idx - 3u] == 0u) {
+                *out_pos = idx - 3u;
+                *out_sc_len = 4u;
+            } else {
+                *out_pos = idx - 2u;
+                *out_sc_len = 3u;
+            }
+            return 1;
+        }
+        search = idx + 1u;
     }
-    if (remaining >= 3u && p[0] == 0u && p[1] == 0u && p[2] == 1u) {
-        return 3u;
-    }
-    return 0u;
+    return 0;
 }
 
 int miro_ego_h264_has_idr(const unsigned char *data, size_t length)
@@ -228,13 +244,10 @@ int miro_ego_h264_has_idr(const unsigned char *data, size_t length)
         return 0;
     }
     size_t i = 0u;
-    while (i + 3u <= length) {
-        size_t sc = annexb_start_code_len(data + i, length - i);
-        if (sc == 0u) {
-            i += 1u;
-            continue;
-        }
-        size_t hdr = i + sc;
+    size_t pos = 0u;
+    size_t sc = 0u;
+    while (find_annexb_start_code(data, length, i, &pos, &sc)) {
+        size_t hdr = pos + sc;
         if (hdr < length && (data[hdr] & 0x1fu) == 5u) {
             return 1;
         }
@@ -249,13 +262,10 @@ int miro_ego_h265_has_idr(const unsigned char *data, size_t length)
         return 0;
     }
     size_t i = 0u;
-    while (i + 4u <= length) {
-        size_t sc = annexb_start_code_len(data + i, length - i);
-        if (sc == 0u) {
-            i += 1u;
-            continue;
-        }
-        size_t hdr = i + sc;
+    size_t pos = 0u;
+    size_t sc = 0u;
+    while (find_annexb_start_code(data, length, i, &pos, &sc)) {
+        size_t hdr = pos + sc;
         if (hdr + 1u < length) {
             uint8_t nal_type = (uint8_t)((data[hdr] >> 1) & 0x3fu);
             uint8_t temporal_id = (uint8_t)(data[hdr + 1u] & 0x07u);
@@ -295,27 +305,21 @@ int miro_ego_annexb_to_avcc(int hevc, const uint8_t *in, size_t in_len,
         *out_is_idr = 0;
     }
 
-    size_t i = 0u;
-    while (i + 3u <= in_len) {
-        size_t sc = annexb_start_code_len(in + i, in_len - i);
-        if (sc == 0u) {
-            i += 1u;
-            continue;
-        }
-        size_t hdr = i + sc;
+    size_t pos = 0u;
+    size_t sc = 0u;
+    if (!find_annexb_start_code(in, in_len, 0u, &pos, &sc)) {
+        return 0;
+    }
+    for (;;) {
+        size_t hdr = pos + sc;
         if (hdr >= in_len) {
             break;
         }
-        size_t next = hdr + 1u;
-        while (next + 3u <= in_len) {
-            if (annexb_start_code_len(in + next, in_len - next) != 0u) {
-                break;
-            }
-            next += 1u;
-        }
-        if (next + 3u > in_len) {
-            next = in_len;
-        }
+        size_t next_pos = in_len;
+        size_t next_sc = 0u;
+        int has_next = (hdr + 1u < in_len) &&
+                       find_annexb_start_code(in, in_len, hdr + 1u, &next_pos, &next_sc);
+        size_t next = has_next ? next_pos : in_len;
         size_t nal_len = next - hdr;
         if (nal_len > 0u) {
             if (!hevc) {
@@ -365,7 +369,11 @@ int miro_ego_annexb_to_avcc(int hevc, const uint8_t *in, size_t in_len,
                 }
             }
         }
-        i = next;
+        if (!has_next) {
+            break;
+        }
+        pos = next_pos;
+        sc = next_sc;
     }
     return 0;
 }

@@ -1,5 +1,6 @@
 #include "miro_ego_flac.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -49,26 +50,43 @@ static int fbuf_u16(flac_buf_t *b, uint16_t v)
     return 0;
 }
 
+static uint8_t flac_crc8_table[256];
+static uint16_t flac_crc16_table[256];
+static pthread_once_t flac_crc_tables_once = PTHREAD_ONCE_INIT;
+
+static void flac_crc_tables_init(void)
+{
+    for (unsigned int i = 0u; i < 256u; i += 1u) {
+        uint8_t c8 = (uint8_t)i;
+        for (int bit = 0; bit < 8; bit += 1) {
+            c8 = (c8 & 0x80u) ? (uint8_t)((c8 << 1) ^ 0x07u) : (uint8_t)(c8 << 1);
+        }
+        flac_crc8_table[i] = c8;
+
+        uint16_t c16 = (uint16_t)(i << 8);
+        for (int bit = 0; bit < 8; bit += 1) {
+            c16 = (c16 & 0x8000u) ? (uint16_t)((c16 << 1) ^ 0x8005u) : (uint16_t)(c16 << 1);
+        }
+        flac_crc16_table[i] = c16;
+    }
+}
+
 uint8_t miro_ego_flac_crc8(const uint8_t *data, size_t len)
 {
+    pthread_once(&flac_crc_tables_once, flac_crc_tables_init);
     uint8_t crc = 0u;
     for (size_t i = 0; i < len; i += 1u) {
-        crc ^= data[i];
-        for (int bit = 0; bit < 8; bit += 1) {
-            crc = (crc & 0x80u) ? (uint8_t)((crc << 1) ^ 0x07u) : (uint8_t)(crc << 1);
-        }
+        crc = flac_crc8_table[crc ^ data[i]];
     }
     return crc;
 }
 
 uint16_t miro_ego_flac_crc16(const uint8_t *data, size_t len)
 {
+    pthread_once(&flac_crc_tables_once, flac_crc_tables_init);
     uint16_t crc = 0u;
     for (size_t i = 0; i < len; i += 1u) {
-        crc ^= (uint16_t)data[i] << 8;
-        for (int bit = 0; bit < 8; bit += 1) {
-            crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x8005u) : (uint16_t)(crc << 1);
-        }
+        crc = (uint16_t)((crc << 8) ^ flac_crc16_table[(crc >> 8) ^ data[i]]);
     }
     return crc;
 }

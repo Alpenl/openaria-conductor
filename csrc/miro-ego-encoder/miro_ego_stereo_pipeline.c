@@ -230,14 +230,31 @@ static void fail(miro_ego_pipeline_t *pipeline, const char *format, ...)
     }
     pthread_mutex_unlock(&pipeline->error_lock);
     atomic_store(&pipeline->failed, 1);
-    if (pipeline->sync_cond_initialized) {
+    /* Lock each mutex around condvar broadcasts so concurrent waiters entering
+     * pthread_cond_wait() cannot miss the wakeup on failure (eliminates lost-wakeup stalls). */
+    if (pipeline->sync_lock_initialized && pipeline->sync_cond_initialized) {
+        pthread_mutex_lock(&pipeline->sync_lock);
+        pthread_cond_broadcast(&pipeline->sync_cond);
+        pthread_mutex_unlock(&pipeline->sync_lock);
+    } else if (pipeline->sync_cond_initialized) {
         pthread_cond_broadcast(&pipeline->sync_cond);
     }
-    if (pipeline->writer_space_cond_initialized) {
-        pthread_cond_broadcast(&pipeline->writer_space_cond);
-    }
-    if (pipeline->writer_cond_initialized) {
-        pthread_cond_broadcast(&pipeline->writer_cond);
+    if (pipeline->writer_lock_initialized) {
+        pthread_mutex_lock(&pipeline->writer_lock);
+        if (pipeline->writer_space_cond_initialized) {
+            pthread_cond_broadcast(&pipeline->writer_space_cond);
+        }
+        if (pipeline->writer_cond_initialized) {
+            pthread_cond_broadcast(&pipeline->writer_cond);
+        }
+        pthread_mutex_unlock(&pipeline->writer_lock);
+    } else {
+        if (pipeline->writer_space_cond_initialized) {
+            pthread_cond_broadcast(&pipeline->writer_space_cond);
+        }
+        if (pipeline->writer_cond_initialized) {
+            pthread_cond_broadcast(&pipeline->writer_cond);
+        }
     }
 }
 
@@ -816,6 +833,14 @@ static void *writer_thread_main(void *argument)
                 fail(pipeline, "fragment_write_failed: index=%d: %s",
                      job->index, strerror(errno));
             } else {
+#ifdef __linux__
+                /* Kick off async page-cache writeback on the freshly written fragment so SD I/O
+                 * overlaps with CPU SHA-256 hashing before durable_sync_fd() waits on completion. */
+                if (job->len > 0u) {
+                    (void)sync_file_range(fd, (off_t)job->frag_offset, (off_t)job->len,
+                                          SYNC_FILE_RANGE_WRITE);
+                }
+#endif
                 if (pipeline->stream_sha_init && job->len > 0u) {
                     miro_ego_sha256_update(&pipeline->stream_sha, job->data, job->len);
                     pipeline->stream_sha_bytes += (uint64_t)job->len;
@@ -1501,10 +1526,10 @@ static void *encoder_output_thread(void *argument)
             break;
         }
         ion_invalidate_range(buffer.vstream_buf.vir_ptr, (uint64_t)buffer.vstream_buf.size);
-        int key_frame = (pipeline->config.hevc ? miro_ego_h265_has_idr : miro_ego_h264_has_idr)(
-            buffer.vstream_buf.vir_ptr, (size_t)buffer.vstream_buf.size);
+        /* IDR detection is already performed in a single pass by miro_ego_annexb_to_avcc() in
+         * mux_combiner_thread_main(); skip the redundant full-frame Annex-B scan here. */
         int queued = miro_ego_packet_queue_push(&eye->packets, buffer.vstream_buf.vir_ptr,
-                                                (size_t)buffer.vstream_buf.size, key_frame);
+                                                (size_t)buffer.vstream_buf.size, 0);
         /* Release the VPU buffer before any filesystem operation can block. */
         int qret = hb_mm_mc_queue_output_buffer(eye->codec, &buffer, ENCODER_OUTPUT_TIMEOUT_MS);
         if (queued != 0) {
@@ -2307,6 +2332,8 @@ void miro_ego_pipeline_request_stop(miro_ego_pipeline_t *pipeline)
     if (pipeline == NULL) {
         return;
     }
+    /* Graceful stop sets `stopping` only; keep `abort_requested == 0` so split_thread_main's
+     * drain path (`respect_stopping = 0`) still retries transient VPU input backpressure instead
+     * of aborting mid-drain on SIGTERM. Hard abort uses miro_ego_pipeline_abort(). */
     atomic_store(&pipeline->stopping, 1);
-    atomic_store(&pipeline->abort_requested, 1);
 }
