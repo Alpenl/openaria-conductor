@@ -10,17 +10,21 @@ use super::types::{
 };
 use crate::recovery::StagingRecoveryManager;
 use crate::util::{is_canonical_session_relative_dir, now_rfc3339_utc};
-use crate::volume::VolumeAdmission;
+use crate::volume::{ReleasedMountObservation, VolumeAdmission};
 use crate::{RecoveryManager, RecoveryReport, StorageError, StorageResult, VolumeManager};
 use miro_ego_core::CoreError;
 use miro_ego_core::ids::is_valid_uuid_v7;
 use miro_ego_core::sys::clock::monotonic_ns;
-use miro_ego_core::sys::fs::{fstat, fsync_directory, open_directory_safe, read_bounded_json};
+use miro_ego_core::sys::fs::{
+    fstat, fsync_directory, is_exfat_or_msdos, open_directory_safe, read_bounded_json,
+};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -79,9 +83,12 @@ impl CaptureCoordinator {
         };
         let recordings_root = self.volume.paths().recordings_dir();
         let deleting_root = self.volume.paths().deleting_dir();
-        let root_dev = match open_directory_safe(&recordings_root) {
+        let (root_dev, on_exfat) = match open_directory_safe(&recordings_root) {
             Ok(dir) => match fstat(dir.as_raw_fd()) {
-                Ok(st) => st.st_dev,
+                Ok(st) => (
+                    st.st_dev,
+                    is_exfat_or_msdos(dir.as_raw_fd()).unwrap_or(false),
+                ),
                 Err(_) => return,
             },
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -89,23 +96,52 @@ impl CaptureCoordinator {
                     return;
                 };
                 match fstat(del_dir.as_raw_fd()) {
-                    Ok(st) => st.st_dev,
+                    Ok(st) => (
+                        st.st_dev,
+                        is_exfat_or_msdos(del_dir.as_raw_fd()).unwrap_or(false),
+                    ),
                     Err(_) => return,
                 }
             }
             Err(_) => return,
         };
 
+        // Pin `deleting_root` when present so a planted symlink at `.miro-ego/deleting`
+        // can never direct `remove_dir_all` outside the recording volume (`STO-03`).
+        let deleting_dir_safe = match open_directory_safe(&deleting_root) {
+            Ok(del_dir) => match fstat(del_dir.as_raw_fd()) {
+                Ok(st) if st.st_dev == root_dev => Ok(Some(del_dir)),
+                Ok(_) => Err("deleting directory crosses filesystem boundary"),
+                Err(_) => Err("failed to stat deleting directory"),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err("deleting directory failed symlink or open check"),
+        };
+
         let mut deleted_ids = Vec::with_capacity(intent.targets.len());
         let mut forgotten_rels = Vec::with_capacity(intent.targets.len());
         let mut failed_sessions = Vec::new();
-        for (sid, rel) in intent.targets {
+        let mut touched_date_parents: HashSet<PathBuf> = HashSet::new();
+        let mut encountered_transient_io_err = false;
+        let mut iter = intent.targets.into_iter();
+        while let Some((sid, rel)) = iter.next() {
+            let abort_remaining =
+                |failed: &mut Vec<FailedDeleteSession>,
+                 remaining: &mut std::vec::IntoIter<(String, String)>| {
+                    for (rem_sid, _) in remaining {
+                        failed.push(FailedDeleteSession {
+                            session_id: rem_sid,
+                            error: "aborted after earlier session deletion failure".to_owned(),
+                        });
+                    }
+                };
             if !is_valid_uuid_v7(&sid) || !is_canonical_session_relative_dir(&rel) {
                 failed_sessions.push(FailedDeleteSession {
                     session_id: sid,
                     error: "refusing to delete invalid pending delete target".to_owned(),
                 });
-                continue;
+                abort_remaining(&mut failed_sessions, &mut iter);
+                break;
             }
             let rec_dir = recordings_root.join(&rel);
             if let Some(parent) = rec_dir.parent()
@@ -116,7 +152,8 @@ impl CaptureCoordinator {
                     session_id: sid,
                     error: "parent date directory failed symlink or st_dev check".to_owned(),
                 });
-                continue;
+                abort_remaining(&mut failed_sessions, &mut iter);
+                break;
             }
             let rec_removed: bool;
             match fs::symlink_metadata(&rec_dir) {
@@ -126,7 +163,8 @@ impl CaptureCoordinator {
                             session_id: sid,
                             error: "session directory failed symlink or st_dev check".to_owned(),
                         });
-                        continue;
+                        abort_remaining(&mut failed_sessions, &mut iter);
+                        break;
                     }
                     match fs::remove_dir_all(&rec_dir) {
                         Ok(()) => {
@@ -134,18 +172,22 @@ impl CaptureCoordinator {
                             if let Some(parent) = rec_dir.parent()
                                 && parent != recordings_root
                             {
-                                let _ = fs::remove_dir(parent);
+                                touched_date_parents.insert(parent.to_path_buf());
                             }
                         }
                         Err(err) if err.kind() == io::ErrorKind::NotFound => {
                             rec_removed = true;
                         }
                         Err(err) => {
+                            if is_transient_delete_io_error(&err) {
+                                encountered_transient_io_err = true;
+                            }
                             failed_sessions.push(FailedDeleteSession {
                                 session_id: sid,
                                 error: format!("failed to remove session directory: {err}"),
                             });
-                            continue;
+                            abort_remaining(&mut failed_sessions, &mut iter);
+                            break;
                         }
                     }
                 }
@@ -153,68 +195,121 @@ impl CaptureCoordinator {
                     rec_removed = true;
                 }
                 Err(err) => {
+                    if is_transient_delete_io_error(&err) {
+                        encountered_transient_io_err = true;
+                    }
                     failed_sessions.push(FailedDeleteSession {
                         session_id: sid,
                         error: format!("failed to stat session directory: {err}"),
                     });
-                    continue;
+                    abort_remaining(&mut failed_sessions, &mut iter);
+                    break;
                 }
             }
 
-            let trash_dir = deleting_root.join(&sid);
-            match fs::symlink_metadata(&trash_dir) {
-                Ok(tmeta) => {
-                    if tmeta.file_type().is_symlink() || !tmeta.is_dir() || tmeta.dev() != root_dev
-                    {
-                        if rec_removed {
-                            forgotten_rels.push(rel);
-                        }
-                        failed_sessions.push(FailedDeleteSession {
-                            session_id: sid,
-                            error: "staged trash directory failed symlink or st_dev check"
-                                .to_owned(),
-                        });
-                        continue;
-                    }
-                    match fs::remove_dir_all(&trash_dir) {
-                        Ok(()) => {}
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                        Err(err) => {
+            if let Err(del_err_msg) = deleting_dir_safe {
+                if rec_removed {
+                    forgotten_rels.push(rel);
+                }
+                failed_sessions.push(FailedDeleteSession {
+                    session_id: sid,
+                    error: del_err_msg.to_owned(),
+                });
+                abort_remaining(&mut failed_sessions, &mut iter);
+                break;
+            }
+
+            if matches!(deleting_dir_safe, Ok(Some(_))) {
+                let trash_dir = deleting_root.join(&sid);
+                match fs::symlink_metadata(&trash_dir) {
+                    Ok(tmeta) => {
+                        if tmeta.file_type().is_symlink()
+                            || !tmeta.is_dir()
+                            || tmeta.dev() != root_dev
+                        {
                             if rec_removed {
                                 forgotten_rels.push(rel);
                             }
                             failed_sessions.push(FailedDeleteSession {
                                 session_id: sid,
-                                error: format!("failed to remove staged trash directory: {err}"),
+                                error: "staged trash directory failed symlink or st_dev check"
+                                    .to_owned(),
                             });
-                            continue;
+                            abort_remaining(&mut failed_sessions, &mut iter);
+                            break;
+                        }
+                        match fs::remove_dir_all(&trash_dir) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                            Err(err) => {
+                                if is_transient_delete_io_error(&err) {
+                                    encountered_transient_io_err = true;
+                                }
+                                if rec_removed {
+                                    forgotten_rels.push(rel);
+                                }
+                                failed_sessions.push(FailedDeleteSession {
+                                    session_id: sid,
+                                    error: format!(
+                                        "failed to remove staged trash directory: {err}"
+                                    ),
+                                });
+                                abort_remaining(&mut failed_sessions, &mut iter);
+                                break;
+                            }
                         }
                     }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    if rec_removed {
-                        forgotten_rels.push(rel);
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        if is_transient_delete_io_error(&err) {
+                            encountered_transient_io_err = true;
+                        }
+                        if rec_removed {
+                            forgotten_rels.push(rel);
+                        }
+                        failed_sessions.push(FailedDeleteSession {
+                            session_id: sid,
+                            error: format!("failed to stat staged trash directory: {err}"),
+                        });
+                        abort_remaining(&mut failed_sessions, &mut iter);
+                        break;
                     }
-                    failed_sessions.push(FailedDeleteSession {
-                        session_id: sid,
-                        error: format!("failed to stat staged trash directory: {err}"),
-                    });
-                    continue;
                 }
             }
 
             forgotten_rels.push(rel);
             deleted_ids.push(sid);
         }
-        if recordings_root.is_dir() {
+
+        let mut removed_any_parent = false;
+        for parent in &touched_date_parents {
+            match fs::remove_dir(parent) {
+                Ok(()) => {
+                    removed_any_parent = true;
+                }
+                Err(_) => {
+                    if !on_exfat {
+                        let _ = fsync_directory(parent);
+                    }
+                }
+            }
+        }
+        if (removed_any_parent || (on_exfat && !touched_date_parents.is_empty()))
+            && recordings_root.is_dir()
+        {
             let _ = fsync_directory(&recordings_root);
         }
-        if deleting_root.is_dir() {
+        if matches!(deleting_dir_safe, Ok(Some(_))) {
             let _ = fsync_directory(&deleting_root);
         }
         if !forgotten_rels.is_empty() && self.catalog.forget_paths(&forgotten_rels).is_err() {
             let _ = self.catalog.forget_paths_in_memory(&forgotten_rels);
+        }
+
+        // STO-10: On transient storage I/O errors, keep `pending_delete` intact on disk so the
+        // next startup/remount recovery retries instead of locking in a permanent partial failure.
+        if encountered_transient_io_err {
+            return;
         }
         let res = DeleteSessionsResult {
             schema: SESSION_DELETE_RESULT_SCHEMA.to_owned(),
@@ -222,7 +317,7 @@ impl CaptureCoordinator {
             failed_sessions,
         };
         if let Ok(json_val) = serde_json::to_value(&res) {
-            self.receipts.commit_delete_sessions_bundle(
+            let _ = self.receipts.commit_delete_sessions_bundle(
                 &intent.principal_id,
                 &intent.key,
                 &intent.request_hash,
@@ -700,6 +795,35 @@ impl CaptureCoordinator {
         if !matches!(phase, CapturePhase::Recording | CapturePhase::Paused) {
             if !busy_for_ops && phase != CapturePhase::Closing {
                 if phase == CapturePhase::Failed || volume_released {
+                    // STO-06: While `volume_released == true`, monitor unmount/remount strictly
+                    // via `/proc/self/mountinfo` without opening `/data`, preventing kernel
+                    // directory-FD `EBUSY` races with `umount /data` during `SafeSwap`.
+                    if volume_released {
+                        let old_mnt = released_sig.as_ref().map(|(_, _, m)| m.as_str());
+                        match self.volume.observe_released_mount(old_mnt) {
+                            ReleasedMountObservation::Mounted { mount_identity } => {
+                                let same_released_mount = !saw_unmount
+                                    && old_mnt.is_some_and(|old| old == mount_identity);
+                                if same_released_mount {
+                                    return Ok(ReserveEnforcementOutcome::Healthy);
+                                }
+                                // Mount ID changed or returned after unmount: fall through to
+                                // probe + re-admit the new mount generation below.
+                            }
+                            ReleasedMountObservation::Unmounted => {
+                                if let Ok(mut guard) = self.state.lock() {
+                                    guard.saw_unmount_since_release = true;
+                                    guard.recovery_failure_streak = 0;
+                                    guard.next_recovery_retry_at = None;
+                                }
+                                return Ok(ReserveEnforcementOutcome::Healthy);
+                            }
+                            ReleasedMountObservation::Unsupported => {
+                                // Non-mountpoint test/mock probe: fall through to `probe_raw_volume`.
+                            }
+                        }
+                    }
+
                     match self.volume.probe_raw_volume() {
                         Some(cap) if cap.mounted && cap.writable && !cap.read_only => {
                             let mount_id_or_dev_changed = match &released_sig {
@@ -832,4 +956,24 @@ impl CaptureCoordinator {
             reason: reserve.message,
         })
     }
+}
+
+/// Classify storage I/O errors that are potentially transient across a remount/retry so
+/// `finish_pending_delete_intent` keeps `pending_delete` intact on disk rather than locking
+/// in a partial failure receipt (STO-10).
+fn is_transient_delete_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ENOSPC
+                | libc::EROFS
+                | libc::EIO
+                | libc::EDQUOT
+                | libc::EACCES
+                | libc::EBUSY
+                | libc::ESTALE
+                | libc::ENODEV
+                | libc::EAGAIN
+        )
+    )
 }

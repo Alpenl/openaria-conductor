@@ -286,10 +286,10 @@ pub trait RecoveryManager: Send + Sync {
 
 // Convenient top-level re-exports for downstream crates (`miro-ego-api`, `miro-ego-cli`).
 pub use artifact_io::{
-    ByteRange, ManifestArtifactDescriptor, OpenedManifest, VerifiedArtifactFile, open_manifest,
-    open_verified_artifact, open_verified_artifact_checked_with_lease,
-    open_verified_artifact_checked_with_volume, open_verified_artifact_with_lease,
-    parse_single_byte_range,
+    ByteRange, DEFAULT_MAX_READ_RANGE_BYTES, ManifestArtifactDescriptor, OpenedManifest,
+    VerifiedArtifactFile, open_manifest, open_verified_artifact,
+    open_verified_artifact_checked_with_lease, open_verified_artifact_checked_with_volume,
+    open_verified_artifact_with_lease, parse_single_byte_range,
 };
 pub use audit::{ApiAuditEvent, AuditConfig, AuditLogger, AuditWriteTarget, BoundedRingBuffer};
 pub use catalog::{
@@ -308,12 +308,13 @@ pub use coordinator::{
     RetainedUnsuccessfulSessionResource, RuntimeObservation, SafeSwapReceipt,
     SafeSwapReceiptResource, StopReason, TakeRequest,
 };
-pub use logs::{LogFileEntry, LogList, LogStore, OpenedLogFile};
+pub use logs::{DEFAULT_MAX_LOG_READ_RANGE_BYTES, LogFileEntry, LogList, LogStore, OpenedLogFile};
 pub use recovery::{
     DetailedRecoveryReport, RecoveryDefaults, RecoveryItemOutcome, StagingRecoveryManager,
 };
 pub use util::VolumeHandleLease;
 pub use volume::{
     CaptureStorageBudget, ExfatVolumeManager, FsCapacity, PhysicalVolumeIdentity, PosixVolumeProbe,
-    ReserveStatus, VolumeAdmission, VolumeMetadata, VolumePolicy, VolumeProbe,
+    ReleasedMountObservation, ReserveStatus, VolumeAdmission, VolumeMetadata, VolumePolicy,
+    VolumeProbe,
 };

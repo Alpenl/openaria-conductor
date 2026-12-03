@@ -216,6 +216,7 @@ impl DataVolumePaths {
             self.hidden_meta_dir(),
             self.index_dir(),
             self.staging_dir(),
+            self.deleting_dir(),
             self.quarantine_dir(),
             self.audit_dir(),
             self.receipts_dir(),
@@ -313,6 +314,7 @@ mod tests {
         assert!(volume.hidden_meta_dir().is_dir());
         assert!(volume.index_dir().is_dir());
         assert!(volume.staging_dir().is_dir());
+        assert!(volume.deleting_dir().is_dir());
         assert!(volume.quarantine_dir().is_dir());
         assert!(volume.audit_dir().is_dir());
         assert!(volume.receipts_dir().is_dir());

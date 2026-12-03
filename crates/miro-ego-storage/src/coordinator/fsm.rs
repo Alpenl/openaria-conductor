@@ -690,11 +690,11 @@ impl CaptureCoordinator {
                 IdempotencyReplayPolicy::Skip
             };
         }
-        match self.volume.read_metadata() {
-            Ok(meta) => {
-                if !self.receipts.matches_bound_volume(&meta.volume_id) {
+        match self.volume.read_volume_id_cached() {
+            Ok(volume_id) => {
+                if !self.receipts.matches_bound_volume(&volume_id) {
                     let writable = self.volume.is_mounted_and_writable();
-                    self.receipts.bind_volume(Some(&meta.volume_id), writable);
+                    self.receipts.bind_volume(Some(&volume_id), writable);
                 }
                 IdempotencyReplayPolicy::Allow { disk_allowed: true }
             }
@@ -929,24 +929,50 @@ impl CaptureCoordinator {
             .lock()
             .map_err(|_| StorageError::Core(CoreError::poisoned("timer_write_lock")))?;
 
-        {
-            let mut guard = self
+        // STO-15: Check idle state briefly, then perform atomic disk write + fsync OUTSIDE
+        // `self.state.lock()` so `capture_status()` / SSE polls never stall on disk I/O.
+        let prev_settings = {
+            let guard = self
                 .state
                 .lock()
                 .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
             if guard.is_busy_for_ops() || guard.phase == CapturePhase::Closing {
                 return Err(guard.busy_error("change capture timer settings"));
             }
-            if let Some(path) = &self.config.timer_settings_path {
-                let mut bytes = serde_json::to_vec_pretty(&new_settings).map_err(|err| {
-                    StorageError::invalid_input("timer_encode_failed", err.to_string())
-                })?;
-                bytes.push(b'\n');
-                write_bytes_atomic(path, &bytes, 0o640, true).map_err(|err| {
-                    StorageError::io("timer_save_failed", "persist capture timer settings", err)
-                })?;
+            guard.timer_settings
+        };
+
+        if let Some(path) = &self.config.timer_settings_path {
+            let mut bytes = serde_json::to_vec_pretty(&new_settings).map_err(|err| {
+                StorageError::invalid_input("timer_encode_failed", err.to_string())
+            })?;
+            bytes.push(b'\n');
+            write_bytes_atomic(path, &bytes, 0o640, true).map_err(|err| {
+                StorageError::io("timer_save_failed", "persist capture timer settings", err)
+            })?;
+        }
+
+        let commit_res: StorageResult<()> = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
+            if guard.is_busy_for_ops() || guard.phase == CapturePhase::Closing {
+                Err(guard.busy_error("change capture timer settings"))
+            } else {
+                guard.timer_settings = new_settings;
+                Ok(())
             }
-            guard.timer_settings = new_settings;
+        };
+        if let Err(err) = commit_res {
+            // Capture started while we were persisting: restore prior settings on disk.
+            if let Some(path) = &self.config.timer_settings_path
+                && let Ok(mut prev_bytes) = serde_json::to_vec_pretty(&prev_settings)
+            {
+                prev_bytes.push(b'\n');
+                let _ = write_bytes_atomic(path, &prev_bytes, 0o640, true);
+            }
+            return Err(err);
         }
 
         self.get_capture_timer()
@@ -2672,7 +2698,11 @@ mod tests {
             _device_id: u64,
         ) -> crate::volume::PhysicalVolumeIdentity {
             self.physical_probes.fetch_add(1, Ordering::SeqCst);
-            crate::volume::PhysicalVolumeIdentity::default()
+            crate::volume::PhysicalVolumeIdentity {
+                label: Some(miro_ego_core::paths::RECORDING_VOLUME_LABEL.to_owned()),
+                uuid: None,
+                partuuid: None,
+            }
         }
     }
 

@@ -16,6 +16,7 @@ use crate::artifact_io::{
     extract_all_manifest_artifacts, open_manifest_in_dir, open_pinned_directory,
     open_relative_regular_in_dir, unique_downloadable_artifact_bytes,
 };
+use crate::recovery::sweep_control_markers_best_effort_pinned;
 use crate::util::{
     UNKNOWN_DATE_DIR_NAME, base64url_decode, base64url_encode, crc32_ieee,
     is_canonical_session_relative_dir, is_date_dir_name, now_rfc3339_utc, parse_rfc3339_utc_nanos,
@@ -26,6 +27,7 @@ use crate::{
     CATALOG_WAL_V2_MAGIC, CatalogEntry, SessionCatalog, SessionState, StorageError, StorageResult,
 };
 use miro_ego_core::CoreError;
+use miro_ego_core::artifact_verify::is_valid_media_type;
 use miro_ego_core::ids::{is_valid_sha256, is_valid_uuid_v4, is_valid_uuid_v7, new_uuid_v4};
 use miro_ego_core::locks::{FlockGuard, LockMode, acquire_flock};
 use miro_ego_core::paths::DataVolumePaths;
@@ -56,6 +58,8 @@ pub const MAX_PAGE_LIMIT: usize = 200;
 /// Hard cap for `/data/.miro-ego/index/catalog.bin` (16 MiB).
 pub const MAX_CATALOG_BIN_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_CATALOG_WAL_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum permitted encoded pagination cursor token length in bytes (STO-11).
+pub const MAX_CURSOR_TOKEN_LEN: usize = 1024;
 const CATALOG_HEADER_BYTES: usize = 20;
 const CATALOG_WAL_V2_HEADER_BYTES: usize = 16;
 const READONLY_FLOCK_RETRY_TIMEOUT: Duration = Duration::from_millis(250);
@@ -248,6 +252,122 @@ struct CatalogSnapshotPayload {
     diagnostics: Vec<DiagnosticRecord>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ManifestStatSig {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    exfat: bool,
+}
+
+impl ManifestStatSig {
+    fn from_stat(st: &libc::stat, exfat: bool) -> Option<Self> {
+        let size = u64::try_from(st.st_size).ok()?;
+        let mtime_ns = i128::from(st.st_mtime) * 1_000_000_000 + i128::from(st.st_mtime_nsec);
+        let ctime_ns = i128::from(st.st_ctime) * 1_000_000_000 + i128::from(st.st_ctime_nsec);
+        Some(Self {
+            dev: st.st_dev,
+            ino: if exfat { 0 } else { st.st_ino },
+            size,
+            mtime_ns,
+            ctime_ns,
+            exfat,
+        })
+    }
+}
+
+fn xor_digest(acc: &mut [u8; 32], val: &[u8; 32]) {
+    for (a, b) in acc.iter_mut().zip(val.iter()) {
+        *a ^= *b;
+    }
+}
+
+fn feed_hash_str(h: &mut Sha256, s: &str) {
+    h.update((s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn feed_hash_opt_str(h: &mut Sha256, s: Option<&str>) {
+    match s {
+        Some(v) => {
+            h.update([1_u8]);
+            feed_hash_str(h, v);
+        }
+        None => h.update([0_u8]),
+    }
+}
+
+fn hash_indexed_session(entry: &IndexedSession) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"miro-ego.catalog-entry.v1\0");
+    feed_hash_str(&mut hasher, &entry.session_id);
+    feed_hash_str(&mut hasher, &entry.take_id);
+    hasher.update(entry.take_sequence.to_le_bytes());
+    feed_hash_opt_str(&mut hasher, entry.continuation_of.as_deref());
+    feed_hash_str(&mut hasher, &entry.relative_dir);
+    feed_hash_str(&mut hasher, &entry.display_name);
+    feed_hash_str(&mut hasher, &entry.device.device_id);
+    feed_hash_str(&mut hasher, &entry.device.device_label);
+    feed_hash_str(&mut hasher, &entry.started_at);
+    feed_hash_str(&mut hasher, &entry.ended_at);
+    hasher.update(entry.duration_seconds.to_bits().to_le_bytes());
+    hasher.update(entry.total_bytes.to_le_bytes());
+    hasher.update([entry.recovered_prefix as u8]);
+    feed_hash_str(&mut hasher, &entry.manifest_sha256);
+    match &entry.verification {
+        Some(ver) => {
+            hasher.update([1_u8]);
+            feed_hash_str(&mut hasher, &ver.actor);
+            feed_hash_str(&mut hasher, &ver.verdict);
+            feed_hash_str(&mut hasher, &ver.verified_at);
+            feed_hash_str(&mut hasher, &ver.manifest_sha256);
+            hasher.update((ver.diagnostics.len() as u64).to_le_bytes());
+            for d in &ver.diagnostics {
+                feed_hash_str(&mut hasher, &d.code);
+                feed_hash_str(&mut hasher, &d.summary);
+            }
+        }
+        None => hasher.update([0_u8]),
+    }
+    hasher.finalize().into()
+}
+
+fn hash_diagnostic(path: &str, diag: &SessionDiscoveryDiagnostic) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"miro-ego.catalog-diag.v1\0");
+    feed_hash_str(&mut hasher, path);
+    feed_hash_str(&mut hasher, &diag.quarantine_id);
+    let code_tag: u8 = match diag.code {
+        DiscoveryDiagnosticCode::ManifestUnreadable => 1,
+        DiscoveryDiagnosticCode::UnsupportedSchema => 2,
+        DiscoveryDiagnosticCode::ManifestInvalid => 3,
+        DiscoveryDiagnosticCode::ManifestNotSealed => 4,
+    };
+    hasher.update([code_tag]);
+    feed_hash_str(&mut hasher, &diag.observed_at);
+    feed_hash_str(&mut hasher, &diag.message);
+    hasher.finalize().into()
+}
+
+fn cmp_session_order(
+    a_id: &str,
+    a_utc: Option<i128>,
+    a_started: &str,
+    b_id: &str,
+    b_utc: Option<i128>,
+    b_started: &str,
+) -> std::cmp::Ordering {
+    match (b_utc, a_utc) {
+        (Some(bn), Some(an)) => bn.cmp(&an),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b_started.cmp(a_started),
+    }
+    .then_with(|| b_id.cmp(a_id))
+}
+
 /// In-memory index protected by `RwLock` inside [`BinarySessionCatalog`].
 #[derive(Debug, Clone, Default)]
 pub struct CatalogIndex {
@@ -255,16 +375,41 @@ pub struct CatalogIndex {
     catalog_revision: String,
     by_id: HashMap<String, IndexedSession>,
     by_path: HashMap<String, String>,
+    by_continuation_of: HashMap<String, Vec<String>>,
     started_at_ns: HashMap<String, Option<i128>>,
     sorted_ids: Vec<String>,
+    entry_hashes: HashMap<String, [u8; 32]>,
+    entries_xor_digest: [u8; 32],
     diagnostics_by_path: BTreeMap<String, SessionDiscoveryDiagnostic>,
+    diagnostic_hashes: HashMap<String, [u8; 32]>,
+    diagnostics_xor_digest: [u8; 32],
+    manifest_stat_cache: HashMap<String, ManifestStatSig>,
 }
 
 impl CatalogIndex {
     fn new_empty() -> Self {
         let mut idx = Self::default();
-        idx.recompute_revision();
+        idx.finalize_revision_string();
         idx
+    }
+
+    fn finalize_revision_string(&mut self) {
+        let mut hasher = Sha256::new();
+        hasher.update(b"miro-ego.catalog-revision.v2\0");
+        hasher.update(self.revision_seq.to_le_bytes());
+        hasher.update((self.by_id.len() as u64).to_le_bytes());
+        hasher.update(self.entries_xor_digest);
+        hasher.update((self.diagnostics_by_path.len() as u64).to_le_bytes());
+        hasher.update(self.diagnostics_xor_digest);
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(7 + 64);
+        hex.push_str("sha256:");
+        for b in digest {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            hex.push(HEX[(b >> 4) as usize] as char);
+            hex.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        self.catalog_revision = hex;
     }
 
     fn rebuild_sorted_cache(&mut self) {
@@ -279,109 +424,212 @@ impl CatalogIndex {
         ids.sort_by(|a_id, b_id| {
             let a_utc = self.started_at_ns.get(a_id).copied().flatten();
             let b_utc = self.started_at_ns.get(b_id).copied().flatten();
-            match (b_utc, a_utc) {
-                (Some(bn), Some(an)) => bn.cmp(&an),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => {
-                    let a_str = self
-                        .by_id
-                        .get(a_id)
-                        .map(|e| e.started_at.as_str())
-                        .unwrap_or("");
-                    let b_str = self
-                        .by_id
-                        .get(b_id)
-                        .map(|e| e.started_at.as_str())
-                        .unwrap_or("");
-                    b_str.cmp(a_str)
-                }
-            }
-            .then_with(|| b_id.cmp(a_id))
+            let a_str = self
+                .by_id
+                .get(a_id)
+                .map(|e| e.started_at.as_str())
+                .unwrap_or("");
+            let b_str = self
+                .by_id
+                .get(b_id)
+                .map(|e| e.started_at.as_str())
+                .unwrap_or("");
+            cmp_session_order(a_id, a_utc, a_str, b_id, b_utc, b_str)
         });
         self.sorted_ids = ids;
     }
 
     fn recompute_revision(&mut self) {
         self.rebuild_sorted_cache();
-        // Stream compact canonical fields directly into SHA-256 without allocating an O(N)
-        // `serde_json::Value` tree + JSON buffer under the catalog write lock.
-        let mut hasher = Sha256::new();
-        hasher.update(b"miro-ego.catalog-revision.v1\0");
-        hasher.update(self.revision_seq.to_le_bytes());
-        hasher.update((self.sorted_ids.len() as u64).to_le_bytes());
-        let feed_str = |h: &mut Sha256, s: &str| {
-            h.update((s.len() as u64).to_le_bytes());
-            h.update(s.as_bytes());
-        };
-        let feed_opt_str = |h: &mut Sha256, s: Option<&str>| match s {
-            Some(v) => {
-                h.update([1_u8]);
-                feed_str(h, v);
+        self.by_continuation_of.clear();
+        self.entry_hashes.clear();
+        self.entries_xor_digest = [0_u8; 32];
+        for (sid, entry) in &self.by_id {
+            if let Some(parent_id) = &entry.continuation_of {
+                self.by_continuation_of
+                    .entry(parent_id.clone())
+                    .or_default()
+                    .push(sid.clone());
             }
-            None => h.update([0_u8]),
-        };
-        for sid in &self.sorted_ids {
-            if let Some(entry) = self.by_id.get(sid) {
-                feed_str(&mut hasher, &entry.session_id);
-                feed_str(&mut hasher, &entry.take_id);
-                hasher.update(entry.take_sequence.to_le_bytes());
-                feed_opt_str(&mut hasher, entry.continuation_of.as_deref());
-                feed_str(&mut hasher, &entry.relative_dir);
-                feed_str(&mut hasher, &entry.display_name);
-                feed_str(&mut hasher, &entry.device.device_id);
-                feed_str(&mut hasher, &entry.device.device_label);
-                feed_str(&mut hasher, &entry.started_at);
-                feed_str(&mut hasher, &entry.ended_at);
-                hasher.update(entry.duration_seconds.to_bits().to_le_bytes());
-                hasher.update(entry.total_bytes.to_le_bytes());
-                hasher.update([entry.recovered_prefix as u8]);
-                feed_str(&mut hasher, &entry.manifest_sha256);
-                match &entry.verification {
-                    Some(ver) => {
-                        hasher.update([1_u8]);
-                        feed_str(&mut hasher, &ver.actor);
-                        feed_str(&mut hasher, &ver.verdict);
-                        feed_str(&mut hasher, &ver.verified_at);
-                        feed_str(&mut hasher, &ver.manifest_sha256);
-                        hasher.update((ver.diagnostics.len() as u64).to_le_bytes());
-                        for d in &ver.diagnostics {
-                            feed_str(&mut hasher, &d.code);
-                            feed_str(&mut hasher, &d.summary);
-                        }
-                    }
-                    None => hasher.update([0_u8]),
-                }
-            }
+            let h = hash_indexed_session(entry);
+            xor_digest(&mut self.entries_xor_digest, &h);
+            self.entry_hashes.insert(sid.clone(), h);
         }
-        hasher.update((self.diagnostics_by_path.len() as u64).to_le_bytes());
+        for children in self.by_continuation_of.values_mut() {
+            children.sort();
+        }
+        self.diagnostic_hashes.clear();
+        self.diagnostics_xor_digest = [0_u8; 32];
         for (path, diag) in &self.diagnostics_by_path {
-            feed_str(&mut hasher, path);
-            feed_str(&mut hasher, &diag.quarantine_id);
-            let code_tag: u8 = match diag.code {
-                DiscoveryDiagnosticCode::ManifestUnreadable => 1,
-                DiscoveryDiagnosticCode::UnsupportedSchema => 2,
-                DiscoveryDiagnosticCode::ManifestInvalid => 3,
-                DiscoveryDiagnosticCode::ManifestNotSealed => 4,
-            };
-            hasher.update([code_tag]);
-            feed_str(&mut hasher, &diag.observed_at);
-            feed_str(&mut hasher, &diag.message);
+            let h = hash_diagnostic(path, diag);
+            xor_digest(&mut self.diagnostics_xor_digest, &h);
+            self.diagnostic_hashes.insert(path.clone(), h);
         }
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(7 + 64);
-        hex.push_str("sha256:");
-        for b in digest {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            hex.push(HEX[(b >> 4) as usize] as char);
-            hex.push(HEX[(b & 0x0f) as usize] as char);
-        }
-        self.catalog_revision = hex;
+        self.finalize_revision_string();
     }
 
     fn bump_revision(&mut self) {
         self.revision_seq = self.revision_seq.saturating_add(1);
-        self.recompute_revision();
+        self.finalize_revision_string();
+    }
+
+    fn add_continuation_index(&mut self, parent_id: &str, child_id: &str) {
+        let list = self
+            .by_continuation_of
+            .entry(parent_id.to_owned())
+            .or_default();
+        if let Err(pos) = list.binary_search_by(|s| s.as_str().cmp(child_id)) {
+            list.insert(pos, child_id.to_owned());
+        }
+    }
+
+    fn remove_continuation_index(&mut self, parent_id: &str, child_id: &str) {
+        if let Some(list) = self.by_continuation_of.get_mut(parent_id) {
+            if let Ok(pos) = list.binary_search_by(|s| s.as_str().cmp(child_id)) {
+                list.remove(pos);
+            } else if let Some(pos) = list.iter().position(|s| s == child_id) {
+                list.remove(pos);
+            }
+            if list.is_empty() {
+                self.by_continuation_of.remove(parent_id);
+            }
+        }
+    }
+
+    fn insert_sorted_id(&mut self, sid: &str, utc: Option<i128>, started: &str) {
+        let pos = self
+            .sorted_ids
+            .binary_search_by(|existing_id| {
+                let ex_utc = self.started_at_ns.get(existing_id).copied().flatten();
+                let ex_str = self
+                    .by_id
+                    .get(existing_id)
+                    .map(|e| e.started_at.as_str())
+                    .unwrap_or("");
+                cmp_session_order(existing_id, ex_utc, ex_str, sid, utc, started)
+            })
+            .unwrap_or_else(|idx| idx);
+        if self.sorted_ids.get(pos).map(String::as_str) != Some(sid) {
+            self.sorted_ids.insert(pos, sid.to_owned());
+        }
+    }
+
+    fn remove_sorted_id(&mut self, sid: &str, utc: Option<i128>, started: &str) {
+        if let Ok(pos) = self.sorted_ids.binary_search_by(|existing_id| {
+            if existing_id == sid {
+                return std::cmp::Ordering::Equal;
+            }
+            let ex_utc = self.started_at_ns.get(existing_id).copied().flatten();
+            let ex_str = self
+                .by_id
+                .get(existing_id)
+                .map(|e| e.started_at.as_str())
+                .unwrap_or("");
+            cmp_session_order(existing_id, ex_utc, ex_str, sid, utc, started)
+        }) {
+            self.sorted_ids.remove(pos);
+        } else if let Some(pos) = self.sorted_ids.iter().position(|id| id == sid) {
+            self.sorted_ids.remove(pos);
+        }
+    }
+
+    fn remove_diagnostic_incremental(&mut self, rel: &str) -> bool {
+        let removed = self.diagnostics_by_path.remove(rel).is_some();
+        if let Some(old_h) = self.diagnostic_hashes.remove(rel) {
+            xor_digest(&mut self.diagnostics_xor_digest, &old_h);
+        }
+        removed
+    }
+
+    fn upsert_entry_incremental(&mut self, entry: IndexedSession) {
+        self.remove_diagnostic_incremental(&entry.relative_dir);
+        let sid = entry.session_id.clone();
+        if let Some(prev_sid) = self.by_path.get(&entry.relative_dir).cloned()
+            && prev_sid != sid
+        {
+            self.remove_path_incremental(&entry.relative_dir);
+        }
+        let new_utc = parse_rfc3339_utc_nanos(&entry.started_at);
+        let new_hash = hash_indexed_session(&entry);
+
+        if let Some(old) = self.by_id.remove(&sid) {
+            let old_utc = self.started_at_ns.get(&sid).copied().flatten();
+            if old.relative_dir != entry.relative_dir {
+                self.by_path.remove(&old.relative_dir);
+                self.manifest_stat_cache.remove(&old.relative_dir);
+            }
+            if old.continuation_of != entry.continuation_of {
+                if let Some(old_parent) = old.continuation_of.as_deref() {
+                    self.remove_continuation_index(old_parent, &sid);
+                }
+                if let Some(new_parent) = entry.continuation_of.as_deref() {
+                    self.add_continuation_index(new_parent, &sid);
+                }
+            }
+            if let Some(old_h) = self.entry_hashes.insert(sid.clone(), new_hash) {
+                xor_digest(&mut self.entries_xor_digest, &old_h);
+            }
+            xor_digest(&mut self.entries_xor_digest, &new_hash);
+
+            let order_changed = old.started_at != entry.started_at || old_utc != new_utc;
+            if order_changed {
+                self.remove_sorted_id(&sid, old_utc, &old.started_at);
+            }
+            self.started_at_ns.insert(sid.clone(), new_utc);
+            self.by_path.insert(entry.relative_dir.clone(), sid.clone());
+            let started_clone = entry.started_at.clone();
+            self.by_id.insert(sid.clone(), entry);
+            if order_changed {
+                self.insert_sorted_id(&sid, new_utc, &started_clone);
+            }
+        } else {
+            if let Some(new_parent) = entry.continuation_of.as_deref() {
+                self.add_continuation_index(new_parent, &sid);
+            }
+            self.entry_hashes.insert(sid.clone(), new_hash);
+            xor_digest(&mut self.entries_xor_digest, &new_hash);
+            self.started_at_ns.insert(sid.clone(), new_utc);
+            self.by_path.insert(entry.relative_dir.clone(), sid.clone());
+            let started_clone = entry.started_at.clone();
+            self.by_id.insert(sid.clone(), entry);
+            self.insert_sorted_id(&sid, new_utc, &started_clone);
+        }
+    }
+
+    fn set_verification_incremental(
+        &mut self,
+        session_id: &str,
+        verification: Option<GatewayVerification>,
+    ) -> bool {
+        let Some(entry) = self.by_id.get_mut(session_id) else {
+            return false;
+        };
+        entry.verification = verification;
+        let new_hash = hash_indexed_session(entry);
+        if let Some(old_h) = self.entry_hashes.insert(session_id.to_owned(), new_hash) {
+            xor_digest(&mut self.entries_xor_digest, &old_h);
+        }
+        xor_digest(&mut self.entries_xor_digest, &new_hash);
+        true
+    }
+
+    fn remove_path_incremental(&mut self, rel: &str) -> bool {
+        self.manifest_stat_cache.remove(rel);
+        let mut changed = self.remove_diagnostic_incremental(rel);
+        if let Some(sid) = self.by_path.remove(rel)
+            && let Some(old) = self.by_id.remove(&sid)
+        {
+            let old_utc = self.started_at_ns.remove(&sid).flatten();
+            self.remove_sorted_id(&sid, old_utc, &old.started_at);
+            if let Some(parent_id) = old.continuation_of.as_deref() {
+                self.remove_continuation_index(parent_id, &sid);
+            }
+            if let Some(old_h) = self.entry_hashes.remove(&sid) {
+                xor_digest(&mut self.entries_xor_digest, &old_h);
+            }
+            changed = true;
+        }
+        changed
     }
 
     fn sorted_sessions(&self) -> Vec<&IndexedSession> {
@@ -400,13 +648,14 @@ impl CatalogIndex {
         items.sort_by(|a, b| {
             let a_utc = parse_rfc3339_utc_nanos(&a.started_at);
             let b_utc = parse_rfc3339_utc_nanos(&b.started_at);
-            match (b_utc, a_utc) {
-                (Some(bn), Some(an)) => bn.cmp(&an),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => b.started_at.cmp(&a.started_at),
-            }
-            .then_with(|| b.session_id.cmp(&a.session_id))
+            cmp_session_order(
+                &a.session_id,
+                a_utc,
+                &a.started_at,
+                &b.session_id,
+                b_utc,
+                &b.started_at,
+            )
         });
         items
     }
@@ -429,30 +678,17 @@ impl CatalogIndex {
     fn apply_wal_mutation_in_place(&mut self, op: WalMutation) {
         match op {
             WalMutation::Admit(entry) => {
-                self.diagnostics_by_path.remove(&entry.relative_dir);
-                self.by_path
-                    .insert(entry.relative_dir.clone(), entry.session_id.clone());
-                self.started_at_ns.insert(
-                    entry.session_id.clone(),
-                    parse_rfc3339_utc_nanos(&entry.started_at),
-                );
-                self.by_id.insert(entry.session_id.clone(), entry);
+                self.upsert_entry_incremental(entry);
             }
             WalMutation::SetVerification {
                 session_id,
                 verification,
             } => {
-                if let Some(entry) = self.by_id.get_mut(&session_id) {
-                    entry.verification = verification;
-                }
+                let _ = self.set_verification_incremental(&session_id, verification);
             }
             WalMutation::ForgetPaths(paths) => {
                 for rel in paths {
-                    if let Some(sid) = self.by_path.remove(&rel) {
-                        self.by_id.remove(&sid);
-                        self.started_at_ns.remove(&sid);
-                    }
-                    self.diagnostics_by_path.remove(&rel);
+                    let _ = self.remove_path_incremental(&rel);
                 }
             }
         }
@@ -551,9 +787,15 @@ impl CatalogIndex {
             catalog_revision: String::new(),
             by_id: HashMap::with_capacity(payload.entries.len()),
             by_path: HashMap::with_capacity(payload.entries.len()),
+            by_continuation_of: HashMap::new(),
             started_at_ns: HashMap::with_capacity(payload.entries.len()),
             sorted_ids: Vec::with_capacity(payload.entries.len()),
+            entry_hashes: HashMap::with_capacity(payload.entries.len()),
+            entries_xor_digest: [0_u8; 32],
             diagnostics_by_path: BTreeMap::new(),
+            diagnostic_hashes: HashMap::with_capacity(payload.diagnostics.len()),
+            diagnostics_xor_digest: [0_u8; 32],
+            manifest_stat_cache: HashMap::new(),
         };
         for entry in payload.entries {
             validate_indexed_session_record(&entry)?;
@@ -698,7 +940,7 @@ impl BinarySessionCatalog {
             wal_ops: AtomicUsize::new(0),
             index: RwLock::new(CatalogIndex::new_empty()),
         };
-        let _flock = catalog.try_acquire_index_flock(LockMode::Exclusive);
+        let _flock = catalog.acquire_index_flock(LockMode::Exclusive)?;
         let _ = sweep_stale_atomic_temps(&catalog.paths.index_dir());
         let loaded_res = catalog.load_snapshot_and_wal_from_disk(true);
         drop(_flock);
@@ -742,25 +984,33 @@ impl BinarySessionCatalog {
                 wal_ops: AtomicUsize::new(0),
                 index: RwLock::new(CatalogIndex::new_empty()),
             };
-            let _flock = catalog.try_acquire_index_flock(LockMode::Shared);
-            if let Ok((loaded, wal_count, torn_wal)) =
-                catalog.load_snapshot_and_wal_from_disk(false)
-                && !torn_wal
-                && loaded.diagnostics_by_path.is_empty()
-                && recordings_tree_matches_index(&paths.recordings_dir(), &loaded)
-            {
-                drop(_flock);
-                catalog.mark_mount_dirty();
-                catalog.wal_ops.store(wal_count, Ordering::Release);
-                let wrote = if let Ok(mut guard) = catalog.index.write() {
-                    *guard = loaded;
-                    true
-                } else {
-                    false
-                };
-                if wrote {
-                    return Ok((catalog, true));
+            match catalog.acquire_index_flock(LockMode::Shared) {
+                Ok(_flock) => {
+                    if let Ok((loaded, wal_count, torn_wal)) =
+                        catalog.load_snapshot_and_wal_from_disk(false)
+                        && !torn_wal
+                        && loaded.diagnostics_by_path.is_empty()
+                        && recordings_tree_matches_index(&paths.recordings_dir(), &loaded)
+                    {
+                        drop(_flock);
+                        catalog.mark_mount_dirty();
+                        catalog.wal_ops.store(wal_count, Ordering::Release);
+                        let wrote = if let Ok(mut guard) = catalog.index.write() {
+                            *guard = loaded;
+                            true
+                        } else {
+                            false
+                        };
+                        if wrote {
+                            return Ok((catalog, true));
+                        }
+                    }
                 }
+                Err(StorageError::Core(CoreError::LockBusy { .. })) => {
+                    // Active writer holds exclusive lock past shared-lock retry budget:
+                    // fall back to blocking `Self::open` rather than reading unlocked (STO-08).
+                }
+                Err(err) => return Err(err),
             }
         }
         let catalog = Self::open(paths)?;
@@ -792,7 +1042,8 @@ impl BinarySessionCatalog {
             Err(_) => {
                 let recordings_root = catalog.paths.recordings_dir();
                 if recordings_root.is_dir() {
-                    let (sessions, diags) = scan_recordings_tree(&recordings_root, None, true)?;
+                    let (sessions, diags, _) =
+                        scan_recordings_tree(&recordings_root, None, true, false)?;
                     let mut staged = CatalogIndex::new_empty();
                     for (rel, diag) in diags {
                         staged.diagnostics_by_path.insert(rel, diag);
@@ -865,7 +1116,7 @@ impl BinarySessionCatalog {
             .write_lock
             .lock()
             .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_write")))?;
-        let _flock = self.try_acquire_index_flock(LockMode::Exclusive);
+        let _flock = self.acquire_index_flock(LockMode::Exclusive)?;
         let payload = {
             let guard = self
                 .index
@@ -878,13 +1129,44 @@ impl BinarySessionCatalog {
         Ok(())
     }
 
-    fn try_acquire_index_flock(&self, mode: LockMode) -> Option<FlockGuard> {
+    fn acquire_index_flock(&self, mode: LockMode) -> StorageResult<Option<FlockGuard>> {
         let index_dir = self.paths.index_dir();
-        if !index_dir.is_dir() {
-            return None;
+        match fs::symlink_metadata(&index_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(StorageError::Catalog {
+                        message: "catalog index directory must not be a symlink or non-directory"
+                            .to_owned(),
+                    });
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(StorageError::io(
+                    "catalog_lock_dir_stat",
+                    "stat catalog index directory",
+                    err,
+                ));
+            }
         }
-        let nonblocking = matches!(mode, LockMode::Shared);
-        acquire_flock(self.paths.catalog_lock_file(), mode, nonblocking).ok()
+        let lock_path = self.paths.catalog_lock_file();
+        match mode {
+            LockMode::Exclusive => acquire_flock(&lock_path, LockMode::Exclusive, false)
+                .map(Some)
+                .map_err(map_catalog_lock_err),
+            LockMode::Shared => {
+                let deadline = Instant::now() + READONLY_FLOCK_RETRY_TIMEOUT;
+                loop {
+                    match acquire_flock(&lock_path, LockMode::Shared, true) {
+                        Ok(guard) => return Ok(Some(guard)),
+                        Err(CoreError::LockBusy { .. }) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(err) => return Err(map_catalog_lock_err(err)),
+                    }
+                }
+            }
+        }
     }
 
     fn acquire_readonly_shared_index_flock(&self) -> StorageResult<Option<ReadOnlyFlockGuard>> {
@@ -988,17 +1270,19 @@ impl BinarySessionCatalog {
             .map(|entry| entry.to_summary(include_recovery)))
     }
 
-    /// Return all indexed sessions whose `continuation_of == Some(session_id)`.
+    /// Return all indexed sessions whose `continuation_of == Some(session_id)` in $O(\text{degree})$
+    /// via the secondary `by_continuation_of` index (STO-13).
     pub fn continuations_of(&self, session_id: &str) -> StorageResult<Vec<IndexedSession>> {
         let guard = self
             .index
             .read()
             .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
-        let mut children: Vec<IndexedSession> = guard
-            .by_id
-            .values()
-            .filter(|item| item.continuation_of.as_deref() == Some(session_id))
-            .cloned()
+        let Some(child_ids) = guard.by_continuation_of.get(session_id) else {
+            return Ok(Vec::new());
+        };
+        let mut children: Vec<IndexedSession> = child_ids
+            .iter()
+            .filter_map(|cid| guard.by_id.get(cid).cloned())
             .collect();
         children.sort_by(|a, b| a.session_id.cmp(&b.session_id));
         Ok(children)
@@ -1089,6 +1373,15 @@ impl BinarySessionCatalog {
     pub fn admit_from_session_dir(&self, relative_dir: &str) -> StorageResult<IndexedSession> {
         let (dir_file, root_dev, exfat) =
             open_pinned_directory(&self.paths.recordings_dir(), relative_dir)?;
+        let manifest_sig = CString::new("manifest.json")
+            .ok()
+            .and_then(|c_name| fstatat_nofollow(dir_file.as_raw_fd(), &c_name).ok())
+            .filter(|st| {
+                (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                    && st.st_dev == root_dev
+                    && st.st_nlink == 1
+            })
+            .and_then(|st| ManifestStatSig::from_stat(&st, exfat));
         let opened = open_manifest_in_dir(&dir_file, root_dev, exfat, None)?;
         sweep_leftover_control_markers_best_effort(
             &self.paths.recordings_dir().join(relative_dir),
@@ -1103,6 +1396,13 @@ impl BinarySessionCatalog {
             &opened.sha256,
         ));
         self.admit_indexed_session(indexed.clone())?;
+        if let Some(sig) = manifest_sig
+            && let Ok(mut guard) = self.index.write()
+        {
+            guard
+                .manifest_stat_cache
+                .insert(relative_dir.to_owned(), sig);
+        }
         Ok(indexed)
     }
 
@@ -1180,13 +1480,7 @@ impl BinarySessionCatalog {
             .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
         let mut count = 0_usize;
         for rel in relative_dirs {
-            let removed_id = guard.by_path.remove(rel.as_str());
-            let removed_entry = removed_id
-                .as_ref()
-                .and_then(|sid| guard.by_id.remove(sid))
-                .is_some();
-            let removed_diag = guard.diagnostics_by_path.remove(rel.as_str()).is_some();
-            if removed_entry || removed_diag {
+            if guard.remove_path_incremental(rel.as_str()) {
                 count += 1;
             }
         }
@@ -1340,7 +1634,7 @@ impl BinarySessionCatalog {
             .write_lock
             .lock()
             .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_write")))?;
-        let _flock = self.try_acquire_index_flock(LockMode::Exclusive);
+        let _flock = self.acquire_index_flock(LockMode::Exclusive)?;
 
         let (base_revision_seq, out, wal_op_opt) = {
             let guard = self
@@ -1492,12 +1786,11 @@ impl BinarySessionCatalog {
             })?;
         }
         let wal_path = self.paths.catalog_wal_file();
-        let wal_exists = fs::symlink_metadata(&wal_path).is_ok();
-        let on_exfat = catalog_dir_is_exfat_or_msdos(&index_dir);
-        let sync_snapshot_dir = compact_snapshot_sync_dir(on_exfat, wal_exists);
-        write_bytes_atomic(&self.paths.catalog_file(), bytes, 0o640, sync_snapshot_dir).map_err(
-            |err| StorageError::io("catalog_write_failed", "write catalog.bin atomically", err),
-        )?;
+        // Always sync `index_dir` after renaming `.catalog.bin.tmp -> catalog.bin` BEFORE unlinking
+        // `catalog.wal` (matching `receipts.rs`), avoiding dead `lstat`+`fstatfs` syscalls (STO-13).
+        write_bytes_atomic(&self.paths.catalog_file(), bytes, 0o640, true).map_err(|err| {
+            StorageError::io("catalog_write_failed", "write catalog.bin atomically", err)
+        })?;
         match fs::remove_file(&wal_path) {
             Ok(()) => {
                 fsync_directory(&index_dir).map_err(|err| {
@@ -1508,21 +1801,8 @@ impl BinarySessionCatalog {
                     )
                 })?;
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                if !sync_snapshot_dir {
-                    fsync_directory(&index_dir).map_err(|sync_err| {
-                        StorageError::io(
-                            "catalog_snapshot_dir_sync",
-                            "fsync index dir after writing catalog.bin",
-                            sync_err,
-                        )
-                    })?;
-                }
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
-                if !sync_snapshot_dir {
-                    let _ = fsync_directory(&index_dir);
-                }
                 return Err(StorageError::io(
                     "catalog_wal_remove_failed",
                     "remove compacted catalog.wal",
@@ -1538,7 +1818,7 @@ impl BinarySessionCatalog {
             .write_lock
             .lock()
             .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_write")))?;
-        let _flock = self.try_acquire_index_flock(LockMode::Exclusive);
+        let _flock = self.acquire_index_flock(LockMode::Exclusive)?;
         let current = {
             let guard = self
                 .index
@@ -1548,8 +1828,8 @@ impl BinarySessionCatalog {
         };
 
         let recordings_root = self.paths.recordings_dir();
-        let (scanned_sessions, scanned_diags) =
-            scan_recordings_tree(&recordings_root, Some(&current), false)?;
+        let (scanned_sessions, scanned_diags, updated_stat_cache) =
+            scan_recordings_tree(&recordings_root, Some(&current), false, !force_bump)?;
 
         let mut by_id: HashMap<String, IndexedSession> = HashMap::new();
         let mut by_path: HashMap<String, String> = HashMap::new();
@@ -1609,6 +1889,11 @@ impl BinarySessionCatalog {
             && by_path == current.by_path
             && diagnostics_by_path == current.diagnostics_by_path;
         if unchanged {
+            if current.manifest_stat_cache != updated_stat_cache
+                && let Ok(mut guard) = self.index.write()
+            {
+                guard.manifest_stat_cache = updated_stat_cache;
+            }
             return Ok(count);
         }
 
@@ -1617,9 +1902,15 @@ impl BinarySessionCatalog {
             catalog_revision: String::new(),
             by_id,
             by_path,
+            by_continuation_of: HashMap::new(),
             started_at_ns: HashMap::new(),
             sorted_ids: Vec::new(),
+            entry_hashes: HashMap::new(),
+            entries_xor_digest: [0_u8; 32],
             diagnostics_by_path,
+            diagnostic_hashes: HashMap::new(),
+            diagnostics_xor_digest: [0_u8; 32],
+            manifest_stat_cache: updated_stat_cache,
         };
         staged.recompute_revision();
 
@@ -1701,18 +1992,21 @@ fn sync_wal_append_with(
     Ok(())
 }
 
+fn map_catalog_lock_err(err: CoreError) -> StorageError {
+    match err {
+        CoreError::Io {
+            context, source, ..
+        } => StorageError::io("catalog_lock_failed", context, source),
+        other => StorageError::Core(other),
+    }
+}
+
+#[cfg(test)]
 fn compact_snapshot_sync_dir(_on_exfat: bool, _wal_exists: bool) -> bool {
     // Always sync `index_dir` after renaming `.catalog.bin.tmp -> catalog.bin` BEFORE unlinking
     // `catalog.wal` (matching `receipts.rs`), so power loss on non-journaled exFAT cannot persist
     // `unlink(catalog.wal)` while dropping `rename(tmp -> catalog.bin)`.
     true
-}
-
-fn catalog_dir_is_exfat_or_msdos(path: &Path) -> bool {
-    open_directory_safe(path)
-        .ok()
-        .and_then(|dir| is_exfat_or_msdos(dir.as_raw_fd()).ok())
-        .unwrap_or(false)
 }
 
 fn is_persist_ignorable_on_rebuild(err: &StorageError) -> bool {
@@ -2467,6 +2761,12 @@ fn encode_cursor(token: &PageCursorToken) -> StorageResult<String> {
 }
 
 fn decode_cursor(token: &str) -> StorageResult<PageCursorToken> {
+    if token.is_empty() || token.len() > MAX_CURSOR_TOKEN_LEN {
+        return Err(StorageError::invalid_input(
+            "invalid_cursor",
+            "cursor token is empty or exceeds maximum length",
+        ));
+    }
     let raw = base64url_decode(token)
         .map_err(|err| StorageError::invalid_input("invalid_cursor", err))?;
     serde_json::from_slice(&raw)
@@ -2476,6 +2776,7 @@ fn decode_cursor(token: &str) -> StorageResult<PageCursorToken> {
 type ScannedRecordings = (
     Vec<IndexedSession>,
     Vec<(String, SessionDiscoveryDiagnostic)>,
+    HashMap<String, ManifestStatSig>,
 );
 
 /// Scan `/data/recordings/` (`YYYY-MM-DD/HH-MM-SS[_NN]` and `unknown-date/recording_NN`).
@@ -2483,11 +2784,12 @@ fn scan_recordings_tree(
     recordings_root: &Path,
     previous: Option<&CatalogIndex>,
     read_only: bool,
+    use_stat_cache: bool,
 ) -> StorageResult<ScannedRecordings> {
     let root_dir = match open_directory_safe(recordings_root) {
         Ok(dir) => dir,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), HashMap::new()));
         }
         Err(err) => {
             return Err(StorageError::Unavailable {
@@ -2502,6 +2804,9 @@ fn scan_recordings_tree(
 
     let mut sessions = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut stat_cache: HashMap<String, ManifestStatSig> = HashMap::new();
+    let manifest_c = CString::new("manifest.json")
+        .map_err(|_| StorageError::invalid_input("invalid_path", "invalid manifest filename"))?;
 
     let mut day_names: Vec<String> = fs::read_dir(recordings_root)
         .map_err(|err| StorageError::io("recordings_readdir_failed", "readdir recordings", err))?
@@ -2588,11 +2893,44 @@ fn scan_recordings_tree(
                 }
             };
 
+            let manifest_sig = fstatat_nofollow(session_dir.as_raw_fd(), &manifest_c)
+                .ok()
+                .filter(|st| {
+                    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                        && st.st_dev == root_dev
+                        && st.st_nlink == 1
+                })
+                .and_then(|st| ManifestStatSig::from_stat(&st, exfat));
+
+            // Fast reconcile path (STO-13): when `manifest.json`'s stat signature is unchanged
+            // from an already-indexed, verified session at `rel_dir`, reuse it without re-reading
+            // or re-sweeping clean sessions.
+            if use_stat_cache
+                && let Some(sig) = manifest_sig
+                && let Some(prev) = previous
+                && prev.manifest_stat_cache.get(&rel_dir) == Some(&sig)
+                && let Some(prev_sid) = prev.by_path.get(&rel_dir)
+                && let Some(prev_entry) = prev.by_id.get(prev_sid)
+                && prev_entry.relative_dir == rel_dir
+                && prev_entry.verification.is_some()
+            {
+                stat_cache.insert(rel_dir, sig);
+                sessions.push(prev_entry.clone());
+                continue;
+            }
+
             match open_manifest_in_dir(&session_dir, root_dev, exfat, None) {
                 Ok(opened) => {
                     match classify_and_parse_manifest(&rel_dir, &opened.parsed, &opened.sha256) {
                         Ok(mut indexed) => {
-                            if !read_only {
+                            let already_indexed_unchanged = previous
+                                .and_then(|prev| prev.by_id.get(&indexed.session_id))
+                                .is_some_and(|prev_entry| {
+                                    prev_entry.relative_dir == indexed.relative_dir
+                                        && prev_entry.manifest_sha256 == indexed.manifest_sha256
+                                        && prev_entry.verification.is_some()
+                                });
+                            if !read_only && !already_indexed_unchanged {
                                 sweep_leftover_control_markers_best_effort(
                                     &day_path.join(&child),
                                     &opened.parsed,
@@ -2616,6 +2954,9 @@ fn scan_recordings_tree(
                                     &opened.sha256,
                                 )
                             }));
+                            if let Some(sig) = manifest_sig {
+                                stat_cache.insert(rel_dir, sig);
+                            }
                             sessions.push(indexed);
                         }
                         Err((code, message)) => {
@@ -2646,7 +2987,7 @@ fn scan_recordings_tree(
         }
     }
 
-    Ok((sessions, diagnostics))
+    Ok((sessions, diagnostics, stat_cache))
 }
 
 fn sweep_leftover_control_markers_best_effort(session_path: &Path, manifest: &Value) {
@@ -2659,46 +3000,17 @@ fn sweep_leftover_control_markers_best_effort(session_path: &Path, manifest: &Va
             .and_then(Value::as_array)
             .is_some_and(|logs| {
                 logs.iter().any(|item| {
-                    item.get("path").and_then(Value::as_str) == Some("audio/capture-clock.json")
+                    item.get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("audio/capture-clock.json"))
                 })
             });
-
-    for rel in [
-        "recording.json",
-        "capture.json",
-        "checkpoint.json",
-        "audio/checkpoint.json",
-        "audio/checkpoint.ndjson",
-    ] {
-        let p = session_path.join(rel);
-        if let Ok(st) = fs::symlink_metadata(&p) {
-            if st.file_type().is_file() {
-                let _ = fs::remove_file(&p);
-            }
-        }
-    }
-    let tmp_ckpt = session_path.join("audio/checkpoint.tmp");
-    if let Ok(st) = fs::symlink_metadata(&tmp_ckpt) {
-        if st.file_type().is_file() {
-            let _ = fs::remove_file(&tmp_ckpt);
-        } else if st.file_type().is_dir() {
-            let _ = fs::remove_dir(&tmp_ckpt);
-        }
-    }
-    if !declared_capture_clock {
-        let cc = session_path.join("audio/capture-clock.json");
-        if let Ok(st) = fs::symlink_metadata(&cc) {
-            if st.file_type().is_file() {
-                let _ = fs::remove_file(&cc);
-            }
-        }
-    }
-    let _ = sweep_stale_atomic_temps(session_path);
-    let audio_dir = session_path.join("audio");
-    if audio_dir.is_dir() {
-        let _ = sweep_stale_atomic_temps(&audio_dir);
-        let _ = fs::remove_dir(&audio_dir);
-    }
+    let declared_logs = if declared_capture_clock {
+        vec!["audio/capture-clock.json".to_owned()]
+    } else {
+        Vec::new()
+    };
+    sweep_control_markers_best_effort_pinned(session_path, &declared_logs);
 }
 
 /// Perform a pinned-descriptor stat + size + regular-file integrity check over all declared
@@ -3277,25 +3589,6 @@ fn is_valid_artifact_role(role: &str) -> bool {
         }
     }
     saw_sep && !prev_sep
-}
-
-fn is_valid_media_type(mt: &str) -> bool {
-    let Some((lhs, rhs)) = mt.split_once('/') else {
-        return false;
-    };
-    let ok_part = |s: &str| {
-        !s.is_empty()
-            && !s.contains('/')
-            && s.bytes().all(|b| {
-                b.is_ascii_lowercase()
-                    || b.is_ascii_digit()
-                    || matches!(
-                        b,
-                        b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
-                    )
-            })
-    };
-    ok_part(lhs) && ok_part(rhs)
 }
 
 fn validate_closed_artifact(raw: &Value, expected_role: Option<&str>) -> StorageResult<()> {

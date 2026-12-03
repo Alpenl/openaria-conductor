@@ -7,6 +7,7 @@
 //! writes to the 20 GiB ext4 system disk.
 
 use crate::util::{now_rfc3339_utc, parse_rfc3339_utc_nanos};
+use crate::volume::ExfatVolumeManager;
 use crate::{StorageError, StorageResult};
 use miro_ego_core::paths::DataVolumePaths;
 use miro_ego_core::sys::clock::monotonic_ns;
@@ -21,11 +22,15 @@ use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DEFAULT_ENOSPC_BACKOFF: Duration = Duration::from_millis(250);
 const DEFAULT_IDLE_HANDLE_TIMEOUT: Duration = Duration::from_secs(5);
+const FALLBACK_DRAIN_BATCH_SIZE: usize = 256;
+const AUDIT_BUFWRITER_CAPACITY: usize = 16 * 1024;
+const COALESCED_FLUSH_THRESHOLD_BYTES: usize = 8 * 1024;
 
 pub const API_AUDIT_EVENT_SCHEMA: &str = "miro-ego.api-audit-event.v1";
 pub const AUDIT_LOG_FILENAME: &str = "api-audit.ndjson";
@@ -171,10 +176,44 @@ impl AuditWriteTarget {
 }
 
 type VolumeReadyFn = Arc<dyn Fn() -> bool + Send + Sync>;
+type DiskErrorHookFn = Arc<dyn Fn() + Send + Sync>;
+
+type FallbackBatch = Vec<(u64, Option<Vec<u8>>)>;
 
 struct StoredFallbackEntry {
-    entry: TelemetryEntry,
+    seq: u64,
+    monotonic_ns: u64,
+    level: LogLevel,
+    target: String,
+    event: String,
+    /// Pre-validated NDJSON line (including trailing `\n`), or `None` for truncated markers.
+    serialized_line: Option<Vec<u8>>,
+    truncated_original_bytes: Option<usize>,
     approx_bytes: usize,
+}
+
+impl StoredFallbackEntry {
+    fn to_telemetry_entry(&self) -> TelemetryEntry {
+        let payload = match (&self.serialized_line, self.truncated_original_bytes) {
+            (Some(line), _) => {
+                let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+                serde_json::from_slice(trimmed).unwrap_or(serde_json::Value::Null)
+            }
+            (None, Some(original_bytes)) => serde_json::json!({
+                "truncated": true,
+                "original_bytes": original_bytes,
+            }),
+            (None, None) => serde_json::Value::Null,
+        };
+        TelemetryEntry {
+            seq: self.seq,
+            monotonic_ns: self.monotonic_ns,
+            level: self.level,
+            target: self.target.clone(),
+            event: self.event.clone(),
+            payload,
+        }
+    }
 }
 
 struct FallbackRingState {
@@ -201,9 +240,11 @@ fn utf8_truncate_prefix(text: &str, max_bytes: usize) -> String {
     text[..boundary].to_owned()
 }
 
-fn estimate_telemetry_entry_bytes(entry: &TelemetryEntry) -> usize {
-    let serialized = serde_json::to_vec(entry).map(|v| v.len()).unwrap_or(128);
-    serialized.saturating_add(64)
+fn estimate_serialized_entry_bytes(line_len: usize, target_len: usize, event_len: usize) -> usize {
+    line_len
+        .saturating_add(target_len)
+        .saturating_add(event_len)
+        .saturating_add(128)
 }
 
 impl AuditFallbackRing {
@@ -225,12 +266,12 @@ impl AuditFallbackRing {
         self.max_bytes
     }
 
-    fn push(
+    fn push_serialized_line(
         &self,
         level: LogLevel,
         target: impl Into<String>,
         event: impl Into<String>,
-        payload: serde_json::Value,
+        serialized_line: Vec<u8>,
     ) -> Result<u64, miro_ego_core::CoreError> {
         let now_ns = monotonic_ns().unwrap_or(0);
         let raw_target = target.into();
@@ -245,31 +286,44 @@ impl AuditFallbackRing {
         let seq = guard.next_seq;
         guard.next_seq = guard.next_seq.saturating_add(1);
 
-        let mut entry = TelemetryEntry {
-            seq,
-            monotonic_ns: now_ns,
-            level,
-            target: raw_target,
-            event: raw_event,
-            payload,
-        };
-        let mut approx_bytes = estimate_telemetry_entry_bytes(&entry);
-        if approx_bytes > self.max_bytes {
-            entry.target = short_target;
-            entry.event = short_event;
-            entry.payload = serde_json::json!({
-                "truncated": true,
-                "original_bytes": approx_bytes,
-            });
-            approx_bytes = estimate_telemetry_entry_bytes(&entry);
+        let mut approx_bytes = estimate_serialized_entry_bytes(
+            serialized_line.len(),
+            raw_target.len(),
+            raw_event.len(),
+        );
+        let stored = if approx_bytes > self.max_bytes {
+            let original_bytes = approx_bytes;
+            approx_bytes =
+                estimate_serialized_entry_bytes(64, short_target.len(), short_event.len());
             if approx_bytes > self.max_bytes {
                 guard.dropped_entries = guard.dropped_entries.saturating_add(1);
                 guard.dropped_bytes = guard.dropped_bytes.saturating_add(approx_bytes as u64);
                 return Ok(seq);
             }
-        }
+            StoredFallbackEntry {
+                seq,
+                monotonic_ns: now_ns,
+                level,
+                target: short_target,
+                event: short_event,
+                serialized_line: None,
+                truncated_original_bytes: Some(original_bytes),
+                approx_bytes,
+            }
+        } else {
+            StoredFallbackEntry {
+                seq,
+                monotonic_ns: now_ns,
+                level,
+                target: raw_target,
+                event: raw_event,
+                serialized_line: Some(serialized_line),
+                truncated_original_bytes: None,
+                approx_bytes,
+            }
+        };
 
-        while guard.used_bytes + approx_bytes > self.max_bytes {
+        while guard.used_bytes + stored.approx_bytes > self.max_bytes {
             let Some(evicted) = guard.entries.pop_front() else {
                 break;
             };
@@ -280,34 +334,37 @@ impl AuditFallbackRing {
                 .saturating_add(evicted.approx_bytes as u64);
         }
 
-        guard.used_bytes += approx_bytes;
-        guard.entries.push_back(StoredFallbackEntry {
-            entry,
-            approx_bytes,
-        });
+        guard.used_bytes += stored.approx_bytes;
+        guard.entries.push_back(stored);
         Ok(seq)
     }
 
-    fn peek_front(&self) -> Result<Option<TelemetryEntry>, miro_ego_core::CoreError> {
+    fn peek_batch(&self, max_count: usize) -> Result<FallbackBatch, miro_ego_core::CoreError> {
         let guard = self
             .state
             .lock()
             .map_err(|_| miro_ego_core::CoreError::poisoned("audit_fallback_ring"))?;
-        Ok(guard.entries.front().map(|s| s.entry.clone()))
+        let count = guard.entries.len().min(max_count);
+        let mut batch = Vec::with_capacity(count);
+        for entry in guard.entries.iter().take(count) {
+            batch.push((entry.seq, entry.serialized_line.clone()));
+        }
+        Ok(batch)
     }
 
-    fn pop_front_if_seq(&self, seq: u64) -> Result<bool, miro_ego_core::CoreError> {
+    fn pop_up_to_seq(&self, max_seq: u64) -> Result<usize, miro_ego_core::CoreError> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| miro_ego_core::CoreError::poisoned("audit_fallback_ring"))?;
-        if guard.entries.front().is_some_and(|s| s.entry.seq == seq) {
+        let mut popped = 0_usize;
+        while guard.entries.front().is_some_and(|s| s.seq <= max_seq) {
             if let Some(removed) = guard.entries.pop_front() {
                 guard.used_bytes = guard.used_bytes.saturating_sub(removed.approx_bytes);
-                return Ok(true);
+                popped += 1;
             }
         }
-        Ok(false)
+        Ok(popped)
     }
 
     fn is_empty(&self) -> bool {
@@ -337,7 +394,11 @@ impl AuditFallbackRing {
             .state
             .lock()
             .map_err(|_| miro_ego_core::CoreError::poisoned("audit_fallback_ring"))?;
-        Ok(guard.entries.iter().map(|s| s.entry.clone()).collect())
+        Ok(guard
+            .entries
+            .iter()
+            .map(StoredFallbackEntry::to_telemetry_entry)
+            .collect())
     }
 }
 
@@ -345,6 +406,8 @@ struct AuditDiskState {
     active_file: Option<io::BufWriter<File>>,
     active_bytes: u64,
     last_write_at: Option<Instant>,
+    last_flush_at: Option<Instant>,
+    has_unflushed_bytes: bool,
     enospc_backoff_until: Option<Instant>,
 }
 
@@ -354,7 +417,11 @@ pub struct AuditLogger {
     config: AuditConfig,
     enospc_backoff: Duration,
     idle_handle_timeout: Duration,
+    flush_interval: Duration,
     volume_ready: VolumeReadyFn,
+    released_flag: Option<Arc<AtomicBool>>,
+    on_disk_error: Option<DiskErrorHookFn>,
+    open_flag: AtomicBool,
     disk: Mutex<AuditDiskState>,
     fallback: AuditFallbackRing,
 }
@@ -374,15 +441,42 @@ impl AuditLogger {
             },
             enospc_backoff: DEFAULT_ENOSPC_BACKOFF,
             idle_handle_timeout: config.idle_close_after,
+            flush_interval: Duration::ZERO,
             volume_ready,
+            released_flag: None,
+            on_disk_error: None,
+            open_flag: AtomicBool::new(false),
             disk: Mutex::new(AuditDiskState {
                 active_file: None,
                 active_bytes: 0,
                 last_write_at: None,
+                last_flush_at: None,
+                has_unflushed_bytes: false,
                 enospc_backoff_until: None,
             }),
             fallback,
         }
+    }
+
+    /// Bind an [`ExfatVolumeManager`] so `SafeSwap` release checks use a single atomic load
+    /// and disk write errors immediately invalidate the volume manager's writable cache.
+    pub fn with_volume(mut self, volume: &ExfatVolumeManager) -> Self {
+        self.released_flag = Some(volume.released_flag());
+        let vol_clone = volume.clone();
+        self.on_disk_error = Some(Arc::new(move || {
+            vol_clone.invalidate_writable_cache();
+        }));
+        self
+    }
+
+    /// Configure a live-write flush coalescing interval (`Duration::ZERO` flushes each call).
+    ///
+    /// When non-zero, buffered lines flush when the buffer reaches 8 KiB, when `interval`
+    /// elapses, on rotation, or when [`Self::flush`], [`Self::flush_fallback_to_disk`],
+    /// [`Self::evict_idle_handle`], or [`Self::close_active_file`] is called.
+    pub fn with_flush_interval(mut self, interval: Duration) -> Self {
+        self.flush_interval = interval;
+        self
     }
 
     /// Override the idle duration after which `evict_idle_handle` closes the active descriptor.
@@ -407,6 +501,44 @@ impl AuditLogger {
             .join(format!("{AUDIT_LOG_FILENAME}.{generation}"))
     }
 
+    fn is_volume_ready_fast(&self) -> bool {
+        if self
+            .released_flag
+            .as_ref()
+            .is_some_and(|released| released.load(Ordering::SeqCst))
+        {
+            return false;
+        }
+        (self.volume_ready)()
+    }
+
+    /// Flush any coalesced in-memory `BufWriter` bytes to the OS file descriptor.
+    pub fn flush(&self) -> StorageResult<()> {
+        if !self.has_open_file() {
+            return Ok(());
+        }
+        let mut guard = self
+            .disk
+            .lock()
+            .map_err(|_| StorageError::Core(miro_ego_core::CoreError::poisoned("audit_disk")))?;
+        if !guard.has_unflushed_bytes {
+            return Ok(());
+        }
+        if let Some(writer) = guard.active_file.as_mut() {
+            if let Err(err) = writer.flush() {
+                self.reset_disk_state_on_error(&mut guard, &err);
+                return Err(StorageError::io(
+                    "audit_flush_failed",
+                    "flush active audit log",
+                    err,
+                ));
+            }
+            guard.has_unflushed_bytes = false;
+            guard.last_flush_at = Some(Instant::now());
+        }
+        Ok(())
+    }
+
     /// Flush, fsync, and close any open active audit file handle (invoked on `SafeSwap` release).
     pub fn close_active_file(&self) {
         let mut guard = match self.disk.lock() {
@@ -419,13 +551,19 @@ impl AuditLogger {
                 let _ = file.sync_all();
             }
         }
+        self.open_flag.store(false, Ordering::Release);
         guard.active_bytes = 0;
         guard.last_write_at = None;
+        guard.last_flush_at = None;
+        guard.has_unflushed_bytes = false;
     }
 
     /// Close the active `/data` audit file descriptor if it has been idle for `>= idle_handle_timeout`,
     /// preventing indefinite open descriptor retention across idle periods.
     pub fn evict_idle_handle(&self) -> bool {
+        if !self.has_open_file() {
+            return false;
+        }
         let mut guard = match self.disk.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -433,15 +571,18 @@ impl AuditLogger {
         let expired = guard
             .last_write_at
             .is_some_and(|last| last.elapsed() >= self.idle_handle_timeout);
-        if guard.active_file.is_some() && (expired || !(self.volume_ready)()) {
+        if guard.active_file.is_some() && (expired || !self.is_volume_ready_fast()) {
             if let Some(mut writer) = guard.active_file.take() {
                 let _ = writer.flush();
                 if let Ok(file) = writer.into_inner() {
                     let _ = file.sync_all();
                 }
             }
+            self.open_flag.store(false, Ordering::Release);
             guard.active_bytes = 0;
             guard.last_write_at = None;
+            guard.last_flush_at = None;
+            guard.has_unflushed_bytes = false;
             return true;
         }
         false
@@ -449,10 +590,7 @@ impl AuditLogger {
 
     /// Return whether an active audit file descriptor is currently held open.
     pub fn has_open_file(&self) -> bool {
-        match self.disk.lock() {
-            Ok(g) => g.active_file.is_some(),
-            Err(poisoned) => poisoned.into_inner().active_file.is_some(),
-        }
+        self.open_flag.load(Ordering::Acquire)
     }
 
     /// Record one `miro-ego.api-audit-event.v1` event.
@@ -466,14 +604,46 @@ impl AuditLogger {
             .map_err(|err| StorageError::invalid_input("audit_encode_failed", err.to_string()))?;
         line.push(b'\n');
 
-        match self.write_to_disk_and_drain_fallback(&line) {
+        match self.write_lines_to_disk_and_drain_fallback(std::slice::from_ref(&line)) {
             Ok(()) => Ok(AuditWriteTarget::Disk),
-            Err(_) => Ok(self.push_to_fallback(event)),
+            Err(_) => Ok(self.push_line_to_fallback(&event.operation_id, line)),
         }
     }
 
-    /// Flush buffered RAM-fallback audit entries to `/data/.miro-ego/audit/api-audit.ndjson`
-    /// once the recording volume is mounted and writable.
+    /// Record a batch of `miro-ego.api-audit-event.v1` events in one buffered disk write
+    /// (falling back atomically to the RAM ring if disk is unavailable).
+    pub fn record_batch(&self, events: &[ApiAuditEvent]) -> StorageResult<AuditWriteTarget> {
+        if events.is_empty() {
+            return Ok(AuditWriteTarget::Disk);
+        }
+        let mut lines = Vec::with_capacity(events.len());
+        for event in events {
+            event.validate()?;
+            let mut line = serde_json::to_vec(event).map_err(|err| {
+                StorageError::invalid_input("audit_encode_failed", err.to_string())
+            })?;
+            line.push(b'\n');
+            lines.push(line);
+        }
+
+        match self.write_lines_to_disk_and_drain_fallback(&lines) {
+            Ok(()) => Ok(AuditWriteTarget::Disk),
+            Err(_) => {
+                let mut target = AuditWriteTarget::MemoryFallback;
+                for (event, line) in events.iter().zip(lines) {
+                    if self.push_line_to_fallback(&event.operation_id, line)
+                        == AuditWriteTarget::Unavailable
+                    {
+                        target = AuditWriteTarget::Unavailable;
+                    }
+                }
+                Ok(target)
+            }
+        }
+    }
+
+    /// Flush buffered RAM-fallback audit entries (and any coalesced live writes) to
+    /// `/data/.miro-ego/audit/api-audit.ndjson` once the recording volume is mounted and writable.
     pub fn flush_fallback_to_disk(&self) -> StorageResult<usize> {
         if self.fallback.is_empty() && !self.has_open_file() {
             return Ok(0);
@@ -482,11 +652,25 @@ impl AuditLogger {
             .disk
             .lock()
             .map_err(|_| StorageError::Core(miro_ego_core::CoreError::poisoned("audit_disk")))?;
-        if !(self.volume_ready)() {
-            Self::close_disk_handle_locked(&mut guard, true);
+        if !self.is_volume_ready_fast() {
+            self.close_disk_handle_locked(&mut guard, true);
             return Ok(0);
         }
         if self.fallback.is_empty() {
+            if guard.has_unflushed_bytes
+                && let Some(writer) = guard.active_file.as_mut()
+            {
+                if let Err(err) = writer.flush() {
+                    self.reset_disk_state_on_error(&mut guard, &err);
+                    return Err(StorageError::io(
+                        "audit_flush_failed",
+                        "flush buffered audit log",
+                        err,
+                    ));
+                }
+                guard.has_unflushed_bytes = false;
+                guard.last_flush_at = Some(Instant::now());
+            }
             return Ok(0);
         }
         if guard
@@ -498,7 +682,7 @@ impl AuditLogger {
         match self.flush_fallback_locked(&mut guard) {
             Ok(count) => Ok(count),
             Err(err) => {
-                Self::reset_disk_state_on_error(&mut guard, &err, self.enospc_backoff);
+                self.reset_disk_state_on_error(&mut guard, &err);
                 Err(StorageError::io(
                     "audit_flush_failed",
                     "flush fallback audit log",
@@ -516,45 +700,55 @@ impl AuditLogger {
         self.fallback.snapshot().map_err(StorageError::from)
     }
 
-    fn close_disk_handle_locked(guard: &mut AuditDiskState, clear_backoff: bool) {
+    fn close_disk_handle_locked(&self, guard: &mut AuditDiskState, clear_backoff: bool) {
         if let Some(mut writer) = guard.active_file.take() {
             let _ = writer.flush();
         }
+        self.open_flag.store(false, Ordering::Release);
         guard.active_bytes = 0;
         guard.last_write_at = None;
+        guard.last_flush_at = None;
+        guard.has_unflushed_bytes = false;
         if clear_backoff {
             guard.enospc_backoff_until = None;
         }
     }
 
-    fn reset_disk_state_on_error(guard: &mut AuditDiskState, err: &io::Error, backoff: Duration) {
+    fn reset_disk_state_on_error(&self, guard: &mut AuditDiskState, err: &io::Error) {
         guard.active_file = None;
+        self.open_flag.store(false, Ordering::Release);
         guard.active_bytes = 0;
         guard.last_write_at = None;
-        if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) && !backoff.is_zero() {
-            guard.enospc_backoff_until = Some(Instant::now() + backoff);
+        guard.last_flush_at = None;
+        guard.has_unflushed_bytes = false;
+        if matches!(err.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
+            && !self.enospc_backoff.is_zero()
+        {
+            guard.enospc_backoff_until = Some(Instant::now() + self.enospc_backoff);
+        }
+        if let Some(ref hook) = self.on_disk_error {
+            hook();
         }
     }
 
-    fn push_to_fallback(&self, event: &ApiAuditEvent) -> AuditWriteTarget {
-        let payload = serde_json::to_value(event).unwrap_or(serde_json::Value::Null);
+    fn push_line_to_fallback(&self, operation_id: &str, line: Vec<u8>) -> AuditWriteTarget {
         match self
             .fallback
-            .push(LogLevel::Info, "api-audit", &event.operation_id, payload)
+            .push_serialized_line(LogLevel::Info, "api-audit", operation_id, line)
         {
             Ok(_) => AuditWriteTarget::MemoryFallback,
             Err(_) => AuditWriteTarget::Unavailable,
         }
     }
 
-    fn write_to_disk_and_drain_fallback(&self, line: &[u8]) -> io::Result<()> {
+    fn write_lines_to_disk_and_drain_fallback(&self, lines: &[Vec<u8>]) -> io::Result<()> {
         let mut guard = self
             .disk
             .lock()
             .map_err(|_| io::Error::other("audit disk lock poisoned"))?;
 
-        if !(self.volume_ready)() {
-            Self::close_disk_handle_locked(&mut guard, true);
+        if !self.is_volume_ready_fast() {
+            self.close_disk_handle_locked(&mut guard, true);
             return Err(io::Error::other("recording volume unavailable"));
         }
 
@@ -566,12 +760,36 @@ impl AuditLogger {
         }
 
         // Drain any previously buffered RAM events first to preserve chronological order.
-        if let Err(err) = self.flush_fallback_locked(&mut guard) {
-            Self::reset_disk_state_on_error(&mut guard, &err, self.enospc_backoff);
-            return Err(err);
+        if !self.fallback.is_empty() {
+            if let Err(err) = self.flush_fallback_locked(&mut guard) {
+                self.reset_disk_state_on_error(&mut guard, &err);
+                return Err(err);
+            }
         }
-        if let Err(err) = self.append_line_locked(&mut guard, line) {
-            Self::reset_disk_state_on_error(&mut guard, &err, self.enospc_backoff);
+
+        let res = (|| -> io::Result<()> {
+            for line in lines {
+                self.write_line_buffered_locked(&mut guard, line)?;
+            }
+            let should_flush = self.flush_interval.is_zero()
+                || guard
+                    .active_file
+                    .as_ref()
+                    .is_some_and(|w| w.buffer().len() >= COALESCED_FLUSH_THRESHOLD_BYTES)
+                || guard
+                    .last_flush_at
+                    .is_none_or(|last| last.elapsed() >= self.flush_interval);
+            if should_flush && guard.has_unflushed_bytes {
+                if let Some(writer) = guard.active_file.as_mut() {
+                    writer.flush()?;
+                    guard.has_unflushed_bytes = false;
+                    guard.last_flush_at = Some(Instant::now());
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = res {
+            self.reset_disk_state_on_error(&mut guard, &err);
             return Err(err);
         }
         guard.enospc_backoff_until = None;
@@ -581,38 +799,61 @@ impl AuditLogger {
     fn flush_fallback_locked(&self, guard: &mut AuditDiskState) -> io::Result<usize> {
         let mut flushed = 0_usize;
         loop {
-            let front = self
+            let batch = self
                 .fallback
-                .peek_front()
+                .peek_batch(FALLBACK_DRAIN_BATCH_SIZE)
                 .map_err(|err| io::Error::other(err.to_string()))?;
-            let Some(entry) = front else {
+            if batch.is_empty() {
                 break;
-            };
-            let seq = entry.seq;
-            if entry.payload.get("truncated") == Some(&serde_json::Value::Bool(true)) {
-                let _ = self.fallback.pop_front_if_seq(seq);
-                continue;
             }
-            let Ok(valid_event) = serde_json::from_value::<ApiAuditEvent>(entry.payload) else {
-                let _ = self.fallback.pop_front_if_seq(seq);
-                continue;
-            };
-            if valid_event.validate().is_err() {
-                let _ = self.fallback.pop_front_if_seq(seq);
-                continue;
+            let mut batch_last_seq: Option<u64> = None;
+            let mut batch_written = 0_usize;
+            for (seq, maybe_line) in batch {
+                let Some(line) = maybe_line else {
+                    // Truncated marker — skip writing to NDJSON and include in pop watermark.
+                    batch_last_seq = Some(seq);
+                    continue;
+                };
+                // If this line triggers a rotation, flush & pop prior buffered entries first
+                // so a failure during/after rotation never duplicates already-rotated lines.
+                let incoming = line.len() as u64;
+                if guard.active_file.is_some()
+                    && guard.active_bytes > 0
+                    && guard.active_bytes.saturating_add(incoming) > self.config.max_file_bytes
+                    && let Some(prev_seq) = batch_last_seq
+                {
+                    if guard.has_unflushed_bytes
+                        && let Some(writer) = guard.active_file.as_mut()
+                    {
+                        writer.flush()?;
+                        guard.has_unflushed_bytes = false;
+                        guard.last_flush_at = Some(Instant::now());
+                    }
+                    let _ = self
+                        .fallback
+                        .pop_up_to_seq(prev_seq)
+                        .map_err(|err| io::Error::other(err.to_string()))?;
+                    flushed += batch_written;
+                    batch_written = 0;
+                }
+                self.write_line_buffered_locked(guard, &line)?;
+                batch_last_seq = Some(seq);
+                batch_written += 1;
             }
-            let mut line = serde_json::to_vec(&valid_event)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-            line.push(b'\n');
-            if let Err(err) = self.append_line_locked(guard, &line) {
-                Self::reset_disk_state_on_error(guard, &err, self.enospc_backoff);
-                return Err(err);
+            if guard.has_unflushed_bytes
+                && let Some(writer) = guard.active_file.as_mut()
+            {
+                writer.flush()?;
+                guard.has_unflushed_bytes = false;
+                guard.last_flush_at = Some(Instant::now());
             }
-            let _ = self
-                .fallback
-                .pop_front_if_seq(seq)
-                .map_err(|err| io::Error::other(err.to_string()))?;
-            flushed += 1;
+            if let Some(last_seq) = batch_last_seq {
+                let _ = self
+                    .fallback
+                    .pop_up_to_seq(last_seq)
+                    .map_err(|err| io::Error::other(err.to_string()))?;
+            }
+            flushed += batch_written;
         }
         if flushed > 0 {
             guard.enospc_backoff_until = None;
@@ -620,45 +861,50 @@ impl AuditLogger {
         Ok(flushed)
     }
 
-    fn append_line_locked(&self, guard: &mut AuditDiskState, line: &[u8]) -> io::Result<()> {
-        let res = (|| -> io::Result<()> {
+    fn write_line_buffered_locked(
+        &self,
+        guard: &mut AuditDiskState,
+        line: &[u8],
+    ) -> io::Result<()> {
+        let incoming = line.len() as u64;
+        if guard.active_file.is_none() {
             let audit_dir = self.paths.audit_dir();
-            // Verify audit directory exists and is not a symlink (never create `/data` on ext4!).
+            // Verify audit directory exists and is not a symlink only on open/rotate (never create `/data` on ext4!).
             let _dir_guard = open_directory_safe(&audit_dir)?;
-
-            if guard.active_file.is_none() {
-                let (file, size) = open_active_audit_file(&self.active_log_path())?;
-                guard.active_file = Some(io::BufWriter::with_capacity(16 * 1024, file));
-                guard.active_bytes = size;
-            }
-
-            let incoming = line.len() as u64;
-            if guard.active_bytes > 0
-                && guard.active_bytes.saturating_add(incoming) > self.config.max_file_bytes
-            {
-                self.rotate_locked(guard, &audit_dir)?;
-            }
-
-            let writer = match guard.active_file.as_mut() {
-                Some(writer) => writer,
-                None => {
-                    let (opened, size) = open_active_audit_file(&self.active_log_path())?;
-                    guard.active_bytes = size;
-                    guard
-                        .active_file
-                        .insert(io::BufWriter::with_capacity(16 * 1024, opened))
-                }
-            };
-            writer.write_all(line)?;
-            writer.flush()?;
-            guard.active_bytes = guard.active_bytes.saturating_add(incoming);
-            guard.last_write_at = Some(Instant::now());
-            Ok(())
-        })();
-        if let Err(ref err) = res {
-            Self::reset_disk_state_on_error(guard, err, self.enospc_backoff);
+            let (file, size) = open_active_audit_file(&self.active_log_path())?;
+            guard.active_file = Some(io::BufWriter::with_capacity(AUDIT_BUFWRITER_CAPACITY, file));
+            self.open_flag.store(true, Ordering::Release);
+            guard.active_bytes = size;
+            guard.has_unflushed_bytes = false;
         }
-        res
+
+        if guard.active_bytes > 0
+            && guard.active_bytes.saturating_add(incoming) > self.config.max_file_bytes
+        {
+            let audit_dir = self.paths.audit_dir();
+            let _dir_guard = open_directory_safe(&audit_dir)?;
+            self.rotate_locked(guard, &audit_dir)?;
+        }
+
+        let writer = match guard.active_file.as_mut() {
+            Some(writer) => writer,
+            None => {
+                let audit_dir = self.paths.audit_dir();
+                let _dir_guard = open_directory_safe(&audit_dir)?;
+                let (opened, size) = open_active_audit_file(&self.active_log_path())?;
+                guard.active_bytes = size;
+                self.open_flag.store(true, Ordering::Release);
+                guard.active_file.insert(io::BufWriter::with_capacity(
+                    AUDIT_BUFWRITER_CAPACITY,
+                    opened,
+                ))
+            }
+        };
+        writer.write_all(line)?;
+        guard.active_bytes = guard.active_bytes.saturating_add(incoming);
+        guard.last_write_at = Some(Instant::now());
+        guard.has_unflushed_bytes = true;
+        Ok(())
     }
 
     fn rotate_locked(&self, guard: &mut AuditDiskState, audit_dir: &Path) -> io::Result<()> {
@@ -668,7 +914,9 @@ impl AuditLogger {
                 let _ = file.sync_all();
             }
         }
+        self.open_flag.store(false, Ordering::Release);
         guard.active_bytes = 0;
+        guard.has_unflushed_bytes = false;
 
         let max_backups = self.config.max_generations.saturating_sub(1);
         if max_backups == 0 {
@@ -700,8 +948,10 @@ impl AuditLogger {
         let _ = fsync_directory(audit_dir);
 
         let (file, size) = open_active_audit_file(&self.active_log_path())?;
-        guard.active_file = Some(io::BufWriter::with_capacity(16 * 1024, file));
+        guard.active_file = Some(io::BufWriter::with_capacity(AUDIT_BUFWRITER_CAPACITY, file));
+        self.open_flag.store(true, Ordering::Release);
         guard.active_bytes = size;
+        guard.last_flush_at = Some(Instant::now());
         Ok(())
     }
 }

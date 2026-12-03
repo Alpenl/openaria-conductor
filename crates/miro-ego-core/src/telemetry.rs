@@ -273,7 +273,7 @@ impl BoundedRingLog {
             }
         }
 
-        let (temp_path, mut file) = create_unique_temp_file(parent, file_name, 0o640)
+        let (temp_path, file) = create_unique_temp_file(parent, file_name, 0o640)
             .map_err(|err| CoreError::io("telemetry_flush_failed", "create telemetry dump", err))?;
 
         let write_result = (|| -> CoreResult<()> {
@@ -283,13 +283,25 @@ impl BoundedRingLog {
                     "temporary telemetry path contains NUL byte",
                 )
             })?;
+            let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
             for (_, line) in &lines {
-                file.write_all(line.as_bytes())
-                    .and_then(|()| file.write_all(b"\n"))
+                writer
+                    .write_all(line.as_bytes())
+                    .and_then(|()| writer.write_all(b"\n"))
                     .map_err(|err| {
                         CoreError::io("telemetry_flush_failed", "write telemetry dump", err)
                     })?;
             }
+            writer.flush().map_err(|err| {
+                CoreError::io("telemetry_flush_failed", "flush telemetry dump", err)
+            })?;
+            let file = writer.into_inner().map_err(|err| {
+                CoreError::io(
+                    "telemetry_flush_failed",
+                    "flush telemetry dump",
+                    err.into_error(),
+                )
+            })?;
             sync_and_evict_page_cache(&file).map_err(|err| {
                 CoreError::io("telemetry_flush_failed", "sync telemetry dump", err)
             })?;

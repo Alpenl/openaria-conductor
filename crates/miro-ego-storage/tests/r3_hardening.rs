@@ -1,7 +1,7 @@
 use miro_ego_core::config::RecordingEncoding;
 use miro_ego_core::ids::{new_uuid_v4, new_uuid_v7};
 use miro_ego_core::locks::{LockMode, acquire_flock};
-use miro_ego_core::paths::DataVolumePaths;
+use miro_ego_core::paths::{DataVolumePaths, RECORDING_VOLUME_LABEL};
 use miro_ego_storage::artifact_io::{
     open_verified_artifact_checked_with_volume, validate_artifact_relative_path,
 };
@@ -17,7 +17,9 @@ use miro_ego_storage::coordinator::{
 use miro_ego_storage::logs::LogStore;
 use miro_ego_storage::recovery::{build_manifest_encoding_json, sanitize_ndjson_file};
 use miro_ego_storage::util::sha256_hex;
-use miro_ego_storage::volume::{ExfatVolumeManager, FsCapacity, VolumePolicy, VolumeProbe};
+use miro_ego_storage::volume::{
+    ExfatVolumeManager, FsCapacity, PhysicalVolumeIdentity, VolumePolicy, VolumeProbe,
+};
 use miro_ego_storage::{CATALOG_WAL_MAGIC, CATALOG_WAL_V2_MAGIC, StorageResult, VolumeManager};
 use serde_json::json;
 use std::fs;
@@ -65,6 +67,7 @@ impl Drop for TestEnv {
 #[derive(Clone)]
 struct DynamicProbe {
     cap: Arc<Mutex<FsCapacity>>,
+    phys: Arc<Mutex<PhysicalVolumeIdentity>>,
     probe_calls: Arc<AtomicUsize>,
 }
 
@@ -83,12 +86,22 @@ impl DynamicProbe {
                 mount_identity: format!("mount:r3:{dev}"),
                 mounted: true,
             })),
+            phys: Arc::new(Mutex::new(PhysicalVolumeIdentity {
+                label: Some(RECORDING_VOLUME_LABEL.to_owned()),
+                uuid: None,
+                partuuid: None,
+            })),
             probe_calls: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     fn set(&self, f: impl FnOnce(&mut FsCapacity)) {
         let mut guard = self.cap.lock().unwrap();
+        f(&mut guard);
+    }
+
+    fn set_phys(&self, f: impl FnOnce(&mut PhysicalVolumeIdentity)) {
+        let mut guard = self.phys.lock().unwrap();
         f(&mut guard);
     }
 }
@@ -101,6 +114,14 @@ impl VolumeProbe for DynamicProbe {
 
     fn probe_system(&self, _state_root: &Path) -> io::Result<(u64, u64)> {
         Ok((8 * 1024 * 1024 * 1024, 100_000))
+    }
+
+    fn probe_physical_identity(
+        &self,
+        _mountpoint: &Path,
+        _device_id: u64,
+    ) -> PhysicalVolumeIdentity {
+        self.phys.lock().unwrap().clone()
     }
 }
 
@@ -773,6 +794,10 @@ fn r3_b04_b06_pending_delete_validation_and_early_break_and_memory_fallback() {
 fn r3_b07_b04_case_insensitive_validation_crash_safe_ndjson_and_failed_backoff() {
     let env = TestEnv::new("misc-b07");
     let probe = DynamicProbe::new(&env.root);
+    probe.set_phys(|p| {
+        p.uuid = Some("aabbccdd-1122-3344-5566-77889900aabb".to_owned());
+        p.partuuid = Some("dead-beef".to_owned());
+    });
     let mut policy = VolumePolicy::relaxed_for_tests(1024 * 1024);
     policy.expected_uuid = Some("AABBCCDD-1122-3344-5566-77889900AABB".to_owned());
     policy.expected_partuuid = Some("DEAD-BEEF".to_owned());

@@ -204,12 +204,13 @@ fn finalize_opened_file_with_precomputed_digest(
     })
 }
 
-fn finalize_relative_artifact_with_digest(
+pub fn finalize_relative_artifact_with_digest(
     root_fd: libc::c_int,
     relative_path: &str,
     expected_bytes: Option<u64>,
     precomputed_sha256: Option<&str>,
 ) -> Result<FileDigest, SessionIoError> {
+    validate_relative_artifact_path(relative_path)?;
     if let Some(precomputed) = precomputed_sha256
         && !is_valid_sha256(precomputed)
     {
@@ -317,9 +318,17 @@ pub fn verify_device_session_artifacts(
         SessionIoError::os("artifact_invalid", "statfs session directory failed", error)
     })?;
     for artifact in &artifacts {
-        let expected_identity = expected
-            .get(artifact.path.as_str())
+        let lower_path = artifact.path.to_ascii_lowercase();
+        let (expected_path, expected_identity) = expected
+            .get(lower_path.as_str())
+            .copied()
             .ok_or_else(|| SessionIoError::new("artifact_invalid", "missing sealed identity"))?;
+        if expected_path != artifact.path {
+            return Err(SessionIoError::new(
+                "artifact_invalid",
+                "sealed identity path case does not match manifest",
+            ));
+        }
         if expected_identity.size != artifact.bytes {
             return Err(SessionIoError::new(
                 "artifact_invalid",
@@ -429,7 +438,7 @@ impl ArtifactCollector {
 
     fn collect(&mut self, raw: &Value) -> Result<(), SessionIoError> {
         let descriptor = parse_artifact_descriptor(raw)?;
-        if !self.paths.insert(descriptor.path.clone()) {
+        if !self.paths.insert(descriptor.path.to_ascii_lowercase()) {
             return Err(SessionIoError::new(
                 "manifest_invalid",
                 "duplicate manifest artifact path",
@@ -564,7 +573,7 @@ fn parse_artifact_descriptor(raw: &Value) -> Result<ArtifactDescriptor, SessionI
             "invalid artifact SHA-256",
         ));
     }
-    if !is_media_type(media_type) {
+    if !is_valid_media_type(media_type) {
         return Err(SessionIoError::new(
             "manifest_invalid",
             "invalid artifact media_type",
@@ -630,7 +639,8 @@ fn bool_field(object: &Map<String, Value>, name: &str) -> Result<Option<bool>, S
         .transpose()
 }
 
-fn is_media_type(value: &str) -> bool {
+/// Validate an RFC 6838 lowercase `type/subtype` media type token (no parameters or whitespace).
+pub fn is_valid_media_type(value: &str) -> bool {
     let Some((left, right)) = value.split_once('/') else {
         return false;
     };
@@ -651,17 +661,31 @@ fn is_media_token_byte(byte: u8) -> bool {
 
 pub fn validate_relative_artifact_path(path: &str) -> Result<(), SessionIoError> {
     validate_relative_regular_path(path)?;
-    let first = path
-        .split('/')
+    let mut components = path.split('/');
+    let first = components
         .next()
         .ok_or_else(|| SessionIoError::new("manifest_invalid", "invalid artifact path"))?;
-    if matches!(
-        first,
-        "manifest.json" | "recording.json" | "capture.json" | "segments.json" | "checkpoint.json"
-    ) {
+    if first.eq_ignore_ascii_case("manifest.json")
+        || first.eq_ignore_ascii_case("recording.json")
+        || first.eq_ignore_ascii_case("capture.json")
+        || first.eq_ignore_ascii_case("segments.json")
+        || first.eq_ignore_ascii_case("checkpoint.json")
+    {
         return Err(SessionIoError::new(
             "manifest_invalid",
             "control file cannot be declared as an artifact",
+        ));
+    }
+    if first.eq_ignore_ascii_case("audio")
+        && let Some(second) = components.next()
+        && components.next().is_none()
+        && (second.eq_ignore_ascii_case("checkpoint.json")
+            || second.eq_ignore_ascii_case("checkpoint.ndjson")
+            || second.eq_ignore_ascii_case("capture-clock.json"))
+    {
+        return Err(SessionIoError::new(
+            "manifest_invalid",
+            "audio control file cannot be declared as an artifact",
         ));
     }
     Ok(())
@@ -724,18 +748,15 @@ fn close_fd(fd: libc::c_int) {
 }
 
 fn invalid_path_component(component: &str) -> bool {
-    component.is_empty() || component == "." || component == ".." || is_temp_component(component)
+    component.is_empty()
+        || component == "."
+        || component == ".."
+        || component.starts_with('.')
+        || is_temp_component(component)
 }
 
 fn is_temp_component(component: &str) -> bool {
-    let Some(index) = component.find(".tmp") else {
-        return false;
-    };
-    let suffix = &component[index + 4..];
-    suffix.is_empty()
-        || (suffix.len() >= 2
-            && matches!(suffix.as_bytes()[0], b'.' | b'_' | b'-')
-            && !suffix[1..].is_empty())
+    component.to_ascii_lowercase().contains(".tmp")
 }
 
 fn fstat_raw(fd: libc::c_int) -> Result<libc::stat, SessionIoError> {
@@ -763,11 +784,15 @@ fn identity_from_stat(raw: &libc::stat) -> Result<FileIdentity, SessionIoError> 
 
 fn expected_identity_map(
     identities: &[ExpectedArtifactIdentity],
-) -> Result<HashMap<&str, &FileIdentity>, SessionIoError> {
+) -> Result<HashMap<String, (&str, &FileIdentity)>, SessionIoError> {
     let mut by_path = HashMap::with_capacity(identities.len());
     for item in identities {
         validate_relative_artifact_path(&item.path)?;
-        if by_path.insert(item.path.as_str(), &item.identity).is_some() {
+        let key = item.path.to_ascii_lowercase();
+        if by_path
+            .insert(key, (item.path.as_str(), &item.identity))
+            .is_some()
+        {
             return Err(SessionIoError::new(
                 "artifact_invalid",
                 "duplicate expected artifact identity path",
@@ -849,5 +874,57 @@ mod tests {
         };
         assert!(!identities_match(&remounted_same_file, &expected, false));
         assert!(identities_match(&remounted_same_file, &expected, true));
+    }
+
+    #[test]
+    fn sto_02_rejects_case_insensitive_control_files_temps_and_duplicate_aliases() {
+        for bad in [
+            "manifest.json",
+            "MANIFEST.JSON",
+            "Recording.Json",
+            "CAPTURE.JSON",
+            "segments.JSON",
+            "CHECKPOINT.JSON",
+            "audio/checkpoint.json",
+            "AUDIO/CHECKPOINT.JSON",
+            "audio/CHECKPOINT.NDJSON",
+            "Audio/Capture-Clock.Json",
+            "video/chunk.TMP",
+            "video/.partial.Tmp",
+            ".hidden.mp4",
+            "../escape.mp4",
+            "/etc/hosts",
+        ] {
+            assert!(
+                validate_relative_artifact_path(bad).is_err(),
+                "expected path '{bad}' to be rejected"
+            );
+        }
+        assert!(validate_relative_artifact_path("session.mp4").is_ok());
+        assert!(validate_relative_artifact_path("video/left_00000.mp4").is_ok());
+
+        let mut collector = ArtifactCollector::default();
+        let sha = "a".repeat(64);
+        let entry_a = serde_json::json!({
+            "artifact_id": sha,
+            "path": "session.mp4",
+            "bytes": 16,
+            "sha256": sha,
+            "media_type": "video/mp4",
+            "role": "session.synced_fmp4"
+        });
+        let entry_b = serde_json::json!({
+            "artifact_id": sha,
+            "path": "SESSION.MP4",
+            "bytes": 16,
+            "sha256": sha,
+            "media_type": "video/mp4",
+            "role": "session.synced_fmp4"
+        });
+        collector.collect(&entry_a).unwrap();
+        assert_eq!(
+            collector.collect(&entry_b).unwrap_err().code,
+            "manifest_invalid"
+        );
     }
 }

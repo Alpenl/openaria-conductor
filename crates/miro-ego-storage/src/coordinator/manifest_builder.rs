@@ -18,17 +18,19 @@ use crate::recovery::{
 use crate::util::{now_rfc3339_utc, sha256_hex};
 use crate::{StorageError, StorageResult};
 use miro_ego_core::artifact_verify::{
-    ExpectedArtifactIdentity, finalize_artifact_with_digest, verify_device_session_artifacts,
+    ExpectedArtifactIdentity, FileDigest, finalize_relative_artifact_with_digest,
+    open_relative_regular, verify_device_session_artifacts,
 };
 use miro_ego_core::config::VideoCodec;
 use miro_ego_core::ids::new_uuid_v7;
 use miro_ego_core::paths::DataVolumePaths;
 use miro_ego_core::sys::fs::{
-    fsync_directory, is_exfat_or_msdos, open_directory_safe, read_bounded_json,
+    fstat, fsync_directory, is_exfat_or_msdos, open_directory_safe, parse_strict_json_value,
+    read_retry,
 };
 use serde_json::{Value, json};
-use std::fs;
-use std::os::fd::AsRawFd;
+use std::fs::{self, File};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 
 pub(super) struct SealedPublishOutput {
@@ -53,6 +55,18 @@ impl CaptureCoordinator {
         captured: &CapturedSessionArtifacts,
     ) -> StorageResult<SealedPublishOutput> {
         let staging_root = &ctx.staging_dir;
+        let staging_dir_fd = open_directory_safe(staging_root).map_err(|err| {
+            StorageError::io(
+                "seal_staging_open_failed",
+                "open staging directory safely",
+                err,
+            )
+        })?;
+        let staging_dev = fstat(staging_dir_fd.as_raw_fd())
+            .map_err(|err| {
+                StorageError::io("seal_staging_stat_failed", "fstat staging directory", err)
+            })?
+            .st_dev;
         let combined_logs = merge_session_logs(&captured.logs, &ctx.extra_logs);
         let declared_log_paths: Vec<String> =
             combined_logs.iter().map(|l| l.path.clone()).collect();
@@ -77,12 +91,13 @@ impl CaptureCoordinator {
                     "cannot seal empty synced fmp4 recording",
                 ));
             }
-            let media_digest = finalize_artifact_with_digest(
-                &staging_root.join(&synced.sealed.path),
+            let media_digest = finalize_staging_relative_artifact(
+                staging_dir_fd.as_raw_fd(),
+                staging_dev,
+                &synced.sealed.path,
                 Some(synced.sealed.bytes),
                 Some(synced.sealed.sha256.as_str()),
-            )
-            .map_err(|e| StorageError::integrity("seal_artifact_invalid", e.message))?;
+            )?;
             expected_identities.push(ExpectedArtifactIdentity {
                 path: synced.sealed.path.clone(),
                 identity: media_digest.identity,
@@ -192,7 +207,8 @@ impl CaptureCoordinator {
             };
 
             let logs_json = self.finalize_logs_json(
-                staging_root,
+                staging_dir_fd.as_raw_fd(),
+                staging_dev,
                 &combined_logs,
                 &mut expected_identities,
                 &mut verified_count,
@@ -296,18 +312,20 @@ impl CaptureCoordinator {
             let mut segments_json = Vec::with_capacity(captured.segments.len());
 
             for seg in &captured.segments {
-                let left_digest = finalize_artifact_with_digest(
-                    &staging_root.join(&seg.left_path),
+                let left_digest = finalize_staging_relative_artifact(
+                    staging_dir_fd.as_raw_fd(),
+                    staging_dev,
+                    &seg.left_path,
                     Some(seg.left_bytes),
                     seg.left_sha256.as_deref(),
-                )
-                .map_err(|e| StorageError::integrity("seal_artifact_invalid", e.message))?;
-                let right_digest = finalize_artifact_with_digest(
-                    &staging_root.join(&seg.right_path),
+                )?;
+                let right_digest = finalize_staging_relative_artifact(
+                    staging_dir_fd.as_raw_fd(),
+                    staging_dev,
+                    &seg.right_path,
                     Some(seg.right_bytes),
                     seg.right_sha256.as_deref(),
-                )
-                .map_err(|e| StorageError::integrity("seal_artifact_invalid", e.message))?;
+                )?;
 
                 expected_identities.push(ExpectedArtifactIdentity {
                     path: seg.left_path.clone(),
@@ -347,12 +365,13 @@ impl CaptureCoordinator {
                 }));
             }
 
-            let frames_digest = finalize_artifact_with_digest(
-                &staging_root.join(&captured.frames_artifact.path),
+            let frames_digest = finalize_staging_relative_artifact(
+                staging_dir_fd.as_raw_fd(),
+                staging_dev,
+                &captured.frames_artifact.path,
                 Some(captured.frames_artifact.bytes),
                 captured.frames_artifact.sha256.as_deref(),
-            )
-            .map_err(|e| StorageError::integrity("seal_artifact_invalid", e.message))?;
+            )?;
             expected_identities.push(ExpectedArtifactIdentity {
                 path: captured.frames_artifact.path.clone(),
                 identity: frames_digest.identity,
@@ -360,12 +379,13 @@ impl CaptureCoordinator {
             verified_count = verified_count.saturating_add(1);
             self.update_verification_completed(verified_count);
 
-            let imu_digest = finalize_artifact_with_digest(
-                &staging_root.join(&captured.imu_artifact.path),
+            let imu_digest = finalize_staging_relative_artifact(
+                staging_dir_fd.as_raw_fd(),
+                staging_dev,
+                &captured.imu_artifact.path,
                 Some(captured.imu_artifact.bytes),
                 captured.imu_artifact.sha256.as_deref(),
-            )
-            .map_err(|e| StorageError::integrity("seal_artifact_invalid", e.message))?;
+            )?;
             expected_identities.push(ExpectedArtifactIdentity {
                 path: captured.imu_artifact.path.clone(),
                 identity: imu_digest.identity,
@@ -383,7 +403,8 @@ impl CaptureCoordinator {
                     end_time_seconds,
                     segments,
                 } => self.finalize_recorded_audio_json(
-                    staging_root,
+                    staging_dir_fd.as_raw_fd(),
+                    staging_dev,
                     requested_mode,
                     *sample_rate,
                     *channels,
@@ -405,7 +426,8 @@ impl CaptureCoordinator {
                     segments,
                     capture_clock,
                 } => self.finalize_recorded_audio_json(
-                    staging_root,
+                    staging_dir_fd.as_raw_fd(),
+                    staging_dev,
                     requested_mode,
                     *sample_rate,
                     *channels,
@@ -437,7 +459,8 @@ impl CaptureCoordinator {
             };
 
             let logs_json = self.finalize_logs_json(
-                staging_root,
+                staging_dir_fd.as_raw_fd(),
+                staging_dev,
                 &combined_logs,
                 &mut expected_identities,
                 &mut verified_count,
@@ -530,12 +553,22 @@ impl CaptureCoordinator {
         manifest_bytes.push(b'\n');
         let manifest_sha256 = sha256_hex(&manifest_bytes);
 
-        // Every artifact in `staging_root` was just opened & fstat-verified via
-        // `finalize_artifact_with_digest`; perform the single authoritative
-        // `verify_device_session_artifacts` pass on `&final_root` right after atomic publish and
-        // control-marker cleanup (quarantining `&final_root` on any mismatch) rather than
-        // re-parsing and re-statting every artifact twice.
-        //
+        // Pre-validate manifest schema & pinned staging artifact identities BEFORE writing
+        // `manifest.json` or publishing into `/data/recordings/` (STO-05, matching recovery.rs).
+        let _ = parse_indexed_session_from_manifest(
+            "2026-01-01/00-00-00",
+            &manifest_value,
+            &manifest_sha256,
+        )?;
+        verify_device_session_artifacts(
+            staging_root,
+            &manifest_bytes,
+            &ctx.session_id,
+            &expected_identities,
+        )
+        .map_err(|e| StorageError::integrity("pre_publish_verify_failed", e.message))?;
+        drop(staging_dir_fd);
+
         // On exFAT, `write_manifest_for_publish` flushes `manifest.json` file contents via
         // `file.sync_all()` with `sync_dir = false` because `publish_staging_directory`
         // immediately renames `staging -> final` and calls `fsync_directory` (`syncfs(/data)`),
@@ -645,19 +678,21 @@ impl CaptureCoordinator {
 
     fn finalize_logs_json(
         &self,
-        staging_root: &Path,
+        staging_fd: libc::c_int,
+        staging_dev: u64,
         combined_logs: &[CapturedArtifact],
         expected_identities: &mut Vec<ExpectedArtifactIdentity>,
         verified_count: &mut u64,
     ) -> StorageResult<Vec<Value>> {
         let mut logs_json = Vec::with_capacity(combined_logs.len());
         for log_art in combined_logs {
-            let ldig = finalize_artifact_with_digest(
-                &staging_root.join(&log_art.path),
+            let ldig = finalize_staging_relative_artifact(
+                staging_fd,
+                staging_dev,
+                &log_art.path,
                 Some(log_art.bytes),
                 log_art.sha256.as_deref(),
-            )
-            .map_err(|e| StorageError::integrity("seal_artifact_invalid", e.message))?;
+            )?;
             expected_identities.push(ExpectedArtifactIdentity {
                 path: log_art.path.clone(),
                 identity: ldig.identity,
@@ -679,7 +714,8 @@ impl CaptureCoordinator {
     #[allow(clippy::too_many_arguments)]
     fn finalize_recorded_audio_json(
         &self,
-        staging_root: &Path,
+        staging_fd: libc::c_int,
+        staging_dev: u64,
         requested_mode: &str,
         sample_rate: u32,
         channels: u16,
@@ -693,12 +729,13 @@ impl CaptureCoordinator {
     ) -> StorageResult<Value> {
         let mut audio_segs_json = Vec::with_capacity(segments.len());
         for aseg in segments {
-            let adig = finalize_artifact_with_digest(
-                &staging_root.join(&aseg.artifact.path),
+            let adig = finalize_staging_relative_artifact(
+                staging_fd,
+                staging_dev,
+                &aseg.artifact.path,
                 Some(aseg.artifact.bytes),
                 aseg.artifact.sha256.as_deref(),
-            )
-            .map_err(|e| StorageError::integrity("seal_artifact_invalid", e.message))?;
+            )?;
             expected_identities.push(ExpectedArtifactIdentity {
                 path: aseg.artifact.path.clone(),
                 identity: adig.identity,
@@ -725,12 +762,12 @@ impl CaptureCoordinator {
         }
 
         let disk_clock = if capture_clock.is_none() {
-            read_bounded_json::<Value>(
-                &staging_root.join("audio/capture-clock.json"),
+            read_pinned_json_value(
+                staging_fd,
+                staging_dev,
+                "audio/capture-clock.json",
                 64 * 1024,
-                16,
             )
-            .ok()
             .filter(|v| v.get("schema").and_then(Value::as_str) == Some("miro-ego.audio-clock.v1"))
         } else {
             None
@@ -762,6 +799,63 @@ impl CaptureCoordinator {
         }
         Ok(obj)
     }
+}
+
+fn finalize_staging_relative_artifact(
+    staging_fd: libc::c_int,
+    staging_dev: u64,
+    relative_path: &str,
+    expected_bytes: Option<u64>,
+    precomputed_sha256: Option<&str>,
+) -> StorageResult<FileDigest> {
+    let digest = finalize_relative_artifact_with_digest(
+        staging_fd,
+        relative_path,
+        expected_bytes,
+        precomputed_sha256,
+    )
+    .map_err(|e| StorageError::integrity("seal_artifact_invalid", e.message))?;
+    if digest.identity.device != staging_dev {
+        return Err(StorageError::integrity(
+            "cross_device_boundary",
+            format!("staging artifact '{relative_path}' crosses filesystem boundary"),
+        ));
+    }
+    Ok(digest)
+}
+
+fn read_pinned_json_value(
+    staging_fd: libc::c_int,
+    staging_dev: u64,
+    relative_path: &str,
+    max_bytes: usize,
+) -> Option<Value> {
+    let raw_fd = open_relative_regular(staging_fd, relative_path).ok()?;
+    // SAFETY: `open_relative_regular` returns a freshly opened owned regular file descriptor.
+    let mut file = unsafe { File::from_raw_fd(raw_fd) };
+    let st = fstat(file.as_raw_fd()).ok()?;
+    if st.st_dev != staging_dev {
+        return None;
+    }
+    let size = usize::try_from(st.st_size).ok()?;
+    if size > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(size.min(8192));
+    let mut chunk = [0_u8; 4096];
+    let limit = max_bytes.saturating_add(1);
+    while buf.len() < limit {
+        let want = chunk.len().min(limit - buf.len());
+        let n = read_retry(&mut file, &mut chunk[..want]).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    if buf.len() > max_bytes {
+        return None;
+    }
+    parse_strict_json_value(&buf, 16).ok()
 }
 
 pub(super) fn merge_session_logs(

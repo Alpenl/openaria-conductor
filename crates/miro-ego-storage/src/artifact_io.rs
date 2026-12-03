@@ -5,6 +5,7 @@
 use crate::util::{VolumeHandleLease, is_safe_path_segment, sha256_hex};
 use crate::volume::ExfatVolumeManager;
 use crate::{StorageError, StorageResult};
+use miro_ego_core::artifact_verify::{is_valid_media_type, validate_relative_artifact_path};
 use miro_ego_core::ids::is_valid_sha256;
 use miro_ego_core::sys::fs::{
     fadvise_dontneed, fadvise_sequential, fstat, is_exfat_or_msdos, open_directory_safe,
@@ -28,6 +29,8 @@ pub const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_MANIFEST_JSON_DEPTH: usize = 32;
 /// Streaming read/verification chunk size (256 KiB).
 pub const ARTIFACT_STREAM_CHUNK_BYTES: usize = 256 * 1024;
+/// Default upper bound for [`VerifiedArtifactFile::read_range_bytes`] in-memory buffering (16 MiB).
+pub const DEFAULT_MAX_READ_RANGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// File identity tuple supporting exFAT-safe comparison (omitting volatile `st_ino` on exFAT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +234,11 @@ impl VerifiedArtifactFile {
         self.lease.take()
     }
 
+    /// Consume this handle and return the underlying pinned [`File`] and optional volume lease.
+    pub fn into_file(self) -> (File, Option<VolumeHandleLease>) {
+        (self.file, self.lease)
+    }
+
     /// Re-verify that the open file descriptor still matches its pinned identity.
     pub fn verify_unchanged(&self) -> StorageResult<()> {
         let current = ArtifactFileIdentity::from_fd(self.file.as_raw_fd())?;
@@ -252,8 +260,21 @@ impl VerifiedArtifactFile {
     }
 
     /// Read an exact [`ByteRange`] (or complete artifact when `range` is `None`) into memory,
-    /// evicting read pages from page cache afterwards.
+    /// capped at [`DEFAULT_MAX_READ_RANGE_BYTES`], evicting read pages from page cache afterwards.
+    ///
+    /// For larger artifacts, stream via [`Self::pread_chunk`] or [`Self::read_range_bytes_bounded`].
     pub fn read_range_bytes(&self, range: Option<ByteRange>) -> StorageResult<Vec<u8>> {
+        self.read_range_bytes_bounded(range, DEFAULT_MAX_READ_RANGE_BYTES)
+    }
+
+    /// Read an exact [`ByteRange`] (or complete artifact when `range` is `None`) into memory
+    /// up to `max_bytes`, failing closed with `range_too_large` if the requested slice exceeds
+    /// `max_bytes`.
+    pub fn read_range_bytes_bounded(
+        &self,
+        range: Option<ByteRange>,
+        max_bytes: usize,
+    ) -> StorageResult<Vec<u8>> {
         let (start, to_read) = match range {
             Some(r) => {
                 if r.total_bytes != self.descriptor.bytes || r.end >= self.descriptor.bytes {
@@ -265,6 +286,15 @@ impl VerifiedArtifactFile {
             }
             None => (0, self.descriptor.bytes),
         };
+
+        if to_read > max_bytes as u64 {
+            return Err(StorageError::invalid_input(
+                "range_too_large",
+                format!(
+                    "requested range ({to_read} bytes) exceeds maximum buffered limit of {max_bytes} bytes"
+                ),
+            ));
+        }
 
         let len_usize = usize::try_from(to_read).map_err(|_| {
             StorageError::invalid_input("range_too_large", "requested range exceeds address space")
@@ -430,11 +460,31 @@ pub(crate) fn open_manifest_in_dir(
         StorageError::integrity("manifest_invalid", format!("manifest JSON invalid: {err}"))
     })?;
 
+    let obj = parsed.as_object().ok_or_else(|| {
+        StorageError::integrity("manifest_invalid", "manifest root must be object")
+    })?;
+    let schema = obj
+        .get("schema")
+        .and_then(Value::as_str)
+        .ok_or_else(|| StorageError::integrity("manifest_invalid", "missing manifest schema"))?;
+    if !matches!(
+        schema,
+        "miro-ego.device-session.v1" | "miro-ego.device-session.v2"
+    ) {
+        return Err(StorageError::integrity(
+            "manifest_invalid",
+            format!("unsupported manifest schema: {schema}"),
+        ));
+    }
+    if obj.get("sealed").and_then(Value::as_bool) != Some(true) {
+        return Err(StorageError::integrity(
+            "manifest_invalid",
+            "manifest is not sealed",
+        ));
+    }
+
     if let Some(expected_sid) = expected_session_id {
-        let actual_sid = parsed
-            .as_object()
-            .and_then(|o| o.get("session_id"))
-            .and_then(Value::as_str);
+        let actual_sid = obj.get("session_id").and_then(Value::as_str);
         if actual_sid != Some(expected_sid) {
             return Err(StorageError::integrity(
                 "manifest_invalid",
@@ -691,11 +741,8 @@ fn open_verified_artifact_inner(
                 "artifact SHA-256 does not match manifest",
             ));
         }
-
-        // Evict verification pages so large session reads do not thrash page cache;
-        // subsequent range streaming re-advises sequential read-ahead cleanly.
-        let _ = fadvise_dontneed(file.as_raw_fd(), 0, 0);
-        let _ = fadvise_sequential(file.as_raw_fd(), 0, 0);
+        // Defer page-cache eviction until after streaming completes so subsequent
+        // reads do not re-fetch the just-verified bytes from SD card (STO-15).
     }
 
     Ok(VerifiedArtifactFile {
@@ -728,7 +775,26 @@ fn extract_manifest_artifacts_impl(
     let obj = root.as_object().ok_or_else(|| {
         StorageError::integrity("manifest_invalid", "manifest root must be object")
     })?;
-    let is_v2 = obj.get("schema").and_then(Value::as_str) == Some("miro-ego.device-session.v2");
+    let schema = obj
+        .get("schema")
+        .and_then(Value::as_str)
+        .ok_or_else(|| StorageError::integrity("manifest_invalid", "missing manifest schema"))?;
+    let is_v2 = match schema {
+        "miro-ego.device-session.v1" => false,
+        "miro-ego.device-session.v2" => true,
+        _ => {
+            return Err(StorageError::integrity(
+                "manifest_invalid",
+                format!("unsupported manifest schema: {schema}"),
+            ));
+        }
+    };
+    if obj.get("sealed").and_then(Value::as_bool) != Some(true) {
+        return Err(StorageError::integrity(
+            "manifest_invalid",
+            "manifest is not sealed",
+        ));
+    }
 
     let mut raw_descriptors: Vec<&Value> = Vec::new();
 
@@ -864,7 +930,7 @@ fn extract_manifest_artifacts_impl(
 
     for raw in raw_descriptors {
         let desc = parse_artifact_descriptor(raw)?;
-        if !seen_paths.insert(desc.path.clone()) {
+        if !seen_paths.insert(desc.path.to_ascii_lowercase()) {
             return Err(StorageError::integrity(
                 "manifest_invalid",
                 format!("duplicate manifest artifact path: {}", desc.path),
@@ -932,6 +998,17 @@ fn parse_artifact_descriptor(raw: &Value) -> StorageResult<ManifestArtifactDescr
             "artifact_id and sha256 must be matching 64-char lowercase SHA-256 digests",
         ));
     }
+    if !is_valid_media_type(media_type)
+        || matches!(
+            media_type,
+            "text/html" | "application/xhtml+xml" | "image/svg+xml"
+        )
+    {
+        return Err(StorageError::integrity(
+            "manifest_invalid",
+            "invalid or disallowed artifact media_type",
+        ));
+    }
     validate_artifact_relative_path(path)?;
 
     Ok(ManifestArtifactDescriptor {
@@ -950,26 +1027,12 @@ fn req_str<'a>(obj: &'a Map<String, Value>, key: &str) -> StorageResult<&'a str>
     })
 }
 
-/// Strictly validate a manifest artifact relative path.
+/// Strictly validate a manifest artifact relative path (delegates to the shared
+/// ASCII-case-insensitive core validator blocking control files and `.tmp` segments).
 pub fn validate_artifact_relative_path(path: &str) -> StorageResult<()> {
-    let components = parse_relative_components(path)?;
-    if let Some(&first) = components.first()
-        && (first.eq_ignore_ascii_case("manifest.json")
-            || first.eq_ignore_ascii_case("recording.json"))
-    {
-        return Err(StorageError::invalid_input(
-            "invalid_path",
-            "control files cannot be accessed as artifacts",
-        ));
-    }
-    for comp in &components {
-        if comp.to_ascii_lowercase().contains(".tmp") {
-            return Err(StorageError::invalid_input(
-                "invalid_path",
-                "temporary files cannot be accessed as artifacts",
-            ));
-        }
-    }
+    validate_relative_artifact_path(path)
+        .map_err(|err| StorageError::invalid_input("invalid_path", err.message))?;
+    let _ = parse_relative_components(path)?;
     Ok(())
 }
 
