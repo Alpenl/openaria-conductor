@@ -3450,6 +3450,7 @@ class ConsoleStore {
   sessionsRefresh = null;
   sessionsRefreshDirty = false;
   logsRefresh = null;
+  logsReqSeq = 0;
   networkRefresh = null;
   lastClockAttempt = -Infinity;
   lastClockAuthority = null;
@@ -3670,14 +3671,17 @@ class ConsoleStore {
 
   refreshLogs = async (prefixOverride = null) => {
     const prefix = prefixOverride !== null ? prefixOverride : this.state.logs.prefix;
+    const seq = ++this.logsReqSeq;
     if (prefixOverride !== null && prefixOverride !== this.state.logs.prefix) {
       this.dispatch({ type: "logs.prefix", prefix: prefixOverride });
     }
     this.dispatch({ type: "logs.pending" });
     try {
       const list = await Api.listLogs({ prefix, limit: 200 });
+      if (seq !== this.logsReqSeq || prefix !== this.state.logs.prefix) return;
       this.dispatch({ type: "logs.loaded", payload: list });
     } catch (err) {
+      if (seq !== this.logsReqSeq || prefix !== this.state.logs.prefix) return;
       this.dispatch({ type: "logs.failed", error: toUiError(err) });
     }
   };
@@ -4077,7 +4081,9 @@ class ConsoleStore {
       if (isValidCaptureProgressEventData(ev.data)) {
         this.dispatch({ type: "capture.progress", payload: ev.data });
       }
-      await this.refreshCapture();
+      if (!this.state.capture?.snapshot.active_recording) {
+        await this.refreshCapture();
+      }
       return;
     }
     if (ev.type === "state") {
@@ -9605,6 +9611,15 @@ function isValidFirmwareTask(v) {
 
 async function firmwareApiFetch(subpath, init = {}) {
   const controller = new AbortController();
+  const externalSignal = init.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   const timer = window.setTimeout(() => controller.abort(), 80000);
   try {
     const method = (init.method ?? "GET").toUpperCase();
@@ -9619,11 +9634,12 @@ async function firmwareApiFetch(subpath, init = {}) {
     return await response.json();
   } finally {
     window.clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
-async function fetchFirmwareStatus(check = false, force = false) {
-  const doc = await firmwareApiFetch(check ? `/check?force=${force}` : "");
+async function fetchFirmwareStatus(check = false, force = false, signal = undefined) {
+  const doc = await firmwareApiFetch(check ? `/check?force=${force}` : "", signal ? { signal } : {});
   if (
     !doc ||
     doc.schema !== "miro-ego.firmware-status.v1" ||
@@ -9705,6 +9721,7 @@ function FirmwarePanel({ state, onClose }) {
 
   const activeControllerRef = useRef(null);
   const pollFastRef = useRef(false);
+  const scheduleNextRef = useRef(null);
   pollFastRef.current = activeTransition || reconnecting;
 
   async function pollFirmware(check = false, foreground = true) {
@@ -9721,7 +9738,7 @@ function FirmwarePanel({ state, onClose }) {
     const timer = window.setTimeout(() => controller.abort(), 8000);
     try {
       const [fwRes, devRes, capRes] = await Promise.allSettled([
-        fetchFirmwareStatus(check, check),
+        fetchFirmwareStatus(check, check, controller.signal),
         Api.getDevice(controller.signal),
         Api.getCaptureStatus(controller.signal),
       ]);
@@ -9773,6 +9790,7 @@ function FirmwarePanel({ state, onClose }) {
       const delay = pollFastRef.current ? 2500 : 30000;
       pollTimer = window.setTimeout(runBackgroundPoll, delay);
     };
+    scheduleNextRef.current = scheduleNext;
     const runBackgroundPoll = async () => {
       pollTimer = null;
       if (!mountedRef.current) return;
@@ -9795,12 +9813,19 @@ function FirmwarePanel({ state, onClose }) {
     scheduleNext();
     return () => {
       mountedRef.current = false;
+      scheduleNextRef.current = null;
       activeControllerRef.current?.abort();
       activeControllerRef.current = null;
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (pollTimer !== null) window.clearTimeout(pollTimer);
     };
   }, []);
+
+  useEffect(() => {
+    if (activeTransition || reconnecting) {
+      scheduleNextRef.current?.();
+    }
+  }, [activeTransition, reconnecting]);
 
   useEffect(() => {
     if (pendingConfirm) confirmBtnRef.current?.focus();
@@ -9839,6 +9864,8 @@ function FirmwarePanel({ state, onClose }) {
       mutatingRef.current = false;
       if (mountedRef.current) {
         setBusy(false);
+        pollFastRef.current = true;
+        scheduleNextRef.current?.();
         pollFirmware(false, false);
       }
     }
