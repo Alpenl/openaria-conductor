@@ -5,13 +5,16 @@ use crate::clock::{
     ClockStatusSnapshot, LinuxSystemClockBackend, SystemClockBackend, evaluate_clock_status,
     execute_clock_sync,
 };
-use crate::mdns::{AVAHI_SERVICE_FILENAME, AvahiServiceRecord, DEFAULT_MDNS_PORT, MdnsScheme};
+use crate::mdns::{
+    AVAHI_SERVICE_FILENAME, AvahiServiceRecord, DEFAULT_AVAHI_SERVICES_DIR, DEFAULT_MDNS_PORT,
+    MdnsScheme, is_valid_device_label,
+};
 use crate::nmcli::{
     DEFAULT_ACTIVATION_WAIT_SECS, DEFAULT_HOTSPOT_IPV4_CIDR, KernelNetworkFingerprint,
     LinuxKernelNetworkFingerprintProbe, NetworkFingerprintProbe, NmcliBackend,
-    ObservedNetworkState, ProfileSpec, RescueHotspotInfo, StaticIpv4Config, WifiScanEntry,
-    WifiSecurity, derive_rescue_identity, managed_profile_name, validate_wifi_psk,
-    validate_wifi_ssid,
+    ObservedDefaultRoute, ObservedNetworkState, ProfileSpec, RESCUE_HOTSPOT_PSK_FILENAME,
+    RescueHotspotInfo, StaticIpv4Config, WifiScanEntry, WifiSecurity, derive_rescue_identity,
+    managed_profile_name, validate_wifi_psk, validate_wifi_ssid,
 };
 use crate::state::{
     CredentialState, DesiredEthernet, DesiredMode, DesiredState, EthernetAddressing,
@@ -27,7 +30,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -354,6 +358,7 @@ pub struct ControllerConfig {
     pub mdns_scheme: MdnsScheme,
     pub activation_wait_secs: u64,
     pub mdns_hostname: Option<String>,
+    pub device_label: Option<String>,
     pub synchronous_mutations: bool,
     pub clock_backend: Option<Arc<dyn SystemClockBackend>>,
     pub fingerprint_probe: Option<Arc<dyn NetworkFingerprintProbe>>,
@@ -370,6 +375,7 @@ impl fmt::Debug for ControllerConfig {
             .field("mdns_scheme", &self.mdns_scheme)
             .field("activation_wait_secs", &self.activation_wait_secs)
             .field("mdns_hostname", &self.mdns_hostname)
+            .field("device_label", &self.device_label)
             .field("synchronous_mutations", &self.synchronous_mutations)
             .field("has_custom_clock_backend", &self.clock_backend.is_some())
             .field(
@@ -391,6 +397,7 @@ impl ControllerConfig {
             mdns_scheme: MdnsScheme::Http,
             activation_wait_secs: DEFAULT_ACTIVATION_WAIT_SECS,
             mdns_hostname: None,
+            device_label: None,
             synchronous_mutations: false,
             clock_backend: None,
             fingerprint_probe: None,
@@ -407,6 +414,14 @@ impl ControllerConfig {
 
     pub fn with_mdns_hostname(mut self, hostname: impl Into<String>) -> Self {
         self.mdns_hostname = Some(hostname.into());
+        self
+    }
+
+    /// Configure a custom Avahi mDNS instance label (matching `device.device_label` in
+    /// `device.json`) so network controller Avahi refreshes preserve it instead of resetting to
+    /// `Miro-Ego on %h`.
+    pub fn with_device_label(mut self, label: impl Into<String>) -> Self {
+        self.device_label = Some(label.into());
         self
     }
 
@@ -555,10 +570,17 @@ pub struct AuthoritativeNetworkController {
 
 impl AuthoritativeNetworkController {
     pub fn new(
-        backend: NmcliBackend,
+        mut backend: NmcliBackend,
         state: NetworkStateStore,
         mut config: ControllerConfig,
     ) -> NetworkResult<Self> {
+        let default_psk_path = state
+            .path()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&config.run_dir)
+            .join(RESCUE_HOTSPOT_PSK_FILENAME);
+        backend.set_rescue_psk_path_if_unset(default_psk_path);
         let clock = config
             .clock_backend
             .take()
@@ -1087,9 +1109,48 @@ impl AuthoritativeNetworkController {
     }
 
     /// Return the `watchdog-mode` decision for `miro-ego-wifi-watchdog`.
+    ///
+    /// When a zero-fork kernel fingerprint probe is active (production `SystemCommandRunner`),
+    /// reuses `controller_status()`'s fingerprint-validated `observed_cache` so idle 1-minute
+    /// watchdog ticks avoid redundant `nmcli` forks.
     pub fn watchdog_mode(&self) -> NetworkResult<WatchdogMode> {
         let snap = self.core.state.snapshot()?;
         let mode = compute_watchdog_mode(&snap);
+        let needs_wlan_check = mode == WatchdogMode::WifiClient
+            || (mode == WatchdogMode::Defer
+                && snap.desired.mode == DesiredMode::WifiClient
+                && snap.verified
+                && snap.transaction.current.is_none());
+        if !needs_wlan_check {
+            return Ok(mode);
+        }
+
+        if self.core.fingerprint_probe.is_some() && snap.transaction.current.is_none() {
+            let status = self.controller_status()?;
+            let rescue_ap_active =
+                matches!(status.observed.ap.state.as_str(), "active" | "starting");
+            if mode == WatchdogMode::WifiClient && rescue_ap_active {
+                return Ok(WatchdogMode::Defer);
+            }
+            if mode == WatchdogMode::Defer && !rescue_ap_active {
+                let wifi_healthy = snap.desired.wifi_client.as_ref().is_some_and(|w| {
+                    status.observed.wifi_client.state == "connected"
+                        && !status.observed.wifi_client.addresses.is_empty()
+                        && status.observed.default_route == ObservedDefaultRoute::WifiClient
+                        && status.observed.wifi_client.peer_or_ssid.as_deref()
+                            == Some(w.ssid.as_str())
+                });
+                if wifi_healthy {
+                    let _ = self
+                        .core
+                        .state
+                        .record_startup_wifi_recovered(utc_now_iso8601());
+                }
+                return Ok(WatchdogMode::WifiClient);
+            }
+            return Ok(mode);
+        }
+
         if mode == WatchdogMode::WifiClient && self.core.is_rescue_hotspot_active_on_wlan() {
             return Ok(WatchdogMode::Defer);
         }
@@ -1123,6 +1184,10 @@ impl AuthoritativeNetworkController {
     /// disconnected radio-silent `wlan0`) back to the verified `lkg_wifi_profile` when
     /// `desired.mode == wifi-client` and zero stations are associated to the rescue AP.
     /// Restores the rescue AP immediately on failure.
+    ///
+    /// When `synchronous_mutations` is `false` (default production RPC mode), dispatches the
+    /// bounded reconnect attempt onto the background worker thread so RPC callers and operator
+    /// mutations are never blocked for tens of seconds.
     pub fn try_rescue_reconnect(&self) -> NetworkResult<serde_json::Value> {
         if self.core.is_busy()? {
             return Ok(serde_json::json!({
@@ -1130,7 +1195,7 @@ impl AuthoritativeNetworkController {
                 "reason": "controller_busy",
             }));
         }
-        let Ok(_lock) =
+        let Ok(lock_guard) =
             acquire_network_operation_lock(&self.core.config.run_dir, LockMode::Exclusive, true)
         else {
             return Ok(serde_json::json!({
@@ -1199,7 +1264,7 @@ impl AuthoritativeNetworkController {
             let wlan_disconnected = self
                 .core
                 .backend
-                .inspect_device(self.core.backend.wifi_interface())
+                .inspect_device_link_only(self.core.backend.wifi_interface())
                 .map(|d| !d.connected)
                 .unwrap_or(false);
             if !wlan_disconnected {
@@ -1226,59 +1291,75 @@ impl AuthoritativeNetworkController {
             }
         }
 
-        // Do NOT gate on `scan_wifi()` while `wlan0` is operating in AP mode: on single-radio
-        // SDIO Wi-Fi (`aic8800_fdrv` on RDK X5), `nmcli device wifi list --rescan auto` cannot
-        // off-channel scan while broadcasting AP beacons and returns a non-empty list containing
-        // only the local rescue AP BSS (`MiroEgo-XXXXXXXX`), which would permanently trap the
-        // device in `"ssid_not_visible"`. Since `ap_station_count() == 0` is verified above,
-        // directly activating `lkg_profile` lets `wpa_supplicant` perform a real multi-channel
-        // scan and restores the rescue AP immediately below if the upstream router is absent.
-        let spec = ProfileSpec::WifiClient {
-            ssid: wifi.ssid.clone(),
-            security: wifi.security,
-            psk: None,
-        };
-        self.core.invalidate_observed_cache();
-        let reconnect_res = self
-            .core
-            .backend
-            .activate_connection(
+        if self.core.config.synchronous_mutations {
+            let _held = lock_guard;
+            return Ok(self.core.execute_rescue_reconnect_locked(
                 lkg_profile,
-                self.core.backend.wifi_interface(),
-                self.core.config.activation_wait_secs,
-                true,
-            )
-            .and_then(|()| {
-                self.core
-                    .backend
-                    .verify_activated_profile(lkg_profile, &spec)
-                    .map(|_| ())
+                &wifi.ssid,
+                wifi.security,
+            ));
+        }
+
+        let prev_handle = {
+            let mut guard = self
+                .core
+                .worker
+                .state
+                .lock()
+                .map_err(|_| NetworkError::Backend {
+                    message: "network worker mutex poisoned".to_owned(),
+                })?;
+            if guard.active {
+                return Ok(serde_json::json!({
+                    "action": "skipped",
+                    "reason": "controller_busy",
+                }));
+            }
+            guard.active = true;
+            guard.handle.take()
+        };
+        if let Some(prev) = prev_handle {
+            let _ = prev.join();
+        }
+
+        let core_clone = Arc::clone(&self.core);
+        let profile_owned = lkg_profile.clone();
+        let ssid_owned = wifi.ssid.clone();
+        let security = wifi.security;
+        let spawn_res = std::thread::Builder::new()
+            .name("miro-ego-net-reconnect".to_owned())
+            .spawn(move || {
+                let _held_lock = lock_guard;
+                let mut worker_guard = NetworkWorkerDropGuard {
+                    core: Arc::clone(&core_clone),
+                    completed_cleanly: false,
+                };
+                let _ = core_clone.execute_rescue_reconnect_locked(
+                    &profile_owned,
+                    &ssid_owned,
+                    security,
+                );
+                worker_guard.completed_cleanly = true;
             });
 
-        match reconnect_res {
-            Ok(()) => {
-                self.core.invalidate_observed_cache();
-                let _ = self
-                    .core
-                    .backend
-                    .promote_wifi_client_autoconnect(lkg_profile);
-                let _ = self
-                    .core
-                    .state
-                    .record_startup_wifi_recovered(utc_now_iso8601());
+        match spawn_res {
+            Ok(handle) => {
+                if let Ok(mut guard) = self.core.worker.state.lock() {
+                    guard.handle = Some(handle);
+                }
                 Ok(serde_json::json!({
-                    "action": "reconnected",
+                    "action": "accepted",
                     "ssid": wifi.ssid,
                 }))
             }
             Err(err) => {
-                self.core.invalidate_observed_cache();
-                let rescue_restored = self.core.activate_rescue_hotspot_locked().is_ok();
-                Ok(serde_json::json!({
-                    "action": "kept_rescue",
-                    "rescue_restored": rescue_restored,
-                    "reason": err.to_string(),
-                }))
+                if let Ok(mut guard) = self.core.worker.state.lock() {
+                    guard.active = false;
+                    self.core.worker.idle_cv.notify_all();
+                }
+                Err(NetworkError::Backend {
+                    message: format!("failed spawning rescue reconnect worker: {err}"),
+                })
             }
         }
     }
@@ -1480,6 +1561,25 @@ impl AuthoritativeNetworkController {
                 message: "transaction_not_retryable: no retained candidate profile".to_owned(),
             });
         };
+        if retained.transaction_id != source_transaction_id {
+            return Err(NetworkError::Invalid {
+                message: format!(
+                    "transaction_not_retryable: retained candidate belongs to {}, not {source_transaction_id}",
+                    retained.transaction_id
+                ),
+            });
+        }
+        let retained_profile_path = self.core.backend.profile_path(&retained.profile_name);
+        let profile_valid = std::fs::symlink_metadata(&retained_profile_path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file());
+        if !profile_valid {
+            return Err(NetworkError::Invalid {
+                message: format!(
+                    "transaction_not_retryable: retained candidate profile {} is unavailable",
+                    retained.profile_name
+                ),
+            });
+        }
         let spec = spec_from_retained_desired(&retained.desired)?;
 
         let accepted = self.core.state.accept_transaction(
@@ -1705,7 +1805,10 @@ impl ControllerCore {
     }
 
     fn is_rescue_hotspot_active_on_wlan(&self) -> bool {
-        let Ok(wlan) = self.backend.inspect_device(self.backend.wifi_interface()) else {
+        let Ok(wlan) = self
+            .backend
+            .inspect_device_link_only(self.backend.wifi_interface())
+        else {
             return false;
         };
         wlan.connected
@@ -1717,6 +1820,58 @@ impl ControllerCore {
                     .ipv4_addresses
                     .iter()
                     .any(|a| a == DEFAULT_HOTSPOT_IPV4_CIDR))
+    }
+
+    fn execute_rescue_reconnect_locked(
+        &self,
+        lkg_profile: &str,
+        ssid: &str,
+        security: WifiSecurity,
+    ) -> serde_json::Value {
+        // Do NOT gate on `scan_wifi()` while `wlan0` is operating in AP mode: on single-radio
+        // SDIO Wi-Fi (`aic8800_fdrv` on RDK X5), `nmcli device wifi list --rescan auto` cannot
+        // off-channel scan while broadcasting AP beacons and returns a non-empty list containing
+        // only the local rescue AP BSS (`MiroEgo-XXXXXXXX`), which would permanently trap the
+        // device in `"ssid_not_visible"`. Since `ap_station_count() == 0` is verified before
+        // calling here, directly activating `lkg_profile` with a bounded 10s wait lets
+        // `wpa_supplicant` perform a real multi-channel scan and restores the rescue AP
+        // immediately below if the upstream router is absent.
+        let spec = ProfileSpec::WifiClient {
+            ssid: ssid.to_owned(),
+            security,
+            psk: None,
+        };
+        let wait_secs = self.config.activation_wait_secs.clamp(1, 10);
+        self.invalidate_observed_cache();
+        let reconnect_res = self
+            .backend
+            .activate_connection(lkg_profile, self.backend.wifi_interface(), wait_secs, true)
+            .and_then(|()| {
+                self.backend
+                    .verify_activated_profile(lkg_profile, &spec)
+                    .map(|_| ())
+            });
+
+        match reconnect_res {
+            Ok(()) => {
+                self.invalidate_observed_cache();
+                let _ = self.backend.promote_wifi_client_autoconnect(lkg_profile);
+                let _ = self.state.record_startup_wifi_recovered(utc_now_iso8601());
+                serde_json::json!({
+                    "action": "reconnected",
+                    "ssid": ssid,
+                })
+            }
+            Err(err) => {
+                self.invalidate_observed_cache();
+                let rescue_restored = self.activate_rescue_hotspot_locked().is_ok();
+                serde_json::json!({
+                    "action": "kept_rescue",
+                    "rescue_restored": rescue_restored,
+                    "reason": err.to_string(),
+                })
+            }
+        }
     }
 
     fn ensure_rescue_hotspot_locked(
@@ -1828,7 +1983,7 @@ impl ControllerCore {
             .is_some();
         let active_managed_eth = self
             .backend
-            .inspect_device(self.backend.ethernet_interface())
+            .inspect_device_link_only(self.backend.ethernet_interface())
             .ok()
             .and_then(|snap| snap.connection)
             .is_some_and(|conn| conn.starts_with("miro-ego-ethernet-"));
@@ -2024,12 +2179,8 @@ impl ControllerCore {
         let is_wifi_client = matches!(spec, ProfileSpec::WifiClient { .. });
 
         let outcome = (|| -> NetworkResult<()> {
-            self.backend.activate_connection(
-                profile_name,
-                iface,
-                self.config.activation_wait_secs,
-                is_wifi_client,
-            )?;
+            self.backend
+                .activate_connection(profile_name, iface, wait_secs, is_wifi_client)?;
             let observed_ns = miro_ego_core::sys::clock::monotonic_ns().unwrap_or(now_mono_ns);
             let remaining_secs = (deadline_ns.saturating_sub(observed_ns) as f64) / 1_000_000_000.0;
             let verifying_deadline =
@@ -2350,9 +2501,38 @@ impl ControllerCore {
             }
         }
 
-        let record = AvahiServiceRecord::standard(self.config.mdns_port, self.config.mdns_scheme);
+        let effective_label = self
+            .config
+            .device_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_valid_device_label(s))
+            .map(str::to_owned)
+            .or_else(|| {
+                if dir == Path::new(DEFAULT_AVAHI_SERVICES_DIR) {
+                    read_device_label_from_config(Path::new("/etc/miro-ego/device.json"))
+                } else {
+                    None
+                }
+            });
+        let record = match effective_label {
+            Some(label) => AvahiServiceRecord::for_device_label(
+                &label,
+                self.config.mdns_port,
+                self.config.mdns_scheme,
+            ),
+            None => AvahiServiceRecord::standard(self.config.mdns_port, self.config.mdns_scheme),
+        };
         let xml = record.render_xml()?;
         let target = dir.join(AVAHI_SERVICE_FILENAME);
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+            && (meta.permissions().mode() & 0o777) == 0o644
+            && std::fs::read(&target).is_ok_and(|existing| existing == xml.as_bytes())
+        {
+            return Ok(());
+        }
         match miro_ego_core::sys::fs::write_bytes_atomic(&target, xml.as_bytes(), 0o644, true) {
             Ok(()) => Ok(()),
             Err(err) if is_skippable_avahi_io_error(&err) => {
@@ -2367,6 +2547,16 @@ impl ControllerCore {
             }),
         }
     }
+}
+
+fn read_device_label_from_config(path: &Path) -> Option<String> {
+    let val = miro_ego_core::sys::fs::read_bounded_json_value(path, 64 * 1024, 16).ok()?;
+    val.get("device")
+        .and_then(|d| d.get("device_label"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_device_label(s))
+        .map(str::to_owned)
 }
 
 fn is_skippable_avahi_io_error(err: &std::io::Error) -> bool {
@@ -2451,9 +2641,10 @@ impl NetworkController for AuthoritativeNetworkController {
         let _lock = self.core.acquire_op_lock()?;
         let profile_name = managed_profile_name("hotspot", ssid);
         let existing_path = self.core.backend.profile_path(&profile_name);
+        let psk = self.core.backend.load_or_generate_rescue_psk()?;
         let spec = ProfileSpec::Hotspot {
             ssid: ssid.to_owned(),
-            psk: crate::nmcli::DEFAULT_RESCUE_HOTSPOT_PSK.to_owned(),
+            psk,
             ipv4_cidr: DEFAULT_HOTSPOT_IPV4_CIDR.to_owned(),
         };
         // Preserve any existing hotspot profile & PSK rather than overwriting it.
@@ -3660,7 +3851,8 @@ mod tests {
         let ctrl_rescue = AuthoritativeNetworkController::new(
             backend_rescue,
             state_rescue,
-            ControllerConfig::new("rdk-x5-nondisrupt", root.join("run")),
+            ControllerConfig::new("rdk-x5-nondisrupt", root.join("run"))
+                .with_synchronous_mutations(true),
         )
         .unwrap();
         assert_eq!(ctrl_rescue.watchdog_mode().unwrap(), WatchdogMode::Defer);
@@ -3741,7 +3933,8 @@ mod tests {
         let ctrl_dead = AuthoritativeNetworkController::new(
             backend_dead,
             state_dead,
-            ControllerConfig::new("rdk-x5-nondisrupt", root.join("run")),
+            ControllerConfig::new("rdk-x5-nondisrupt", root.join("run"))
+                .with_synchronous_mutations(true),
         )
         .unwrap();
         assert_eq!(
@@ -4356,5 +4549,401 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dep11_dep12_dep14_dep16_dep19_controller_hardening_and_perf_regression() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct RecordingRunner {
+            calls: Mutex<Vec<Vec<String>>>,
+            fail_client_up: AtomicBool,
+            delay_client_up: Mutex<Duration>,
+            wlan_mode: Mutex<String>, // "hotspot" or "client"
+            hotspot_profile: Mutex<String>,
+            client_profile: Mutex<String>,
+            wifi_list_calls: AtomicUsize,
+        }
+
+        impl CommandRunner for RecordingRunner {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| (*s).to_owned()).collect());
+                if program == "iw" {
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+                if args.contains(&"wifi") && args.contains(&"list") {
+                    self.wifi_list_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: "yes:StudioWiFi:82\n".to_owned(),
+                        stderr: String::new(),
+                    });
+                }
+                if args.contains(&"up") {
+                    let id = args
+                        .windows(2)
+                        .find(|w| w[0] == "id")
+                        .map(|w| w[1])
+                        .unwrap_or("");
+                    if id.contains("wifi-client") {
+                        let d = *self.delay_client_up.lock().unwrap();
+                        if !d.is_zero() {
+                            std::thread::sleep(d);
+                        }
+                        if self.fail_client_up.load(Ordering::SeqCst) {
+                            return Ok(CommandOutput {
+                                exit_code: 4,
+                                stdout: String::new(),
+                                stderr: "Error: IP configuration could not be reserved".to_owned(),
+                            });
+                        }
+                        *self.wlan_mode.lock().unwrap() = "client".to_owned();
+                        *self.client_profile.lock().unwrap() = id.to_owned();
+                    } else if id.contains("hotspot") {
+                        *self.wlan_mode.lock().unwrap() = "hotspot".to_owned();
+                        *self.hotspot_profile.lock().unwrap() = id.to_owned();
+                    }
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+                if args.contains(&"show") && args.contains(&"device") {
+                    let mode = self.wlan_mode.lock().unwrap().clone();
+                    let prof = self.client_profile.lock().unwrap().clone();
+                    let hotspot_prof = self.hotspot_profile.lock().unwrap().clone();
+                    let is_all = args.ends_with(&["device", "show"]);
+                    let stdout = if mode == "client" {
+                        if is_all {
+                            format!(
+                                "GENERAL.DEVICE:wlan0\nGENERAL.TYPE:wifi\nGENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:{prof}\nIP4.ADDRESS[1]:192.168.1.55/24\nIP4.ROUTE[1]:dst = 0.0.0.0/0, nh = 192.168.1.1, mt = 600\n\nGENERAL.DEVICE:eth0\nGENERAL.TYPE:ethernet\nGENERAL.STATE:20 (unavailable)\nGENERAL.CONNECTION:--\n"
+                            )
+                        } else {
+                            format!(
+                                "GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:{prof}\nIP4.ADDRESS[1]:192.168.1.55/24\nIP4.ROUTE[1]:dst = 0.0.0.0/0, nh = 192.168.1.1, mt = 600\n"
+                            )
+                        }
+                    } else if is_all {
+                        format!(
+                            "GENERAL.DEVICE:wlan0\nGENERAL.TYPE:wifi\nGENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:{hotspot_prof}\nIP4.ADDRESS[1]:10.42.0.1/24\n\nGENERAL.DEVICE:eth0\nGENERAL.TYPE:ethernet\nGENERAL.STATE:20 (unavailable)\nGENERAL.CONNECTION:--\n"
+                        )
+                    } else {
+                        format!(
+                            "GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:{hotspot_prof}\nIP4.ADDRESS[1]:10.42.0.1/24\n"
+                        )
+                    };
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout,
+                        stderr: String::new(),
+                    });
+                }
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        struct StaticFpProbe(KernelNetworkFingerprint);
+        impl NetworkFingerprintProbe for StaticFpProbe {
+            fn fingerprint(&self) -> Option<KernelNetworkFingerprint> {
+                Some(self.0.clone())
+            }
+        }
+
+        let root = temp_root("hardening-perf");
+        let avahi_dir = root.join("avahi");
+        fs::create_dir_all(&avahi_dir).unwrap();
+        let runner = Arc::new(RecordingRunner {
+            calls: Mutex::new(Vec::new()),
+            fail_client_up: AtomicBool::new(false),
+            delay_client_up: Mutex::new(Duration::ZERO),
+            wlan_mode: Mutex::new("hotspot".to_owned()),
+            hotspot_profile: Mutex::new("miro-ego-hotspot-rescue-init".to_owned()),
+            client_profile: Mutex::new(String::new()),
+            wifi_list_calls: AtomicUsize::new(0),
+        });
+        let backend = NmcliBackend::new(runner.clone(), root.join("profiles"), "wlan0", "eth0");
+        let state = NetworkStateStore::open_or_init(root.join("state.json")).unwrap();
+        let mut cfg = ControllerConfig::new("rdk-x5-hardening", root.join("run"))
+            .with_synchronous_mutations(true)
+            .with_device_label("Studio Rig #1");
+        cfg.avahi_dir = Some(avahi_dir.clone());
+        cfg.mdns_port = 8443;
+        cfg.mdns_scheme = MdnsScheme::Https;
+        let ctrl = AuthoritativeNetworkController::new(backend, state, cfg).unwrap();
+
+        // DEP-12: Avahi preserves custom `device_label` and skips redundant rewrite when unchanged.
+        let avahi_file = avahi_dir.join(AVAHI_SERVICE_FILENAME);
+        let avahi_xml = fs::read_to_string(&avahi_file).unwrap();
+        assert!(avahi_xml.contains("<name replace-wildcards=\"no\">Studio Rig #1</name>"));
+        assert!(avahi_xml.contains("<port>8443</port>"));
+        assert!(avahi_xml.contains("<txt-record>scheme=https</txt-record>"));
+        let ino_before = fs::symlink_metadata(&avahi_file).unwrap().ino();
+        ctrl.ensure_rescue_hotspot(true).unwrap();
+        let ino_after = fs::symlink_metadata(&avahi_file).unwrap().ino();
+        assert_eq!(
+            ino_before, ino_after,
+            "unchanged Avahi XML must skip atomic rewrite/fsync"
+        );
+
+        // DEP-11 + DEP-19: Candidate activation passes clamped `--wait 10` (not default 25s) and
+        // `verify_activated_profile` never invokes `nmcli device wifi list`.
+        runner.calls.lock().unwrap().clear();
+        runner.wifi_list_calls.store(0, Ordering::SeqCst);
+        let cred = ctrl.create_credential("StrongPassphrase!1").unwrap();
+        let applied = ctrl
+            .apply(
+                "op",
+                "idem-apply-1",
+                &ApplyDesiredState {
+                    mode: DesiredMode::WifiClient,
+                    wifi_client: Some(ApplyWifiClient {
+                        ssid: "StudioWiFi".to_owned(),
+                        security: WifiSecurity::Wpa2Personal,
+                        credential_ref: Some(cred.credential_ref),
+                    }),
+                    ethernet: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(applied.final_status, TransactionStatus::Committed);
+        let up_call = runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.contains(&"up".to_owned()))
+            .cloned()
+            .unwrap();
+        let wait_idx = up_call.iter().position(|a| a == "--wait").unwrap();
+        assert_eq!(
+            up_call[wait_idx + 1],
+            "10",
+            "DEP-11: candidate activation must pass clamped wait_secs=10"
+        );
+        assert_eq!(
+            runner.wifi_list_calls.load(Ordering::SeqCst),
+            0,
+            "DEP-19: activation verification must not invoke nmcli device wifi list"
+        );
+
+        // DEP-14: Failed tx1 retains candidate; subsequent interrupted tx2 MUST clear retained
+        // candidate and reject retry cleanly!
+        runner.fail_client_up.store(true, Ordering::SeqCst);
+        let cred2 = ctrl.create_credential("StrongPassphrase!2").unwrap();
+        let rescued_tx1 = ctrl
+            .apply(
+                "op",
+                "idem-apply-2",
+                &ApplyDesiredState {
+                    mode: DesiredMode::WifiClient,
+                    wifi_client: Some(ApplyWifiClient {
+                        ssid: "FlakyAP".to_owned(),
+                        security: WifiSecurity::Wpa2Personal,
+                        credential_ref: Some(cred2.credential_ref),
+                    }),
+                    ethernet: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(rescued_tx1.final_status, TransactionStatus::Rescued);
+        let retained_before = ctrl
+            .state_store()
+            .full_state()
+            .unwrap()
+            .retained_candidate
+            .unwrap();
+        assert_eq!(
+            retained_before.transaction_id,
+            rescued_tx1.receipt.transaction.transaction_id
+        );
+
+        // Deleting the retained profile file makes retry fail cleanly even with matching tx_id.
+        let prof_path = ctrl.backend().profile_path(&retained_before.profile_name);
+        let saved_profile_bytes = fs::read(&prof_path).unwrap();
+        fs::remove_file(&prof_path).unwrap();
+        let missing_err = ctrl
+            .retry(
+                "op",
+                "idem-retry-missing",
+                &rescued_tx1.receipt.transaction.transaction_id,
+            )
+            .unwrap_err();
+        assert!(
+            missing_err
+                .to_string()
+                .contains("transaction_not_retryable")
+        );
+        fs::write(&prof_path, &saved_profile_bytes).unwrap();
+
+        // Starting a new Apply (non-retry) clears stale retained_candidate immediately, and
+        // `recover_interrupted_transaction` also clears it.
+        let tx2_accepted = ctrl
+            .state_store()
+            .accept_transaction(
+                TransactionOperation::Apply,
+                DesiredState::ethernet_dhcp(),
+                "op",
+                "idem-apply-3",
+                "fp-apply-3",
+                "2026-12-03T00:00:00Z".to_owned(),
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(
+            ctrl.state_store()
+                .full_state()
+                .unwrap()
+                .retained_candidate
+                .is_none()
+        );
+        let recovered = ctrl
+            .state_store()
+            .recover_interrupted_transaction(true, "2026-12-03T00:00:05Z".to_owned())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recovered.transaction_id,
+            tx2_accepted.receipt.transaction.transaction_id
+        );
+        assert!(
+            ctrl.state_store()
+                .full_state()
+                .unwrap()
+                .retained_candidate
+                .is_none()
+        );
+        let stale_retry_err = ctrl
+            .retry("op", "idem-retry-tx2", &recovered.transaction_id)
+            .unwrap_err();
+        assert!(
+            stale_retry_err
+                .to_string()
+                .contains("transaction_not_retryable")
+        );
+
+        // DEP-16 + DEP-19 (fingerprint cache in watchdog_mode + async non-blocking rescue_reconnect):
+        drop(ctrl);
+        let root_async = temp_root("async-reconnect-fp");
+        let state_async = NetworkStateStore::open_or_init(root_async.join("state.json")).unwrap();
+        let runner_async = Arc::new(RecordingRunner {
+            calls: Mutex::new(Vec::new()),
+            fail_client_up: AtomicBool::new(false),
+            delay_client_up: Mutex::new(Duration::ZERO),
+            wlan_mode: Mutex::new("hotspot".to_owned()),
+            hotspot_profile: Mutex::new("miro-ego-hotspot-rescue-init".to_owned()),
+            client_profile: Mutex::new(String::new()),
+            wifi_list_calls: AtomicUsize::new(0),
+        });
+        let backend_async = NmcliBackend::new(
+            runner_async.clone(),
+            root_async.join("profiles"),
+            "wlan0",
+            "eth0",
+        );
+        let fp = KernelNetworkFingerprint::default();
+        let cfg_sync_setup = ControllerConfig::new("rdk-x5-async", root_async.join("run"))
+            .with_synchronous_mutations(true);
+        let ctrl_setup =
+            AuthoritativeNetworkController::new(backend_async, state_async, cfg_sync_setup)
+                .unwrap();
+        let cred_a = ctrl_setup.create_credential("StrongPassphrase!9").unwrap();
+        ctrl_setup
+            .apply(
+                "op",
+                "idem-a1",
+                &ApplyDesiredState {
+                    mode: DesiredMode::WifiClient,
+                    wifi_client: Some(ApplyWifiClient {
+                        ssid: "StudioWiFi".to_owned(),
+                        security: WifiSecurity::Wpa2Personal,
+                        credential_ref: Some(cred_a.credential_ref),
+                    }),
+                    ethernet: None,
+                },
+            )
+            .unwrap();
+        drop(ctrl_setup);
+
+        // Restart in production async mode (`synchronous_mutations: false`) with fingerprint probe,
+        // simulating rescue AP active while upstream router is temporarily slow (200ms).
+        *runner_async.wlan_mode.lock().unwrap() = "hotspot".to_owned();
+        runner_async.fail_client_up.store(true, Ordering::SeqCst);
+        let backend_prod = NmcliBackend::new(
+            runner_async.clone(),
+            root_async.join("profiles"),
+            "wlan0",
+            "eth0",
+        );
+        let state_prod = NetworkStateStore::open_or_init(root_async.join("state.json")).unwrap();
+        let ctrl_prod = AuthoritativeNetworkController::new(
+            backend_prod,
+            state_prod,
+            ControllerConfig::new("rdk-x5-async", root_async.join("run"))
+                .with_fingerprint_probe(Arc::new(StaticFpProbe(fp))),
+        )
+        .unwrap();
+
+        // Warm fingerprint cache via one watchdog_mode(), then verify 5 subsequent calls fork 0 nmcli!
+        assert_eq!(ctrl_prod.watchdog_mode().unwrap(), WatchdogMode::Defer);
+        runner_async.calls.lock().unwrap().clear();
+        for _ in 0..5 {
+            assert_eq!(ctrl_prod.watchdog_mode().unwrap(), WatchdogMode::Defer);
+        }
+        assert!(
+            runner_async.calls.lock().unwrap().is_empty(),
+            "DEP-19: cached watchdog_mode() with unchanged kernel fingerprint must spawn 0 nmcli calls"
+        );
+
+        // Async try_rescue_reconnect must return "accepted" immediately even while activation sleeps 200ms!
+        runner_async.fail_client_up.store(false, Ordering::SeqCst);
+        *runner_async.delay_client_up.lock().unwrap() = Duration::from_millis(200);
+        runner_async.calls.lock().unwrap().clear();
+        let t0 = Instant::now();
+        let resp = ctrl_prod.try_rescue_reconnect().unwrap();
+        assert_eq!(resp["action"], "accepted");
+        assert_eq!(resp["ssid"], "StudioWiFi");
+        assert!(
+            t0.elapsed() < Duration::from_millis(120),
+            "DEP-16: async rescue_reconnect must return immediately, elapsed={:?}",
+            t0.elapsed()
+        );
+        // Concurrent reconnect while worker is active returns skipped/controller_busy immediately!
+        let busy = ctrl_prod.try_rescue_reconnect().unwrap();
+        assert_eq!(busy["action"], "skipped");
+        // Wait for async worker to finish and verify `--wait 10` was passed.
+        ctrl_prod.wait_for_idle(Duration::from_secs(5)).unwrap();
+        let reconnect_up = runner_async
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.contains(&"up".to_owned()))
+            .cloned()
+            .unwrap();
+        let wait_pos = reconnect_up.iter().position(|a| a == "--wait").unwrap();
+        assert_eq!(reconnect_up[wait_pos + 1], "10");
+
+        drop(ctrl_prod);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(root_async).unwrap();
     }
 }

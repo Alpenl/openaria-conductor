@@ -7,6 +7,7 @@ Matches ``crates/miro-ego-deploy/src/bundle.rs`` (``miro-ego.rdk-x5-bundle.v1``)
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -72,8 +73,23 @@ HEX_32B_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 VOICE_STEM_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
 
 
-def resolve_signing_seed(signing_seed_hex: str | None = None) -> bytes:
-    """Resolve 32-byte Ed25519 private signing seed from CLI arg, env var, or default."""
+def default_signing_seed() -> bytes:
+    """Return the built-in publicly-known 32-byte development signing seed."""
+    return hashlib.sha256(DEFAULT_SIGNING_SEED_MATERIAL).digest()
+
+
+def default_public_key_hex() -> str:
+    """Return the 64-char lowercase hex Ed25519 public key for the built-in dev seed."""
+    _, pub_hex = sign_manifest_bytes(b"", default_signing_seed())
+    return pub_hex
+
+
+def resolve_signing_seed(
+    signing_seed_hex: str | None = None,
+    *,
+    allow_dev_signing_key: bool = False,
+) -> bytes:
+    """Resolve 32-byte Ed25519 signing seed from arg, env var, or opted-in dev key."""
     candidate = signing_seed_hex
     if candidate is None:
         env_seed = os.environ.get("MIRO_EGO_RELEASE_SIGNING_SEED_HEX", "").strip()
@@ -84,7 +100,12 @@ def resolve_signing_seed(signing_seed_hex: str | None = None) -> bytes:
         if not HEX_32B_RE.fullmatch(cleaned):
             raise ValueError("Ed25519 signing seed must be a 64-character hex string (32 bytes)")
         return bytes.fromhex(cleaned)
-    return hashlib.sha256(DEFAULT_SIGNING_SEED_MATERIAL).digest()
+    if allow_dev_signing_key:
+        return default_signing_seed()
+    raise ValueError(
+        "Refusing to sign bundle with publicly-known development key: set "
+        "MIRO_EGO_RELEASE_SIGNING_SEED_HEX or pass --allow-dev-signing-key explicitly"
+    )
 
 
 def sign_manifest_bytes(manifest_bytes: bytes, seed: bytes) -> tuple[str, str]:
@@ -286,6 +307,8 @@ def compile_miro_ego_binary(
     env = dict(os.environ)
     env["MIRO_EGO_GIT_COMMIT"] = commit
     env.pop("MIRO_EGO_RELEASE_SIGNING_SEED_HEX", None)
+    env.setdefault("CARGO_PROFILE_RELEASE_STRIP", "symbols")
+    env.setdefault("CARGO_PROFILE_RELEASE_LTO", "thin")
     if public_key_hex:
         env["MIRO_EGO_RELEASE_PUBLIC_KEY_HEX"] = public_key_hex
 
@@ -347,7 +370,16 @@ def compile_encoder_binary(
         )
 
     output_bin.parent.mkdir(parents=True, exist_ok=True)
-    common_flags = ["-O2", "-Wall", "-Wextra", "-Werror", "-std=gnu11"]
+    common_flags = [
+        "-O2",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-std=gnu11",
+    ]
+    link_gc_strip_flags = ["-Wl,--gc-sections", "-Wl,-s"]
     if sdk_paths is not None:
         inc_dir, lib_dir = sdk_paths
         sdk_libs = ["-lmultimedia", "-lpthread"]
@@ -362,6 +394,7 @@ def compile_encoder_binary(
             f"-L{lib_dir}",
             "-Wl,-rpath,/usr/hobot/lib",
             f"-Wl,-rpath-link,{lib_dir}",
+            *link_gc_strip_flags,
             *sdk_libs,
             "-o",
             str(output_bin),
@@ -378,6 +411,7 @@ def compile_encoder_binary(
             f"-I{tests_dir}",
             *sources,
             str(mock_src),
+            *link_gc_strip_flags,
             "-lpthread",
             "-o",
             str(output_bin),
@@ -403,7 +437,7 @@ def _write_deterministic_archive(bundle_dir: Path, archive_path: Path) -> None:
 
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     lower = archive_path.name.lower()
-    mode = "w:gz" if lower.endswith((".tar.gz", ".tgz")) else "w"
+    use_gzip = lower.endswith((".tar.gz", ".tgz"))
     files = sorted(
         (p for p in bundle_dir.rglob("*") if p.is_file()),
         key=lambda p: p.relative_to(bundle_dir).as_posix(),
@@ -414,26 +448,38 @@ def _write_deterministic_archive(bundle_dir: Path, archive_path: Path) -> None:
     )
     os.close(tmp_fd)
     tmp_path = Path(tmp_name)
+
+    def _populate(tar: tarfile.TarFile) -> None:
+        for item in files:
+            if item.is_symlink():
+                raise ValueError(f"Symlink forbidden in bundle archive: {item}")
+            rel = item.relative_to(bundle_dir).as_posix()
+            validate_relative_path(rel)
+            info = tarfile.TarInfo(rel)
+            info.size = item.stat().st_size
+            info.mtime = 0
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            is_exec = rel.startswith("bin/") or (
+                rel.startswith("deploy/miro-ego/") and _is_executable_asset(item)
+            )
+            info.mode = 0o755 if is_exec else 0o644
+            with item.open("rb") as src:
+                tar.addfile(info, src)
+
     try:
-        with tarfile.open(tmp_path, mode) as tar:
-            for item in files:
-                if item.is_symlink():
-                    raise ValueError(f"Symlink forbidden in bundle archive: {item}")
-                rel = item.relative_to(bundle_dir).as_posix()
-                validate_relative_path(rel)
-                info = tarfile.TarInfo(rel)
-                info.size = item.stat().st_size
-                info.mtime = 0
-                info.uid = 0
-                info.gid = 0
-                info.uname = ""
-                info.gname = ""
-                is_exec = rel.startswith("bin/") or (
-                    rel.startswith("deploy/miro-ego/") and _is_executable_asset(item)
-                )
-                info.mode = 0o755 if is_exec else 0o644
-                with item.open("rb") as src:
-                    tar.addfile(info, src)
+        if use_gzip:
+            with (
+                tmp_path.open("wb") as raw,
+                gzip.GzipFile(fileobj=raw, mode="wb", mtime=0, filename="") as gz,
+                tarfile.open(fileobj=gz, mode="w") as tar,
+            ):
+                _populate(tar)
+        else:
+            with tarfile.open(tmp_path, "w") as tar:
+                _populate(tar)
         os.replace(tmp_path, archive_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -452,11 +498,14 @@ def build_bundle(
     archive: Path | None = None,
     signing_seed_hex: str | None = None,
     allow_mock_encoder: bool = False,
+    allow_dev_signing_key: bool = False,
 ) -> dict[str, Any]:
     """Assemble a verified pure-native Miro-Ego RDK X5 bundle directory (and optional tar)."""
     _validate_version(version)
     commit = _resolve_commit(commit)
-    signing_seed = resolve_signing_seed(signing_seed_hex)
+    signing_seed = resolve_signing_seed(
+        signing_seed_hex, allow_dev_signing_key=allow_dev_signing_key
+    )
 
     resolved_miro = miro_ego_bin.resolve()
     resolved_encoder = encoder_bin.resolve()
@@ -697,17 +746,31 @@ def main(argv: list[str] | None = None) -> int:
         help="40-char lowercase Git commit SHA (defaults to git rev-parse HEAD)",
     )
     parser.add_argument(
+        "--allow-dev-signing-key",
+        action="store_true",
+        help=(
+            "Explicitly permit signing with the publicly-known built-in development Ed25519 "
+            "seed when MIRO_EGO_RELEASE_SIGNING_SEED_HEX is not set (non-production only)"
+        ),
+    )
+    parser.add_argument(
         "--signing-seed-hex",
         help=(
-            "Optional 64-char hex Ed25519 private signing seed "
-            "(defaults to MIRO_EGO_RELEASE_SIGNING_SEED_HEX or built-in release seed)"
+            "Deprecated and refused on CLI argv to prevent secret exposure in process listings; "
+            "pass MIRO_EGO_RELEASE_SIGNING_SEED_HEX via environment variable instead"
         ),
     )
     args = parser.parse_args(argv)
 
+    if args.signing_seed_hex is not None:
+        raise ValueError(
+            "Passing --signing-seed-hex on CLI argv is forbidden (exposes private key in "
+            "process listings); set MIRO_EGO_RELEASE_SIGNING_SEED_HEX in the environment instead"
+        )
+
     version = args.version if args.version is not None else project_version()
     commit = _resolve_commit(args.commit)
-    seed = resolve_signing_seed(args.signing_seed_hex)
+    seed = resolve_signing_seed(allow_dev_signing_key=args.allow_dev_signing_key)
     _, pub_hex = sign_manifest_bytes(b"", seed)
 
     with tempfile.TemporaryDirectory(prefix="miro-ego-bundle-compile-") as tmp_build:
@@ -732,8 +795,8 @@ def main(argv: list[str] | None = None) -> int:
             deploy_dir=args.deploy_dir,
             voice_dir=args.voice_dir,
             archive=args.archive,
-            signing_seed_hex=args.signing_seed_hex,
             allow_mock_encoder=args.allow_mock_encoder,
+            allow_dev_signing_key=args.allow_dev_signing_key,
         )
     print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     return 0

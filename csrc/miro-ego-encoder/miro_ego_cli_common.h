@@ -115,4 +115,20 @@ static inline int miro_ego_parse_rc_mode(const char *mode, int *rate_control)
     return -1;
 }
 
+static inline int miro_ego_is_valid_output_filename(const char *name)
+{
+    if (name == NULL || name[0] == '\0') {
+        return 0;
+    }
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return 0;
+    }
+    for (const unsigned char *p = (const unsigned char *)name; *p != '\0'; p += 1) {
+        if (*p == '/' || *p == '\\' || *p < 0x20u || *p == 0x7fu) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 #endif /* MIRO_EGO_CLI_COMMON_H */

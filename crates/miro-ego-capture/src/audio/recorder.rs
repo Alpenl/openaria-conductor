@@ -1529,7 +1529,7 @@ pub struct SyncedAudioSummary {
 }
 
 const SYNC_AUDIO_PERIOD_FRAMES: u64 = 512;
-const SYNC_AUDIO_WAIT_TIMEOUT_MS: u32 = 5;
+const SYNC_AUDIO_WAIT_TIMEOUT_MS: u32 = 25;
 const SYNC_CLOCK_WINDOW: usize = 64;
 const SYNC_PCM_MAX_SECONDS: u64 = 12;
 
@@ -1685,26 +1685,73 @@ impl SyncedAudioBridge {
         self.base_sample += u64::try_from(to_drain / bpf).unwrap_or(0);
     }
 
+    fn max_slice_frames(&self) -> u64 {
+        u64::from(self.sample_rate_hz).saturating_mul(SYNC_PCM_MAX_SECONDS)
+    }
+
+    fn validate_slice_span(&self, start_sample: u64, end_sample: u64) -> Result<usize, AudioError> {
+        if end_sample <= start_sample {
+            return Ok(0);
+        }
+        let frames_needed = end_sample - start_sample;
+        let max_frames = self.max_slice_frames();
+        if frames_needed > max_frames {
+            return Err(AudioError::new(
+                "invalid_argument",
+                format!(
+                    "PCM slice span ({frames_needed} frames) exceeds maximum {max_frames} frames"
+                ),
+            ));
+        }
+        let bpf = self.bytes_per_frame();
+        usize::try_from(frames_needed)
+            .ok()
+            .and_then(|n| n.checked_mul(bpf))
+            .ok_or_else(|| {
+                AudioError::new("invalid_argument", "PCM slice byte length overflows usize")
+            })
+    }
+
+    #[cfg(test)]
     fn slice_pcm(
         &self,
         start_sample: u64,
         end_sample: u64,
         allow_tail_pad: bool,
     ) -> Option<Vec<u8>> {
-        if end_sample <= start_sample {
-            return Some(Vec::new());
+        let mut out = Vec::new();
+        match self.slice_pcm_into(start_sample, end_sample, allow_tail_pad, &mut out) {
+            Ok(true) => Some(out),
+            Ok(false) | Err(_) => None,
+        }
+    }
+
+    fn slice_pcm_into(
+        &self,
+        start_sample: u64,
+        end_sample: u64,
+        allow_tail_pad: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, AudioError> {
+        let total_bytes = self.validate_slice_span(start_sample, end_sample)?;
+        if total_bytes == 0 {
+            out.clear();
+            return Ok(true);
         }
         if !allow_tail_pad && self.total_samples < end_sample {
-            return None;
+            return Ok(false);
         }
-        let frames_needed = end_sample - start_sample;
         let bpf = self.bytes_per_frame();
-        let mut out = vec![0_u8; frames_needed as usize * bpf];
+        out.clear();
+        out.resize(total_bytes, 0);
         let copy_start = start_sample.max(self.base_sample);
         let copy_end = end_sample.min(self.total_samples);
         if copy_end > copy_start {
             let dst_byte_off = (copy_start - start_sample) as usize * bpf;
-            let src_byte_off = (copy_start - self.base_sample) as usize * bpf;
+            let src_byte_off = usize::try_from(copy_start - self.base_sample)
+                .ok()
+                .and_then(|n| n.checked_mul(bpf))
+                .unwrap_or(usize::MAX);
             let requested_bytes = (copy_end - copy_start) as usize * bpf;
             let avail_bytes = self.pcm.len().saturating_sub(src_byte_off);
             let n_bytes = requested_bytes.min(avail_bytes);
@@ -1726,7 +1773,7 @@ impl SyncedAudioBridge {
                 }
             }
         }
-        Some(out)
+        Ok(true)
     }
 }
 
@@ -2005,20 +2052,34 @@ impl SyncedAudioCapture {
         end_sample: u64,
         timeout: Duration,
     ) -> Result<Vec<u8>, AudioError> {
+        let mut out = Vec::new();
+        self.wait_and_read_pcm_slice_into(start_sample, end_sample, timeout, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn wait_and_read_pcm_slice_into(
+        &self,
+        start_sample: u64,
+        end_sample: u64,
+        timeout: Duration,
+        out: &mut Vec<u8>,
+    ) -> Result<(), AudioError> {
         if end_sample <= start_sample {
-            return Ok(Vec::new());
+            out.clear();
+            return Ok(());
         }
         let deadline = Instant::now() + timeout;
         let mut guard = self
             .state
             .lock()
             .map_err(|_| AudioError::new("native_audio_poisoned", "synced audio mutex poisoned"))?;
+        let _ = guard.validate_slice_span(start_sample, end_sample)?;
         loop {
             if let Some(err) = &guard.error {
                 return Err(err.clone());
             }
-            if let Some(slice) = guard.slice_pcm(start_sample, end_sample, guard.stopped) {
-                return Ok(slice);
+            if guard.slice_pcm_into(start_sample, end_sample, guard.stopped, out)? {
+                return Ok(());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -2180,5 +2241,47 @@ mod synced_bridge_tests {
             (mapped as i64 - 3360).abs() <= 4,
             "unexpected mapped sample: {mapped}"
         );
+    }
+
+    #[test]
+    fn synced_audio_slice_rejects_excessive_span_and_reuses_scratch_capacity() {
+        let capture = SyncedAudioCapture::new("hw:0,0", 48_000, 2).unwrap();
+        {
+            let mut guard = capture.state.lock().unwrap();
+            let pcm = vec![0x5a_u8; 4 * 256];
+            guard.push_pcm_bytes(&pcm, 256);
+            guard.stopped = true;
+        }
+
+        // Huge/overflowing sample spans must return invalid_argument instead of panicking or OOMing (CAP-11).
+        let err_max = capture
+            .wait_and_read_pcm_slice(0, u64::MAX, Duration::from_millis(5))
+            .unwrap_err();
+        assert_eq!(err_max.code, "invalid_argument");
+
+        let over_cap = 48_000_u64 * SYNC_PCM_MAX_SECONDS + 1;
+        let err_over = capture
+            .wait_and_read_pcm_slice(10, 10 + over_cap, Duration::from_millis(5))
+            .unwrap_err();
+        assert_eq!(err_over.code, "invalid_argument");
+
+        // Reusing a scratch buffer avoids reallocating across consecutive slices (CAP-15).
+        let mut scratch = Vec::with_capacity(2048);
+        let initial_cap = scratch.capacity();
+        capture
+            .wait_and_read_pcm_slice_into(0, 128, Duration::from_millis(5), &mut scratch)
+            .unwrap();
+        assert_eq!(scratch.len(), 128 * 4);
+        assert!(scratch.iter().all(|&b| b == 0x5a));
+        assert_eq!(scratch.capacity(), initial_cap);
+
+        // Tail-padded slice zeroes trailing bytes cleanly without growing capacity.
+        capture
+            .wait_and_read_pcm_slice_into(200, 300, Duration::from_millis(5), &mut scratch)
+            .unwrap();
+        assert_eq!(scratch.len(), 100 * 4);
+        assert!(scratch[..56 * 4].iter().all(|&b| b == 0x5a));
+        assert!(scratch[56 * 4..].iter().all(|&b| b == 0));
+        assert_eq!(scratch.capacity(), initial_cap);
     }
 }

@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "miro_ego_stereo_pipeline.h"
+#include "miro_ego_cli_common.h"
 #include "miro_ego_flac.h"
 #include "miro_ego_fmp4.h"
 #include "miro_ego_packet_queue.h"
@@ -18,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -37,9 +39,9 @@ extern int32_t hb_mem_flush_buf_with_vaddr(uint64_t virt_addr, uint64_t size)
 #endif
 
 #define DECODER_INPUT_TIMEOUT_MS 200
-#define DECODER_OUTPUT_TIMEOUT_MS 5
+#define DECODER_OUTPUT_TIMEOUT_MS 35
 #define ENCODER_INPUT_TIMEOUT_MS 200
-#define ENCODER_OUTPUT_TIMEOUT_MS 5
+#define ENCODER_OUTPUT_TIMEOUT_MS 35
 #define DRAIN_TIMEOUT_NS 5000000000ULL /* 5s ceiling on a stuck JPU/VPU drain */
 #define DEFAULT_INPUT_STALL_TIMEOUT_MS 5000 /* 5s continuous input backpressure ceiling */
 #define INPUT_RETRY_MIN_BACKOFF_NS 2000000ULL /* 2ms sleep floor when SDK returns immediately */
@@ -51,6 +53,9 @@ extern int32_t hb_mem_flush_buf_with_vaddr(uint64_t virt_addr, uint64_t size)
  * Both limits include their respective in-flight work. */
 #define MAX_PENDING_FRAGMENTS 16u
 #define MAX_SYNC_QUEUE_ITEMS 2048u
+#define MAX_RECYCLED_FRAG_JOBS 4u
+#define MAX_RECYCLED_SYNC_ITEMS 32u
+#define MAX_FDATASYNC_CADENCE 60
 
 /* Conservative 4 KiB-aligned Hobot ION/CMA bitstream buffer bounds:
  * - JPU MJPEG input @ 3840x1080 -> 2 MiB (4x-8x typical 260-600 KiB frames)
@@ -68,15 +73,19 @@ typedef struct sync_item {
     uint64_t monotonic_ns;
     uint64_t sample_number;
     uint32_t duration_ticks;
-    uint8_t *pcm;
     uint32_t pcm_len;
-    uint8_t *meta_json;
     uint32_t meta_len;
+    size_t data_cap;
+    uint8_t *pcm;
+    uint8_t *meta_json;
+    _Alignas(8) uint8_t inline_data[];
 } sync_item_t;
 
 typedef struct frag_job {
     struct frag_job *next;
-    uint8_t *data;
+    miro_ego_bbuf_t moof_hdr;
+    miro_ego_bbuf_t track_payloads[MIRO_EGO_FMP4_MAX_TRACKS];
+    int num_tracks;
     size_t len;
     int index;
     unsigned long long start_frame;
@@ -133,6 +142,7 @@ struct miro_ego_pipeline {
     int fragment_frames;
     uint32_t timescale;
     int audio_tracks;
+    int fdatasync_every_fragments;
 
     const miro_ego_split_ops_t *split_ops;
     void *split_ctx;
@@ -174,6 +184,8 @@ struct miro_ego_pipeline {
     sync_item_t *sync_head;
     sync_item_t *sync_tail;
     size_t sync_count;
+    sync_item_t *sync_free_head;
+    size_t sync_free_count;
     int sync_stop;
 
     pthread_mutex_t writer_lock;
@@ -182,6 +194,8 @@ struct miro_ego_pipeline {
     frag_job_t *writer_head;
     frag_job_t *writer_tail;
     size_t pending_frags;
+    frag_job_t *writer_free_head;
+    size_t writer_free_count;
     int writer_stop;
     int writer_fd;
 
@@ -722,12 +736,121 @@ void miro_ego_warm_codecs_destroy(miro_ego_warm_codecs_t *warm)
 
 static void sync_item_free(sync_item_t *item)
 {
+    free(item);
+}
+
+static sync_item_t *sync_item_acquire(miro_ego_pipeline_t *pipeline, size_t payload_bytes)
+{
+    sync_item_t *item = NULL;
+    pthread_mutex_lock(&pipeline->sync_lock);
+    if (pipeline->sync_free_head != NULL) {
+        item = pipeline->sync_free_head;
+        pipeline->sync_free_head = item->next;
+        pipeline->sync_free_count -= 1u;
+        item->next = NULL;
+    }
+    pthread_mutex_unlock(&pipeline->sync_lock);
+
+    if (item == NULL) {
+        if (payload_bytes > SIZE_MAX - sizeof(sync_item_t)) {
+            return NULL;
+        }
+        item = malloc(sizeof(sync_item_t) + payload_bytes);
+        if (item == NULL) {
+            return NULL;
+        }
+        item->data_cap = payload_bytes;
+    } else if (item->data_cap < payload_bytes) {
+        if (payload_bytes > SIZE_MAX - sizeof(sync_item_t)) {
+            free(item);
+            return NULL;
+        }
+        sync_item_t *grown = realloc(item, sizeof(sync_item_t) + payload_bytes);
+        if (grown == NULL) {
+            free(item);
+            return NULL;
+        }
+        item = grown;
+        item->data_cap = payload_bytes;
+    }
+    item->next = NULL;
+    item->frame_seq = 0ULL;
+    item->monotonic_ns = 0ULL;
+    item->sample_number = 0ULL;
+    item->duration_ticks = 0u;
+    item->pcm_len = 0u;
+    item->meta_len = 0u;
+    item->pcm = NULL;
+    item->meta_json = NULL;
+    return item;
+}
+
+static void sync_item_recycle(miro_ego_pipeline_t *pipeline, sync_item_t *item)
+{
     if (item == NULL) {
         return;
     }
-    free(item->pcm);
-    free(item->meta_json);
-    free(item);
+    pthread_mutex_lock(&pipeline->sync_lock);
+    if (pipeline->sync_free_count < MAX_RECYCLED_SYNC_ITEMS) {
+        item->next = pipeline->sync_free_head;
+        pipeline->sync_free_head = item;
+        pipeline->sync_free_count += 1u;
+        pthread_mutex_unlock(&pipeline->sync_lock);
+        return;
+    }
+    pthread_mutex_unlock(&pipeline->sync_lock);
+    sync_item_free(item);
+}
+
+static void frag_job_free(frag_job_t *job)
+{
+    if (job == NULL) {
+        return;
+    }
+    miro_ego_bbuf_free(&job->moof_hdr);
+    for (int t = 0; t < MIRO_EGO_FMP4_MAX_TRACKS; t += 1) {
+        miro_ego_bbuf_free(&job->track_payloads[t]);
+    }
+    free(job);
+}
+
+static frag_job_t *writer_acquire_job(miro_ego_pipeline_t *pipeline)
+{
+    pthread_mutex_lock(&pipeline->writer_lock);
+    frag_job_t *job = pipeline->writer_free_head;
+    if (job != NULL) {
+        pipeline->writer_free_head = job->next;
+        pipeline->writer_free_count -= 1u;
+        job->next = NULL;
+    }
+    pthread_mutex_unlock(&pipeline->writer_lock);
+    if (job == NULL) {
+        job = calloc(1, sizeof(*job));
+    }
+    return job;
+}
+
+static void writer_recycle_job(miro_ego_pipeline_t *pipeline, frag_job_t *job)
+{
+    if (job == NULL) {
+        return;
+    }
+    job->moof_hdr.len = 0u;
+    for (int t = 0; t < MIRO_EGO_FMP4_MAX_TRACKS; t += 1) {
+        job->track_payloads[t].len = 0u;
+    }
+    job->num_tracks = 0;
+    job->len = 0u;
+    pthread_mutex_lock(&pipeline->writer_lock);
+    if (pipeline->writer_free_count < MAX_RECYCLED_FRAG_JOBS) {
+        job->next = pipeline->writer_free_head;
+        pipeline->writer_free_head = job;
+        pipeline->writer_free_count += 1u;
+        pthread_mutex_unlock(&pipeline->writer_lock);
+        return;
+    }
+    pthread_mutex_unlock(&pipeline->writer_lock);
+    frag_job_free(job);
 }
 
 static int sync_push_locked(miro_ego_pipeline_t *pipeline, sync_item_t *item)
@@ -811,6 +934,38 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len)
     return 0;
 }
 
+static int writev_all_fd(int fd, struct iovec *iov, int iovcnt)
+{
+    int idx = 0;
+    while (idx < iovcnt) {
+        if (iov[idx].iov_len == 0u) {
+            idx += 1;
+            continue;
+        }
+        ssize_t n = writev(fd, &iov[idx], iovcnt - idx);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
+        size_t rem = (size_t)n;
+        while (idx < iovcnt && rem >= iov[idx].iov_len) {
+            rem -= iov[idx].iov_len;
+            idx += 1;
+        }
+        if (idx < iovcnt && rem > 0u) {
+            iov[idx].iov_base = (uint8_t *)iov[idx].iov_base + rem;
+            iov[idx].iov_len -= rem;
+        }
+    }
+    return 0;
+}
+
 static int durable_sync_fd(int fd)
 {
     int sync_ret;
@@ -881,6 +1036,12 @@ static void *writer_thread_main(void *argument)
 {
     set_current_thread_name("enc-writer");
     miro_ego_pipeline_t *pipeline = (miro_ego_pipeline_t *)argument;
+    const int sync_cadence =
+        pipeline->fdatasync_every_fragments > 0 ? pipeline->fdatasync_every_fragments : 1;
+    int has_unsynced = 0;
+    uint64_t unsynced_start = 0ULL;
+    uint64_t unsynced_len = 0ULL;
+
     for (;;) {
         pthread_mutex_lock(&pipeline->writer_lock);
         while (pipeline->writer_head == NULL && !pipeline->writer_stop) {
@@ -903,33 +1064,77 @@ static void *writer_thread_main(void *argument)
         }
         if (atomic_load(&pipeline->failed) == 0 && fd >= 0) {
             unsigned long long w0 = monotonic_time_ns();
-            if (write_all_fd(fd, job->data, job->len) != 0) {
+            struct iovec iov[1 + MIRO_EGO_FMP4_MAX_TRACKS];
+            int iovcnt = 0;
+            if (job->moof_hdr.len > 0u) {
+                iov[iovcnt].iov_base = job->moof_hdr.data;
+                iov[iovcnt].iov_len = job->moof_hdr.len;
+                iovcnt += 1;
+            }
+            for (int t = 0; t < job->num_tracks && t < MIRO_EGO_FMP4_MAX_TRACKS; t += 1) {
+                if (job->track_payloads[t].len > 0u) {
+                    iov[iovcnt].iov_base = job->track_payloads[t].data;
+                    iov[iovcnt].iov_len = job->track_payloads[t].len;
+                    iovcnt += 1;
+                }
+            }
+            if (writev_all_fd(fd, iov, iovcnt) != 0) {
                 fail(pipeline, "fragment_write_failed: index=%d: %s",
                      job->index, strerror(errno));
             } else {
 #ifdef __linux__
-                /* Kick off async page-cache writeback on the freshly written fragment so SD I/O
-                 * overlaps with CPU SHA-256 hashing before durable_sync_fd() waits on completion. */
+                /* Kick off async page-cache writeback on every fragment so SD I/O
+                 * overlaps with CPU SHA-256 hashing and subsequent encoding. */
                 if (job->len > 0u) {
                     (void)sync_file_range(fd, (off_t)job->frag_offset, (off_t)job->len,
                                           SYNC_FILE_RANGE_WRITE);
                 }
 #endif
                 if (pipeline->stream_sha_init && job->len > 0u) {
-                    miro_ego_sha256_update(&pipeline->stream_sha, job->data, job->len);
+                    if (job->moof_hdr.len > 0u) {
+                        miro_ego_sha256_update(&pipeline->stream_sha,
+                                               job->moof_hdr.data,
+                                               job->moof_hdr.len);
+                    }
+                    for (int t = 0; t < job->num_tracks && t < MIRO_EGO_FMP4_MAX_TRACKS; t += 1) {
+                        if (job->track_payloads[t].len > 0u) {
+                            miro_ego_sha256_update(&pipeline->stream_sha,
+                                                   job->track_payloads[t].data,
+                                                   job->track_payloads[t].len);
+                        }
+                    }
                     pipeline->stream_sha_bytes += (uint64_t)job->len;
                 }
-                unsigned long long fs0 = monotonic_time_ns();
-                if (durable_sync_fd(fd) != 0) {
-                    fail(pipeline, "fragment_sync_failed: index=%d: %s",
-                         job->index, strerror(errno));
+                if (!has_unsynced) {
+                    unsynced_start = job->frag_offset;
+                    unsynced_len = (uint64_t)job->len;
+                    has_unsynced = 1;
                 } else {
-                    unsigned long long fs_dt = monotonic_time_ns() - fs0;
-                    atomic_fetch_add(&pipeline->fdatasync_count, 1ULL);
-                    atomic_fetch_add(&pipeline->sum_fdatasync_ns, fs_dt);
-                    observe_max(&pipeline->max_fdatasync_ns, fs_dt);
-                    (void)posix_fadvise(fd, (off_t)job->frag_offset,
-                                        (off_t)job->len, POSIX_FADV_DONTNEED);
+                    unsynced_len += (uint64_t)job->len;
+                }
+                const int should_sync =
+                    (sync_cadence <= 1) || (((job->index + 1) % sync_cadence) == 0);
+                int sync_ok = 1;
+                if (should_sync) {
+                    unsigned long long fs0 = monotonic_time_ns();
+                    if (durable_sync_fd(fd) != 0) {
+                        fail(pipeline, "fragment_sync_failed: index=%d: %s",
+                             job->index, strerror(errno));
+                        sync_ok = 0;
+                    } else {
+                        unsigned long long fs_dt = monotonic_time_ns() - fs0;
+                        atomic_fetch_add(&pipeline->fdatasync_count, 1ULL);
+                        atomic_fetch_add(&pipeline->sum_fdatasync_ns, fs_dt);
+                        observe_max(&pipeline->max_fdatasync_ns, fs_dt);
+                        if (unsynced_len > 0ULL) {
+                            (void)posix_fadvise(fd, (off_t)unsynced_start,
+                                                (off_t)unsynced_len, POSIX_FADV_DONTNEED);
+                        }
+                        has_unsynced = 0;
+                        unsynced_len = 0ULL;
+                    }
+                }
+                if (sync_ok) {
                     observe_max(&pipeline->eyes[0].max_write_ns, monotonic_time_ns() - w0);
                     atomic_fetch_add(&pipeline->fragments_written, 1ULL);
                     if (pipeline->on_fragment != NULL) {
@@ -942,8 +1147,7 @@ static void *writer_thread_main(void *argument)
                 }
             }
         }
-        free(job->data);
-        free(job);
+        writer_recycle_job(pipeline, job);
     }
     return NULL;
 }
@@ -952,15 +1156,18 @@ static int resolve_output_paths(const miro_ego_pipeline_t *pipeline,
                                 char *rel_out, size_t rel_cap,
                                 char *abs_out, size_t abs_cap)
 {
+    if (pipeline->out_dir_owned == NULL || pipeline->out_dir_owned[0] == '\0') {
+        return -1;
+    }
     const char *name = (pipeline->output_file_owned != NULL &&
                         pipeline->output_file_owned[0] != '\0')
                            ? pipeline->output_file_owned
                            : "session.mp4";
+    if (!miro_ego_is_valid_output_filename(name)) {
+        return -1;
+    }
     int n1 = snprintf(rel_out, rel_cap, "%s", name);
-    int n2 = (name[0] == '/')
-                 ? snprintf(abs_out, abs_cap, "%s", name)
-                 : snprintf(abs_out, abs_cap, "%s/%s",
-                            pipeline->out_dir_owned, name);
+    int n2 = snprintf(abs_out, abs_cap, "%s/%s", pipeline->out_dir_owned, name);
     if (n1 < 0 || (size_t)n1 >= rel_cap || n2 < 0 || (size_t)n2 >= abs_cap) {
         return -1;
     }
@@ -1028,16 +1235,43 @@ static void *mux_combiner_thread_main(void *argument)
         if (writable && atomic_load(&pipeline->failed) == 0) {
             int idr_l = 0;
             int idr_r = 0;
-            if (miro_ego_annexb_to_avcc(pipeline->config.hevc, pkt_l->data, pkt_l->size,
-                                        &ps[0], &avcc[0], &idr_l) != 0 ||
-                miro_ego_annexb_to_avcc(pipeline->config.hevc, pkt_r->data, pkt_r->size,
-                                        &ps[1], &avcc[1], &idr_r) != 0) {
-                fail(pipeline, "video_annexb_parse_failed: frame=%llu", ordinal);
-                writable = 0;
+            int direct_video = mx_opened;
+            size_t prev_len_l = direct_video ? mx.tracks[0].payload.len : 0u;
+            size_t prev_len_r = direct_video ? mx.tracks[1].payload.len : 0u;
+            size_t avcc_len_l = 0u;
+            size_t avcc_len_r = 0u;
+            if (direct_video) {
+                if (miro_ego_annexb_append_avcc(pipeline->config.hevc, pkt_l->data, pkt_l->size,
+                                                &ps[0], &mx.tracks[0].payload, &idr_l,
+                                                &avcc_len_l) != 0 ||
+                    miro_ego_annexb_append_avcc(pipeline->config.hevc, pkt_r->data, pkt_r->size,
+                                                &ps[1], &mx.tracks[1].payload, &idr_r,
+                                                &avcc_len_r) != 0 ||
+                    avcc_len_l > UINT32_MAX || avcc_len_r > UINT32_MAX) {
+                    mx.tracks[0].payload.len = prev_len_l;
+                    mx.tracks[1].payload.len = prev_len_r;
+                    fail(pipeline, "video_annexb_parse_failed: frame=%llu", ordinal);
+                    writable = 0;
+                }
+            } else {
+                if (miro_ego_annexb_to_avcc(pipeline->config.hevc, pkt_l->data, pkt_l->size,
+                                            &ps[0], &avcc[0], &idr_l) != 0 ||
+                    miro_ego_annexb_to_avcc(pipeline->config.hevc, pkt_r->data, pkt_r->size,
+                                            &ps[1], &avcc[1], &idr_r) != 0 ||
+                    avcc[0].len > UINT32_MAX || avcc[1].len > UINT32_MAX) {
+                    fail(pipeline, "video_annexb_parse_failed: frame=%llu", ordinal);
+                    writable = 0;
+                }
+                avcc_len_l = avcc[0].len;
+                avcc_len_r = avcc[1].len;
             }
             int is_idr_l = pkt_l->key_frame || idr_l;
             int is_idr_r = pkt_r->key_frame || idr_r;
             if (writable && ordinal == frag_start_frame && (!is_idr_l || !is_idr_r)) {
+                if (direct_video) {
+                    mx.tracks[0].payload.len = prev_len_l;
+                    mx.tracks[1].payload.len = prev_len_r;
+                }
                 fail(pipeline, "segment_missing_idr: frame=%llu", ordinal);
                 writable = 0;
             }
@@ -1141,11 +1375,22 @@ static void *mux_combiner_thread_main(void *argument)
                     uint32_t flags_r = is_idr_r ? 0x02000000u : 0x01010000u;
                     int meta_track = pipeline->audio_tracks > 0 ? 3 : 2;
                     int push_err = 0;
-                    if (miro_ego_fmp4_push_sample(&mx, 0, dur, avcc[0].data,
-                                                  (uint32_t)avcc[0].len, flags_l) != 0 ||
-                        miro_ego_fmp4_push_sample(&mx, 1, dur, avcc[1].data,
-                                                  (uint32_t)avcc[1].len, flags_r) != 0) {
-                        push_err = 1;
+                    if (direct_video) {
+                        if (miro_ego_fmp4_record_sample(&mx, 0, dur,
+                                                        (uint32_t)avcc_len_l, flags_l) != 0 ||
+                            miro_ego_fmp4_record_sample(&mx, 1, dur,
+                                                        (uint32_t)avcc_len_r, flags_r) != 0) {
+                            push_err = 1;
+                        }
+                    } else {
+                        if (miro_ego_fmp4_push_sample(&mx, 0, dur, avcc[0].data,
+                                                      (uint32_t)avcc[0].len, flags_l) != 0 ||
+                            miro_ego_fmp4_push_sample(&mx, 1, dur, avcc[1].data,
+                                                      (uint32_t)avcc[1].len, flags_r) != 0) {
+                            push_err = 1;
+                        }
+                        miro_ego_bbuf_free(&avcc[0]);
+                        miro_ego_bbuf_free(&avcc[1]);
                     }
                     if (!push_err && pipeline->audio_tracks > 0) {
                         if (miro_ego_fmp4_push_sample(&mx, 2, dur, flac_buf,
@@ -1162,6 +1407,9 @@ static void *mux_combiner_thread_main(void *argument)
                         fail(pipeline, "fmp4_push_sample_failed: frame=%llu", ordinal);
                         writable = 0;
                     }
+                } else if (direct_video) {
+                    mx.tracks[0].payload.len = prev_len_l;
+                    mx.tracks[1].payload.len = prev_len_r;
                 }
 
                 if (writable) {
@@ -1174,35 +1422,43 @@ static void *mux_combiner_thread_main(void *argument)
 
                     if (pipeline->fragment_frames > 0 &&
                         (ordinal - frag_start_frame) >= (unsigned long long)pipeline->fragment_frames) {
-                        miro_ego_bbuf_t frag_buf = {0};
-                        uint64_t frag_off = 0u;
-                        uint64_t frag_dur = 0u;
-                        if (miro_ego_fmp4_build_fragment(&mx, &frag_buf, &frag_off, &frag_dur) != 0) {
-                            miro_ego_bbuf_free(&frag_buf);
-                            fail(pipeline, "fmp4_build_fragment_failed: index=%d", frag_index);
+                        frag_job_t *job = writer_acquire_job(pipeline);
+                        if (job == NULL) {
+                            fail(pipeline, "out_of_memory: frag job");
                             writable = 0;
-                        } else if (frag_buf.len > 0u) {
-                            frag_job_t *job = calloc(1, sizeof(*job));
-                            if (job == NULL) {
-                                miro_ego_bbuf_free(&frag_buf);
-                                fail(pipeline, "out_of_memory: frag job");
+                        } else {
+                            uint64_t frag_off = 0u;
+                            uint64_t frag_dur = 0u;
+                            size_t frag_total = 0u;
+                            if (miro_ego_fmp4_build_fragment_header(
+                                    &mx, &job->moof_hdr, &frag_off, &frag_dur, &frag_total) != 0) {
+                                writer_recycle_job(pipeline, job);
+                                fail(pipeline, "fmp4_build_fragment_failed: index=%d", frag_index);
                                 writable = 0;
-                            } else {
-                                job->data = frag_buf.data;
-                                job->len = frag_buf.len;
+                            } else if (job->moof_hdr.len > 0u) {
+                                /* Swap track payloads O(1) into writer job for zero-copy writev(). */
+                                job->num_tracks = mx.num_tracks;
+                                for (int t = 0; t < mx.num_tracks; t += 1) {
+                                    miro_ego_bbuf_t recycled = job->track_payloads[t];
+                                    job->track_payloads[t] = mx.tracks[t].payload;
+                                    recycled.len = 0u;
+                                    mx.tracks[t].payload = recycled;
+                                }
+                                job->len = frag_total;
                                 job->index = frag_index;
                                 job->start_frame = frag_start_frame;
                                 job->end_frame = ordinal;
                                 job->duration_ticks = frag_dur;
                                 job->frag_offset = frag_off;
                                 if (writer_enqueue(pipeline, job) != 0) {
-                                    free(job->data);
-                                    free(job);
+                                    writer_recycle_job(pipeline, job);
                                     writable = 0;
                                 } else {
                                     frag_index += 1;
                                     frag_start_frame = ordinal;
                                 }
+                            } else {
+                                writer_recycle_job(pipeline, job);
                             }
                         }
                     }
@@ -1210,7 +1466,7 @@ static void *mux_combiner_thread_main(void *argument)
             }
         }
 
-        sync_item_free(sb);
+        sync_item_recycle(pipeline, sb);
         miro_ego_packet_queue_done(&pipeline->eyes[0].packets, pkt_l);
         miro_ego_packet_queue_done(&pipeline->eyes[1].packets, pkt_r);
     }
@@ -1800,7 +2056,11 @@ static void *split_thread_main(void *argument)
             atomic_fetch_add(&pipeline->drop_decoder_output, 1ULL);
             fail(pipeline, "decoder_output_invalid: type=%d bytes=%u result=%d",
                  frame.type, frame.vframe_buf.size, info.video_frame_info.decode_result);
-            hb_mm_mc_queue_output_buffer(pipeline->decoder, &frame, 0);
+            int qret = hb_mm_mc_queue_output_buffer(pipeline->decoder, &frame,
+                                                    DECODER_INPUT_TIMEOUT_MS);
+            if (qret != 0) {
+                fail(pipeline, "decoder_output_queue_failed: ret=%d", qret);
+            }
             break;
         }
         if (frame.vframe_buf.width != pipeline->config.sbs_width ||
@@ -1808,7 +2068,11 @@ static void *split_thread_main(void *argument)
             fail(pipeline, "decoder_geometry_mismatch: got %dx%d expected %dx%d",
                  frame.vframe_buf.width, frame.vframe_buf.height,
                  pipeline->config.sbs_width, height);
-            hb_mm_mc_queue_output_buffer(pipeline->decoder, &frame, 0);
+            int qret = hb_mm_mc_queue_output_buffer(pipeline->decoder, &frame,
+                                                    DECODER_INPUT_TIMEOUT_MS);
+            if (qret != 0) {
+                fail(pipeline, "decoder_output_queue_failed: ret=%d", qret);
+            }
             break;
         }
         ion_invalidate_nv12_frame(&frame);
@@ -1916,7 +2180,12 @@ static void *split_thread_main(void *argument)
                 atomic_fetch_add(&pipeline->fed[eye], 1ULL);
             }
         }
-        hb_mm_mc_queue_output_buffer(pipeline->decoder, &frame, 0);
+        int qret = hb_mm_mc_queue_output_buffer(pipeline->decoder, &frame,
+                                                DECODER_INPUT_TIMEOUT_MS);
+        if (qret != 0) {
+            fail(pipeline, "decoder_output_queue_failed: ret=%d", qret);
+            break;
+        }
         if (atomic_load(&pipeline->failed) != 0) {
             break;
         }
@@ -1945,12 +2214,20 @@ int miro_ego_pipeline_open_with_warm(const miro_ego_pipeline_config_t *config,
     if (out_warm_hit != NULL) {
         *out_warm_hit = 0;
     }
-    if (config == NULL || out == NULL || config->out_dir == NULL ||
+    const uint32_t eff_timescale =
+        (config != NULL && config->timescale > 0) ? (uint32_t)config->timescale : 48000u;
+    if (config == NULL || out == NULL || config->out_dir == NULL || config->out_dir[0] == '\0' ||
+        (config->output_file != NULL && config->output_file[0] != '\0' &&
+         !miro_ego_is_valid_output_filename(config->output_file)) ||
         validate_codec_config(config) != 0 ||
         config->segment_frames < 0 || config->fragment_frames < 0 ||
-        config->timescale < 0 || config->audio_tracks < 0 || config->audio_tracks > 1 ||
+        config->timescale < 0 || config->timescale > 1000000 ||
+        config->audio_tracks < 0 || config->audio_tracks > 1 ||
+        (config->audio_tracks > 0 && eff_timescale != 48000u) ||
         config->input_stall_timeout_ms < 0 || config->input_stall_timeout_ms > 60000 ||
-        config->skip_dir_sync < 0 || config->skip_dir_sync > 1) {
+        config->skip_dir_sync < 0 || config->skip_dir_sync > 1 ||
+        config->fdatasync_every_fragments < 0 ||
+        config->fdatasync_every_fragments > MAX_FDATASYNC_CADENCE) {
         if (error != NULL && error_len > 0) {
             snprintf(error, error_len, "invalid_configuration");
         }
@@ -2005,8 +2282,10 @@ int miro_ego_pipeline_open_with_warm(const miro_ego_pipeline_config_t *config,
     pipeline->config.output_file = pipeline->output_file_owned;
     pipeline->eye_width = config->sbs_width / MIRO_EGO_EYES;
     pipeline->fragment_frames = eff_frag;
-    pipeline->timescale = config->timescale > 0 ? (uint32_t)config->timescale : 48000u;
+    pipeline->timescale = eff_timescale;
     pipeline->audio_tracks = config->audio_tracks;
+    pipeline->fdatasync_every_fragments =
+        config->fdatasync_every_fragments > 0 ? config->fdatasync_every_fragments : 1;
     pipeline->on_fragment = on_fragment;
     pipeline->on_sealed = on_sealed;
     pipeline->user = user;
@@ -2191,7 +2470,14 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
         return -1;
     }
 
-    sync_item_t *item = calloc(1, sizeof(*item));
+    const size_t pcm_bytes = bundle != NULL ? (size_t)bundle->pcm_len : 0u;
+    const size_t meta_bytes = bundle != NULL ? (size_t)bundle->meta_len : 0u;
+    if (pcm_bytes > SIZE_MAX - meta_bytes) {
+        atomic_fetch_add(&pipeline->drop_decoder_input, 1ULL);
+        fail(pipeline, "out_of_memory: sync_item");
+        return -1;
+    }
+    sync_item_t *item = sync_item_acquire(pipeline, pcm_bytes + meta_bytes);
     if (item == NULL) {
         atomic_fetch_add(&pipeline->drop_decoder_input, 1ULL);
         fail(pipeline, "out_of_memory: sync_item");
@@ -2202,24 +2488,14 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
         item->monotonic_ns = bundle->monotonic_ns;
         item->sample_number = bundle->sample_number;
         item->duration_ticks = bundle->duration_ticks;
-        if (bundle->pcm_len > 0u) {
-            item->pcm = malloc(bundle->pcm_len);
-            if (item->pcm == NULL) {
-                sync_item_free(item);
-                fail(pipeline, "out_of_memory: sync pcm");
-                return -1;
-            }
-            memcpy(item->pcm, bundle->pcm, bundle->pcm_len);
+        if (pcm_bytes > 0u) {
+            item->pcm = item->inline_data;
+            memcpy(item->pcm, bundle->pcm, pcm_bytes);
             item->pcm_len = bundle->pcm_len;
         }
-        if (bundle->meta_len > 0u) {
-            item->meta_json = malloc(bundle->meta_len);
-            if (item->meta_json == NULL) {
-                sync_item_free(item);
-                fail(pipeline, "out_of_memory: sync meta");
-                return -1;
-            }
-            memcpy(item->meta_json, bundle->meta_json, bundle->meta_len);
+        if (meta_bytes > 0u) {
+            item->meta_json = item->inline_data + pcm_bytes;
+            memcpy(item->meta_json, bundle->meta_json, meta_bytes);
             item->meta_len = bundle->meta_len;
         }
     }
@@ -2228,7 +2504,7 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
     const int timeout = timeout_ms > 0 ? timeout_ms : DECODER_INPUT_TIMEOUT_MS;
     int ret = dequeue_input_with_retry(pipeline, pipeline->decoder, &input, timeout, 1);
     if (ret != 0) {
-        sync_item_free(item);
+        sync_item_recycle(pipeline, item);
         atomic_fetch_add(&pipeline->drop_decoder_input, 1ULL);
         fail(pipeline, "decoder_input_dequeue_failed: ret=%d timeout_ms=%d bytes=%zu",
              ret, timeout, length);
@@ -2238,7 +2514,7 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
         (size_t)input.vstream_buf.size < length ||
         (configured_cap > 0u && length > configured_cap) ||
         input.vstream_buf.vir_ptr == NULL) {
-        sync_item_free(item);
+        sync_item_recycle(pipeline, item);
         fail(pipeline, "decoder_input_capacity: bytes=%zu capacity=%u",
              length, input.vstream_buf.size);
         input.vstream_buf.size = 0;
@@ -2257,7 +2533,7 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
     int sync_pushed = sync_push_locked(pipeline, item);
     pthread_mutex_unlock(&pipeline->sync_lock);
     if (sync_pushed != 0) {
-        sync_item_free(item);
+        sync_item_recycle(pipeline, item);
         input.vstream_buf.size = 0;
         input.vstream_buf.stream_end = 0;
         hb_mm_mc_queue_input_buffer(pipeline->decoder, &input, DECODER_INPUT_TIMEOUT_MS);
@@ -2276,7 +2552,7 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
         const int removed = sync_remove_tail_locked(pipeline, item);
         pthread_mutex_unlock(&pipeline->sync_lock);
         if (removed) {
-            sync_item_free(item);
+            sync_item_recycle(pipeline, item);
         }
         atomic_fetch_add(&pipeline->drop_decoder_input, 1ULL);
         fail(pipeline, "decoder_input_queue_failed: ret=%d bytes=%zu", ret, length);
@@ -2424,11 +2700,20 @@ void miro_ego_pipeline_close(miro_ego_pipeline_t *pipeline)
         pipeline->sync_head = item->next;
         sync_item_free(item);
     }
+    while (pipeline->sync_free_head != NULL) {
+        sync_item_t *item = pipeline->sync_free_head;
+        pipeline->sync_free_head = item->next;
+        sync_item_free(item);
+    }
     while (pipeline->writer_head != NULL) {
         frag_job_t *job = pipeline->writer_head;
         pipeline->writer_head = job->next;
-        free(job->data);
-        free(job);
+        frag_job_free(job);
+    }
+    while (pipeline->writer_free_head != NULL) {
+        frag_job_t *job = pipeline->writer_free_head;
+        pipeline->writer_free_head = job->next;
+        frag_job_free(job);
     }
     if (pipeline->split_ops_initialized && pipeline->split_ops != NULL &&
         pipeline->split_ops->destroy != NULL) {

@@ -14,11 +14,13 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,11 +32,22 @@ if str(ROOT) not in sys.path:
 
 from scripts.build_rdk_x5_bundle import (  # noqa: E402
     BUNDLE_SCHEMA,
+    BUNDLE_SIG_DOMAIN,
+    MAX_BINARY_BYTES,
+    MAX_BUNDLE_FILES,
     MAX_TOTAL_BUNDLE_BYTES,
+    MAX_VOICE_WAV_BYTES,
     MOCK_ENCODER_MARKER,
+    REQUIRED_BINARIES,
+    REQUIRED_DEPLOY_ASSETS,
+    REQUIRED_VOICE_ASSETS,
     TARGET_PLATFORM,
+    VOICE_STEM_RE,
     _file_contains_bytes,
     _is_executable_asset,
+    default_public_key_hex,
+    validate_aarch64_elf64,
+    validate_pcm16_wav,
     validate_relative_path,
 )
 from scripts.release_version import VERSION as MIRO_EGO_VERSION_RE  # noqa: E402
@@ -46,6 +59,37 @@ DEFAULT_CONFIG = ROOT / "deploy" / "oss-release.json"
 SEMVER_RE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)\Z")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+SIG_HEX_RE = re.compile(r"[0-9a-f]{128}\Z")
+SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)\Z")
+BUNDLE_MANIFEST_KEYS = frozenset({"schema", "platform", "version", "commit", "binaries", "assets"})
+BUNDLE_ENTRY_KEYS = frozenset({"path", "bytes", "sha256", "executable"})
+MAX_DEPLOY_ASSET_BYTES = 1024 * 1024
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP or non-HTTPS redirects when fetching release metadata or verifying readback."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not resolved.startswith("https://"):
+            raise urllib.error.URLError(f"Refusing non-HTTPS redirect target: {resolved!r}")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+_HTTPS_OPENER = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+
+
+def _urlopen_https(req: urllib.request.Request, *, timeout: int) -> Any:
+    require_https_url(req.full_url)
+    return _HTTPS_OPENER.open(req, timeout=timeout)
 
 
 def sha256_file(path: Path) -> str:
@@ -68,6 +112,115 @@ def require_https_url(url: str) -> str:
     return url
 
 
+def normalize_public_key_hex(public_key_hex: str) -> str:
+    if not isinstance(public_key_hex, str):
+        raise ValueError("public_key_hex must be a 64-character hex string")
+    norm_pub = public_key_hex.strip().lower()
+    if not SHA256_RE.fullmatch(norm_pub):
+        raise ValueError("public_key_hex must be 64 lowercase hex characters")
+    return norm_pub
+
+
+def _verify_ed25519_signature(public_key_hex: str, signature_hex: str, message: bytes) -> None:
+    norm_pub = normalize_public_key_hex(public_key_hex)
+    if not SIG_HEX_RE.fullmatch(signature_hex):
+        raise ValueError("Invalid Ed25519 bundle.json.sig format")
+    pub_bytes = bytes.fromhex(norm_pub)
+    sig_bytes = bytes.fromhex(signature_hex)
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        _verify_ed25519_pure_python(pub_bytes, sig_bytes, message)
+        return
+    try:
+        Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig_bytes, message)
+    except InvalidSignature as exc:
+        raise ValueError("Invalid or untrusted Ed25519 signature in bundle.json.sig") from exc
+
+
+def _verify_ed25519_pure_python(pub_bytes: bytes, sig_bytes: bytes, message: bytes) -> None:
+    """RFC 8032 Ed25519 signature verification using stdlib only."""
+    p = (1 << 255) - 19
+    order_l = (1 << 252) + 27742317777372353535851937790883648493
+    d = (-121665 * pow(121666, p - 2, p)) % p
+    sqrt_m1 = pow(2, (p - 1) // 4, p)
+
+    def xrecover(y: int) -> int | None:
+        xx = (y * y - 1) * pow(d * y * y + 1, p - 2, p) % p
+        x = pow(xx, (p + 3) // 8, p)
+        if (x * x - xx) % p != 0:
+            x = (x * sqrt_m1) % p
+        if (x * x - xx) % p != 0:
+            return None
+        if x % 2 != 0:
+            x = p - x
+        return x
+
+    def pt_add(
+        p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]
+    ) -> tuple[int, int, int, int]:
+        x1, y1, z1, t1 = p1
+        x2, y2, z2, t2 = p2
+        a = ((y1 - x1) * (y2 - x2)) % p
+        b = ((y1 + x1) * (y2 + x2)) % p
+        c = (2 * d * t1 * t2) % p
+        dd = (2 * z1 * z2) % p
+        e = (b - a) % p
+        f = (dd - c) % p
+        g = (dd + c) % p
+        h = (b + a) % p
+        return ((e * f) % p, (g * h) % p, (f * g) % p, (e * h) % p)
+
+    def scalarmult(pt: tuple[int, int, int, int], scalar: int) -> tuple[int, int, int, int]:
+        res = (0, 1, 1, 0)
+        addend = pt
+        while scalar > 0:
+            if scalar & 1:
+                res = pt_add(res, addend)
+            addend = pt_add(addend, addend)
+            scalar >>= 1
+        return res
+
+    def decode_point(enc: bytes) -> tuple[int, int, int, int]:
+        if len(enc) != 32:
+            raise ValueError("Invalid Ed25519 point length")
+        y = int.from_bytes(enc, "little")
+        sign = y >> 255
+        y &= (1 << 255) - 1
+        if y >= p:
+            raise ValueError("Non-canonical Ed25519 point encoding")
+        x = xrecover(y)
+        if x is None or (x == 0 and sign):
+            raise ValueError("Invalid Ed25519 curve point")
+        if (x & 1) != sign:
+            x = p - x
+        return (x, y, 1, (x * y) % p)
+
+    def pt_eq(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> bool:
+        return ((p1[0] * p2[2] - p2[0] * p1[2]) % p == 0) and (
+            (p1[1] * p2[2] - p2[1] * p1[2]) % p == 0
+        )
+
+    if len(pub_bytes) != 32 or len(sig_bytes) != 64:
+        raise ValueError("Invalid Ed25519 key or signature length")
+    r_enc, s_enc = sig_bytes[:32], sig_bytes[32:]
+    s_val = int.from_bytes(s_enc, "little")
+    if s_val >= order_l:
+        raise ValueError("Non-canonical Ed25519 signature scalar")
+    a_pt = decode_point(pub_bytes)
+    if pt_eq(scalarmult(a_pt, 8), (0, 1, 1, 0)):
+        raise ValueError("Small-order Ed25519 public key rejected")
+    r_pt = decode_point(r_enc)
+    by = (4 * pow(5, p - 2, p)) % p
+    bx = xrecover(by)
+    assert bx is not None
+    base_pt = (bx, by, 1, (bx * by) % p)
+    k = int.from_bytes(hashlib.sha512(r_enc + pub_bytes + message).digest(), "little") % order_l
+    if not pt_eq(scalarmult(base_pt, s_val), pt_add(r_pt, scalarmult(a_pt, k))):
+        raise ValueError("Invalid or untrusted Ed25519 signature in bundle.json.sig")
+
+
 def parse_semver(value: str) -> tuple[int, int, int]:
     match = SEMVER_RE.fullmatch(value)
     if not match:
@@ -80,8 +233,10 @@ def fetch_json_https(url: str, *, timeout: int = 20) -> dict[str, Any]:
     req = urllib.request.Request(
         url, headers={"Accept": "application/json", "User-Agent": "miro-ego-release/0.3"}
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read(128 * 1024)
+    with _urlopen_https(req, timeout=timeout) as resp:
+        raw = resp.read(128 * 1024 + 1)
+    if len(raw) > 128 * 1024:
+        raise ValueError(f"Remote JSON manifest from {url} exceeds 128 KiB limit")
     doc = json.loads(raw.decode("utf-8"))
     if not isinstance(doc, dict):
         raise ValueError(f"Expected JSON object from {url}")
@@ -94,7 +249,7 @@ def verify_anonymous_download(url: str, expected_sha256: str, expected_bytes: in
     for attempt in range(4):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "miro-ego-release/0.3"})
-            with urllib.request.urlopen(req, timeout=180) as resp:
+            with _urlopen_https(req, timeout=180) as resp:
                 h = hashlib.sha256()
                 total = 0
                 while chunk := resp.read(1024 * 1024):
@@ -158,12 +313,49 @@ def check_channel_promotion(
             )
 
 
+def _parse_sha256sums(raw_text: str) -> dict[str, str]:
+    sums_map: dict[str, str] = {}
+    for line in raw_text.splitlines():
+        if not line:
+            raise ValueError("Empty line in SHA256SUMS")
+        matched = SHA256SUMS_LINE_RE.fullmatch(line)
+        if matched is None:
+            raise ValueError(f"Malformed SHA256SUMS line: {line!r}")
+        digest_hex, rel = matched.group(1), matched.group(2)
+        if rel in sums_map:
+            raise ValueError(f"Duplicate path in SHA256SUMS: {rel!r}")
+        sums_map[rel] = digest_hex
+    if not sums_map:
+        raise ValueError("SHA256SUMS is empty")
+    return sums_map
+
+
+def _resolve_publish_public_key_hex(
+    public_key_hex: str | None, *, allow_dev_signing_key: bool = False
+) -> str:
+    if public_key_hex is not None and public_key_hex.strip():
+        return normalize_public_key_hex(public_key_hex)
+    if allow_dev_signing_key:
+        return default_public_key_hex()
+    raise ValueError(
+        "Trusted release public_key_hex is required (pass --public-key-hex / "
+        "MIRO_EGO_RELEASE_PUBLIC_KEY_HEX, or --allow-dev-signing-key for non-production dry runs)"
+    )
+
+
 def load_and_verify_native_bundle(
-    bundle_dir: Path, *, allow_mock_encoder: bool = False
+    bundle_dir: Path,
+    *,
+    public_key_hex: str | None = None,
+    allow_mock_encoder: bool = False,
+    allow_dev_signing_key: bool = False,
 ) -> dict[str, Any]:
+    if bundle_dir.is_symlink() or not bundle_dir.is_dir():
+        raise ValueError(f"Bundle directory does not exist or is a symlink: {bundle_dir}")
     bundle_dir = bundle_dir.resolve()
-    if not bundle_dir.is_dir():
-        raise ValueError(f"Bundle directory does not exist: {bundle_dir}")
+    resolved_pub_hex = _resolve_publish_public_key_hex(
+        public_key_hex, allow_dev_signing_key=allow_dev_signing_key
+    )
 
     manifest_path = bundle_dir / "bundle.json"
     sig_path = bundle_dir / BUNDLE_SIGNATURE_FILENAME
@@ -173,7 +365,17 @@ def load_and_verify_native_bundle(
             raise ValueError(f"Bundle missing required regular file: {required}")
 
     manifest_raw = manifest_path.read_bytes()
+    if len(manifest_raw) == 0 or len(manifest_raw) > 128 * 1024:
+        raise ValueError("bundle.json size out of bounds")
+    sig_text = sig_path.read_text(encoding="ascii").strip()
+    _verify_ed25519_signature(resolved_pub_hex, sig_text, BUNDLE_SIG_DOMAIN + manifest_raw)
+
     manifest = json.loads(manifest_raw.decode("utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("bundle.json must be a JSON object")
+    unknown_keys = set(manifest) - BUNDLE_MANIFEST_KEYS
+    if unknown_keys:
+        raise ValueError(f"bundle.json contains unknown field(s): {sorted(unknown_keys)}")
     if manifest.get("schema") != BUNDLE_SCHEMA:
         raise ValueError(f"Unexpected bundle schema: {manifest.get('schema')!r}")
     if manifest.get("platform") != TARGET_PLATFORM:
@@ -186,26 +388,140 @@ def load_and_verify_native_bundle(
     if not COMMIT_RE.fullmatch(commit):
         raise ValueError(f"Bundle commit must be 40-char lowercase hex SHA, got {commit!r}")
 
-    sig_text = sig_path.read_text(encoding="ascii").strip()
-    if len(sig_text) != 128 or not all(ch in "0123456789abcdef" for ch in sig_text):
-        raise ValueError("Invalid Ed25519 bundle.json.sig format")
-
     declared: dict[str, tuple[int, str]] = {}
+    declared_binaries: set[str] = set()
+    seen_deploy: set[str] = set()
+    seen_voice: set[str] = set()
+    total_declared_bytes = 0
+
     for section in ("binaries", "assets"):
         entries = manifest.get(section)
         if not isinstance(entries, list):
             raise ValueError(f"bundle.json missing {section} list")
+        if section == "binaries" and not entries:
+            raise ValueError("bundle.json binaries list must not be empty")
         for item in entries:
-            rel = str(item["path"])
+            if not isinstance(item, dict):
+                raise ValueError(f"bundle.json {section} entry must be an object")
+            extra_item_keys = set(item) - BUNDLE_ENTRY_KEYS
+            if extra_item_keys:
+                raise ValueError(f"bundle.json entry has unknown key(s): {sorted(extra_item_keys)}")
+            rel = item.get("path")
+            expected_size = item.get("bytes")
+            expected_sha = item.get("sha256")
+            executable = item.get("executable", False)
+            if (
+                not isinstance(rel, str)
+                or type(expected_size) is not int
+                or expected_size <= 0
+                or expected_size > MAX_BINARY_BYTES
+                or not isinstance(expected_sha, str)
+                or not SHA256_RE.fullmatch(expected_sha)
+                or type(executable) is not bool
+            ):
+                raise ValueError(f"Malformed bundle.json entry in {section}: {item!r}")
             validate_relative_path(rel)
+            if rel in declared:
+                raise ValueError(f"Duplicate entry path in bundle.json: {rel!r}")
             target = bundle_dir / rel
             if target.is_symlink() or not target.is_file():
                 raise ValueError(f"Bundle entry missing or symlink: {rel}")
             actual_size = target.stat().st_size
             actual_sha = sha256_file(target)
-            if actual_size != item["bytes"] or actual_sha != item["sha256"]:
+            if actual_size != expected_size or actual_sha != expected_sha:
                 raise ValueError(f"Bundle entry digest/size mismatch: {rel}")
+            if section == "binaries":
+                if not rel.startswith("bin/"):
+                    raise ValueError(f"Binary entry must live under bin/: {rel}")
+                with target.open("rb") as bin_src:
+                    validate_aarch64_elf64(bin_src.read(64), rel)
+                declared_binaries.add(rel)
+            elif rel.startswith("deploy/miro-ego/"):
+                rest = rel.removeprefix("deploy/miro-ego/")
+                if not rest or "/" in rest or actual_size > MAX_DEPLOY_ASSET_BYTES:
+                    raise ValueError(f"Invalid deploy asset in bundle.json: {rel}")
+                seen_deploy.add(rest)
+            elif rel.startswith("share/voice/"):
+                rest = rel.removeprefix("share/voice/")
+                stem = rest[:-4] if rest.endswith(".wav") else ""
+                if (
+                    not rest
+                    or "/" in rest
+                    or not rest.endswith(".wav")
+                    or not VOICE_STEM_RE.fullmatch(stem)
+                    or executable
+                    or actual_size > MAX_VOICE_WAV_BYTES
+                ):
+                    raise ValueError(f"Invalid voice asset in bundle.json: {rel}")
+                validate_pcm16_wav(target.read_bytes(), rel)
+                seen_voice.add(rest)
+            else:
+                raise ValueError(
+                    f"bundle.json asset must live under deploy/miro-ego/ or share/voice/: {rel}"
+                )
             declared[rel] = (actual_size, actual_sha)
+            total_declared_bytes += actual_size
+
+    if len(declared) > MAX_BUNDLE_FILES:
+        raise ValueError(f"Bundle entry count {len(declared)} exceeds cap {MAX_BUNDLE_FILES}")
+    if total_declared_bytes > MAX_TOTAL_BUNDLE_BYTES:
+        raise ValueError(
+            f"Bundle declared total bytes {total_declared_bytes} exceeds cap "
+            f"{MAX_TOTAL_BUNDLE_BYTES}"
+        )
+
+    for required_bin in REQUIRED_BINARIES:
+        if required_bin not in declared_binaries:
+            raise ValueError(f"Bundle missing required binary: {required_bin}")
+    for required_asset in REQUIRED_DEPLOY_ASSETS:
+        if required_asset not in seen_deploy:
+            raise ValueError(
+                f"Bundle missing required deploy asset: deploy/miro-ego/{required_asset}"
+            )
+    for required_voice in REQUIRED_VOICE_ASSETS:
+        if required_voice not in seen_voice:
+            raise ValueError(f"Bundle missing required voice asset: share/voice/{required_voice}")
+
+    helper_raw = (bundle_dir / "deploy/miro-ego/miro-ego-data-volume").read_bytes()
+    unit_raw = (bundle_dir / "deploy/miro-ego/miro-ego-data-volume.service").read_bytes()
+    if (
+        b"MIRO_EGO_DATA_VOLUME_PARTUUID" not in helper_raw
+        or b"MIRO_EGO_DATA_VOLUME_UUID" not in helper_raw
+        or b"exfat" not in helper_raw
+    ):
+        raise ValueError("Bundle data-volume helper does not support MIRO-EGO exFAT volumes")
+    if b"losetup" in helper_raw or b"data-volume.img" in helper_raw:
+        raise ValueError("Bundle data-volume helper contains unsupported loop-volume fallback")
+    if (
+        b"EnvironmentFile=" not in unit_raw
+        or b"/etc/default/miro-ego-data-volume" not in unit_raw
+        or b"miro-ego-data-volume" not in unit_raw
+    ):
+        raise ValueError("Bundle data-volume systemd unit does not configure exFAT environment")
+
+    sums_text = sums_path.read_text(encoding="utf-8")
+    sums_map = _parse_sha256sums(sums_text)
+    manifest_sha256 = sha256_bytes(manifest_raw)
+    expected_sums = {rel: digest for rel, (_sz, digest) in declared.items()}
+    expected_sums["bundle.json"] = manifest_sha256
+    if sums_map != expected_sums:
+        raise ValueError("SHA256SUMS does not match signed bundle.json manifest")
+
+    allowed_files = set(declared) | {"bundle.json", BUNDLE_SIGNATURE_FILENAME, "SHA256SUMS"}
+    actual_regular_files: set[str] = set()
+    for entry in bundle_dir.rglob("*"):
+        if entry.is_symlink():
+            raise ValueError(f"Symlink forbidden in release bundle: {entry}")
+        if entry.is_dir():
+            continue
+        if not entry.is_file():
+            raise ValueError(f"Special file forbidden in release bundle: {entry}")
+        rel = entry.relative_to(bundle_dir).as_posix()
+        actual_regular_files.add(rel)
+
+    undeclared = sorted(actual_regular_files - allowed_files)
+    if undeclared:
+        raise ValueError(f"Bundle directory contains undeclared file(s): {', '.join(undeclared)}")
 
     enc_path = bundle_dir / "bin" / "miro-ego-encoder"
     if not allow_mock_encoder and _file_contains_bytes(enc_path, MOCK_ENCODER_MARKER):
@@ -214,18 +530,33 @@ def load_and_verify_native_bundle(
     return {
         "bundle_dir": bundle_dir,
         "manifest": manifest,
-        "manifest_sha256": sha256_bytes(manifest_raw),
+        "manifest_sha256": manifest_sha256,
+        "public_key_hex": resolved_pub_hex,
         "version": version,
         "commit": commit,
         "entry_count": len(declared),
+        "allowed_files": allowed_files,
     }
 
 
-def write_deterministic_targz(bundle_dir: Path, archive_path: Path) -> tuple[int, str]:
-    files = sorted(
-        (p for p in bundle_dir.rglob("*") if p.is_file()),
-        key=lambda p: p.relative_to(bundle_dir).as_posix(),
-    )
+def write_deterministic_targz(
+    bundle_dir: Path,
+    archive_path: Path,
+    *,
+    allowed_files: set[str] | None = None,
+) -> tuple[int, str]:
+    files: list[Path] = []
+    for entry in sorted(bundle_dir.rglob("*"), key=lambda p: p.relative_to(bundle_dir).as_posix()):
+        if entry.is_symlink():
+            raise ValueError(f"Symlink forbidden in release bundle: {entry}")
+        if entry.is_dir():
+            continue
+        if not entry.is_file():
+            raise ValueError(f"Special file forbidden in release bundle: {entry}")
+        rel = entry.relative_to(bundle_dir).as_posix()
+        if allowed_files is not None and rel not in allowed_files:
+            raise ValueError(f"Undeclared file forbidden in release bundle: {rel}")
+        files.append(entry)
     if not files:
         raise ValueError("Bundle directory contains no files")
 
@@ -235,8 +566,6 @@ def write_deterministic_targz(bundle_dir: Path, archive_path: Path) -> tuple[int
         tarfile.open(fileobj=gz, mode="w") as tar,
     ):
         for item in files:
-            if item.is_symlink():
-                raise ValueError(f"Symlink forbidden in release bundle: {item}")
             rel = item.relative_to(bundle_dir).as_posix()
             validate_relative_path(rel)
             info = tarfile.TarInfo(rel)
@@ -259,13 +588,15 @@ def write_deterministic_targz(bundle_dir: Path, archive_path: Path) -> tuple[int
     return size, sha256_file(archive_path)
 
 
-def render_install_script(base_url: str) -> str:
+def render_install_script(base_url: str, public_key_hex: str) -> str:
     default_manifest_url = shlex.quote(require_https_url(base_url).rstrip("/") + "/latest.json")
+    pinned_pub = shlex.quote(normalize_public_key_hex(public_key_hex))
     return f"""#!/bin/sh
 set -eu
 umask 022
 
 DEFAULT_MANIFEST_URL={default_manifest_url}
+PINNED_PUBLIC_KEY_HEX={pinned_pub}
 MANIFEST_URL="$DEFAULT_MANIFEST_URL"
 DOWNLOAD_ONLY=0
 CACHE_DIR=""
@@ -308,7 +639,7 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-for tool in curl tar sha256sum python3; do
+for tool in curl python3; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "Missing required tool: $tool" >&2
         exit 2
@@ -321,77 +652,661 @@ if [ -n "$CACHE_DIR" ]; then
     CLEANUP=0
 else
     WORK="$(mktemp -d)"
+    chmod 0700 "$WORK"
     CLEANUP=1
     trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 fi
 
-MANIFEST_FILE="$WORK/latest.json"
-curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 15 \\
-    --max-time 30 "$MANIFEST_URL" -o "$MANIFEST_FILE"
+BUNDLE_DIR_FILE="$WORK/.verified-bundle-dir"
+rm -f "$BUNDLE_DIR_FILE"
 
-eval "$(python3 - "$MANIFEST_FILE" "$MANIFEST_URL" <<'PY'
-import json, shlex, sys, urllib.parse
-doc = json.load(open(sys.argv[1], encoding="utf-8"))
-manifest_url = sys.argv[2]
+python3 - "$MANIFEST_URL" "$PINNED_PUBLIC_KEY_HEX" \
+    "$WORK" "$DOWNLOAD_ONLY" "$BUNDLE_DIR_FILE" <<'PY'
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.parse
+from pathlib import Path, PurePosixPath
+
+BUNDLE_SIG_DOMAIN = b"miro-ego.rdk-x5-bundle-sig.v1\\n"
+MAX_MANIFEST_BYTES = 128 * 1024
+MAX_BUNDLE_BYTES = 512 * 1024 * 1024
+MAX_BUNDLE_MEMBERS = 264
+MAX_BINARY_BYTES = 256 * 1024 * 1024
+MAX_SIG_BYTES = 256
+MAX_SUMS_BYTES = 256 * 1024
+VERSION_RE = re.compile(r"^0\\.3\\.[0-9]+\\Z")
+COMMIT_RE = re.compile(r"^[0-9a-f]{{40}}\\Z")
+SHA256_RE = re.compile(r"^[0-9a-f]{{64}}\\Z")
+SIG_RE = re.compile(r"^[0-9a-f]{{128}}\\Z")
+SUMS_LINE_RE = re.compile(r"^([0-9a-f]{{64}})  (.+)\\Z")
+MANIFEST_KEYS = frozenset({{"schema", "platform", "version", "commit", "binaries", "assets"}})
+ENTRY_KEYS = frozenset({{"path", "bytes", "sha256", "executable"}})
+REQUIRED_BINS = ("bin/miro-ego", "bin/miro-ego-encoder")
+
+
+def fail(msg, code=1):
+    print(msg, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def verify_ed25519(pub_hex, sig_hex, msg):
+    if not SHA256_RE.fullmatch(pub_hex) or not SIG_RE.fullmatch(sig_hex):
+        fail("Invalid Ed25519 key or signature format")
+    pub_bytes = bytes.fromhex(pub_hex)
+    sig_bytes = bytes.fromhex(sig_hex)
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        pass
+    else:
+        try:
+            Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig_bytes, msg)
+            return
+        except InvalidSignature:
+            fail("Ed25519 bundle signature verification failed")
+
+    # Self-contained RFC 8032 Ed25519 verifier when python3-cryptography is absent.
+    p = (1 << 255) - 19
+    order_l = (1 << 252) + 27742317777372353535851937790883648493
+    d = (-121665 * pow(121666, p - 2, p)) % p
+    sqrt_m1 = pow(2, (p - 1) // 4, p)
+
+    def xrecover(y):
+        xx = (y * y - 1) * pow(d * y * y + 1, p - 2, p) % p
+        x = pow(xx, (p + 3) // 8, p)
+        if (x * x - xx) % p != 0:
+            x = (x * sqrt_m1) % p
+        if (x * x - xx) % p != 0:
+            return None
+        return p - x if (x & 1) else x
+
+    def pt_add(p1, p2):
+        x1, y1, z1, t1 = p1
+        x2, y2, z2, t2 = p2
+        a = ((y1 - x1) * (y2 - x2)) % p
+        b = ((y1 + x1) * (y2 + x2)) % p
+        c = (2 * d * t1 * t2) % p
+        dd = (2 * z1 * z2) % p
+        e = (b - a) % p
+        f = (dd - c) % p
+        g = (dd + c) % p
+        h = (b + a) % p
+        return ((e * f) % p, (g * h) % p, (f * g) % p, (e * h) % p)
+
+    def scalarmult(pt, scalar):
+        res = (0, 1, 1, 0)
+        addend = pt
+        while scalar > 0:
+            if scalar & 1:
+                res = pt_add(res, addend)
+            addend = pt_add(addend, addend)
+            scalar >>= 1
+        return res
+
+    def decode_point(enc):
+        y = int.from_bytes(enc, "little")
+        sign = y >> 255
+        y &= (1 << 255) - 1
+        if y >= p:
+            fail("Non-canonical Ed25519 point encoding")
+        x = xrecover(y)
+        if x is None or (x == 0 and sign):
+            fail("Invalid Ed25519 curve point")
+        if (x & 1) != sign:
+            x = p - x
+        return (x, y, 1, (x * y) % p)
+
+    def pt_eq(p1, p2):
+        return ((p1[0] * p2[2] - p2[0] * p1[2]) % p == 0) and (
+            (p1[1] * p2[2] - p2[1] * p1[2]) % p == 0
+        )
+
+    r_enc, s_enc = sig_bytes[:32], sig_bytes[32:]
+    s_val = int.from_bytes(s_enc, "little")
+    if s_val >= order_l:
+        fail("Non-canonical Ed25519 signature scalar")
+    a_pt = decode_point(pub_bytes)
+    if pt_eq(scalarmult(a_pt, 8), (0, 1, 1, 0)):
+        fail("Small-order Ed25519 public key rejected")
+    r_pt = decode_point(r_enc)
+    by = (4 * pow(5, p - 2, p)) % p
+    bx = xrecover(by)
+    base_pt = (bx, by, 1, (bx * by) % p)
+    k = int.from_bytes(hashlib.sha512(r_enc + pub_bytes + msg).digest(), "little") % order_l
+    if not pt_eq(scalarmult(base_pt, s_val), pt_add(r_pt, scalarmult(a_pt, k))):
+        fail("Ed25519 bundle signature verification failed")
+
+
+def parse_https_origin(url, label):
+    if not isinstance(url, str) or not url.startswith("https://"):
+        fail(f"{{label}} must use https://")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        fail(f"{{label}} contains invalid characters")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        fail(f"{{label}} must be a valid https:// URL")
+    return parsed.netloc.lower()
+
+
+def parse_http_headers(hdr_path):
+    raw = hdr_path.read_bytes().decode("iso-8859-1", errors="replace")
+    status_code = 0
+    location = None
+    for line in raw.splitlines():
+        if line.upper().startswith("HTTP/"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                status_code = int(parts[1])
+                location = None
+        elif ":" in line:
+            k, v = line.split(":", 1)
+            if k.strip().lower() == "location":
+                location = v.strip()
+    return status_code, location
+
+
+def fetch_https_same_origin(url, expected_origin, dest_path, max_bytes, max_time, retries):
+    current_url = url
+    suffix = f".{{os.getpid()}}.{{time.time_ns()}}"
+    hdr_path = dest_path.with_name(dest_path.name + suffix + ".headers")
+    tmp_path = dest_path.with_name(dest_path.name + suffix + ".part")
+    for _hop in range(4):
+        last_err = None
+        redirect_to = None
+        for attempt in range(retries):
+            hdr_path.unlink(missing_ok=True)
+            tmp_path.unlink(missing_ok=True)
+            cmd = [
+                "curl",
+                "-q",
+                "--globoff",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "-sS",
+                "--max-filesize",
+                str(max_bytes),
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                str(max_time),
+                "-D",
+                str(hdr_path),
+                "--output",
+                "-",
+                "--",
+                current_url,
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            hasher = hashlib.sha256()
+            total = 0
+            overflow = False
+            try:
+                assert proc.stdout is not None
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                fd = os.open(tmp_path, flags, 0o600)
+                with os.fdopen(fd, "wb") as out:
+                    while True:
+                        chunk = proc.stdout.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            overflow = True
+                            proc.kill()
+                            break
+                        out.write(chunk)
+                        hasher.update(chunk)
+                _, stderr_bytes = proc.communicate(timeout=30)
+            except BaseException:
+                proc.kill()
+                proc.wait()
+                tmp_path.unlink(missing_ok=True)
+                hdr_path.unlink(missing_ok=True)
+                raise
+
+            status_code, location = (
+                parse_http_headers(hdr_path) if hdr_path.is_file() else (0, None)
+            )
+            hdr_path.unlink(missing_ok=True)
+
+            if overflow:
+                tmp_path.unlink(missing_ok=True)
+                fail(f"Download from {{current_url}} exceeded maximum allowed {{max_bytes}} bytes")
+
+            if proc.returncode == 0 and status_code in (301, 302, 303, 307, 308):
+                tmp_path.unlink(missing_ok=True)
+                if not location:
+                    fail(f"Redirect HTTP {{status_code}} missing Location header")
+                next_url = urllib.parse.urljoin(current_url, location)
+                next_origin = parse_https_origin(next_url, "Redirect target")
+                if next_origin != expected_origin:
+                    fail(
+                        f"Refusing cross-origin redirect from {{expected_origin}} "
+                        f"to {{next_origin}}"
+                    )
+                redirect_to = next_url
+                break
+
+            if proc.returncode == 0 and status_code == 200:
+                os.replace(tmp_path, dest_path)
+                return total, hasher.hexdigest()
+
+            tmp_path.unlink(missing_ok=True)
+            err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+            last_err = f"HTTP {{status_code}} curl rc={{proc.returncode}} {{err_msg}}"
+            retryable = status_code in (0, 429) or status_code >= 500
+            if not retryable or attempt + 1 >= retries:
+                fail(f"Download failed for {{current_url}}: {{last_err}}")
+            time.sleep(min(2 * (attempt + 1), 6))
+
+        if redirect_to is not None:
+            current_url = redirect_to
+            continue
+        fail(f"Download failed for {{current_url}}: {{last_err}}")
+
+    fail("Too many HTTP redirects")
+
+
+def validate_aarch64_elf(header, label):
+    if len(header) < 64 or header[:4] != b"\\x7fELF":
+        fail(f"{{label}} is not an ELF64 binary")
+    if header[4] != 2 or header[5] != 1:
+        fail(f"{{label}} must be 64-bit little-endian ELF")
+    elf_type, elf_machine = struct.unpack_from("<HH", header, 16)
+    if elf_type not in (2, 3) or elf_machine != 183:
+        fail(f"{{label}} is not an AArch64 executable or PIE binary")
+
+
+def normalize_tar_rel(name):
+    if name in (".", "./"):
+        return None
+    rel_str = name[2:] if name.startswith("./") else name
+    if (
+        not rel_str
+        or rel_str.startswith("/")
+        or "\\\\" in rel_str
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rel_str)
+    ):
+        fail(f"Unsafe archive entry path: {{name!r}}")
+    parts = rel_str.split("/")
+    if any(seg in ("", ".", "..") for seg in parts):
+        fail(f"Path traversal in archive entry: {{name!r}}")
+    return PurePosixPath(*parts).as_posix()
+
+
+def read_bounded_member(tar, member, max_len, label):
+    if member.size < 0 or member.size > max_len:
+        fail(f"Archive member {{label}} size out of bounds")
+    extracted = tar.extractfile(member)
+    if extracted is None:
+        fail(f"Unable to read archive member {{label}}")
+    with extracted as src:
+        data = src.read(max_len + 1)
+    if len(data) != member.size:
+        fail(f"Short or oversized read for archive member {{label}}")
+    return data
+
+
+def verify_and_extract_archive(
+    archive_path, bundle_dir, expected_version, expected_commit, pinned_pub_hex, extract_files
+):
+    # Pass 1: stream-inspect archive headers and verify metadata, Ed25519 signature, and SHA256SUMS.
+    regular_members = {{}}
+    manifest_raw = None
+    sig_raw = None
+    sums_raw = None
+    member_count = 0
+    total_bytes = 0
+
+    with tarfile.open(archive_path, mode="r:gz") as tar:
+        for member in tar:
+            member_count += 1
+            if member_count > MAX_BUNDLE_MEMBERS:
+                fail("Release archive exceeds maximum member count")
+            if member.size < 0:
+                fail("Release archive contains negative member size")
+            total_bytes += member.size
+            if total_bytes > MAX_BUNDLE_BYTES:
+                fail("Release archive decompressed size exceeds 512 MiB cap")
+            rel = normalize_tar_rel(member.name)
+            if rel is None:
+                if not member.isdir():
+                    fail("Unsafe archive root member")
+                continue
+            if not (member.isfile() or member.isdir()):
+                fail(f"Refusing non-regular archive member (symlink/link/special): {{rel}}")
+            if member.isdir():
+                continue
+            if rel in regular_members:
+                fail(f"Duplicate archive member: {{rel}}")
+            regular_members[rel] = member.size
+            if rel == "bundle.json":
+                manifest_raw = read_bounded_member(tar, member, MAX_MANIFEST_BYTES, rel)
+            elif rel == "bundle.json.sig":
+                sig_raw = read_bounded_member(tar, member, MAX_SIG_BYTES, rel)
+            elif rel == "SHA256SUMS":
+                sums_raw = read_bounded_member(tar, member, MAX_SUMS_BYTES, rel)
+
+    if manifest_raw is None or sig_raw is None or sums_raw is None:
+        fail("Release archive missing bundle.json, bundle.json.sig, or SHA256SUMS")
+
+    try:
+        sig_text = sig_raw.decode("ascii").strip()
+    except UnicodeDecodeError:
+        fail("bundle.json.sig is not valid ASCII")
+    verify_ed25519(pinned_pub_hex, sig_text, BUNDLE_SIG_DOMAIN + manifest_raw)
+
+    try:
+        meta = json.loads(manifest_raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        fail("bundle.json is not valid UTF-8 JSON")
+    if not isinstance(meta, dict) or set(meta) - MANIFEST_KEYS:
+        fail("bundle.json contains invalid or unknown fields")
+    if meta.get("schema") != "miro-ego.rdk-x5-bundle.v1":
+        fail("Unexpected bundle.json schema")
+    if meta.get("platform") != "linux_aarch64_rdk_x5_v1":
+        fail("Unexpected bundle.json platform")
+    if meta.get("version") != expected_version or meta.get("commit") != expected_commit:
+        fail("Signed bundle.json version/commit does not match release manifest")
+
+    declared = {{}}
+    declared_bins = set()
+    declared_total = 0
+    for section in ("binaries", "assets"):
+        entries = meta.get(section)
+        if not isinstance(entries, list) or (section == "binaries" and not entries):
+            fail(f"bundle.json missing valid {{section}} list")
+        for item in entries:
+            if not isinstance(item, dict) or set(item) - ENTRY_KEYS:
+                fail(f"Malformed bundle.json entry in {{section}}")
+            rel = item.get("path")
+            sz = item.get("bytes")
+            digest = item.get("sha256")
+            executable = item.get("executable", False)
+            if (
+                not isinstance(rel, str)
+                or type(sz) is not int
+                or sz <= 0
+                or sz > MAX_BINARY_BYTES
+                or not isinstance(digest, str)
+                or not SHA256_RE.fullmatch(digest)
+                or type(executable) is not bool
+            ):
+                fail(f"Invalid bundle.json entry metadata: {{rel!r}}")
+            norm = normalize_tar_rel(rel)
+            if norm != rel or rel in declared:
+                fail(f"Unsafe or duplicate bundle.json entry: {{rel!r}}")
+            if section == "binaries":
+                if not rel.startswith("bin/"):
+                    fail(f"Binary entry must live under bin/: {{rel}}")
+                declared_bins.add(rel)
+            elif not rel.startswith(("deploy/miro-ego/", "share/voice/")):
+                fail(f"Unexpected asset path in bundle.json: {{rel}}")
+            if regular_members.get(rel) != sz:
+                fail(f"Archive entry missing or size mismatch for {{rel}}")
+            declared[rel] = (sz, digest, executable)
+            declared_total += sz
+            if declared_total > MAX_BUNDLE_BYTES:
+                fail("Declared bundle bytes exceed 512 MiB cap")
+
+    for req_bin in REQUIRED_BINS:
+        if req_bin not in declared_bins:
+            fail(f"Signed bundle.json missing required binary {{req_bin}}")
+
+    try:
+        sums_text = sums_raw.decode("utf-8")
+    except UnicodeDecodeError:
+        fail("SHA256SUMS is not valid UTF-8")
+    sums_map = {{}}
+    for line in sums_text.splitlines():
+        m = SUMS_LINE_RE.fullmatch(line)
+        if not m or m.group(2) in sums_map:
+            fail("Malformed or duplicate entry in SHA256SUMS")
+        sums_map[m.group(2)] = m.group(1)
+
+    expected_sums = {{rel: dig for rel, (_sz, dig, _ex) in declared.items()}}
+    expected_sums["bundle.json"] = hashlib.sha256(manifest_raw).hexdigest()
+    if sums_map != expected_sums:
+        fail("SHA256SUMS does not match signed bundle.json manifest")
+
+    allowed = set(declared) | {{"bundle.json", "bundle.json.sig", "SHA256SUMS"}}
+    undeclared = sorted(set(regular_members) - allowed)
+    if undeclared:
+        fail("Archive contains undeclared file(s): " + ", ".join(undeclared))
+
+    if extract_files:
+        if bundle_dir.exists() or bundle_dir.is_symlink():
+            if bundle_dir.is_symlink():
+                fail("Refusing symlink bundle staging path")
+            shutil.rmtree(bundle_dir)
+        bundle_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
+
+    # Pass 2: stream-verify every member's SHA-256 (and ELF64 for bin/*), extracting safely.
+    verified_files = set()
+    try:
+        with tarfile.open(archive_path, mode="r:gz") as tar:
+            for member in tar:
+                if member.isdir():
+                    continue
+                rel = normalize_tar_rel(member.name)
+                if rel is None or rel not in allowed:
+                    fail(f"Unexpected archive entry during extraction: {{member.name!r}}")
+                extracted = tar.extractfile(member)
+                if extracted is None:
+                    fail(f"Unable to read archive entry: {{rel}}")
+                expected_sz = regular_members[rel]
+                hasher = hashlib.sha256()
+                header = bytearray()
+                written = 0
+                out_fd = None
+                out_stream = None
+                if extract_files:
+                    target = bundle_dir / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    flags = (
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_CLOEXEC", 0)
+                    )
+                    out_fd = os.open(target, flags, 0o600)
+                    out_stream = os.fdopen(out_fd, "wb")
+                try:
+                    with extracted as src:
+                        while True:
+                            chunk = src.read(65536)
+                            if not chunk:
+                                break
+                            written += len(chunk)
+                            if written > expected_sz:
+                                fail(f"Archive entry exceeded declared size: {{rel}}")
+                            if len(header) < 64:
+                                header.extend(chunk[: 64 - len(header)])
+                            hasher.update(chunk)
+                            if out_stream is not None:
+                                out_stream.write(chunk)
+                    if written != expected_sz:
+                        fail(f"Short read extracting archive entry: {{rel}}")
+                    digest = hasher.hexdigest()
+                    if rel in declared:
+                        exp_sz, exp_sha, is_exec = declared[rel]
+                        if written != exp_sz or digest != exp_sha:
+                            fail(f"Digest mismatch for archive entry: {{rel}}")
+                        if rel.startswith("bin/"):
+                            validate_aarch64_elf(bytes(header), rel)
+                        mode = 0o755 if (rel.startswith("bin/") or is_exec) else 0o644
+                    else:
+                        if rel == "bundle.json" and digest != expected_sums["bundle.json"]:
+                            fail("bundle.json digest changed between passes")
+                        mode = 0o644
+                    if out_stream is not None:
+                        out_stream.flush()
+                        if hasattr(os, "fchmod"):
+                            os.fchmod(out_stream.fileno(), mode)
+                finally:
+                    if out_stream is not None:
+                        out_stream.close()
+                    elif out_fd is not None:
+                        os.close(out_fd)
+                verified_files.add(rel)
+
+        if verified_files != allowed:
+            fail("Archive extraction incomplete")
+    except BaseException:
+        if extract_files and bundle_dir.exists() and not bundle_dir.is_symlink():
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+        raise
+
+
+manifest_url = sys.argv[1]
+pinned_pub_hex = sys.argv[2]
+work_dir = Path(sys.argv[3])
+download_only = sys.argv[4] == "1"
+bundle_dir_file = Path(sys.argv[5])
+
+manifest_origin = parse_https_origin(manifest_url, "Manifest URL")
+manifest_file = work_dir / "latest.json"
+fetch_https_same_origin(manifest_url, manifest_origin, manifest_file, MAX_MANIFEST_BYTES, 30, 3)
+
+try:
+    doc = json.loads(manifest_file.read_text(encoding="utf-8"))
+except (UnicodeDecodeError, ValueError):
+    fail("Release manifest is not valid UTF-8 JSON")
+
+if not isinstance(doc, dict):
+    fail("Release manifest must be a JSON object")
 if doc.get("schema") != "miro-ego.rdk-x5-release.v1":
-    raise SystemExit("Unexpected release manifest schema: " + repr(doc.get("schema")))
+    fail("Unexpected release manifest schema: " + repr(doc.get("schema")))
 if doc.get("platform") != "linux_aarch64_rdk_x5_v1":
-    raise SystemExit("Unexpected release platform: " + repr(doc.get("platform")))
-bundle = doc["bundle"]
-b_url = bundle["url"]
-if not b_url.startswith("https://"):
-    raise SystemExit("Bundle URL must use https://")
-b_host = urllib.parse.urlparse(b_url).netloc.lower()
-m_host = urllib.parse.urlparse(manifest_url).netloc.lower()
-if b_host != m_host:
-    raise SystemExit("Bundle URL origin does not match manifest URL origin")
-print("REL_VERSION=" + shlex.quote(str(doc["version"])))
-print("REL_COMMIT=" + shlex.quote(str(doc["commit"])))
-print("BUNDLE_URL=" + shlex.quote(str(b_url)))
-print("BUNDLE_BYTES=" + shlex.quote(str(int(bundle["bytes"]))))
-print("BUNDLE_SHA256=" + shlex.quote(str(bundle["sha256"])))
+    fail("Unexpected release platform: " + repr(doc.get("platform")))
+
+rel_version = doc.get("version")
+rel_commit = doc.get("commit")
+if not isinstance(rel_version, str) or not VERSION_RE.fullmatch(rel_version):
+    fail("Invalid release version in manifest: " + repr(rel_version))
+if not isinstance(rel_commit, str) or not COMMIT_RE.fullmatch(rel_commit):
+    fail("Invalid release commit in manifest: " + repr(rel_commit))
+
+if "public_key_hex" in doc:
+    doc_pub = doc["public_key_hex"]
+    if not isinstance(doc_pub, str) or doc_pub.strip().lower() != pinned_pub_hex:
+        fail("Release manifest public_key_hex does not match pinned release key")
+
+bundle = doc.get("bundle")
+if not isinstance(bundle, dict):
+    fail("Release manifest missing bundle object")
+b_url = bundle.get("url")
+b_bytes = bundle.get("bytes")
+b_sha256 = bundle.get("sha256")
+b_origin = parse_https_origin(b_url, "Bundle URL")
+if b_origin != manifest_origin:
+    fail("Bundle URL origin does not match manifest URL origin")
+if type(b_bytes) is not int or not (1 <= b_bytes <= MAX_BUNDLE_BYTES):
+    fail("Invalid bundle byte length in manifest: " + repr(b_bytes))
+if not isinstance(b_sha256, str) or not SHA256_RE.fullmatch(b_sha256):
+    fail("Invalid bundle sha256 in manifest: " + repr(b_sha256))
+
+archive_file = work_dir / f"miro-ego-{{rel_version}}-{{rel_commit}}.tar.gz"
+actual_bytes, actual_sha = fetch_https_same_origin(
+    b_url, manifest_origin, archive_file, b_bytes, 600, 4
+)
+if actual_bytes != b_bytes:
+    fail(f"Downloaded bundle size mismatch: {{actual_bytes}} != {{b_bytes}}")
+if actual_sha != b_sha256:
+    fail(f"Downloaded bundle SHA-256 mismatch: {{actual_sha}} != {{b_sha256}}")
+
+if download_only:
+    verify_and_extract_archive(
+        archive_file,
+        work_dir / f"bundle-{{rel_commit}}",
+        rel_version,
+        rel_commit,
+        pinned_pub_hex,
+        extract_files=False,
+    )
+    print(
+        json.dumps(
+            {{
+                "verified": True,
+                "version": rel_version,
+                "commit": rel_commit,
+                "archive": str(archive_file),
+            }}
+        )
+    )
+    raise SystemExit(0)
+
+if platform.machine() != "aarch64":
+    fail(
+        f"Refusing to install aarch64 RDK X5 bundle on host architecture {{platform.machine()}}",
+        code=2,
+    )
+
+bundle_dir = work_dir / f"bundle-{{rel_commit}}"
+verify_and_extract_archive(
+    archive_file,
+    bundle_dir,
+    rel_version,
+    rel_commit,
+    pinned_pub_hex,
+    extract_files=True,
+)
+bundle_dir_file.write_text(str(bundle_dir) + "\\n", encoding="utf-8")
 PY
-)"
-
-ARCHIVE_FILE="$WORK/miro-ego-${{REL_VERSION}}-${{REL_COMMIT}}.tar.gz"
-curl --proto '=https' --proto-redir '=https' -fsSL --retry 4 --connect-timeout 15 \\
-    --max-time 600 "$BUNDLE_URL" -o "$ARCHIVE_FILE"
-
-ACTUAL_BYTES="$(wc -c < "$ARCHIVE_FILE" | tr -d '[:space:]')"
-if [ "$ACTUAL_BYTES" != "$BUNDLE_BYTES" ]; then
-    echo "Downloaded bundle size mismatch: $ACTUAL_BYTES != $BUNDLE_BYTES" >&2
-    exit 1
-fi
-printf '%s  %s\\n' "$BUNDLE_SHA256" "$ARCHIVE_FILE" | sha256sum --check --strict --status
 
 if [ "$DOWNLOAD_ONLY" -eq 1 ]; then
-    printf '{{"verified": true, "version": "%s", "commit": "%s", "archive": "%s"}}\\n' \\
-        "$REL_VERSION" "$REL_COMMIT" "$ARCHIVE_FILE"
     exit 0
 fi
 
-if [ "$(uname -m)" != "aarch64" ]; then
-    echo "Refusing to install aarch64 RDK X5 bundle on host architecture $(uname -m)" >&2
-    exit 2
+IFS= read -r BUNDLE_DIR < "$BUNDLE_DIR_FILE"
+rm -f "$BUNDLE_DIR_FILE"
+if [ -z "$BUNDLE_DIR" ] || [ ! -d "$BUNDLE_DIR" ]; then
+    echo "Verified bundle staging directory missing" >&2
+    exit 1
 fi
 
-BUNDLE_DIR="$WORK/bundle-${{REL_COMMIT}}"
-rm -rf "$BUNDLE_DIR"
-mkdir -p "$BUNDLE_DIR"
-tar --no-same-owner --no-same-permissions -xzf "$ARCHIVE_FILE" -C "$BUNDLE_DIR"
-(cd "$BUNDLE_DIR" && sha256sum --check --strict --status SHA256SUMS)
-chmod 0755 "$BUNDLE_DIR/bin/miro-ego" "$BUNDLE_DIR/bin/miro-ego-encoder"
+INSTALLER_BIN="$BUNDLE_DIR/bin/miro-ego"
+if [ -x /opt/miro-ego/current/bin/miro-ego ]; then
+    INSTALLER_BIN="/opt/miro-ego/current/bin/miro-ego"
+fi
 
 if [ "$(id -u)" -eq 0 ]; then
-    "$BUNDLE_DIR/bin/miro-ego" deploy install "$BUNDLE_DIR"
+    "$INSTALLER_BIN" deploy install "$BUNDLE_DIR"
 else
-    sudo "$BUNDLE_DIR/bin/miro-ego" deploy install "$BUNDLE_DIR"
+    sudo "$INSTALLER_BIN" deploy install "$BUNDLE_DIR"
 fi
 
 if [ "$CLEANUP" -eq 0 ]; then
     rm -rf "$BUNDLE_DIR"
 fi
 """
+
+
+def validate_install_script(install_path: Path) -> None:
+    """Validate POSIX shell syntax (and shellcheck when available) before publishing."""
+    if os.name == "posix" and Path("/bin/sh").exists():
+        subprocess.run(["/bin/sh", "-n", str(install_path)], check=True)
+    if shellcheck_bin := shutil.which("shellcheck"):
+        subprocess.run([shellcheck_bin, str(install_path)], check=True)
 
 
 def prepare(
@@ -402,18 +1317,29 @@ def prepare(
     release_notes: str | None = None,
     public_key_hex: str | None = None,
     allow_mock_encoder: bool = False,
+    allow_dev_signing_key: bool = False,
 ) -> dict[str, Any]:
-    info = load_and_verify_native_bundle(bundle_dir, allow_mock_encoder=allow_mock_encoder)
+    info = load_and_verify_native_bundle(
+        bundle_dir,
+        public_key_hex=public_key_hex,
+        allow_mock_encoder=allow_mock_encoder,
+        allow_dev_signing_key=allow_dev_signing_key,
+    )
     if output.exists() and any(output.iterdir()):
         raise ValueError(f"Output directory must be empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
 
     archive_path = output / "bundle.tar.gz"
-    archive_bytes, archive_sha = write_deterministic_targz(info["bundle_dir"], archive_path)
+    archive_bytes, archive_sha = write_deterministic_targz(
+        info["bundle_dir"],
+        archive_path,
+        allowed_files=info["allowed_files"],
+    )
 
     base_url = require_https_url(config["public_base_url"]).rstrip("/")
     commit = info["commit"]
     version = info["version"]
+    resolved_pub_hex = info["public_key_hex"]
     bundle_key = f"releases/{commit}/{archive_sha}.tar.gz"
 
     manifest: dict[str, Any] = {
@@ -427,6 +1353,7 @@ def prepare(
             "sha256": archive_sha,
         },
         "manifest_sha256": info["manifest_sha256"],
+        "public_key_hex": resolved_pub_hex,
     }
     if release_notes is not None:
         cleaned_notes = release_notes.strip()
@@ -434,22 +1361,18 @@ def prepare(
             raise ValueError("release_notes must be 1..=16000 characters")
         manifest["release_notes"] = cleaned_notes
         manifest["published_at"] = datetime.now(UTC).isoformat()
-    if public_key_hex:
-        norm_pub = public_key_hex.strip().lower()
-        if not SHA256_RE.fullmatch(norm_pub):
-            raise ValueError("public_key_hex must be 64 lowercase hex characters")
-        manifest["public_key_hex"] = norm_pub
 
     latest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     latest_sha = sha256_bytes(latest_bytes)
     manifest_key = f"releases/{commit}/{latest_sha}.json"
     (output / "latest.json").write_bytes(latest_bytes)
 
-    install_text = render_install_script(base_url)
+    install_text = render_install_script(base_url, resolved_pub_hex)
     install_bytes = install_text.encode("utf-8")
     install_path = output / "install.sh"
     install_path.write_bytes(install_bytes)
     install_path.chmod(0o755)
+    validate_install_script(install_path)
 
     return {
         "output": output,
@@ -496,7 +1419,8 @@ def publish_to_oss(
         StaticCredentialsProvider,
     )
 
-    check_channel_promotion(prepared["manifest"], config)
+    output_dir: Path = prepared["output"]
+    validate_install_script(output_dir / "install.sh")
 
     if aliyun_profile:
         ak, sk, token = load_oss_credentials(aliyun_profile)
@@ -521,6 +1445,32 @@ def publish_to_oss(
     def full_key(rel: str) -> str:
         return f"{prefix}/{rel.lstrip('/')}" if prefix else rel.lstrip("/")
 
+    # Read authoritative current latest.json directly from OSS (with ETag) to close TOCTOU window.
+    latest_full_key = full_key("latest.json")
+    current_manifest: dict[str, Any] | None = None
+    current_etag: str | None = None
+    try:
+        existing_obj = bucket.get_object(latest_full_key)
+        raw_latest = existing_obj.read(128 * 1024 + 1)
+        if len(raw_latest) > 128 * 1024:
+            raise ValueError("Current OSS latest.json exceeds 128 KiB limit")
+        current_manifest = json.loads(raw_latest.decode("utf-8"))
+        current_etag = getattr(existing_obj, "etag", None) or (
+            existing_obj.headers.get("ETag") if hasattr(existing_obj, "headers") else None
+        )
+    except oss2.exceptions.NoSuchKey:
+        current_manifest = None
+        current_etag = None
+    except Exception as exc:
+        if getattr(exc, "status", 0) == 404:
+            current_manifest = None
+            current_etag = None
+        else:
+            raise
+
+    if current_manifest is not None:
+        check_channel_promotion(prepared["manifest"], config, current_manifest=current_manifest)
+
     def upload_file(
         local: Path,
         rel: str,
@@ -529,6 +1479,7 @@ def publish_to_oss(
         immutable: bool,
         expected_sha: str,
         expected_len: int,
+        forbid_overwrite: bool | None = None,
     ) -> None:
         key = full_key(rel)
         headers = {
@@ -537,7 +1488,7 @@ def publish_to_oss(
             "Cache-Control": "public, max-age=31536000, immutable" if immutable else "no-cache",
             "x-oss-meta-sha256": expected_sha,
         }
-        if immutable:
+        if immutable if forbid_overwrite is None else forbid_overwrite:
             headers["x-oss-forbid-overwrite"] = "true"
         print(f"Uploading {rel} ({expected_len} bytes)", file=sys.stderr, flush=True)
         for attempt in range(3):
@@ -563,7 +1514,6 @@ def publish_to_oss(
                 time.sleep(2 ** (attempt + 1))
         verify_anonymous_download(f"{base_url}/{rel}", expected_sha, expected_len)
 
-    output_dir: Path = prepared["output"]
     # 1. Upload immutable content-addressed archive + release manifest & verify anonymous download.
     upload_file(
         prepared["bundle_path"],
@@ -582,15 +1532,18 @@ def publish_to_oss(
         expected_len=len(prepared["manifest_bytes"]),
     )
 
-    # 2. Flip mutable channel pointers (`install.sh` and `latest.json`) only AFTER verification.
-    upload_file(
-        output_dir / "install.sh",
-        "install.sh",
-        "text/x-shellscript; charset=utf-8",
-        immutable=False,
-        expected_sha=prepared["install_sha256"],
-        expected_len=len(prepared["install_bytes"]),
-    )
+    # 2. Re-verify latest.json ETag hasn't raced with another publisher before flipping pointers.
+    if current_etag is not None:
+        head_resp = bucket.head_object(latest_full_key)
+        observed_etag = getattr(head_resp, "etag", None) or (
+            head_resp.headers.get("ETag") if hasattr(head_resp, "headers") else None
+        )
+        if observed_etag != current_etag:
+            raise RuntimeError(
+                "Concurrent OSS release modification detected (latest.json ETag changed); aborting"
+            )
+
+    # 3. Flip latest.json first (forbidding overwrite when empty), then install.sh.
     upload_file(
         output_dir / "latest.json",
         "latest.json",
@@ -598,6 +1551,16 @@ def publish_to_oss(
         immutable=False,
         expected_sha=prepared["manifest_sha256"],
         expected_len=len(prepared["manifest_bytes"]),
+        forbid_overwrite=(current_etag is None),
+    )
+    upload_file(
+        output_dir / "install.sh",
+        "install.sh",
+        "text/x-shellscript; charset=utf-8",
+        immutable=False,
+        expected_sha=prepared["install_sha256"],
+        expected_len=len(prepared["install_bytes"]),
+        forbid_overwrite=False,
     )
 
 
@@ -614,6 +1577,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--publish", action="store_true")
     parser.add_argument("--aliyun-profile", default=None)
     parser.add_argument("--allow-mock-encoder", action="store_true")
+    parser.add_argument(
+        "--allow-dev-signing-key",
+        action="store_true",
+        help="Explicitly permit dry-run preparation with the built-in dev signing key",
+    )
     args = parser.parse_args(argv)
 
     config = json.loads(args.config.read_text(encoding="utf-8"))
@@ -639,6 +1607,12 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("Official OSS publish requires an annotated --tag v0.3.x")
     if args.publish and args.allow_mock_encoder:
         raise ValueError("Refusing to publish mock-SDK bundle to OSS")
+    if args.publish and args.allow_dev_signing_key:
+        raise ValueError("Refusing to publish dev-signed bundle to OSS")
+    if args.publish and not (args.public_key_hex and args.public_key_hex.strip()):
+        raise ValueError(
+            "Official OSS publish requires --public-key-hex / MIRO_EGO_RELEASE_PUBLIC_KEY_HEX"
+        )
 
     prepared = prepare(
         args.bundle_dir,
@@ -647,6 +1621,7 @@ def main(argv: list[str] | None = None) -> int:
         release_notes=release_notes,
         public_key_hex=args.public_key_hex,
         allow_mock_encoder=args.allow_mock_encoder,
+        allow_dev_signing_key=args.allow_dev_signing_key,
     )
 
     if args.publish:

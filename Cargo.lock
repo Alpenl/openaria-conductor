@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "miro-ego-api"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -809,7 +809,7 @@ dependencies = [
 
 [[package]]
 name = "miro-ego-capture"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "libloading",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "miro-ego-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "miro-ego-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "jsonschema",
  "libc",
@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "miro-ego-deploy"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "miro-ego-core",
@@ -880,7 +880,7 @@ dependencies = [
 
 [[package]]
 name = "miro-ego-hw"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "miro-ego-core",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "miro-ego-network"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "miro-ego-core",
@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "miro-ego-storage"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "libc",
  "miro-ego-core",

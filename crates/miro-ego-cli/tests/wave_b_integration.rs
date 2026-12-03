@@ -1067,13 +1067,11 @@ async fn principal_scoped_coordinator_calls_isolate_idempotency_keys_across_prin
         Principal::all_v1_operations("principal-beta").unwrap(),
     );
     let policy = Arc::new(SecurityPolicy::customer(tokens, HashSet::new(), None).unwrap());
-    let server = GatewayServer::bind(
-        GatewayServerConfig::http("127.0.0.1:0".parse().unwrap()),
-        backend as Arc<dyn GatewayBackend>,
-        policy,
-    )
-    .await
-    .unwrap();
+    let mut server_cfg = GatewayServerConfig::http("127.0.0.1:0".parse().unwrap());
+    server_cfg.allow_insecure_customer_http = true;
+    let server = GatewayServer::bind(server_cfg, backend as Arc<dyn GatewayBackend>, policy)
+        .await
+        .unwrap();
     let addr = server.local_addr();
     let origin = format!("http://{addr}");
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -1887,6 +1885,10 @@ async fn network_observed_mapping_avahi_config_and_active_capture_lock_blocks_sc
     )
     .expect("build_network_controller_config from customer device.json");
     assert_eq!(ctrl_cfg.device_id, cust_cfg.device.device_id);
+    assert_eq!(
+        ctrl_cfg.device_label.as_deref(),
+        Some(cust_cfg.device.device_label.as_str())
+    );
     assert_eq!(ctrl_cfg.mdns_port, 8443);
     assert_eq!(ctrl_cfg.mdns_scheme, MdnsScheme::Https);
     assert_eq!(
@@ -4024,8 +4026,8 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
     elf_miro[16..18].copy_from_slice(&3u16.to_le_bytes());
     elf_miro[18..20].copy_from_slice(&183u16.to_le_bytes());
     let mut elf_enc = elf_miro.clone();
-    elf_miro.extend_from_slice(b"miro-ego-0.3.1");
-    elf_enc.extend_from_slice(b"miro-ego-encoder-0.3.1");
+    elf_miro.extend_from_slice(b"miro-ego-0.3.99");
+    elf_enc.extend_from_slice(b"miro-ego-encoder-0.3.99");
     let wav = b"RIFF$\x00\x00\x00WAVEfmt ";
     fs::write(src_bundle.join("bin/miro-ego"), &elf_miro).unwrap();
     fs::write(src_bundle.join("bin/miro-ego-encoder"), &elf_enc).unwrap();
@@ -4035,7 +4037,7 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
     let b_manifest = BundleManifest {
         schema: BUNDLE_SCHEMA.to_owned(),
         platform: TARGET_PLATFORM.to_owned(),
-        version: "0.3.1".to_owned(),
+        version: "0.3.99".to_owned(),
         commit: new_commit.clone(),
         binaries: vec![
             BundleFileEntry {
@@ -4085,9 +4087,9 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
     let remote_manifest = serde_json::to_vec(&json!({
         "schema": RELEASE_MANIFEST_SCHEMA,
         "platform": TARGET_PLATFORM,
-        "version": "0.3.1",
+        "version": "0.3.99",
         "commit": new_commit,
-        "release_notes": "Online OTA 0.3.1 test notes",
+        "release_notes": "Online OTA 0.3.99 test notes",
         "published_at": "2026-12-03T12:00:00Z",
         "bundle": {
             "url": format!("https://updates.example.invalid/rdk-x5/releases/{new_commit}/{archive_sha}.tar.gz"),
@@ -4136,7 +4138,7 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
         .await
     });
 
-    // 1. Online check discovers remote 0.3.1 release with release notes.
+    // 1. Online check discovers remote 0.3.99 release with release notes.
     let (chk_code, _, chk_body) = http_request(
         addr,
         Method::GET,
@@ -4148,11 +4150,11 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
     assert_eq!(chk_code, 200);
     let chk_doc: Value = serde_json::from_slice(&chk_body).unwrap();
     assert_eq!(chk_doc["has_update"], true);
-    assert_eq!(chk_doc["available"]["version"], "0.3.1");
+    assert_eq!(chk_doc["available"]["version"], "0.3.99");
     assert_eq!(chk_doc["available"]["commit"], new_commit);
     assert_eq!(
         chk_doc["available"]["release_notes"],
-        "Online OTA 0.3.1 test notes"
+        "Online OTA 0.3.99 test notes"
     );
 
     // 2. Trigger online OTA update (no pre-staged /data/updates/<commit> directory exists).
@@ -4180,7 +4182,7 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
         assert_eq!(st_code, 200);
         let st_doc: Value = serde_json::from_slice(&st_body).unwrap();
         if st_doc["task"]["status"] == "succeeded" {
-            assert_eq!(st_doc["current"]["version"], "0.3.1");
+            assert_eq!(st_doc["current"]["version"], "0.3.99");
             assert_eq!(st_doc["current"]["commit"], new_commit);
             break;
         }
@@ -4220,5 +4222,91 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
     let _ = sd_tx.send(());
     task.await.unwrap().unwrap();
     rpc_server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn api05_offline_firmware_check_filters_older_semver_and_selects_highest_newer_bundle() {
+    use miro_ego_storage::VolumeManager;
+
+    let root = std::env::temp_dir().join(format!("miro-ego-api05-{}", new_uuid_v4()));
+    let data_dir = root.join("data");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let paths = DataVolumePaths::new(data_dir.clone());
+    let vol = ExfatVolumeManager::new(paths.clone(), VolumePolicy::relaxed_for_tests(1024 * 1024));
+    vol.ensure_layout().unwrap();
+    let _ = vol.ensure_metadata().unwrap();
+
+    let updates_dir = paths.updates_dir();
+    let commit_old = "1".repeat(40);
+    let commit_eq = "2".repeat(40);
+    let commit_new_mid = "3".repeat(40);
+    let commit_new_top = "4".repeat(40);
+
+    // Stage ONLY stale/older (0.2.0) and equal (current pkg version 0.3.0) offline bundles first.
+    create_synthetic_release_bundle(&updates_dir.join(&commit_old), "0.2.0", &commit_old);
+    create_synthetic_release_bundle(
+        &updates_dir.join(&commit_eq),
+        env!("CARGO_PKG_VERSION"),
+        &commit_eq,
+    );
+
+    let cfg = make_lab_device_config(&data_dir, &state_dir);
+    let mut options = DaemonServeOptions::from_device_config(cfg, true);
+    options.listen_override = Some("127.0.0.1:0".parse().unwrap());
+    options.network_socket = None;
+    options.deploy_socket = None;
+    options.release_paths = ReleaseManagerPaths::for_system_root(root.join("sys"));
+
+    let bound = bind_daemon(options).await.unwrap();
+    let addr = bound.server.local_addr();
+    let (sd_tx, sd_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        run_bound_daemon_with_shutdown(bound, async {
+            let _ = sd_rx.await;
+        })
+        .await
+    });
+
+    // 1. Stale `0.2.0` and equal `0.3.0` offline bundles MUST be ignored (`has_update: false`).
+    let (code1, _, body1) = http_request(
+        addr,
+        Method::GET,
+        "/api/v1/firmware/check?force=true",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(code1, 200);
+    let doc1: Value = serde_json::from_slice(&body1).unwrap();
+    assert_eq!(
+        doc1["has_update"], false,
+        "older/equal offline bundle must not advertise update: {doc1}"
+    );
+    assert!(doc1["available"].is_null());
+
+    // 2. Stage two newer valid offline bundles (`0.4.0` and `0.5.0`) -> MUST pick highest semver (`0.5.0`)!
+    create_synthetic_release_bundle(&updates_dir.join(&commit_new_mid), "0.4.0", &commit_new_mid);
+    create_synthetic_release_bundle(&updates_dir.join(&commit_new_top), "0.5.0", &commit_new_top);
+
+    let (code2, _, body2) = http_request(
+        addr,
+        Method::GET,
+        "/api/v1/firmware/check?force=true",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(code2, 200);
+    let doc2: Value = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(doc2["has_update"], true);
+    assert_eq!(doc2["available"]["version"], "0.5.0");
+    assert_eq!(doc2["available"]["commit"], commit_new_top);
+
+    let _ = sd_tx.send(());
+    task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(&root);
 }

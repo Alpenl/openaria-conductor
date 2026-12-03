@@ -60,9 +60,23 @@ const DEFAULT_DEPLOY_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const AUDIT_POLL_COALESCE_WINDOW: Duration = Duration::from_secs(30);
 const AUDIT_POLL_COALESCE_MAX_COUNT: u64 = 20;
 const AUDIT_POLL_COALESCE_MAX_KEYS: usize = 64;
+const AUDIT_UNAUTH_COALESCE_WINDOW: Duration = Duration::from_secs(30);
+const AUDIT_UNAUTH_COALESCE_MAX_KEYS: usize = 64;
+const AUDIT_WRITER_QUEUE_CAPACITY: usize = 256;
 const DEVICE_RELEASE_STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
+const VOLUME_ID_CACHE_TTL: Duration = Duration::from_secs(5);
+const NETWORK_STATUS_CACHE_TTL: Duration = Duration::from_millis(500);
+
+const FIRMWARE_BLOCKING_CONCURRENCY: usize = 4;
+const NETWORK_SCAN_CONCURRENCY: usize = 2;
+const NETWORK_STATUS_CONCURRENCY: usize = 4;
+const NETWORK_MUTATION_CONCURRENCY: usize = 4;
+const CLOCK_RPC_CONCURRENCY: usize = 4;
+const IO_OPEN_CONCURRENCY: usize = 8;
+const BACKEND_SEMAPHORE_WAIT: Duration = Duration::from_millis(100);
 
 type AuditPollKey = (Option<String>, String);
+type AuditUnauthKey = (String, String);
 
 fn is_coalesceable_poll_operation(operation_id: &str) -> bool {
     matches!(
@@ -82,6 +96,11 @@ fn is_coalesceable_poll_operation(operation_id: &str) -> bool {
     )
 }
 
+fn is_unauthenticated_rejection(event: &ApiAuditEvent) -> bool {
+    event.principal_id.is_none()
+        && matches!(event.outcome.as_str(), "unauthorized" | "origin_forbidden")
+}
+
 struct PendingAuditPoll {
     event: ApiAuditEvent,
     count: u64,
@@ -91,6 +110,8 @@ struct PendingAuditPoll {
 struct AuditPollCoalescer {
     seen_initial: HashMap<AuditPollKey, Instant>,
     pending: HashMap<AuditPollKey, PendingAuditPoll>,
+    seen_unauth: HashMap<AuditUnauthKey, Instant>,
+    pending_unauth: HashMap<AuditUnauthKey, PendingAuditPoll>,
     last_write_durable: bool,
 }
 
@@ -99,15 +120,409 @@ impl Default for AuditPollCoalescer {
         Self {
             seen_initial: HashMap::new(),
             pending: HashMap::new(),
+            seen_unauth: HashMap::new(),
+            pending_unauth: HashMap::new(),
             last_write_durable: true,
         }
     }
 }
 
+enum AuditWriteReply {
+    Async(tokio::sync::oneshot::Sender<ApiResult<bool>>),
+    Sync(std::sync::mpsc::SyncSender<ApiResult<bool>>),
+}
+
+enum AuditWriteCmd {
+    WriteBatch {
+        events: Vec<ApiAuditEvent>,
+        reply: Option<AuditWriteReply>,
+    },
+    FlushFallback {
+        reply: std::sync::mpsc::SyncSender<usize>,
+    },
+    FlushAndClose {
+        events: Vec<ApiAuditEvent>,
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
+    Shutdown {
+        events: Vec<ApiAuditEvent>,
+        flush_fallback: bool,
+        close_file: bool,
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
+}
+
+fn write_storage_events_direct(
+    audit: &AuditLogger,
+    volume: &ExfatVolumeManager,
+    last_write_durable: &AtomicBool,
+    events: &[ApiAuditEvent],
+) -> ApiResult<bool> {
+    if events.is_empty() {
+        return Ok(last_write_durable.load(Ordering::Acquire) && !volume.is_volume_released());
+    }
+    let mut durable = !volume.is_volume_released();
+    let mut first_err: Option<ApiError> = None;
+    let write_res = if events.len() == 1 {
+        audit.record(&events[0])
+    } else {
+        audit.record_batch(events)
+    };
+    match write_res {
+        Ok(AuditWriteTarget::Disk) => {}
+        Ok(AuditWriteTarget::MemoryFallback) => {
+            durable = false;
+        }
+        Ok(AuditWriteTarget::Unavailable) => {
+            durable = false;
+            first_err = Some(ApiError::audit_unavailable());
+        }
+        Err(err) => {
+            durable = false;
+            first_err = Some(map_storage_error(err));
+        }
+    }
+    last_write_durable.store(durable, Ordering::Release);
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(durable)
+}
+
+/// Dedicated bounded OS writer thread serializing all audit disk persistence off Tokio's
+/// async worker and blocking pools (`API-11`).
+///
+/// Holds ONLY `Arc<AuditLogger>`, `Arc<ExfatVolumeManager>`, and `Arc<AtomicBool>` (never
+/// `Arc<ProductionGatewayBackend>`) so there is no reference cycle on daemon teardown.
+struct AuditDiskWriter {
+    audit: Arc<AuditLogger>,
+    volume: Arc<ExfatVolumeManager>,
+    last_write_durable: Arc<AtomicBool>,
+    tx: Mutex<Option<tokio::sync::mpsc::Sender<AuditWriteCmd>>>,
+    join_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AuditDiskWriter {
+    fn new(audit: Arc<AuditLogger>, volume: Arc<ExfatVolumeManager>) -> Self {
+        let last_write_durable = Arc::new(AtomicBool::new(true));
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<AuditWriteCmd>(AUDIT_WRITER_QUEUE_CAPACITY);
+        let audit_bg = Arc::clone(&audit);
+        let volume_bg = Arc::clone(&volume);
+        let durable_bg = Arc::clone(&last_write_durable);
+
+        let spawned = std::thread::Builder::new()
+            .name("miro-ego-audit-writer".to_owned())
+            .spawn(move || {
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        AuditWriteCmd::WriteBatch { events, reply } => {
+                            let res = write_storage_events_direct(
+                                &audit_bg,
+                                &volume_bg,
+                                &durable_bg,
+                                &events,
+                            );
+                            if let Some(rep) = reply {
+                                match rep {
+                                    AuditWriteReply::Async(ch) => {
+                                        let _ = ch.send(res);
+                                    }
+                                    AuditWriteReply::Sync(ch) => {
+                                        let _ = ch.send(res);
+                                    }
+                                }
+                            }
+                        }
+                        AuditWriteCmd::FlushFallback { reply } => {
+                            let flushed = audit_bg.flush_fallback_to_disk().unwrap_or(0);
+                            let _ = reply.send(flushed);
+                        }
+                        AuditWriteCmd::FlushAndClose { events, reply } => {
+                            let _ = write_storage_events_direct(
+                                &audit_bg,
+                                &volume_bg,
+                                &durable_bg,
+                                &events,
+                            );
+                            audit_bg.close_active_file();
+                            let _ = reply.send(());
+                        }
+                        AuditWriteCmd::Shutdown {
+                            events,
+                            flush_fallback,
+                            close_file,
+                            reply,
+                        } => {
+                            let _ = write_storage_events_direct(
+                                &audit_bg,
+                                &volume_bg,
+                                &durable_bg,
+                                &events,
+                            );
+                            if flush_fallback {
+                                let _ = audit_bg.flush_fallback_to_disk();
+                            }
+                            if close_file {
+                                audit_bg.close_active_file();
+                            }
+                            let _ = reply.send(());
+                            break;
+                        }
+                    }
+                }
+            });
+
+        match spawned {
+            Ok(handle) => Self {
+                audit,
+                volume,
+                last_write_durable,
+                tx: Mutex::new(Some(tx)),
+                join_handle: Mutex::new(Some(handle)),
+            },
+            Err(err) => {
+                eprintln!(
+                    "miro-ego: warning: failed to spawn audit writer thread ({err}); using inline fallback"
+                );
+                Self {
+                    audit,
+                    volume,
+                    last_write_durable,
+                    tx: Mutex::new(None),
+                    join_handle: Mutex::new(None),
+                }
+            }
+        }
+    }
+
+    fn last_write_durable(&self) -> bool {
+        self.last_write_durable.load(Ordering::Acquire)
+    }
+
+    fn sender(&self) -> Option<tokio::sync::mpsc::Sender<AuditWriteCmd>> {
+        self.tx.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Fire-and-forget non-blocking enqueue (for unauthenticated rejections). Returns
+    /// `Err(events)` if the bounded queue is full so the caller can fold them back into the
+    /// coalescer without stalling HTTP workers.
+    fn try_send_fire_and_forget(
+        &self,
+        events: Vec<ApiAuditEvent>,
+    ) -> Result<(), Vec<ApiAuditEvent>> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let Some(tx) = self.sender() else {
+            let _ = write_storage_events_direct(
+                &self.audit,
+                &self.volume,
+                &self.last_write_durable,
+                &events,
+            );
+            return Ok(());
+        };
+        match tx.try_send(AuditWriteCmd::WriteBatch {
+            events,
+            reply: None,
+        }) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(AuditWriteCmd::WriteBatch {
+                events,
+                ..
+            })) => Err(events),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(AuditWriteCmd::WriteBatch {
+                events,
+                ..
+            })) => {
+                let _ = write_storage_events_direct(
+                    &self.audit,
+                    &self.volume,
+                    &self.last_write_durable,
+                    &events,
+                );
+                Ok(())
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
+    async fn send_batch_async(&self, events: Vec<ApiAuditEvent>) -> ApiResult<bool> {
+        let Some(tx) = self.sender() else {
+            return write_storage_events_direct(
+                &self.audit,
+                &self.volume,
+                &self.last_write_durable,
+                &events,
+            );
+        };
+        let (rep_tx, rep_rx) = tokio::sync::oneshot::channel();
+        if let Err(tokio::sync::mpsc::error::SendError(AuditWriteCmd::WriteBatch {
+            events, ..
+        })) = tx
+            .send(AuditWriteCmd::WriteBatch {
+                events,
+                reply: Some(AuditWriteReply::Async(rep_tx)),
+            })
+            .await
+        {
+            return write_storage_events_direct(
+                &self.audit,
+                &self.volume,
+                &self.last_write_durable,
+                &events,
+            );
+        }
+        rep_rx
+            .await
+            .unwrap_or_else(|_| Err(ApiError::audit_unavailable()))
+    }
+
+    fn enqueue_sync(&self, mut cmd: AuditWriteCmd) -> Result<(), AuditWriteCmd> {
+        let Some(tx) = self.sender() else {
+            return Err(cmd);
+        };
+        loop {
+            match tx.try_send(cmd) {
+                Ok(()) => return Ok(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                    cmd = returned;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(returned)) => {
+                    return Err(returned);
+                }
+            }
+        }
+    }
+
+    fn send_batch_sync(&self, events: Vec<ApiAuditEvent>) -> ApiResult<bool> {
+        let (rep_tx, rep_rx) = std::sync::mpsc::sync_channel(1);
+        if let Err(AuditWriteCmd::WriteBatch { events, .. }) =
+            self.enqueue_sync(AuditWriteCmd::WriteBatch {
+                events,
+                reply: Some(AuditWriteReply::Sync(rep_tx)),
+            })
+        {
+            return write_storage_events_direct(
+                &self.audit,
+                &self.volume,
+                &self.last_write_durable,
+                &events,
+            );
+        }
+        rep_rx
+            .recv()
+            .unwrap_or_else(|_| Err(ApiError::audit_unavailable()))
+    }
+
+    fn flush_fallback_sync(&self) -> usize {
+        let (rep_tx, rep_rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .enqueue_sync(AuditWriteCmd::FlushFallback { reply: rep_tx })
+            .is_err()
+        {
+            return self.audit.flush_fallback_to_disk().unwrap_or(0);
+        }
+        rep_rx.recv().unwrap_or(0)
+    }
+
+    fn flush_and_close_sync(&self, events: Vec<ApiAuditEvent>) {
+        let (rep_tx, rep_rx) = std::sync::mpsc::sync_channel(1);
+        if let Err(AuditWriteCmd::FlushAndClose { events, .. }) =
+            self.enqueue_sync(AuditWriteCmd::FlushAndClose {
+                events,
+                reply: rep_tx,
+            })
+        {
+            let _ = write_storage_events_direct(
+                &self.audit,
+                &self.volume,
+                &self.last_write_durable,
+                &events,
+            );
+            self.audit.close_active_file();
+            return;
+        }
+        let _ = rep_rx.recv();
+    }
+
+    fn shutdown_sync(&self, events: Vec<ApiAuditEvent>) {
+        let tx_opt = self.tx.lock().ok().and_then(|mut g| g.take());
+        if let Some(tx) = tx_opt {
+            let (rep_tx, rep_rx) = std::sync::mpsc::sync_channel(1);
+            let mut cmd = AuditWriteCmd::Shutdown {
+                events,
+                flush_fallback: true,
+                close_file: true,
+                reply: rep_tx,
+            };
+            let unsent = loop {
+                match tx.try_send(cmd) {
+                    Ok(()) => break None,
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                        cmd = returned;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(returned)) => {
+                        break Some(returned);
+                    }
+                }
+            };
+            if let Some(AuditWriteCmd::Shutdown { events, .. }) = unsent {
+                let _ = write_storage_events_direct(
+                    &self.audit,
+                    &self.volume,
+                    &self.last_write_durable,
+                    &events,
+                );
+                let _ = self.audit.flush_fallback_to_disk();
+                self.audit.close_active_file();
+            } else {
+                let _ = rep_rx.recv();
+            }
+        } else {
+            let _ = write_storage_events_direct(
+                &self.audit,
+                &self.volume,
+                &self.last_write_durable,
+                &events,
+            );
+            let _ = self.audit.flush_fallback_to_disk();
+            self.audit.close_active_file();
+        }
+        if let Ok(mut jg) = self.join_handle.lock()
+            && let Some(handle) = jg.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AuditDiskWriter {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.tx.lock() {
+            let _ = g.take();
+        }
+        if let Ok(mut jg) = self.join_handle.lock()
+            && let Some(handle) = jg.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 struct CachedVolumeIdentity {
+    cached_at: Instant,
     device_id: u64,
     mount_identity: String,
     volume_id: String,
+}
+
+struct CachedNetworkStatus {
+    cached_at: Instant,
+    value: Value,
+    json_bytes: Bytes,
 }
 
 struct CachedReleaseStatus {
@@ -174,16 +589,23 @@ pub struct ProductionGatewayBackend {
     catalog: Arc<BinarySessionCatalog>,
     audit: Arc<AuditLogger>,
     audit_coalescer: Mutex<AuditPollCoalescer>,
-    audit_write_lock: Mutex<()>,
+    audit_writer: AuditDiskWriter,
     logs: Arc<LogStore>,
     network_client: Option<NetworkRpcClient>,
     network_probe_client: Option<NetworkRpcClient>,
     network_controller_healthy: Arc<AtomicBool>,
+    cached_network_status: Arc<Mutex<Option<CachedNetworkStatus>>>,
     deploy_client: Option<DeployRpcClient>,
     deploy_status_client: Option<DeployRpcClient>,
     release_manager: Arc<ReleaseManager>,
     cached_volume_id: Arc<Mutex<Option<CachedVolumeIdentity>>>,
     cached_release_status: Arc<Mutex<Option<CachedReleaseStatus>>>,
+    firmware_blocking_sem: Arc<tokio::sync::Semaphore>,
+    network_scan_sem: Arc<tokio::sync::Semaphore>,
+    network_status_sem: Arc<tokio::sync::Semaphore>,
+    network_mutation_sem: Arc<tokio::sync::Semaphore>,
+    clock_rpc_sem: Arc<tokio::sync::Semaphore>,
+    io_open_sem: Arc<tokio::sync::Semaphore>,
     mjpeg_hub: Arc<MjpegPreviewHub>,
     h264_hub: Option<Arc<H264PreviewHub>>,
     capture_events: Arc<EventReplayBuffer>,
@@ -292,6 +714,8 @@ impl ProductionGatewayBackend {
             Arc::new(NoopHealthChecker),
         ));
 
+        let audit_writer = AuditDiskWriter::new(Arc::clone(&audit), Arc::clone(&volume));
+
         Self {
             config,
             coordinator,
@@ -301,16 +725,27 @@ impl ProductionGatewayBackend {
             catalog,
             audit,
             audit_coalescer: Mutex::new(AuditPollCoalescer::default()),
-            audit_write_lock: Mutex::new(()),
+            audit_writer,
             logs,
             network_client,
             network_probe_client,
             network_controller_healthy,
+            cached_network_status: Arc::new(Mutex::new(None)),
             deploy_client,
             deploy_status_client,
             release_manager,
             cached_volume_id: Arc::new(Mutex::new(None)),
             cached_release_status: Arc::new(Mutex::new(None)),
+            firmware_blocking_sem: Arc::new(tokio::sync::Semaphore::new(
+                FIRMWARE_BLOCKING_CONCURRENCY,
+            )),
+            network_scan_sem: Arc::new(tokio::sync::Semaphore::new(NETWORK_SCAN_CONCURRENCY)),
+            network_status_sem: Arc::new(tokio::sync::Semaphore::new(NETWORK_STATUS_CONCURRENCY)),
+            network_mutation_sem: Arc::new(tokio::sync::Semaphore::new(
+                NETWORK_MUTATION_CONCURRENCY,
+            )),
+            clock_rpc_sem: Arc::new(tokio::sync::Semaphore::new(CLOCK_RPC_CONCURRENCY)),
+            io_open_sem: Arc::new(tokio::sync::Semaphore::new(IO_OPEN_CONCURRENCY)),
             mjpeg_hub,
             h264_hub,
             capture_events: Arc::new(EventReplayBuffer::default()),
@@ -404,28 +839,33 @@ impl ProductionGatewayBackend {
         })
     }
 
-    fn run_audit_blocking<R>(&self, f: impl FnOnce() -> R) -> R {
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(f)
-            }
-            _ => f(),
+    pub(super) fn invalidate_cached_volume_id(&self) {
+        if let Ok(mut guard) = self.cached_volume_id.lock() {
+            *guard = None;
         }
     }
 
-    fn write_storage_audit_event(&self, storage_event: &ApiAuditEvent) -> ApiResult<bool> {
-        let target = self
-            .run_audit_blocking(|| self.audit.record(storage_event))
-            .map_err(map_storage_error)?;
-        match target {
-            AuditWriteTarget::Disk => Ok(true),
-            AuditWriteTarget::MemoryFallback => Ok(false),
-            AuditWriteTarget::Unavailable => Err(ApiError::audit_unavailable()),
+    pub(super) fn update_cached_network_status(&self, value: Value) {
+        let Ok(raw) = serde_json::to_vec(&value) else {
+            return;
+        };
+        if let Ok(mut guard) = self.cached_network_status.lock() {
+            *guard = Some(CachedNetworkStatus {
+                cached_at: Instant::now(),
+                value,
+                json_bytes: Bytes::from(raw),
+            });
         }
     }
 
-    fn drain_all_pending_sorted(
-        pending: &mut HashMap<AuditPollKey, PendingAuditPoll>,
+    pub(super) fn invalidate_cached_network_status(&self) {
+        if let Ok(mut guard) = self.cached_network_status.lock() {
+            *guard = None;
+        }
+    }
+
+    fn drain_all_pending_sorted<K>(
+        pending: &mut HashMap<K, PendingAuditPoll>,
     ) -> Vec<ApiAuditEvent> {
         let mut entries: Vec<PendingAuditPoll> = pending.drain().map(|(_, p)| p).collect();
         entries.sort_by_key(|p| p.started_at);
@@ -438,15 +878,63 @@ impl ProductionGatewayBackend {
             .collect()
     }
 
-    fn flush_expired_coalesced_audit_at(&self, now: Instant) -> usize {
-        self.run_audit_blocking(|| self.flush_expired_coalesced_audit_at_inner(now))
+    fn drain_expired_sorted<K: Clone + Eq + std::hash::Hash>(
+        pending: &mut HashMap<K, PendingAuditPoll>,
+        now: Instant,
+        window: Duration,
+    ) -> Vec<ApiAuditEvent> {
+        let expired_keys: Vec<K> = pending
+            .iter()
+            .filter(|(_, p)| now.saturating_duration_since(p.started_at) >= window)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut entries: Vec<PendingAuditPoll> = expired_keys
+            .into_iter()
+            .filter_map(|k| pending.remove(&k))
+            .collect();
+        entries.sort_by_key(|p| p.started_at);
+        entries
+            .into_iter()
+            .map(|mut p| {
+                p.event.poll_count = Some(p.count);
+                p.event
+            })
+            .collect()
     }
 
-    fn flush_expired_coalesced_audit_at_inner(&self, now: Instant) -> usize {
-        let _write_guard = self
-            .audit_write_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    fn drain_all_coalesced_locked(guard: &mut AuditPollCoalescer) -> Vec<ApiAuditEvent> {
+        guard.seen_initial.clear();
+        guard.seen_unauth.clear();
+        let mut out = Self::drain_all_pending_sorted(&mut guard.pending);
+        out.extend(Self::drain_all_pending_sorted(&mut guard.pending_unauth));
+        out
+    }
+
+    fn fold_unauth_backpressure(&self, events: Vec<ApiAuditEvent>, now: Instant) {
+        let Ok(mut guard) = self.audit_coalescer.lock() else {
+            return;
+        };
+        for mut ev in events {
+            let add_count = ev.poll_count.take().unwrap_or(1);
+            let key = (ev.operation_id.clone(), ev.outcome.clone());
+            if let Some(existing) = guard.pending_unauth.get_mut(&key) {
+                existing.count = existing.count.saturating_add(add_count);
+                existing.event.recorded_at = ev.recorded_at;
+                existing.event.request_id = ev.request_id;
+            } else if guard.pending_unauth.len() < AUDIT_UNAUTH_COALESCE_MAX_KEYS {
+                guard.pending_unauth.insert(
+                    key,
+                    PendingAuditPoll {
+                        event: ev,
+                        count: add_count,
+                        started_at: now,
+                    },
+                );
+            }
+        }
+    }
+
+    fn flush_expired_coalesced_audit_at(&self, now: Instant) -> usize {
         let volume_released = self.volume.is_volume_released();
         let to_flush: Vec<ApiAuditEvent> = {
             let Ok(mut guard) = self.audit_coalescer.lock() else {
@@ -455,42 +943,26 @@ impl ProductionGatewayBackend {
             guard
                 .seen_initial
                 .retain(|_, ts| now.saturating_duration_since(*ts) < AUDIT_POLL_COALESCE_WINDOW);
-            if volume_released {
+            guard
+                .seen_unauth
+                .retain(|_, ts| now.saturating_duration_since(*ts) < AUDIT_UNAUTH_COALESCE_WINDOW);
+            let mut batch = if volume_released {
                 guard.last_write_durable = false;
                 guard.seen_initial.clear();
                 Self::drain_all_pending_sorted(&mut guard.pending)
             } else {
-                let expired_keys: Vec<AuditPollKey> = guard
-                    .pending
-                    .iter()
-                    .filter(|(_, p)| {
-                        now.saturating_duration_since(p.started_at) >= AUDIT_POLL_COALESCE_WINDOW
-                    })
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                let mut entries: Vec<PendingAuditPoll> = expired_keys
-                    .into_iter()
-                    .filter_map(|k| guard.pending.remove(&k))
-                    .collect();
-                entries.sort_by_key(|p| p.started_at);
-                entries
-                    .into_iter()
-                    .map(|mut p| {
-                        p.event.poll_count = Some(p.count);
-                        p.event
-                    })
-                    .collect()
-            }
+                Self::drain_expired_sorted(&mut guard.pending, now, AUDIT_POLL_COALESCE_WINDOW)
+            };
+            batch.extend(Self::drain_expired_sorted(
+                &mut guard.pending_unauth,
+                now,
+                AUDIT_UNAUTH_COALESCE_WINDOW,
+            ));
+            batch
         };
         let count = to_flush.len();
         if count > 0 {
-            let mut durable = !volume_released;
-            for ev in &to_flush {
-                match self.audit.record(ev) {
-                    Ok(target) => durable = durable && (target == AuditWriteTarget::Disk),
-                    Err(_) => durable = false,
-                }
-            }
+            let durable = self.audit_writer.send_batch_sync(to_flush).unwrap_or(false);
             if let Ok(mut guard) = self.audit_coalescer.lock() {
                 guard.last_write_durable = durable;
                 if !durable {
@@ -501,45 +973,61 @@ impl ProductionGatewayBackend {
         count
     }
 
-    /// Flush only expired (`>= AUDIT_POLL_COALESCE_WINDOW`) coalesced read-only poll audit
-    /// entries to `AuditLogger` (called periodically by the 1 Hz supervisor).
+    /// Flush only expired (`>= 30s`) coalesced poll and unauthenticated rejection audit entries
+    /// to the background writer (called periodically by the 1 Hz supervisor).
     pub fn flush_expired_coalesced_audit(&self) {
         let _ = self.flush_expired_coalesced_audit_at(Instant::now());
     }
 
-    /// Flush ALL pending coalesced read-only status poll audit events to `AuditLogger`
-    /// (called on SafeSwap volume release and graceful daemon shutdown).
+    /// Flush RAM audit fallback records to disk on the dedicated audit writer thread.
+    pub fn flush_fallback_to_disk(&self) -> usize {
+        self.audit_writer.flush_fallback_sync()
+    }
+
+    /// Flush ALL pending coalesced audit entries (and wait for the FIFO background writer queue
+    /// to commit them to disk).
     pub fn flush_all_coalesced_audit(&self) {
-        self.run_audit_blocking(|| {
-            let _write_guard = self
-                .audit_write_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let to_flush: Vec<ApiAuditEvent> = self
-                .audit_coalescer
-                .lock()
-                .ok()
-                .map(|mut guard| {
-                    guard.seen_initial.clear();
-                    Self::drain_all_pending_sorted(&mut guard.pending)
-                })
-                .unwrap_or_default();
-            if !to_flush.is_empty() {
-                let mut durable = !self.volume.is_volume_released();
-                for ev in &to_flush {
-                    match self.audit.record(ev) {
-                        Ok(target) => durable = durable && (target == AuditWriteTarget::Disk),
-                        Err(_) => durable = false,
-                    }
-                }
-                if let Ok(mut guard) = self.audit_coalescer.lock() {
-                    guard.last_write_durable = durable;
-                    if !durable {
-                        guard.seen_initial.clear();
-                    }
-                }
+        let to_flush: Vec<ApiAuditEvent> = self
+            .audit_coalescer
+            .lock()
+            .ok()
+            .map(|mut guard| Self::drain_all_coalesced_locked(&mut guard))
+            .unwrap_or_default();
+        let had_events = !to_flush.is_empty();
+        let durable = self.audit_writer.send_batch_sync(to_flush).unwrap_or(false);
+        if had_events && let Ok(mut guard) = self.audit_coalescer.lock() {
+            guard.last_write_durable = durable;
+            if !durable {
+                guard.seen_initial.clear();
             }
-        });
+        }
+    }
+
+    /// Flush ALL pending coalesced audit entries, drain queued background writes, and close the
+    /// active audit file descriptor synchronously (called by the SafeSwap volume release hook).
+    pub fn flush_all_and_close_audit(&self) {
+        let to_flush: Vec<ApiAuditEvent> = self
+            .audit_coalescer
+            .lock()
+            .ok()
+            .map(|mut guard| {
+                guard.last_write_durable = false;
+                Self::drain_all_coalesced_locked(&mut guard)
+            })
+            .unwrap_or_default();
+        self.audit_writer.flush_and_close_sync(to_flush);
+    }
+
+    /// Drain all pending coalesced audit entries, flush RAM fallback to disk, close the active
+    /// audit file descriptor, and join the background writer thread cleanly on daemon shutdown.
+    pub fn shutdown_audit_writer(&self) {
+        let to_flush: Vec<ApiAuditEvent> = self
+            .audit_coalescer
+            .lock()
+            .ok()
+            .map(|mut guard| Self::drain_all_coalesced_locked(&mut guard))
+            .unwrap_or_default();
+        self.audit_writer.shutdown_sync(to_flush);
     }
 
     /// Alias for [`Self::flush_all_coalesced_audit`].
@@ -547,11 +1035,13 @@ impl ProductionGatewayBackend {
         self.flush_all_coalesced_audit();
     }
 
-    fn record_audit_durable_at(&self, event: AuditEvent, now: Instant) -> ApiResult<bool> {
-        self.run_audit_blocking(|| self.record_audit_durable_at_inner(event, now))
-    }
-
-    fn record_audit_durable_at_inner(&self, event: AuditEvent, now: Instant) -> ApiResult<bool> {
+    /// Classify an incoming audit event under the in-memory coalescer lock (microseconds, zero
+    /// disk I/O), returning `(to_write, coalesced_in_memory, is_unauth)`.
+    fn prepare_audit_batch(
+        &self,
+        event: AuditEvent,
+        now: Instant,
+    ) -> (Vec<ApiAuditEvent>, bool, bool) {
         let storage_event = ApiAuditEvent {
             schema: event.schema,
             recorded_at: event.recorded_at,
@@ -563,79 +1053,77 @@ impl ProductionGatewayBackend {
             outcome: event.outcome,
         };
 
-        let _write_guard = self
-            .audit_write_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let is_unauth = is_unauthenticated_rejection(&storage_event);
         let volume_released = self.volume.is_volume_released();
-        let candidate_poll = !volume_released
-            && is_coalesceable_poll_operation(&storage_event.operation_id)
-            && storage_event.outcome == "allowed"
-            && storage_event.resource_id.is_none();
+        let writer_durable = self.audit_writer.last_write_durable();
 
         let mut to_write: Vec<ApiAuditEvent> = Vec::with_capacity(2);
         let mut coalesced = false;
 
         if let Ok(mut guard) = self.audit_coalescer.lock() {
+            if !writer_durable {
+                guard.last_write_durable = false;
+            }
             guard
                 .seen_initial
                 .retain(|_, ts| now.saturating_duration_since(*ts) < AUDIT_POLL_COALESCE_WINDOW);
+            guard
+                .seen_unauth
+                .retain(|_, ts| now.saturating_duration_since(*ts) < AUDIT_UNAUTH_COALESCE_WINDOW);
 
-            if candidate_poll && guard.last_write_durable {
+            if is_unauth {
+                // API-02: Coalesce unauthenticated rejections per `(operation_id, outcome)` within
+                // `AUDIT_UNAUTH_COALESCE_WINDOW` (strictly window-based, never flushing legitimate
+                // authenticated polls).
                 let key = (
-                    storage_event.principal_id.clone(),
                     storage_event.operation_id.clone(),
+                    storage_event.outcome.clone(),
                 );
-                let had_initial = guard.seen_initial.contains_key(&key);
-                if !had_initial {
-                    if let Some(mut prev) = guard.pending.remove(&key) {
+                if !guard.seen_unauth.contains_key(&key) {
+                    if let Some(mut prev) = guard.pending_unauth.remove(&key) {
                         prev.event.poll_count = Some(prev.count);
                         to_write.push(prev.event);
                     }
-                    if guard.seen_initial.len() >= AUDIT_POLL_COALESCE_MAX_KEYS {
-                        if let Some(oldest_key) = guard
-                            .seen_initial
+                    if guard.seen_unauth.len() >= AUDIT_UNAUTH_COALESCE_MAX_KEYS
+                        && let Some(oldest_key) = guard
+                            .seen_unauth
                             .iter()
                             .min_by_key(|(_, ts)| **ts)
                             .map(|(k, _)| k.clone())
-                        {
-                            guard.seen_initial.remove(&oldest_key);
-                        }
+                    {
+                        guard.seen_unauth.remove(&oldest_key);
                     }
-                    guard.seen_initial.insert(key, now);
+                    guard.seen_unauth.insert(key, now);
                     to_write.push(storage_event);
                 } else {
-                    let can_coalesce_existing = guard.pending.get(&key).is_some_and(|pending| {
+                    let can_coalesce = guard.pending_unauth.get(&key).is_some_and(|pending| {
                         now.saturating_duration_since(pending.started_at)
-                            < AUDIT_POLL_COALESCE_WINDOW
-                            && pending.count < AUDIT_POLL_COALESCE_MAX_COUNT
+                            < AUDIT_UNAUTH_COALESCE_WINDOW
                     });
-                    if can_coalesce_existing {
-                        if let Some(pending) = guard.pending.get_mut(&key) {
-                            pending.count += 1;
+                    if can_coalesce {
+                        if let Some(pending) = guard.pending_unauth.get_mut(&key) {
+                            pending.count = pending.count.saturating_add(1);
                             pending.event.recorded_at = storage_event.recorded_at;
                             pending.event.request_id = storage_event.request_id;
                             coalesced = true;
                         }
                     } else {
-                        if let Some(mut prev) = guard.pending.remove(&key) {
+                        if let Some(mut prev) = guard.pending_unauth.remove(&key) {
                             prev.event.poll_count = Some(prev.count);
                             to_write.push(prev.event);
                         }
-                        if guard.pending.len() >= AUDIT_POLL_COALESCE_MAX_KEYS {
-                            if let Some(oldest_key) = guard
-                                .pending
+                        if guard.pending_unauth.len() >= AUDIT_UNAUTH_COALESCE_MAX_KEYS
+                            && let Some(oldest_key) = guard
+                                .pending_unauth
                                 .iter()
                                 .min_by_key(|(_, p)| p.started_at)
                                 .map(|(k, _)| k.clone())
-                            {
-                                if let Some(mut evicted) = guard.pending.remove(&oldest_key) {
-                                    evicted.event.poll_count = Some(evicted.count);
-                                    to_write.push(evicted.event);
-                                }
-                            }
+                            && let Some(mut evicted) = guard.pending_unauth.remove(&oldest_key)
+                        {
+                            evicted.event.poll_count = Some(evicted.count);
+                            to_write.push(evicted.event);
                         }
-                        guard.pending.insert(
+                        guard.pending_unauth.insert(
                             key,
                             PendingAuditPoll {
                                 event: storage_event,
@@ -649,64 +1137,153 @@ impl ProductionGatewayBackend {
                     }
                 }
             } else {
-                to_write.extend(Self::drain_all_pending_sorted(&mut guard.pending));
-                if volume_released {
-                    guard.last_write_durable = false;
-                    guard.seen_initial.clear();
+                let candidate_poll = !volume_released
+                    && is_coalesceable_poll_operation(&storage_event.operation_id)
+                    && storage_event.outcome == "allowed"
+                    && storage_event.resource_id.is_none();
+
+                if candidate_poll && guard.last_write_durable {
+                    let key = (
+                        storage_event.principal_id.clone(),
+                        storage_event.operation_id.clone(),
+                    );
+                    let had_initial = guard.seen_initial.contains_key(&key);
+                    if !had_initial {
+                        if let Some(mut prev) = guard.pending.remove(&key) {
+                            prev.event.poll_count = Some(prev.count);
+                            to_write.push(prev.event);
+                        }
+                        if guard.seen_initial.len() >= AUDIT_POLL_COALESCE_MAX_KEYS
+                            && let Some(oldest_key) = guard
+                                .seen_initial
+                                .iter()
+                                .min_by_key(|(_, ts)| **ts)
+                                .map(|(k, _)| k.clone())
+                        {
+                            guard.seen_initial.remove(&oldest_key);
+                        }
+                        guard.seen_initial.insert(key, now);
+                        to_write.push(storage_event);
+                    } else {
+                        let can_coalesce_existing =
+                            guard.pending.get(&key).is_some_and(|pending| {
+                                now.saturating_duration_since(pending.started_at)
+                                    < AUDIT_POLL_COALESCE_WINDOW
+                                    && pending.count < AUDIT_POLL_COALESCE_MAX_COUNT
+                            });
+                        if can_coalesce_existing {
+                            if let Some(pending) = guard.pending.get_mut(&key) {
+                                pending.count += 1;
+                                pending.event.recorded_at = storage_event.recorded_at;
+                                pending.event.request_id = storage_event.request_id;
+                                coalesced = true;
+                            }
+                        } else {
+                            if let Some(mut prev) = guard.pending.remove(&key) {
+                                prev.event.poll_count = Some(prev.count);
+                                to_write.push(prev.event);
+                            }
+                            if guard.pending.len() >= AUDIT_POLL_COALESCE_MAX_KEYS
+                                && let Some(oldest_key) = guard
+                                    .pending
+                                    .iter()
+                                    .min_by_key(|(_, p)| p.started_at)
+                                    .map(|(k, _)| k.clone())
+                                && let Some(mut evicted) = guard.pending.remove(&oldest_key)
+                            {
+                                evicted.event.poll_count = Some(evicted.count);
+                                to_write.push(evicted.event);
+                            }
+                            guard.pending.insert(
+                                key,
+                                PendingAuditPoll {
+                                    event: storage_event,
+                                    count: 1,
+                                    started_at: now,
+                                },
+                            );
+                            if to_write.is_empty() {
+                                coalesced = true;
+                            }
+                        }
+                    }
+                } else {
+                    to_write.extend(Self::drain_all_pending_sorted(&mut guard.pending));
+                    if volume_released {
+                        guard.last_write_durable = false;
+                        guard.seen_initial.clear();
+                    }
+                    to_write.push(storage_event);
                 }
-                to_write.push(storage_event);
             }
         } else {
             to_write.push(storage_event);
         }
 
+        (to_write, coalesced, is_unauth)
+    }
+
+    fn update_durability_after_write(&self, durable: bool) -> Vec<ApiAuditEvent> {
+        if let Ok(mut guard) = self.audit_coalescer.lock() {
+            guard.last_write_durable = durable;
+            if !durable {
+                guard.seen_initial.clear();
+                return Self::drain_all_pending_sorted(&mut guard.pending);
+            }
+        }
+        Vec::new()
+    }
+
+    async fn record_audit_durable_at_async(
+        &self,
+        event: AuditEvent,
+        now: Instant,
+    ) -> ApiResult<bool> {
+        let (to_write, coalesced, is_unauth) = self.prepare_audit_batch(event, now);
         if coalesced && to_write.is_empty() {
             return Ok(true);
         }
-
-        let mut durable = !volume_released;
-        let mut first_err: Option<ApiError> = None;
-        for ev in &to_write {
-            match self.write_storage_audit_event(ev) {
-                Ok(ev_durable) => durable = durable && ev_durable,
-                Err(err) => {
-                    durable = false;
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
+        if is_unauth {
+            if let Err(dropped) = self.audit_writer.try_send_fire_and_forget(to_write) {
+                self.fold_unauth_backpressure(dropped, now);
             }
+            return Ok(self.audit_writer.last_write_durable());
         }
 
-        if !to_write.is_empty() {
-            let extra_flush = if let Ok(mut guard) = self.audit_coalescer.lock() {
-                guard.last_write_durable = durable;
-                if !durable {
-                    guard.seen_initial.clear();
-                    Self::drain_all_pending_sorted(&mut guard.pending)
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
+        let res = self.audit_writer.send_batch_async(to_write).await;
+        let durable = matches!(res, Ok(true));
+        let extra = self.update_durability_after_write(durable);
+        if !extra.is_empty() {
+            let extra_res = self.audit_writer.send_batch_async(extra).await;
+            return match (res, extra_res) {
+                (Err(err), _) => Err(err),
+                (Ok(_), Err(err)) => Err(err),
+                (Ok(d1), Ok(d2)) => Ok(d1 && d2),
             };
-            for ev in &extra_flush {
-                match self.write_storage_audit_event(ev) {
-                    Ok(ev_durable) => durable = durable && ev_durable,
-                    Err(err) => {
-                        durable = false;
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
-                    }
-                }
-            }
         }
+        res
+    }
 
-        if let Some(err) = first_err {
-            return Err(err);
+    fn record_audit_durable_at(&self, event: AuditEvent, now: Instant) -> ApiResult<bool> {
+        let (to_write, coalesced, is_unauth) = self.prepare_audit_batch(event, now);
+        if coalesced && to_write.is_empty() {
+            return Ok(true);
         }
-        Ok(durable)
+        let res = self.audit_writer.send_batch_sync(to_write);
+        if is_unauth {
+            return res;
+        }
+        let durable = matches!(res, Ok(true));
+        let extra = self.update_durability_after_write(durable);
+        if !extra.is_empty() {
+            let extra_res = self.audit_writer.send_batch_sync(extra);
+            return match (res, extra_res) {
+                (Err(err), _) => Err(err),
+                (Ok(_), Err(err)) => Err(err),
+                (Ok(d1), Ok(d2)) => Ok(d1 && d2),
+            };
+        }
+        res
     }
 }
 
@@ -887,6 +1464,103 @@ where
     })?
 }
 
+/// Acquire an `OwnedSemaphorePermit` with bounded wait and move it INSIDE the `spawn_blocking`
+/// closure so client disconnects never release the concurrency slot before the blocking OS thread
+/// exits (`API-01`).
+async fn run_blocking_with_permit<F, T>(
+    sem: &Arc<tokio::sync::Semaphore>,
+    wait_timeout: Duration,
+    busy_err: impl FnOnce() -> ApiError,
+    f: F,
+) -> ApiResult<T>
+where
+    F: FnOnce() -> ApiResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let Ok(Ok(permit)) = tokio::time::timeout(wait_timeout, Arc::clone(sem).acquire_owned()).await
+    else {
+        return Err(busy_err());
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|err| ApiError::internal("task_join_failed", format!("blocking task failed: {err}")))?
+}
+
+fn encode_json_bytes<T: serde::Serialize>(value: &T, label: &str) -> ApiResult<Bytes> {
+    serde_json::to_vec(value)
+        .map(Bytes::from)
+        .map_err(|err| ApiError::internal("serialize_failed", format!("serialize {label}: {err}")))
+}
+
+fn storage_busy_error() -> ApiError {
+    ApiError::service_unavailable(
+        "storage_busy",
+        "too many concurrent storage I/O operations; retry later",
+    )
+    .with_header("Retry-After", "1")
+    .with_error_code_header()
+}
+
+fn clock_busy_error() -> ApiError {
+    ApiError::service_unavailable(
+        "clock_busy",
+        "too many concurrent clock requests; retry later",
+    )
+    .with_header("Retry-After", "1")
+    .with_error_code_header()
+}
+
+fn network_busy_error(code: &str, msg: &str) -> ApiError {
+    ApiError::service_unavailable(code, msg)
+        .with_header("Retry-After", "1")
+        .with_error_code_header()
+}
+
+fn firmware_busy_error() -> ApiError {
+    ApiError::service_unavailable("firmware_busy", "firmware control channel is busy")
+        .with_header("Retry-After", "1")
+        .with_error_code_header()
+}
+
+fn resolve_cached_or_live_volume_id(
+    volume: &ExfatVolumeManager,
+    cached_volume_id: &Mutex<Option<CachedVolumeIdentity>>,
+) -> Option<String> {
+    if volume.is_volume_released() {
+        if let Ok(mut guard) = cached_volume_id.lock() {
+            *guard = None;
+        }
+        return None;
+    }
+    let cached = cached_volume_id.lock().ok().and_then(|g| {
+        g.as_ref()
+            .filter(|c| c.cached_at.elapsed() < VOLUME_ID_CACHE_TTL)
+            .map(|c| c.volume_id.clone())
+    });
+    if let Some(vid) = cached {
+        return Some(vid);
+    }
+    if let Ok((_info, cap, meta)) = volume.inspect_volume_and_capacity() {
+        let vid = meta.map(|m| m.volume_id);
+        if let Some(ref v) = vid
+            && let Ok(mut guard) = cached_volume_id.lock()
+        {
+            *guard = Some(CachedVolumeIdentity {
+                cached_at: Instant::now(),
+                device_id: cap.device_id,
+                mount_identity: cap.mount_identity,
+                volume_id: v.clone(),
+            });
+        }
+        vid
+    } else {
+        volume.read_metadata().ok().map(|m| m.volume_id)
+    }
+}
+
 fn spawn_deferred_network_response_flush(client: NetworkRpcClient) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handle.spawn(async move {
@@ -935,6 +1609,7 @@ impl GatewayBackend for ProductionGatewayBackend {
                             let meta_vid = volume.read_metadata().ok().map(|m| m.volume_id);
                             if let Ok(mut guard) = cached_volume_id.lock() {
                                 *guard = meta_vid.as_ref().map(|vid| CachedVolumeIdentity {
+                                    cached_at: Instant::now(),
                                     device_id: cap.device_id,
                                     mount_identity: cap.mount_identity.clone(),
                                     volume_id: vid.clone(),
@@ -967,6 +1642,7 @@ impl GatewayBackend for ProductionGatewayBackend {
                                 && let Ok(mut guard) = cached_volume_id.lock()
                             {
                                 *guard = Some(CachedVolumeIdentity {
+                                    cached_at: Instant::now(),
                                     device_id: cap.device_id,
                                     mount_identity: cap.mount_identity.clone(),
                                     volume_id: vid.clone(),
@@ -1132,6 +1808,15 @@ impl GatewayBackend for ProductionGatewayBackend {
         .await
     }
 
+    async fn capture_status_json(&self) -> ApiResult<Bytes> {
+        let coordinator = Arc::clone(&self.coordinator);
+        run_blocking(move || {
+            let status = coordinator.capture_status().map_err(map_storage_error)?;
+            encode_json_bytes(&status, "capture status")
+        })
+        .await
+    }
+
     async fn capture_snapshot_event(&self) -> ApiResult<Value> {
         let coordinator = Arc::clone(&self.coordinator);
         run_blocking(move || {
@@ -1164,6 +1849,15 @@ impl GatewayBackend for ProductionGatewayBackend {
         .await
     }
 
+    async fn capture_readiness_json(&self) -> ApiResult<Bytes> {
+        let coordinator = Arc::clone(&self.coordinator);
+        run_blocking(move || {
+            let readiness = coordinator.capture_readiness().map_err(map_storage_error)?;
+            encode_json_bytes(&readiness, "readiness")
+        })
+        .await
+    }
+
     async fn capture_safe_swap(&self) -> ApiResult<Option<Value>> {
         let coordinator = Arc::clone(&self.coordinator);
         run_blocking(move || {
@@ -1172,6 +1866,18 @@ impl GatewayBackend for ProductionGatewayBackend {
                 Some(r) => serde_json::to_value(r).map(Some).map_err(|err| {
                     ApiError::internal("serialize_failed", format!("serialize safe-swap: {err}"))
                 }),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn capture_safe_swap_json(&self) -> ApiResult<Option<Bytes>> {
+        let coordinator = Arc::clone(&self.coordinator);
+        run_blocking(move || {
+            let receipt = coordinator.safe_swap_receipt().map_err(map_storage_error)?;
+            match receipt {
+                Some(r) => encode_json_bytes(&r, "safe-swap").map(Some),
                 None => Ok(None),
             }
         })
@@ -1298,6 +2004,15 @@ impl GatewayBackend for ProductionGatewayBackend {
         .await
     }
 
+    async fn capture_timer_json(&self) -> ApiResult<Bytes> {
+        let coordinator = Arc::clone(&self.coordinator);
+        run_blocking(move || {
+            let status = coordinator.get_capture_timer().map_err(map_storage_error)?;
+            encode_json_bytes(&status, "timer")
+        })
+        .await
+    }
+
     async fn set_capture_timer(&self, enabled: bool, duration_seconds: u64) -> ApiResult<Value> {
         let dur_u32 = u32::try_from(duration_seconds)
             .map_err(|_| ApiError::bad_request("duration_seconds exceeds supported range"))?;
@@ -1330,6 +2045,16 @@ impl GatewayBackend for ProductionGatewayBackend {
         .await
     }
 
+    async fn camera_focus_json(&self) -> ApiResult<Option<Bytes>> {
+        let coordinator = Arc::clone(&self.coordinator);
+        run_blocking(move || match coordinator.get_camera_focus() {
+            Ok(focus) => encode_json_bytes(&focus, "focus").map(Some),
+            Err(StorageError::Unsupported { .. }) => Ok(None),
+            Err(err) => Err(map_storage_error(err)),
+        })
+        .await
+    }
+
     async fn set_camera_focus(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome> {
         let req: CameraFocusSetRequest = serde_json::from_value(cmd.body)
             .map_err(|err| ApiError::bad_request(format!("invalid camera focus request: {err}")))?;
@@ -1351,24 +2076,56 @@ impl GatewayBackend for ProductionGatewayBackend {
     async fn list_sessions(&self, query: ListSessionsQuery) -> ApiResult<Value> {
         let catalog = Arc::clone(&self.catalog);
         let coordinator = Arc::clone(&self.coordinator);
-        run_blocking(move || {
-            let Some(_lease) = coordinator.try_acquire_open_handle_lease() else {
-                return Err(ApiError::storage_unavailable(
-                    "recording volume has been released for safe swap",
-                ));
-            };
-            let page = catalog
-                .list_sessions_page(
-                    Some(query.limit),
-                    query.cursor.as_deref(),
-                    query.include_recovery,
-                    query.take_id.as_deref(),
-                )
-                .map_err(map_storage_error)?;
-            serde_json::to_value(page).map_err(|err| {
-                ApiError::internal("serialize_failed", format!("serialize session list: {err}"))
-            })
-        })
+        run_blocking_with_permit(
+            &self.io_open_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            storage_busy_error,
+            move || {
+                let Some(_lease) = coordinator.try_acquire_open_handle_lease() else {
+                    return Err(ApiError::storage_unavailable(
+                        "recording volume has been released for safe swap",
+                    ));
+                };
+                let page = catalog
+                    .list_sessions_page(
+                        Some(query.limit),
+                        query.cursor.as_deref(),
+                        query.include_recovery,
+                        query.take_id.as_deref(),
+                    )
+                    .map_err(map_storage_error)?;
+                serde_json::to_value(page).map_err(|err| {
+                    ApiError::internal("serialize_failed", format!("serialize session list: {err}"))
+                })
+            },
+        )
+        .await
+    }
+
+    async fn list_sessions_json(&self, query: ListSessionsQuery) -> ApiResult<Bytes> {
+        let catalog = Arc::clone(&self.catalog);
+        let coordinator = Arc::clone(&self.coordinator);
+        run_blocking_with_permit(
+            &self.io_open_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            storage_busy_error,
+            move || {
+                let Some(_lease) = coordinator.try_acquire_open_handle_lease() else {
+                    return Err(ApiError::storage_unavailable(
+                        "recording volume has been released for safe swap",
+                    ));
+                };
+                let page = catalog
+                    .list_sessions_page(
+                        Some(query.limit),
+                        query.cursor.as_deref(),
+                        query.include_recovery,
+                        query.take_id.as_deref(),
+                    )
+                    .map_err(map_storage_error)?;
+                encode_json_bytes(&page, "session list")
+            },
+        )
         .await
     }
 
@@ -1377,23 +2134,28 @@ impl GatewayBackend for ProductionGatewayBackend {
         let coordinator = Arc::clone(&self.coordinator);
         let recordings_root = self.volume.paths().recordings_dir();
         let sid = session_id.to_owned();
-        run_blocking(move || {
-            let Some(_lease) = coordinator.try_acquire_open_handle_lease() else {
-                return Err(ApiError::storage_unavailable(
-                    "recording volume has been released for safe swap",
-                ));
-            };
-            let indexed = catalog
-                .get_indexed_session(&sid)
-                .map_err(map_storage_error)?
-                .ok_or_else(|| ApiError::not_found("session not found or not sealed"))?;
-            let opened = open_manifest(&recordings_root, &indexed.relative_dir, Some(&sid))
-                .map_err(map_storage_error)?;
-            Ok(RawManifest {
-                bytes: Bytes::from(opened.raw_bytes),
-                sha256: opened.sha256,
-            })
-        })
+        run_blocking_with_permit(
+            &self.io_open_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            storage_busy_error,
+            move || {
+                let Some(_lease) = coordinator.try_acquire_open_handle_lease() else {
+                    return Err(ApiError::storage_unavailable(
+                        "recording volume has been released for safe swap",
+                    ));
+                };
+                let indexed = catalog
+                    .get_indexed_session(&sid)
+                    .map_err(map_storage_error)?
+                    .ok_or_else(|| ApiError::not_found("session not found or not sealed"))?;
+                let opened = open_manifest(&recordings_root, &indexed.relative_dir, Some(&sid))
+                    .map_err(map_storage_error)?;
+                Ok(RawManifest {
+                    bytes: Bytes::from(opened.raw_bytes),
+                    sha256: opened.sha256,
+                })
+            },
+        )
         .await
     }
 
@@ -1411,6 +2173,24 @@ impl GatewayBackend for ProductionGatewayBackend {
                         format!("serialize unsuccessful outcome: {err}"),
                     )
                 }),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
+    async fn retained_unsuccessful_outcome_json(
+        &self,
+        session_id: &str,
+    ) -> ApiResult<Option<Bytes>> {
+        let coordinator = Arc::clone(&self.coordinator);
+        let sid = session_id.to_owned();
+        run_blocking(move || {
+            let out = coordinator
+                .retained_unsuccessful_outcome(&sid)
+                .map_err(map_storage_error)?;
+            match out {
+                Some(res) => encode_json_bytes(&res, "unsuccessful outcome").map(Some),
                 None => Ok(None),
             }
         })
@@ -1442,61 +2222,61 @@ impl GatewayBackend for ProductionGatewayBackend {
         let recordings_root = self.volume.paths().recordings_dir();
         let sid = session_id.to_owned();
         let aid = artifact_id.to_owned();
-        run_blocking(move || {
-            let Some(_lookup_lease) = coordinator.try_acquire_open_handle_lease() else {
-                return Err(ApiError::storage_unavailable(
-                    "recording volume has been released for safe swap",
-                ));
-            };
-            let indexed = catalog
-                .get_indexed_session(&sid)
-                .map_err(map_storage_error)?
-                .ok_or_else(|| ApiError::not_found("session not found"))?;
-            let Some(ref verification) = indexed.verification else {
-                return Err(ApiError::session_not_verified("absent"));
-            };
-            if verification.manifest_sha256 != indexed.manifest_sha256 {
-                return Err(ApiError::session_not_verified("stale"));
-            }
-            if verification.verdict != "usable" {
-                let reason = match verification.verdict.as_str() {
-                    "absent" => "absent",
-                    "stale" => "stale",
-                    _ => "unusable",
+        run_blocking_with_permit(
+            &self.io_open_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            storage_busy_error,
+            move || {
+                let Some(_lookup_lease) = coordinator.try_acquire_open_handle_lease() else {
+                    return Err(ApiError::storage_unavailable(
+                        "recording volume has been released for safe swap",
+                    ));
                 };
-                return Err(ApiError::session_not_verified(reason));
-            }
-            let mut verified = open_verified_artifact_checked_with_volume(
-                &recordings_root,
-                &indexed.relative_dir,
-                &aid,
-                Some(&sid),
-                Some(&verification.manifest_sha256),
-                false,
-                Some(&volume),
-            )
-            .map_err(|err| match err {
-                StorageError::Integrity {
-                    code: "manifest_sha256_mismatch",
-                    ..
-                } => ApiError::session_not_verified("stale"),
-                other => map_storage_error(other),
-            })?;
-            let lease = verified.take_lease();
-            let cloned_file = verified.file().try_clone().map_err(|err| {
-                ApiError::provider_failure(format!("clone verified artifact descriptor: {err}"))
-            })?;
-            let mut repr = OpenRepresentation::from_file(
-                verified.descriptor.media_type.clone(),
-                verified.descriptor.etag(),
-                cloned_file,
-                verified.descriptor.bytes,
-            );
-            if let Some(l) = lease {
-                repr = repr.with_lease_guard(l);
-            }
-            Ok(repr)
-        })
+                let indexed = catalog
+                    .get_indexed_session(&sid)
+                    .map_err(map_storage_error)?
+                    .ok_or_else(|| ApiError::not_found("session not found"))?;
+                let Some(ref verification) = indexed.verification else {
+                    return Err(ApiError::session_not_verified("absent"));
+                };
+                if verification.manifest_sha256 != indexed.manifest_sha256 {
+                    return Err(ApiError::session_not_verified("stale"));
+                }
+                if verification.verdict != "usable" {
+                    let reason = match verification.verdict.as_str() {
+                        "absent" => "absent",
+                        "stale" => "stale",
+                        _ => "unusable",
+                    };
+                    return Err(ApiError::session_not_verified(reason));
+                }
+                let verified = open_verified_artifact_checked_with_volume(
+                    &recordings_root,
+                    &indexed.relative_dir,
+                    &aid,
+                    Some(&sid),
+                    Some(&verification.manifest_sha256),
+                    false,
+                    Some(&volume),
+                )
+                .map_err(|err| match err {
+                    StorageError::Integrity {
+                        code: "manifest_sha256_mismatch",
+                        ..
+                    } => ApiError::session_not_verified("stale"),
+                    other => map_storage_error(other),
+                })?;
+                let media_type = verified.descriptor.media_type.clone();
+                let etag = verified.descriptor.etag();
+                let bytes = verified.descriptor.bytes;
+                let (file, lease) = verified.into_file();
+                let mut repr = OpenRepresentation::from_file(media_type, etag, file, bytes);
+                if let Some(l) = lease {
+                    repr = repr.with_lease_guard(l);
+                }
+                Ok(repr)
+            },
+        )
         .await
     }
 
@@ -1552,20 +2332,51 @@ impl GatewayBackend for ProductionGatewayBackend {
         let logs = Arc::clone(&self.logs);
         let volume = Arc::clone(&self.volume);
         let coordinator = Arc::clone(&self.coordinator);
-        run_blocking(move || {
-            let Some(_lease) = coordinator.try_acquire_open_handle_lease() else {
-                return Err(ApiError::storage_unavailable(
-                    "diagnostic logs are unavailable while storage volume is unmounted or released",
-                ));
-            };
-            let volume_id = volume.read_metadata().ok().map(|m| m.volume_id);
-            let list = logs
-                .list_logs(query.prefix.as_deref(), Some(query.limit), volume_id)
-                .map_err(map_storage_error)?;
-            serde_json::to_value(list).map_err(|err| {
-                ApiError::internal("serialize_failed", format!("serialize log list: {err}"))
-            })
-        })
+        let cached_volume_id = Arc::clone(&self.cached_volume_id);
+        run_blocking_with_permit(
+            &self.io_open_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            storage_busy_error,
+            move || {
+                let Some(_lease) = coordinator.try_acquire_open_handle_lease() else {
+                    return Err(ApiError::storage_unavailable(
+                        "diagnostic logs are unavailable while storage volume is unmounted or released",
+                    ));
+                };
+                let volume_id = resolve_cached_or_live_volume_id(&volume, &cached_volume_id);
+                let list = logs
+                    .list_logs(query.prefix.as_deref(), Some(query.limit), volume_id)
+                    .map_err(map_storage_error)?;
+                serde_json::to_value(list).map_err(|err| {
+                    ApiError::internal("serialize_failed", format!("serialize log list: {err}"))
+                })
+            },
+        )
+        .await
+    }
+
+    async fn list_logs_json(&self, query: ListLogsQuery) -> ApiResult<Bytes> {
+        let logs = Arc::clone(&self.logs);
+        let volume = Arc::clone(&self.volume);
+        let coordinator = Arc::clone(&self.coordinator);
+        let cached_volume_id = Arc::clone(&self.cached_volume_id);
+        run_blocking_with_permit(
+            &self.io_open_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            storage_busy_error,
+            move || {
+                let Some(_lease) = coordinator.try_acquire_open_handle_lease() else {
+                    return Err(ApiError::storage_unavailable(
+                        "diagnostic logs are unavailable while storage volume is unmounted or released",
+                    ));
+                };
+                let volume_id = resolve_cached_or_live_volume_id(&volume, &cached_volume_id);
+                let list = logs
+                    .list_logs(query.prefix.as_deref(), Some(query.limit), volume_id)
+                    .map_err(map_storage_error)?;
+                encode_json_bytes(&list, "log list")
+            },
+        )
         .await
     }
 
@@ -1575,20 +2386,25 @@ impl GatewayBackend for ProductionGatewayBackend {
         let logs_dir = self.volume.paths().logs_dir();
         let etag_cache = Arc::clone(&self.log_etag_cache);
         let log_name = name.to_owned();
-        run_blocking(move || {
-            let Some(lease) = coordinator.try_acquire_open_handle_lease() else {
-                return Err(ApiError::storage_unavailable(
-                    "diagnostic logs are unavailable while storage volume is unmounted or released",
-                ));
-            };
-            if !volume.is_mounted_and_writable() {
-                return Err(ApiError::storage_unavailable(
-                    "diagnostic logs are unavailable while storage volume is unmounted or released",
-                ));
-            }
-            let repr = open_safe_log_file_with_cache(&logs_dir, &log_name, &etag_cache)?;
-            Ok(repr.with_lease_guard(lease))
-        })
+        run_blocking_with_permit(
+            &self.io_open_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            storage_busy_error,
+            move || {
+                let Some(lease) = coordinator.try_acquire_open_handle_lease() else {
+                    return Err(ApiError::storage_unavailable(
+                        "diagnostic logs are unavailable while storage volume is unmounted or released",
+                    ));
+                };
+                if !volume.is_mounted_and_writable() {
+                    return Err(ApiError::storage_unavailable(
+                        "diagnostic logs are unavailable while storage volume is unmounted or released",
+                    ));
+                }
+                let repr = open_safe_log_file_with_cache(&logs_dir, &log_name, &etag_cache)?;
+                Ok(repr.with_lease_guard(lease))
+            },
+        )
         .await
     }
 
@@ -1683,13 +2499,25 @@ impl GatewayBackend for ProductionGatewayBackend {
     async fn clock_status(&self, principal_id: &str) -> ApiResult<Value> {
         let clock = Arc::clone(&self.clock);
         let principal = principal_id.to_owned();
-        run_blocking(move || clock.status_blocking(&principal, false)).await
+        run_blocking_with_permit(
+            &self.clock_rpc_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            clock_busy_error,
+            move || clock.status_blocking(&principal, false),
+        )
+        .await
     }
 
     async fn clock_inspect(&self, principal_id: &str) -> ApiResult<Value> {
         let clock = Arc::clone(&self.clock);
         let principal = principal_id.to_owned();
-        run_blocking(move || clock.status_blocking(&principal, true)).await
+        run_blocking_with_permit(
+            &self.clock_rpc_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            clock_busy_error,
+            move || clock.status_blocking(&principal, true),
+        )
+        .await
     }
 
     async fn clock_sync(&self, principal_id: &str, body: Value) -> ApiResult<Value> {
@@ -1724,30 +2552,40 @@ impl GatewayBackend for ProductionGatewayBackend {
         let voice = self.config.voice_controller.clone();
         let announced_device_ready = Arc::clone(&self.announced_device_ready);
         let principal = principal_id.to_owned();
-        run_blocking(move || {
-            let before_synced = clock.snapshot().source.is_synchronized();
-            let result =
-                clock.sync_blocking(&principal, &challenge, unix_time_ms, replace, move || {
-                    if coordinator.phase().map_err(map_storage_error)?.is_busy() {
-                        Err(ApiError::conflict(
-                            "capture_active",
-                            "clock sync is prohibited while capture is active",
-                        )
-                        .with_error_code_header())
-                    } else {
-                        Ok(())
-                    }
-                })?;
-            let after_source = result.get("source").and_then(Value::as_str);
-            if !before_synced
-                && matches!(after_source, Some("client" | "ntp"))
-                && let Some(ref voice) = voice
-                && !announced_device_ready.swap(true, Ordering::AcqRel)
-            {
-                let _ = voice.play_cue(VoiceCue::DeviceReady);
-            }
-            Ok(result)
-        })
+        run_blocking_with_permit(
+            &self.clock_rpc_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            clock_busy_error,
+            move || {
+                let before_synced = clock.snapshot().source.is_synchronized();
+                let result = clock.sync_blocking(
+                    &principal,
+                    &challenge,
+                    unix_time_ms,
+                    replace,
+                    move || {
+                        if coordinator.phase().map_err(map_storage_error)?.is_busy() {
+                            Err(ApiError::conflict(
+                                "capture_active",
+                                "clock sync is prohibited while capture is active",
+                            )
+                            .with_error_code_header())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )?;
+                let after_source = result.get("source").and_then(Value::as_str);
+                if !before_synced
+                    && matches!(after_source, Some("client" | "ntp"))
+                    && let Some(ref voice) = voice
+                    && !announced_device_ready.swap(true, Ordering::AcqRel)
+                {
+                    let _ = voice.play_cue(VoiceCue::DeviceReady);
+                }
+                Ok(result)
+            },
+        )
         .await
     }
 
@@ -1774,6 +2612,18 @@ impl GatewayBackend for ProductionGatewayBackend {
             "enabled": false,
             "volume": 0,
         }))
+    }
+
+    async fn voice_status_json(&self) -> ApiResult<Bytes> {
+        if let Some(voice) = self.config.voice_controller.clone() {
+            return run_blocking(move || {
+                let status = voice.status().map_err(map_hw_error)?;
+                encode_json_bytes(&status, "voice status")
+            })
+            .await;
+        }
+        let val = self.voice_status().await?;
+        encode_json_bytes(&val, "voice status")
     }
 
     async fn set_voice_volume(&self, volume: u8) -> ApiResult<Value> {
@@ -1817,48 +2667,76 @@ impl GatewayBackend for ProductionGatewayBackend {
     }
 
     async fn network_status(&self) -> ApiResult<Value> {
+        if let Ok(guard) = self.cached_network_status.lock()
+            && let Some(ref cached) = *guard
+            && cached.cached_at.elapsed() < NETWORK_STATUS_CACHE_TTL
+        {
+            return Ok(cached.value.clone());
+        }
         let client = self.network_probe_client.clone();
         let native_capture = self.native_capture.clone();
         let network_controller_healthy = Arc::clone(&self.network_controller_healthy);
         let device_id = self.config.device_config.device.device_id.clone();
         let port = self.config.device_config.listen.port;
         let scheme = self.config.mdns_scheme();
-        let status_json = run_blocking(move || {
-            let val = match client {
-                Some(ref c) => match c.status() {
-                    Ok(st) => {
-                        network_controller_healthy.store(true, Ordering::Release);
-                        if let Some(ref native) = native_capture {
-                            native.refresh_cached_network_status(Some(&st));
+        let status_json = run_blocking_with_permit(
+            &self.network_status_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            || network_busy_error("network_busy", "network status channel is busy"),
+            move || {
+                let val = match client {
+                    Some(ref c) => match c.status() {
+                        Ok(st) => {
+                            network_controller_healthy.store(true, Ordering::Release);
+                            if let Some(ref native) = native_capture {
+                                native.refresh_cached_network_status(Some(&st));
+                            }
+                            controller_status_to_openapi(&st, &device_id, port, scheme)
                         }
-                        controller_status_to_openapi(&st, &device_id, port, scheme)
-                    }
-                    Err(_) => {
+                        Err(_) => {
+                            network_controller_healthy.store(false, Ordering::Release);
+                            if let Some(ref native) = native_capture {
+                                native.refresh_cached_network_status(None);
+                            }
+                            degraded_network_status_with_scheme(
+                                &device_id,
+                                port,
+                                scheme,
+                                "controller_unavailable",
+                            )
+                        }
+                    },
+                    None => {
                         network_controller_healthy.store(false, Ordering::Release);
                         if let Some(ref native) = native_capture {
                             native.refresh_cached_network_status(None);
                         }
-                        degraded_network_status_with_scheme(
-                            &device_id,
-                            port,
-                            scheme,
-                            "controller_unavailable",
-                        )
+                        degraded_network_status_with_scheme(&device_id, port, scheme, "not_enabled")
                     }
-                },
-                None => {
-                    network_controller_healthy.store(false, Ordering::Release);
-                    if let Some(ref native) = native_capture {
-                        native.refresh_cached_network_status(None);
-                    }
-                    degraded_network_status_with_scheme(&device_id, port, scheme, "not_enabled")
-                }
-            };
-            Ok(val)
-        })
+                };
+                Ok(val)
+            },
+        )
         .await?;
+        self.update_cached_network_status(status_json.clone());
         let _ = self.network_events.observe(status_json.clone());
         Ok(status_json)
+    }
+
+    async fn network_status_json(&self) -> ApiResult<Bytes> {
+        if let Ok(guard) = self.cached_network_status.lock()
+            && let Some(ref cached) = *guard
+            && cached.cached_at.elapsed() < NETWORK_STATUS_CACHE_TTL
+        {
+            return Ok(cached.json_bytes.clone());
+        }
+        let val = self.network_status().await?;
+        if let Ok(guard) = self.cached_network_status.lock()
+            && let Some(ref cached) = *guard
+        {
+            return Ok(cached.json_bytes.clone());
+        }
+        encode_json_bytes(&val, "network status")
     }
 
     async fn network_scan(&self) -> ApiResult<Value> {
@@ -1876,23 +2754,79 @@ impl GatewayBackend for ProductionGatewayBackend {
             .with_error_code_header());
         }
         let client = self.require_network_scan_client()?;
-        run_blocking(move || {
-            let scan = client.scan().map_err(|err| match err {
-                NetworkError::Busy { ref message } | NetworkError::Backend { ref message }
-                    if err.error_code() == Some("capture_active")
-                        || message.contains("capture_active") =>
-                {
-                    ApiError::service_unavailable("capture_active", message.clone())
-                        .with_header("Retry-After", "1")
-                        .with_error_code_header()
-                }
-                other => map_network_error(other),
-            })?;
-            serde_json::to_value(scan).map_err(|err| {
-                ApiError::internal("serialize_failed", format!("serialize network scan: {err}"))
-            })
-        })
-        .await
+        let res = run_blocking_with_permit(
+            &self.network_scan_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            || {
+                network_busy_error(
+                    "network_scan_busy",
+                    "too many concurrent Wi-Fi scans; retry later",
+                )
+            },
+            move || {
+                let scan = client.scan().map_err(|err| match err {
+                    NetworkError::Busy { ref message } | NetworkError::Backend { ref message }
+                        if err.error_code() == Some("capture_active")
+                            || message.contains("capture_active") =>
+                    {
+                        ApiError::service_unavailable("capture_active", message.clone())
+                            .with_header("Retry-After", "1")
+                            .with_error_code_header()
+                    }
+                    other => map_network_error(other),
+                })?;
+                serde_json::to_value(scan).map_err(|err| {
+                    ApiError::internal("serialize_failed", format!("serialize network scan: {err}"))
+                })
+            },
+        )
+        .await;
+        self.invalidate_cached_network_status();
+        res
+    }
+
+    async fn network_scan_json(&self) -> ApiResult<Bytes> {
+        if self
+            .coordinator
+            .phase()
+            .map_err(map_storage_error)?
+            .is_busy()
+        {
+            return Err(ApiError::service_unavailable(
+                "capture_active",
+                "Wi-Fi scan is temporarily unavailable while capture is active",
+            )
+            .with_header("Retry-After", "1")
+            .with_error_code_header());
+        }
+        let client = self.require_network_scan_client()?;
+        let res = run_blocking_with_permit(
+            &self.network_scan_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            || {
+                network_busy_error(
+                    "network_scan_busy",
+                    "too many concurrent Wi-Fi scans; retry later",
+                )
+            },
+            move || {
+                let scan = client.scan().map_err(|err| match err {
+                    NetworkError::Busy { ref message } | NetworkError::Backend { ref message }
+                        if err.error_code() == Some("capture_active")
+                            || message.contains("capture_active") =>
+                    {
+                        ApiError::service_unavailable("capture_active", message.clone())
+                            .with_header("Retry-After", "1")
+                            .with_error_code_header()
+                    }
+                    other => map_network_error(other),
+                })?;
+                encode_json_bytes(&scan, "network scan")
+            },
+        )
+        .await;
+        self.invalidate_cached_network_status();
+        res
     }
 
     async fn create_network_credential(
@@ -1914,18 +2848,30 @@ impl GatewayBackend for ProductionGatewayBackend {
         let client = self.require_network_mutation_client()?;
         let principal = principal_id.to_owned();
         let pass = passphrase.to_owned();
-        run_blocking(move || {
-            let receipt = client
-                .create_credential(&principal, &pass)
-                .map_err(map_network_mutation_error)?;
-            serde_json::to_value(receipt).map_err(|err| {
-                ApiError::internal(
-                    "serialize_failed",
-                    format!("serialize network credential receipt: {err}"),
+        let res = run_blocking_with_permit(
+            &self.network_mutation_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            || {
+                network_busy_error(
+                    "network_busy",
+                    "too many concurrent network requests; retry later",
                 )
-            })
-        })
-        .await
+            },
+            move || {
+                let receipt = client
+                    .create_credential(&principal, &pass)
+                    .map_err(map_network_mutation_error)?;
+                serde_json::to_value(receipt).map_err(|err| {
+                    ApiError::internal(
+                        "serialize_failed",
+                        format!("serialize network credential receipt: {err}"),
+                    )
+                })
+            },
+        )
+        .await;
+        self.invalidate_cached_network_status();
+        res
     }
 
     async fn apply_network_desired_state(
@@ -1959,19 +2905,30 @@ impl GatewayBackend for ProductionGatewayBackend {
         let principal = cmd.principal_id;
         let key = cmd.idempotency_key;
 
-        let outcome = run_blocking(move || {
-            let res = client
-                .apply(&principal, &key, &desired)
-                .map_err(map_network_mutation_error)?;
-            let body = serde_json::to_value(&res.receipt).map_err(|err| {
-                ApiError::internal(
-                    "serialize_failed",
-                    format!("serialize network receipt: {err}"),
+        let outcome = run_blocking_with_permit(
+            &self.network_mutation_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            || {
+                network_busy_error(
+                    "network_busy",
+                    "too many concurrent network requests; retry later",
                 )
-            })?;
-            Ok(CommandOutcome::accepted(body, res.replayed))
-        })
+            },
+            move || {
+                let res = client
+                    .apply(&principal, &key, &desired)
+                    .map_err(map_network_mutation_error)?;
+                let body = serde_json::to_value(&res.receipt).map_err(|err| {
+                    ApiError::internal(
+                        "serialize_failed",
+                        format!("serialize network receipt: {err}"),
+                    )
+                })?;
+                Ok(CommandOutcome::accepted(body, res.replayed))
+            },
+        )
         .await?;
+        self.invalidate_cached_network_status();
         if !outcome.replayed {
             spawn_deferred_network_response_flush(flush_client);
         }
@@ -2004,25 +2961,36 @@ impl GatewayBackend for ProductionGatewayBackend {
         let principal = cmd.principal_id;
         let key = cmd.idempotency_key;
 
-        let outcome = run_blocking(move || {
-            let res = client.retry(&principal, &key, &tx_id).map_err(|err| {
-                if err.error_code() == Some("transaction_not_found")
-                    || err.to_string().contains("transaction_not_found")
-                {
-                    ApiError::network_transaction_not_found(&tx_id)
-                } else {
-                    map_network_mutation_error(err)
-                }
-            })?;
-            let body = serde_json::to_value(&res.receipt).map_err(|err| {
-                ApiError::internal(
-                    "serialize_failed",
-                    format!("serialize retry receipt: {err}"),
+        let outcome = run_blocking_with_permit(
+            &self.network_mutation_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            || {
+                network_busy_error(
+                    "network_busy",
+                    "too many concurrent network requests; retry later",
                 )
-            })?;
-            Ok(CommandOutcome::accepted(body, res.replayed))
-        })
+            },
+            move || {
+                let res = client.retry(&principal, &key, &tx_id).map_err(|err| {
+                    if err.error_code() == Some("transaction_not_found")
+                        || err.to_string().contains("transaction_not_found")
+                    {
+                        ApiError::network_transaction_not_found(&tx_id)
+                    } else {
+                        map_network_mutation_error(err)
+                    }
+                })?;
+                let body = serde_json::to_value(&res.receipt).map_err(|err| {
+                    ApiError::internal(
+                        "serialize_failed",
+                        format!("serialize retry receipt: {err}"),
+                    )
+                })?;
+                Ok(CommandOutcome::accepted(body, res.replayed))
+            },
+        )
         .await?;
+        self.invalidate_cached_network_status();
         if !outcome.replayed {
             spawn_deferred_network_response_flush(flush_client);
         }
@@ -2052,19 +3020,30 @@ impl GatewayBackend for ProductionGatewayBackend {
         let principal = cmd.principal_id;
         let key = cmd.idempotency_key;
 
-        let outcome = run_blocking(move || {
-            let res = client
-                .forget(&principal, &key)
-                .map_err(map_network_mutation_error)?;
-            let body = serde_json::to_value(&res.receipt).map_err(|err| {
-                ApiError::internal(
-                    "serialize_failed",
-                    format!("serialize forget receipt: {err}"),
+        let outcome = run_blocking_with_permit(
+            &self.network_mutation_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            || {
+                network_busy_error(
+                    "network_busy",
+                    "too many concurrent network requests; retry later",
                 )
-            })?;
-            Ok(CommandOutcome::accepted(body, res.replayed))
-        })
+            },
+            move || {
+                let res = client
+                    .forget(&principal, &key)
+                    .map_err(map_network_mutation_error)?;
+                let body = serde_json::to_value(&res.receipt).map_err(|err| {
+                    ApiError::internal(
+                        "serialize_failed",
+                        format!("serialize forget receipt: {err}"),
+                    )
+                })?;
+                Ok(CommandOutcome::accepted(body, res.replayed))
+            },
+        )
         .await?;
+        self.invalidate_cached_network_status();
         if !outcome.replayed {
             spawn_deferred_network_response_flush(flush_client);
         }
@@ -2080,16 +3059,21 @@ impl GatewayBackend for ProductionGatewayBackend {
         let deploy_client = self.deploy_status_client.clone();
         let release_manager = Arc::clone(&self.release_manager);
         let fallback_commit = self.config.software_commit.clone();
-        run_blocking(move || {
-            Ok(build_firmware_status_payload(
-                deploy_client.as_ref(),
-                &release_manager,
-                &fallback_commit,
-                checked_at,
-                available,
-                task,
-            ))
-        })
+        run_blocking_with_permit(
+            &self.firmware_blocking_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            firmware_busy_error,
+            move || {
+                Ok(build_firmware_status_payload(
+                    deploy_client.as_ref(),
+                    &release_manager,
+                    &fallback_commit,
+                    checked_at,
+                    available,
+                    task,
+                ))
+            },
+        )
         .await
     }
 
@@ -2113,16 +3097,21 @@ impl GatewayBackend for ProductionGatewayBackend {
                 let deploy_client = self.deploy_status_client.clone();
                 let release_manager = Arc::clone(&self.release_manager);
                 let fallback_commit = self.config.software_commit.clone();
-                return run_blocking(move || {
-                    Ok(build_firmware_status_payload(
-                        deploy_client.as_ref(),
-                        &release_manager,
-                        &fallback_commit,
-                        checked_at,
-                        available,
-                        task,
-                    ))
-                })
+                return run_blocking_with_permit(
+                    &self.firmware_blocking_sem,
+                    BACKEND_SEMAPHORE_WAIT,
+                    firmware_busy_error,
+                    move || {
+                        Ok(build_firmware_status_payload(
+                            deploy_client.as_ref(),
+                            &release_manager,
+                            &fallback_commit,
+                            checked_at,
+                            available,
+                            task,
+                        ))
+                    },
+                )
                 .await;
             }
         }
@@ -2137,88 +3126,102 @@ impl GatewayBackend for ProductionGatewayBackend {
         let ota_manifest_url = self.config.ota_manifest_url.clone();
         let ota_transport = Arc::clone(&self.config.ota_transport);
 
-        let (discovered_available, deploy, rpc_task) = run_blocking(move || {
-            let (deploy, rpc_task) =
-                load_firmware_status_parts(deploy_client.as_ref(), &release_manager, None);
-            let current_commit = deploy
-                .as_ref()
-                .and_then(|d| d.current.clone())
-                .unwrap_or_else(|| fallback_commit.clone());
-            let current_version = deploy
-                .as_ref()
-                .and_then(|d| d.current_version.clone())
-                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        let (discovered_available, deploy, rpc_task) = run_blocking_with_permit(
+            &self.firmware_blocking_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            firmware_busy_error,
+            move || {
+                let (deploy, rpc_task) =
+                    load_firmware_status_parts(deploy_client.as_ref(), &release_manager, None);
+                let current_commit = deploy
+                    .as_ref()
+                    .and_then(|d| d.current.clone())
+                    .unwrap_or_else(|| fallback_commit.clone());
+                let current_version = deploy
+                    .as_ref()
+                    .and_then(|d| d.current_version.clone())
+                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
-            let packages = if let Some(_lease) = coordinator.try_acquire_open_handle_lease() {
-                if volume.is_mounted_and_writable() {
-                    DefaultOfflinePackageHook
-                        .discover_packages(&updates_dir)
-                        .unwrap_or_default()
+                let packages = if let Some(_lease) = coordinator.try_acquire_open_handle_lease() {
+                    if volume.is_mounted_and_writable() {
+                        DefaultOfflinePackageHook
+                            .discover_packages(&updates_dir)
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    }
                 } else {
                     Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-            let offline_pkg = packages
-                .into_iter()
-                .find(|pkg| pkg.commit != current_commit);
+                };
+                // API-05: Enforce strict semver newer-version filtering on offline bundles and pick
+                // the highest valid newer semver so stale/older bundles never appear as updates.
+                let offline_pkg = packages
+                    .into_iter()
+                    .filter(|pkg| {
+                        pkg.commit != current_commit
+                            && is_newer_version(&pkg.version, &current_version)
+                    })
+                    .max_by_key(|pkg| parse_semver_tuple(&pkg.version));
 
-            let remote_pkg = ota_manifest_url.as_deref().and_then(|url| {
-                match fetch_remote_release_manifest(
-                    ota_transport.as_ref(),
-                    url,
-                    DEFAULT_MANIFEST_TIMEOUT,
-                ) {
-                    Ok(remote)
-                        if remote.commit != current_commit
-                            && is_newer_version(&remote.version, &current_version) =>
-                    {
-                        Some(remote)
-                    }
-                    Ok(_) => None,
-                    Err(err) => {
-                        eprintln!("miro-ego: warning: online firmware check failed ({url}): {err}");
-                        None
-                    }
-                }
-            });
+                let remote_pkg =
+                    ota_manifest_url.as_deref().and_then(
+                        |url| match fetch_remote_release_manifest(
+                            ota_transport.as_ref(),
+                            url,
+                            DEFAULT_MANIFEST_TIMEOUT,
+                        ) {
+                            Ok(remote)
+                                if remote.commit != current_commit
+                                    && is_newer_version(&remote.version, &current_version) =>
+                            {
+                                Some(remote)
+                            }
+                            Ok(_) => None,
+                            Err(err) => {
+                                eprintln!(
+                                    "miro-ego: warning: online firmware check failed ({url}): {err}"
+                                );
+                                None
+                            }
+                        },
+                    );
 
-            let format_remote = |remote: miro_ego_deploy::RemoteReleaseManifest| {
-                let mut obj = serde_json::Map::new();
-                obj.insert("version".to_owned(), json!(remote.version));
-                obj.insert("commit".to_owned(), json!(remote.commit));
-                if let Some(notes) = remote.release_notes {
-                    obj.insert("release_notes".to_owned(), json!(notes));
-                }
-                if let Some(published) = remote.published_at {
-                    obj.insert("published_at".to_owned(), json!(published));
-                }
-                Value::Object(obj)
-            };
-
-            let next_pkg = match (offline_pkg, remote_pkg) {
-                (Some(off), Some(rem)) => {
-                    let off_v = parse_semver_tuple(&off.version);
-                    let rem_v = parse_semver_tuple(&rem.version);
-                    if off_v > rem_v && off.commit != rem.commit {
-                        Some(json!({
-                            "version": off.version,
-                            "commit": off.commit,
-                        }))
-                    } else {
-                        Some(format_remote(rem))
+                let format_remote = |remote: miro_ego_deploy::RemoteReleaseManifest| {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("version".to_owned(), json!(remote.version));
+                    obj.insert("commit".to_owned(), json!(remote.commit));
+                    if let Some(notes) = remote.release_notes {
+                        obj.insert("release_notes".to_owned(), json!(notes));
                     }
-                }
-                (Some(off), None) => Some(json!({
-                    "version": off.version,
-                    "commit": off.commit,
-                })),
-                (None, Some(rem)) => Some(format_remote(rem)),
-                (None, None) => None,
-            };
-            Ok((next_pkg, deploy, rpc_task))
-        })
+                    if let Some(published) = remote.published_at {
+                        obj.insert("published_at".to_owned(), json!(published));
+                    }
+                    Value::Object(obj)
+                };
+
+                let next_pkg = match (offline_pkg, remote_pkg) {
+                    (Some(off), Some(rem)) => {
+                        let off_v = parse_semver_tuple(&off.version);
+                        let rem_v = parse_semver_tuple(&rem.version);
+                        if off_v > rem_v && off.commit != rem.commit {
+                            Some(json!({
+                                "version": off.version,
+                                "commit": off.commit,
+                            }))
+                        } else {
+                            Some(format_remote(rem))
+                        }
+                    }
+                    (Some(off), None) => Some(json!({
+                        "version": off.version,
+                        "commit": off.commit,
+                    })),
+                    (None, Some(rem)) => Some(format_remote(rem)),
+                    (None, None) => None,
+                };
+                Ok((next_pkg, deploy, rpc_task))
+            },
+        )
         .await?;
 
         let fallback_task = {
@@ -2281,72 +3284,80 @@ impl GatewayBackend for ProductionGatewayBackend {
         let principal_for_rpc = cmd.principal_id.clone();
         let idem_for_rpc = cmd.idempotency_key.clone();
         let req_hash = hex_encode(Sha256::digest(&cmd.canonical_body).as_slice());
-        let (task, rpc_replayed) = run_blocking(move || {
-            // Gate firmware updates against `SafeSwap` BEFORE starting the privileged deploy RPC:
-            // acquire a `VolumeHandleLease` so `SafeSwap` cannot observe `open_handle_count == 0`
-            // during preflight/RPC handoff and a released volume fails closed immediately.
-            let _volume_lease = volume.try_acquire_handle_lease().ok_or_else(|| {
-                ApiError::storage_unavailable(
-                    "recording volume is unavailable or released for safe swap",
-                )
-            })?;
-            let bundle_meta = fs::symlink_metadata(&staged_bundle);
-            let use_online_ota = match &bundle_meta {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(ApiError::unprocessable(
-                            "invalid_firmware_bundle",
-                            "staged firmware bundle path must be a non-symlink directory",
-                        )
-                        .with_error_code_header());
+        let (task, rpc_replayed) = run_blocking_with_permit(
+            &self.firmware_blocking_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            firmware_busy_error,
+            move || {
+                // Gate firmware updates against `SafeSwap` BEFORE starting the privileged deploy RPC:
+                // acquire a `VolumeHandleLease` so `SafeSwap` cannot observe `open_handle_count == 0`
+                // during preflight/RPC handoff and a released volume fails closed immediately.
+                let _volume_lease = volume.try_acquire_handle_lease().ok_or_else(|| {
+                    ApiError::storage_unavailable(
+                        "recording volume is unavailable or released for safe swap",
+                    )
+                })?;
+                let bundle_meta = fs::symlink_metadata(&staged_bundle);
+                let use_online_ota = match &bundle_meta {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(ApiError::unprocessable(
+                                "invalid_firmware_bundle",
+                                "staged firmware bundle path must be a non-symlink directory",
+                            )
+                            .with_error_code_header());
+                        }
+                        false
                     }
-                    false
-                }
-                Err(_) => {
-                    if volume.is_volume_released() || !volume.is_mounted_and_writable() {
-                        return Err(ApiError::storage_unavailable(
-                            "recording volume is unavailable or released for safe swap",
-                        ));
+                    Err(_) => {
+                        if volume.is_volume_released() || !volume.is_mounted_and_writable() {
+                            return Err(ApiError::storage_unavailable(
+                                "recording volume is unavailable or released for safe swap",
+                            ));
+                        }
+                        ota_enabled
                     }
-                    ota_enabled
-                }
-            };
-            let out = if use_online_ota {
-                rpc.ota_update_idempotent(
-                    &commit_for_task,
-                    true,
-                    Some(&principal_for_rpc),
-                    Some(&idem_for_rpc),
-                    Some(&req_hash),
-                )
-                .map_err(map_deploy_error)?
-            } else {
-                match rpc.install_idempotent(
-                    &staged_bundle,
-                    &commit_for_task,
-                    true,
-                    Some(&principal_for_rpc),
-                    Some(&idem_for_rpc),
-                    Some(&req_hash),
-                ) {
-                    Ok(out) => out,
-                    Err(DeployError::InvalidBundle { .. }) if bundle_meta.is_err() => {
-                        return Err(ApiError::conflict(
-                            "update_not_staged",
-                            format!(
-                                "offline firmware bundle for commit {commit_for_task} is not staged under /data/updates/"
-                            ),
-                        )
-                        .with_error_code_header());
+                };
+                let out = if use_online_ota {
+                    rpc.ota_update_idempotent(
+                        &commit_for_task,
+                        true,
+                        Some(&principal_for_rpc),
+                        Some(&idem_for_rpc),
+                        Some(&req_hash),
+                    )
+                    .map_err(map_deploy_error)?
+                } else {
+                    match rpc.install_idempotent(
+                        &staged_bundle,
+                        &commit_for_task,
+                        true,
+                        Some(&principal_for_rpc),
+                        Some(&idem_for_rpc),
+                        Some(&req_hash),
+                    ) {
+                        Ok(out) => out,
+                        Err(DeployError::InvalidBundle { .. }) if bundle_meta.is_err() => {
+                            return Err(ApiError::conflict(
+                                "update_not_staged",
+                                format!(
+                                    "offline firmware bundle for commit {commit_for_task} is not staged under /data/updates/"
+                                ),
+                            )
+                            .with_error_code_header());
+                        }
+                        Err(err) => return Err(map_deploy_error(err)),
                     }
-                    Err(err) => return Err(map_deploy_error(err)),
-                }
-            };
-            let val = serde_json::to_value(out.task).map_err(|err| {
-                ApiError::internal("serialize_failed", format!("serialize firmware task: {err}"))
-            })?;
-            Ok((val, out.replayed))
-        })
+                };
+                let val = serde_json::to_value(out.task).map_err(|err| {
+                    ApiError::internal(
+                        "serialize_failed",
+                        format!("serialize firmware task: {err}"),
+                    )
+                })?;
+                Ok((val, out.replayed))
+            },
+        )
         .await?;
 
         let mut guard = self
@@ -2395,24 +3406,29 @@ impl GatewayBackend for ProductionGatewayBackend {
         let principal_for_rpc = cmd.principal_id.clone();
         let idem_for_rpc = cmd.idempotency_key.clone();
         let req_hash = hex_encode(Sha256::digest(&cmd.canonical_body).as_slice());
-        let (task, rpc_replayed) = run_blocking(move || {
-            let out = rpc
-                .rollback_idempotent(
-                    &commit_for_task,
-                    true,
-                    Some(&principal_for_rpc),
-                    Some(&idem_for_rpc),
-                    Some(&req_hash),
-                )
-                .map_err(map_deploy_error)?;
-            let val = serde_json::to_value(out.task).map_err(|err| {
-                ApiError::internal(
-                    "serialize_failed",
-                    format!("serialize firmware task: {err}"),
-                )
-            })?;
-            Ok((val, out.replayed))
-        })
+        let (task, rpc_replayed) = run_blocking_with_permit(
+            &self.firmware_blocking_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            firmware_busy_error,
+            move || {
+                let out = rpc
+                    .rollback_idempotent(
+                        &commit_for_task,
+                        true,
+                        Some(&principal_for_rpc),
+                        Some(&idem_for_rpc),
+                        Some(&req_hash),
+                    )
+                    .map_err(map_deploy_error)?;
+                let val = serde_json::to_value(out.task).map_err(|err| {
+                    ApiError::internal(
+                        "serialize_failed",
+                        format!("serialize firmware task: {err}"),
+                    )
+                })?;
+                Ok((val, out.replayed))
+            },
+        )
         .await?;
 
         let mut guard = self
@@ -2428,12 +3444,13 @@ impl GatewayBackend for ProductionGatewayBackend {
     }
 
     fn record_audit(&self, event: AuditEvent) -> ApiResult<()> {
-        let _ = self.record_audit_durable(event)?;
+        let _ = self.record_audit_durable_at(event, Instant::now())?;
         Ok(())
     }
 
-    fn record_audit_durable(&self, event: AuditEvent) -> ApiResult<bool> {
-        self.record_audit_durable_at(event, Instant::now())
+    async fn record_audit_durable(&self, event: AuditEvent) -> ApiResult<bool> {
+        self.record_audit_durable_at_async(event, Instant::now())
+            .await
     }
 
     fn get_web_asset(&self, name: &str) -> Option<StaticAsset> {
@@ -3210,6 +4227,505 @@ mod tests {
         );
         assert_eq!(coordinator.open_handle_count(), 0);
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn run_blocking_with_permit_pins_permit_across_abort_and_rejects_excess() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let sem_c = Arc::clone(&sem);
+        let h = tokio::spawn(async move {
+            run_blocking_with_permit(
+                &sem_c,
+                Duration::from_millis(50),
+                firmware_busy_error,
+                move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(())
+                },
+            )
+            .await
+        });
+
+        entered_rx.await.unwrap();
+        // Abort outer async future while blocking thread is still running.
+        h.abort();
+        let _ = h.await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Permit MUST remain pinned inside the blocking closure until it finishes!
+        let err =
+            run_blocking_with_permit(&sem, Duration::from_millis(25), firmware_busy_error, || {
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code, 503);
+        assert_eq!(err.code, "firmware_busy");
+        assert!(
+            err.headers
+                .iter()
+                .flat_map(|v| v.iter())
+                .any(|(k, v)| k.eq_ignore_ascii_case("Retry-After") && v == "1")
+        );
+
+        // Release blocking closure -> permit is returned and next call succeeds.
+        release_tx.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        run_blocking_with_permit(
+            &sem,
+            Duration::from_millis(100),
+            firmware_busy_error,
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_rejection_flood_coalesces_without_flushing_legitimate_polls_and_closes_cleanly()
+     {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-gw-unauth-audit-{}-{unique}",
+            std::process::id()
+        ));
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        for dir in [&data_dir, &state_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let probe = Arc::new(CountingVolumeProbe {
+            volume_probes: AtomicUsize::new(0),
+            available_bytes: 16 * 1024 * 1024 * 1024,
+        });
+        let paths = DataVolumePaths::new(data_dir.clone());
+        let volume = Arc::new(ExfatVolumeManager::with_probe(
+            paths.clone(),
+            VolumePolicy::relaxed_for_tests(1024 * 1024),
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        ));
+        volume.ensure_layout().unwrap();
+        let _ = volume.ensure_metadata().unwrap();
+
+        let catalog = Arc::new(BinarySessionCatalog::open(paths.clone()).unwrap());
+        let v_audit = Arc::clone(&volume);
+        let audit = Arc::new(AuditLogger::new(
+            paths.clone(),
+            AuditConfig::default(),
+            Arc::new(move || v_audit.is_mounted_and_writable()),
+        ));
+        let v_logs = Arc::clone(&volume);
+        let logs = Arc::new(LogStore::new(
+            paths,
+            Arc::new(move || v_logs.is_mounted_and_writable()),
+        ));
+        let mjpeg_hub = Arc::new(MjpegPreviewHub::new(30));
+        let capture_backend: Arc<dyn CaptureBackend> =
+            Arc::new(MockCaptureBackend::new(30, Arc::clone(&mjpeg_hub), None));
+        let coordinator = Arc::new(CaptureCoordinator::new(
+            CoordinatorConfig::default(),
+            Arc::clone(&volume),
+            Arc::clone(&catalog),
+            Arc::clone(&capture_backend),
+        ));
+
+        let dev_cfg = DeviceConfig {
+            schema: DEVICE_CONFIG_SCHEMA.to_owned(),
+            device: DeviceIdentity {
+                device_id: "rdk-x5-unauth-01".to_owned(),
+                device_label: "Miro-Ego-UNAUTH01".to_owned(),
+                hardware_fingerprint: "hw-unauth-01".to_owned(),
+            },
+            listen: ListenConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 8080,
+            },
+            storage: StorageConfig {
+                mountpoint: data_dir,
+                minimum_available_bytes: 1024 * 1024,
+                minimum_available_inodes: 1,
+            },
+            state_root: state_dir,
+            camera: CameraConfig {
+                device: PathBuf::from("/dev/video0"),
+                width: 2560,
+                height: 720,
+                fps: 30,
+                frame_decimation: 1,
+                exposure_time_absolute: None,
+                calibration_file: None,
+            },
+            recording: RecordingEncoding::default(),
+            audio: AudioConfig::default(),
+            security: SecurityConfig::Lab {
+                isolated_network: true,
+            },
+            segment_seconds: 60.0,
+        };
+        let mut backend_cfg = ProductionBackendConfig::from_device_config(dev_cfg);
+        backend_cfg.network_socket = None;
+        backend_cfg.mock_mode = true;
+
+        let backend = ProductionGatewayBackend::new(
+            backend_cfg,
+            coordinator,
+            Arc::clone(&volume),
+            catalog,
+            Arc::clone(&audit),
+            logs,
+            mjpeg_hub,
+            None,
+        );
+
+        let t0 = Instant::now();
+        // Seed an authenticated poll so a pending entry sits in `audit_coalescer.pending`.
+        let make_auth_poll = |id: &str| AuditEvent {
+            schema: miro_ego_storage::audit::API_AUDIT_EVENT_SCHEMA.to_owned(),
+            recorded_at: "2026-12-03T12:00:00Z".to_owned(),
+            request_id: id.to_owned(),
+            principal_id: Some("operator-1".to_owned()),
+            operation_id: "getCaptureStatus".to_owned(),
+            resource_id: None,
+            outcome: "allowed".to_owned(),
+        };
+        backend
+            .record_audit_durable_at_async(make_auth_poll("poll-init"), t0)
+            .await
+            .unwrap();
+        backend
+            .record_audit_durable_at_async(
+                make_auth_poll("poll-pending"),
+                t0 + Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(backend.audit_coalescer.lock().unwrap().pending.len(), 1);
+
+        // Flood 500 unauthenticated `unauthorized` and 250 `origin_forbidden` rejections inside
+        // the 30s window via the async HTTP audit path!
+        for i in 0..500_u64 {
+            backend
+                .record_audit_durable_at_async(
+                    AuditEvent {
+                        schema: miro_ego_storage::audit::API_AUDIT_EVENT_SCHEMA.to_owned(),
+                        recorded_at: "2026-12-03T12:00:02Z".to_owned(),
+                        request_id: format!("unauth-{i}"),
+                        principal_id: None,
+                        operation_id: "getDevice".to_owned(),
+                        resource_id: None,
+                        outcome: "unauthorized".to_owned(),
+                    },
+                    t0 + Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+        }
+        for i in 0..250_u64 {
+            backend
+                .record_audit_durable_at_async(
+                    AuditEvent {
+                        schema: miro_ego_storage::audit::API_AUDIT_EVENT_SCHEMA.to_owned(),
+                        recorded_at: "2026-12-03T12:00:02Z".to_owned(),
+                        request_id: format!("host-{i}"),
+                        principal_id: None,
+                        operation_id: "gatewayHost".to_owned(),
+                        resource_id: None,
+                        outcome: "origin_forbidden".to_owned(),
+                    },
+                    t0 + Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Legitimate authenticated pending poll MUST remain coalesced (unauth flood must NOT drain it!).
+        assert_eq!(backend.audit_coalescer.lock().unwrap().pending.len(), 1);
+
+        // Wait on background writer by flushing expired entries before window expiry (0 expired)
+        // and verify disk only received 3 lines (1 auth poll + 1 unauthorized + 1 origin_forbidden).
+        assert_eq!(
+            backend.flush_expired_coalesced_audit_at(t0 + Duration::from_secs(10)),
+            0
+        );
+        // Send a 0-event FIFO barrier through `audit_writer` so fire-and-forget writes land first.
+        backend.audit_writer.send_batch_sync(Vec::new()).unwrap();
+        let audit_path = audit.active_log_path();
+        let before_expiry_lines: Vec<ApiAuditEvent> = fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            before_expiry_lines.len(),
+            3,
+            "750 unauth rejections must coalesce to just 2 initial disk lines inside the 30s window"
+        );
+
+        // After 30s expiry, flush emits the 1 pending auth poll + 2 suppressed unauth summaries
+        // carrying `poll_count: Some(499)` and `poll_count: Some(249)`, all passing schema validation!
+        assert_eq!(
+            backend.flush_expired_coalesced_audit_at(t0 + Duration::from_secs(33)),
+            3
+        );
+        let after_expiry_lines: Vec<ApiAuditEvent> = fs::read_to_string(&audit_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(after_expiry_lines.len(), 6);
+        for ev in &after_expiry_lines {
+            ev.validate()
+                .expect("coalesced audit record must pass schema validation");
+        }
+        assert!(after_expiry_lines.iter().any(|ev| {
+            ev.operation_id == "getDevice"
+                && ev.outcome == "unauthorized"
+                && ev.poll_count == Some(499)
+        }));
+        assert!(after_expiry_lines.iter().any(|ev| {
+            ev.operation_id == "gatewayHost"
+                && ev.outcome == "origin_forbidden"
+                && ev.poll_count == Some(249)
+        }));
+
+        // API-11: SafeSwap `flush_all_and_close_audit` closes the active file synchronously.
+        assert!(audit.has_open_file());
+        backend.flush_all_and_close_audit();
+        assert!(!audit.has_open_file());
+
+        // Shutdown drains & joins background writer cleanly.
+        backend.shutdown_audit_writer();
+        assert!(!audit.has_open_file());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn network_status_cache_list_logs_volume_cache_and_single_pass_json_parity() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-gw-perf-caches-{}-{unique}",
+            std::process::id()
+        ));
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        let run_dir = root.join("run");
+        for dir in [&data_dir, &state_dir, &run_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+
+        let probe = Arc::new(CountingVolumeProbe {
+            volume_probes: AtomicUsize::new(0),
+            available_bytes: 16 * 1024 * 1024 * 1024,
+        });
+        let paths = DataVolumePaths::new(data_dir.clone());
+        let volume = Arc::new(ExfatVolumeManager::with_probe(
+            paths.clone(),
+            VolumePolicy::relaxed_for_tests(1024 * 1024),
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        ));
+        volume.ensure_layout().unwrap();
+        let (meta, _) = volume.ensure_metadata().unwrap();
+        fs::write(paths.logs_dir().join("daemon.log"), b"sample-log\n").unwrap();
+
+        let catalog = Arc::new(BinarySessionCatalog::open(paths.clone()).unwrap());
+        let v_audit = Arc::clone(&volume);
+        let audit = Arc::new(AuditLogger::new(
+            paths.clone(),
+            AuditConfig::default(),
+            Arc::new(move || v_audit.is_mounted_and_writable()),
+        ));
+        let v_logs = Arc::clone(&volume);
+        let logs = Arc::new(LogStore::new(
+            paths,
+            Arc::new(move || v_logs.is_mounted_and_writable()),
+        ));
+        let mjpeg_hub = Arc::new(MjpegPreviewHub::new(30));
+        let capture_backend: Arc<dyn CaptureBackend> =
+            Arc::new(MockCaptureBackend::new(30, Arc::clone(&mjpeg_hub), None));
+        let coordinator = Arc::new(CaptureCoordinator::new(
+            CoordinatorConfig::default(),
+            Arc::clone(&volume),
+            Arc::clone(&catalog),
+            Arc::clone(&capture_backend),
+        ));
+
+        let sock_path = run_dir.join("net-cache-test.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let accepts_bg = Arc::clone(&accepts);
+        let accept_thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                if let Ok((_stream, _)) = listener.accept() {
+                    accepts_bg.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+
+        let dev_cfg = DeviceConfig {
+            schema: DEVICE_CONFIG_SCHEMA.to_owned(),
+            device: DeviceIdentity {
+                device_id: "rdk-x5-perf-01".to_owned(),
+                device_label: "Miro-Ego-PERF01".to_owned(),
+                hardware_fingerprint: "hw-perf-01".to_owned(),
+            },
+            listen: ListenConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 8080,
+            },
+            storage: StorageConfig {
+                mountpoint: data_dir,
+                minimum_available_bytes: 1024 * 1024,
+                minimum_available_inodes: 1,
+            },
+            state_root: state_dir,
+            camera: CameraConfig {
+                device: PathBuf::from("/dev/video0"),
+                width: 2560,
+                height: 720,
+                fps: 30,
+                frame_decimation: 1,
+                exposure_time_absolute: None,
+                calibration_file: None,
+            },
+            recording: RecordingEncoding::default(),
+            audio: AudioConfig::default(),
+            security: SecurityConfig::Lab {
+                isolated_network: true,
+            },
+            segment_seconds: 60.0,
+        };
+        let mut backend_cfg = ProductionBackendConfig::from_device_config(dev_cfg);
+        backend_cfg.network_socket = Some(sock_path);
+        backend_cfg.run_dir = Some(run_dir);
+        backend_cfg.mock_mode = true;
+
+        let backend = ProductionGatewayBackend::new(
+            backend_cfg,
+            coordinator,
+            Arc::clone(&volume),
+            catalog,
+            audit,
+            logs,
+            mjpeg_hub,
+            None,
+        );
+
+        // 1. API-13: Repeated `network_status` / `network_status_json` within 500ms TTL hits RAM
+        //    cache (0 additional RPC accepts); invalidation forces a fresh RPC.
+        let before_net = accepts.load(Ordering::SeqCst);
+        let ns1 = backend.network_status().await.unwrap();
+        let after_first = accepts.load(Ordering::SeqCst);
+        assert_eq!(after_first, before_net + 1);
+
+        let ns2_bytes = backend.network_status_json().await.unwrap();
+        let ns2: Value = serde_json::from_slice(&ns2_bytes).unwrap();
+        assert_eq!(ns1, ns2);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            after_first,
+            "second network_status within TTL must hit RAM cache with zero RPCs"
+        );
+
+        backend.invalidate_cached_network_status();
+        let _ = backend.network_status().await.unwrap();
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            after_first + 1,
+            "invalidation must force fresh network RPC"
+        );
+
+        // 2. API-16: `list_logs` / `list_logs_json` reuses `cached_volume_id` without re-probing!
+        probe.volume_probes.store(0, Ordering::SeqCst);
+        let logs1 = backend
+            .list_logs(ListLogsQuery {
+                prefix: None,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        assert_eq!(logs1["volume_id"], meta.volume_id);
+        let probes_after_first = probe.volume_probes.load(Ordering::SeqCst);
+
+        let logs2_bytes = backend
+            .list_logs_json(ListLogsQuery {
+                prefix: None,
+                limit: 50,
+            })
+            .await
+            .unwrap();
+        let logs2: Value = serde_json::from_slice(&logs2_bytes).unwrap();
+        assert_eq!(logs2["volume_id"], meta.volume_id);
+        assert_eq!(logs2["items"], logs1["items"]);
+        // Note: `LogStore::list_logs` calls `is_mounted_and_writable()` once per call, while
+        // `resolve_cached_or_live_volume_id` reuses `cached_volume_id` (saving the extra volume
+        // inspection + `volume.json` read on every call).
+        assert!(
+            backend.cached_volume_id.lock().unwrap().is_some(),
+            "list_logs must populate and reuse cached_volume_id"
+        );
+        let probes_after_second = probe.volume_probes.load(Ordering::SeqCst);
+        assert!(
+            probes_after_second - probes_after_first < probes_after_first,
+            "cached volume_id path must perform fewer volume probes than cold path ({probes_after_first} -> {probes_after_second})"
+        );
+
+        // 3. API-14: Single-pass `*_json()` endpoints match `Value` endpoints identically.
+        let cs_val = backend.capture_status().await.unwrap();
+        let cs_json: Value =
+            serde_json::from_slice(&backend.capture_status_json().await.unwrap()).unwrap();
+        assert_eq!(cs_val["authority_epoch"], cs_json["authority_epoch"]);
+        assert_eq!(cs_val["source_revision"], cs_json["source_revision"]);
+
+        let cr_val = backend.capture_readiness().await.unwrap();
+        let cr_json: Value =
+            serde_json::from_slice(&backend.capture_readiness_json().await.unwrap()).unwrap();
+        assert_eq!(cr_val["schema"], cr_json["schema"]);
+        assert_eq!(cr_val["ready"], cr_json["ready"]);
+
+        let ls_val = backend
+            .list_sessions(ListSessionsQuery {
+                cursor: None,
+                limit: 20,
+                take_id: None,
+                include_recovery: false,
+            })
+            .await
+            .unwrap();
+        let ls_json: Value = serde_json::from_slice(
+            &backend
+                .list_sessions_json(ListSessionsQuery {
+                    cursor: None,
+                    limit: 20,
+                    take_id: None,
+                    include_recovery: false,
+                })
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ls_val, ls_json);
+
+        stop.store(true, Ordering::Release);
+        let _ = accept_thread.join();
+        backend.shutdown_audit_writer();
         fs::remove_dir_all(root).unwrap();
     }
 }

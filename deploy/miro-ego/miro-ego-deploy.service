@@ -2,7 +2,7 @@
 Description=Miro-Ego privileged firmware deployment control worker
 Requires=miro-ego-deploy.socket
 Wants=miro-ego-recover.service
-After=local-fs.target systemd-tmpfiles-setup.service miro-ego-recover.service miro-ego-deploy.socket
+After=local-fs.target systemd-tmpfiles-setup.service miro-ego-recover.service miro-ego-data-volume.service miro-ego-deploy.socket
 
 [Service]
 Type=notify
@@ -21,10 +21,20 @@ Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=90s
 UMask=0022
+NoNewPrivileges=yes
+PrivateDevices=yes
 PrivateTmp=yes
+# Do not enable ProtectSystem=strict, ProtectHome=yes, or ReadWritePaths=-/data/updates:
+# this OS-updater unit writes system units/config under /etc and /usr, supports opt-in lab
+# device-login under /home, and must not bind-mount /data/updates (which breaks SafeSwap
+# umount with EBUSY or leaves /data/updates read-only when /data mounts later).
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 ProtectClock=yes
+# Keep RestrictSUIDSGID unset: ReleaseManager::ensure_layout() and systemd-tmpfiles apply
+# setgid mode 02750 on /run/miro-ego (dir SGID fails with EPERM under RestrictSUIDSGID=yes).
 LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FSETID
+AmbientCapabilities=

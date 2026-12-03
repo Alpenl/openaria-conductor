@@ -12,9 +12,9 @@ use miro_ego_core::config::{RecordingEncoding, VideoCodec};
 use miro_ego_core::ids::{is_valid_uuid_v4, is_valid_uuid_v7, new_uuid_v4, new_uuid_v7};
 use miro_ego_core::paths::DataVolumePaths;
 use miro_ego_core::sys::fs::{
-    fstat, fsync_directory, is_exfat_or_msdos, open_directory_safe, open_readonly_safe,
-    pread_retry, read_bounded_bytes, read_bounded_json_value, renameat2_noreplace,
-    write_bytes_atomic,
+    fstat, fstatat_nofollow, fsync_directory, is_exfat_or_msdos, open_directory_safe,
+    open_readonly_safe, openat_retry, pread_retry, read_bounded_bytes, read_bounded_json_value,
+    renameat2_noreplace, write_bytes_atomic,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1086,51 +1086,178 @@ pub fn remove_control_markers(session_root: &Path) -> StorageResult<()> {
 
 /// Remove staging control markers after publish while preserving `audio/capture-clock.json`
 /// if explicitly declared in `manifest.logs`.
+///
+/// Uses a pinned `session_root` directory descriptor (`O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`)
+/// with `st_dev` verification and `openat`/`unlinkat` so a symlinked `audio/` directory can
+/// never cause unlinks outside the session directory (`STO-03`).
 pub fn remove_control_markers_with_logs(
     session_root: &Path,
     declared_log_paths: &[String],
 ) -> StorageResult<()> {
+    remove_control_markers_pinned(session_root, declared_log_paths, false)
+}
+
+/// Best-effort variant of pinned control-marker cleanup used by catalog discovery/reconciliation.
+pub(crate) fn sweep_control_markers_best_effort_pinned(
+    session_root: &Path,
+    declared_log_paths: &[String],
+) {
+    let _ = remove_control_markers_pinned(session_root, declared_log_paths, true);
+}
+
+fn remove_control_markers_pinned(
+    session_root: &Path,
+    declared_log_paths: &[String],
+    best_effort: bool,
+) -> StorageResult<()> {
+    let session_dir = match open_directory_safe(session_root) {
+        Ok(dir) => dir,
+        Err(err) if best_effort => {
+            let _ = err;
+            return Ok(());
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return Err(StorageError::integrity(
+                "unsafe_path",
+                format!("session directory must not be a symlink: {err}"),
+            ));
+        }
+        Err(err) => {
+            return Err(StorageError::io(
+                "remove_control_marker_failed",
+                "open session directory for control marker cleanup",
+                err,
+            ));
+        }
+    };
+    let root_dev = match fstat(session_dir.as_raw_fd()) {
+        Ok(st) => st.st_dev,
+        Err(_) if best_effort => return Ok(()),
+        Err(err) => {
+            return Err(StorageError::io(
+                "remove_control_marker_failed",
+                "fstat session directory for control marker cleanup",
+                err,
+            ));
+        }
+    };
+
     for marker in RECOVERY_CONTROL_FILES {
-        let path = session_root.join(marker);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
+        let res =
+            remove_pinned_control_entry(session_dir.as_raw_fd(), root_dev, marker, marker, false);
+        if !best_effort {
+            res?;
+        }
+    }
+
+    let keep_capture_clock = declared_log_paths
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(AUDIO_CAPTURE_CLOCK_REL_PATH));
+
+    let audio_c = CString::new("audio")
+        .map_err(|_| StorageError::invalid_input("invalid_path", "invalid audio directory name"))?;
+    match openat_retry(
+        session_dir.as_raw_fd(),
+        &audio_c,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    ) {
+        Ok(audio_dir) => {
+            let audio_dev_ok = match fstat(audio_dir.as_raw_fd()) {
+                Ok(st) => st.st_dev == root_dev,
+                Err(_) => false,
+            };
+            if !audio_dev_ok {
+                if !best_effort {
+                    return Err(StorageError::integrity(
+                        "cross_device_boundary",
+                        "audio directory crosses filesystem boundary",
+                    ));
+                }
+            } else {
+                for leaf in ["checkpoint.json", "checkpoint.ndjson", "checkpoint.tmp"] {
+                    let label = format!("audio/{leaf}");
+                    let res = remove_pinned_control_entry(
+                        audio_dir.as_raw_fd(),
+                        root_dev,
+                        leaf,
+                        &label,
+                        true,
+                    );
+                    if !best_effort {
+                        res?;
+                    }
+                }
+                if !keep_capture_clock {
+                    let res = remove_pinned_control_entry(
+                        audio_dir.as_raw_fd(),
+                        root_dev,
+                        "capture-clock.json",
+                        AUDIO_CAPTURE_CLOCK_REL_PATH,
+                        true,
+                    );
+                    if !best_effort {
+                        res?;
+                    }
+                }
+                sweep_stale_temps_in_pinned_dir(
+                    audio_dir.as_raw_fd(),
+                    root_dev,
+                    &session_root.join("audio"),
+                );
+                drop(audio_dir);
+                // Remove empty `audio/` directory via pinned `unlinkat(..., AT_REMOVEDIR)`.
+                let _ = unlinkat_retry(session_dir.as_raw_fd(), &audio_c, libc::AT_REMOVEDIR);
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            if !best_effort {
+                return Err(StorageError::integrity(
+                    "unsafe_path",
+                    format!("audio control directory must not be a symlink: {err}"),
+                ));
+            }
+        }
+        Err(err) => {
+            if !best_effort {
                 return Err(StorageError::io(
                     "remove_control_marker_failed",
-                    format!("remove staging control file {marker}"),
+                    "open audio directory for control marker cleanup",
                     err,
                 ));
             }
         }
     }
 
-    for marker in AUDIO_RECOVERY_CONTROL_FILES {
-        let path = session_root.join(marker);
-        remove_control_entry_if_present(&path, marker)?;
-    }
-
-    let keep_capture_clock = declared_log_paths
-        .iter()
-        .any(|p| p == AUDIO_CAPTURE_CLOCK_REL_PATH);
-    if !keep_capture_clock {
-        let clock_path = session_root.join(AUDIO_CAPTURE_CLOCK_REL_PATH);
-        remove_control_entry_if_present(&clock_path, AUDIO_CAPTURE_CLOCK_REL_PATH)?;
-    }
-
-    let _ = sweep_stale_atomic_temps(session_root);
-    let audio_dir = session_root.join("audio");
-    let _ = sweep_stale_atomic_temps(&audio_dir);
-    if audio_dir.is_dir() {
-        // Remove empty `audio/` directory if no audio/log artifacts remain; non-empty fails harmlessly.
-        let _ = fs::remove_dir(&audio_dir);
-    }
+    sweep_stale_temps_in_pinned_dir(session_dir.as_raw_fd(), root_dev, session_root);
     Ok(())
 }
 
-fn remove_control_entry_if_present(path: &Path, label: &str) -> StorageResult<()> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
+fn unlinkat_retry(dir_fd: libc::c_int, name: &CString, flags: libc::c_int) -> io::Result<()> {
+    loop {
+        // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
+        if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), flags) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn remove_pinned_control_entry(
+    dir_fd: libc::c_int,
+    root_dev: u64,
+    name: &str,
+    label: &str,
+    allow_dir_remove: bool,
+) -> StorageResult<()> {
+    let c_name = CString::new(name)
+        .map_err(|_| StorageError::invalid_input("invalid_path", "NUL byte in marker name"))?;
+    let st = match fstatat_nofollow(dir_fd, &c_name) {
+        Ok(st) => st,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => {
             return Err(StorageError::io(
@@ -1140,12 +1267,19 @@ fn remove_control_entry_if_present(path: &Path, label: &str) -> StorageResult<()
             ));
         }
     };
-    let res = if meta.is_dir() && !meta.file_type().is_symlink() {
-        fs::remove_dir(path)
+    if st.st_dev != root_dev {
+        return Err(StorageError::integrity(
+            "cross_device_boundary",
+            format!("staging control file {label} crosses filesystem boundary"),
+        ));
+    }
+    let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+    let flags = if is_dir && allow_dir_remove {
+        libc::AT_REMOVEDIR
     } else {
-        fs::remove_file(path)
+        0
     };
-    match res {
+    match unlinkat_retry(dir_fd, &c_name, flags) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(StorageError::io(
@@ -1153,6 +1287,34 @@ fn remove_control_entry_if_present(path: &Path, label: &str) -> StorageResult<()
             format!("remove staging control file {label}"),
             err,
         )),
+    }
+}
+
+fn sweep_stale_temps_in_pinned_dir(dir_fd: libc::c_int, root_dev: u64, dir_path: &Path) {
+    let Ok(entries) = fs::read_dir(dir_path) else {
+        return;
+    };
+    let mut removed = 0_usize;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !name.starts_with('.') || !name.ends_with(".tmp") || name.len() <= 5 {
+            continue;
+        }
+        let Ok(c_name) = CString::new(name.as_str()) else {
+            continue;
+        };
+        if let Ok(st) = fstatat_nofollow(dir_fd, &c_name)
+            && st.st_dev == root_dev
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && unlinkat_retry(dir_fd, &c_name, 0).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        let _ = fsync_directory(dir_path);
     }
 }
 
@@ -1517,8 +1679,7 @@ pub fn quarantine_session_directory(
 
 pub(crate) fn cleanup_empty_date_parent(recordings_root: &Path, final_root: &Path) {
     if let Some(parent) = final_root.parent() {
-        if parent != recordings_root {
-            let _ = fs::remove_dir(parent);
+        if parent != recordings_root && fs::remove_dir(parent).is_ok() {
             let _ = fsync_directory(recordings_root);
         }
     }
@@ -3361,6 +3522,9 @@ fn parse_traf_box(traf_bytes: &[u8]) -> Option<ParsedTraf> {
         };
     }
 
+    /// Hard upper bound on samples per fMP4 `trun` box (STO-01 OOM protection).
+    const MAX_FMP4_TRUN_SAMPLES: u32 = 65_536;
+
     let mut trun_parsed = None;
     for (rs, re) in find_child_box_ranges(traf_bytes, 0, traf_bytes.len(), *b"trun") {
         let trun = traf_bytes.get(rs..re)?;
@@ -3369,18 +3533,34 @@ fn parse_traf_box(traf_bytes: &[u8]) -> Option<ParsedTraf> {
         }
         let flags = u32::from_be_bytes([0, trun[1], trun[2], trun[3]]);
         let sample_count = read_be_u32(&trun[4..8])?;
+        if sample_count > MAX_FMP4_TRUN_SAMPLES {
+            return None;
+        }
         let mut off = 8_usize;
         let data_offset = if flags & 0x01 != 0 {
-            let d = read_be_i32(trun.get(off..off + 4)?)?;
-            off += 4;
+            let d = read_be_i32(trun.get(off..off.checked_add(4)?)?)?;
+            off = off.checked_add(4)?;
             i64::from(d)
         } else {
             0
         };
         if flags & 0x04 != 0 {
             off = off.checked_add(4)?;
+            if off > trun.len() {
+                return None;
+            }
         }
-        let mut sample_sizes = Vec::with_capacity((sample_count as usize).min(65536));
+        let per_sample_bytes = usize::from(flags & 0x100 != 0) * 4
+            + usize::from(flags & 0x200 != 0) * 4
+            + usize::from(flags & 0x400 != 0) * 4
+            + usize::from(flags & 0x800 != 0) * 4;
+        let required_end = (sample_count as usize)
+            .checked_mul(per_sample_bytes)
+            .and_then(|bytes| off.checked_add(bytes))?;
+        if required_end > trun.len() {
+            return None;
+        }
+        let mut sample_sizes = Vec::with_capacity(sample_count as usize);
         let mut total_duration = 0_u64;
         for _ in 0..sample_count {
             let dur = if flags & 0x100 != 0 {
@@ -3398,10 +3578,10 @@ fn parse_traf_box(traf_bytes: &[u8]) -> Option<ParsedTraf> {
                 default_size
             };
             if flags & 0x400 != 0 {
-                off = off.checked_add(4)?;
+                off += 4;
             }
             if flags & 0x800 != 0 {
-                off = off.checked_add(4)?;
+                off += 4;
             }
             total_duration = total_duration.checked_add(u64::from(dur))?;
             sample_sizes.push(sz);
@@ -3460,22 +3640,163 @@ fn build_mfra_bytes(mfra_entries: [&[(u64, u64)]; 2]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Zero-DOM serde visitor counting elements of a JSON object's `"imu"` array
+/// while still validating JSON syntax (STO-14).
+struct MettImuCounter(u64);
+
+impl<'de> serde::Deserialize<'de> for MettImuCounter {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ImuFieldCount(u64);
+        impl<'de> serde::Deserialize<'de> for ImuFieldCount {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct SeqOrIgnoreVisitor;
+                impl<'de> serde::de::Visitor<'de> for SeqOrIgnoreVisitor {
+                    type Value = ImuFieldCount;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("any JSON value")
+                    }
+
+                    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: serde::de::SeqAccess<'de>,
+                    {
+                        let mut count = 0_u64;
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                            count = count.saturating_add(1);
+                        }
+                        Ok(ImuFieldCount(count))
+                    }
+
+                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(ImuFieldCount(0))
+                    }
+                    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                        Ok(ImuFieldCount(0))
+                    }
+                    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                        Ok(ImuFieldCount(0))
+                    }
+                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(ImuFieldCount(0))
+                    }
+                    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(ImuFieldCount(0))
+                    }
+                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                        Ok(ImuFieldCount(0))
+                    }
+                    fn visit_none<E>(self) -> Result<Self::Value, E> {
+                        Ok(ImuFieldCount(0))
+                    }
+                    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: serde::de::MapAccess<'de>,
+                    {
+                        while map
+                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                            .is_some()
+                        {}
+                        Ok(ImuFieldCount(0))
+                    }
+                }
+                deserializer.deserialize_any(SeqOrIgnoreVisitor)
+            }
+        }
+
+        struct RootVisitor;
+        impl<'de> serde::de::Visitor<'de> for RootVisitor {
+            type Value = MettImuCounter;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut imu_count = 0_u64;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "imu" {
+                        imu_count = map.next_value::<ImuFieldCount>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(MettImuCounter(imu_count))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MettImuCounter(0))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MettImuCounter(0))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MettImuCounter(0))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MettImuCounter(0))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(MettImuCounter(0))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(MettImuCounter(0))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(MettImuCounter(0))
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(MettImuCounter(0))
+            }
+        }
+        deserializer.deserialize_any(RootVisitor)
+    }
+}
+
 fn scan_and_repair_partial_fmp4(
     session_mp4_path: &Path,
 ) -> StorageResult<Option<PartialFmp4RecoveryScan>> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(session_mp4_path)
         .map_err(|err| {
             StorageError::io("recovery_fmp4_open", "open session.mp4 for repair", err)
         })?;
 
-    let meta = file
-        .metadata()
-        .map_err(|err| StorageError::io("recovery_fmp4_stat", "stat session.mp4", err))?;
-    let file_len = meta.len();
+    let st = fstat(file.as_raw_fd())
+        .map_err(|err| StorageError::io("recovery_fmp4_stat", "fstat session.mp4", err))?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(StorageError::integrity(
+            "recovery_fmp4_invalid",
+            "session.mp4 must be a regular file",
+        ));
+    }
+    #[allow(clippy::useless_conversion)]
+    let nlink = u64::from(st.st_nlink);
+    if nlink != 1 {
+        return Err(StorageError::integrity(
+            "recovery_fmp4_invalid",
+            "session.mp4 must not have hardlinks",
+        ));
+    }
+    let file_len = u64::try_from(st.st_size).map_err(|_| {
+        StorageError::integrity("recovery_fmp4_invalid", "negative session.mp4 size")
+    })?;
     if file_len < 16 {
         return Ok(None);
     }
@@ -3515,6 +3836,8 @@ fn scan_and_repair_partial_fmp4(
     let mut imu_sample_count = 0_u64;
     let mut track1_mfra: Vec<(u64, u64)> = Vec::new();
     let mut track2_mfra: Vec<(u64, u64)> = Vec::new();
+    let mut moof_bytes: Vec<u8> = Vec::new();
+    let mut mett_batch_buf: Vec<u8> = Vec::new();
 
     while pos < file_len {
         let Some(moof_hdr) = read_box_header_at(&file, pos, file_len)? else {
@@ -3547,10 +3870,10 @@ fn scan_and_repair_partial_fmp4(
         else {
             break;
         };
-        let mut moof_bytes = vec![0_u8; moof_payload_len];
+        moof_bytes.resize(moof_payload_len, 0);
         read_at_exact(
             &file,
-            &mut moof_bytes,
+            &mut moof_bytes[..moof_payload_len],
             pos + moof_hdr.header_size,
             "read moof box",
         )?;
@@ -3608,14 +3931,17 @@ fn scan_and_repair_partial_fmp4(
                 payload_bounds_ok = false;
                 break;
             };
-            let Ok(mut cur) = u64::try_from(start_i128) else {
+            let Ok(start_off) = u64::try_from(start_i128) else {
                 payload_bounds_ok = false;
                 break;
             };
-            if cur < mdat_payload_start {
+            if start_off < mdat_payload_start {
                 payload_bounds_ok = false;
                 break;
             }
+
+            // Validate every sample's bounds first.
+            let mut cur = start_off;
             for &sz in &tr.sample_sizes {
                 let Some(sample_end) = cur.checked_add(u64::from(sz)) else {
                     payload_bounds_ok = false;
@@ -3631,17 +3957,57 @@ fn scan_and_repair_partial_fmp4(
                         payload_bounds_ok = false;
                         break;
                     }
-                    let mut sample_buf = vec![0_u8; s_len];
-                    read_at_exact(&file, &mut sample_buf, cur, "read mett metadata sample")?;
-                    let Ok(val) = serde_json::from_slice::<Value>(&sample_buf) else {
-                        payload_bounds_ok = false;
-                        break;
-                    };
-                    if let Some(arr) = val.get("imu").and_then(Value::as_array) {
-                        frag_imu_count = frag_imu_count.saturating_add(arr.len() as u64);
-                    }
                 }
                 cur = sample_end;
+            }
+            if !payload_bounds_ok {
+                break;
+            }
+
+            // Batch-read contiguous `mett` metadata samples in bounded chunks using a single
+            // reused buffer and zero-DOM deserialization (STO-14).
+            if tr.track_id == layout.meta_track_id && !tr.sample_sizes.is_empty() {
+                const METT_BATCH_CAP_BYTES: usize = 4 * 1024 * 1024;
+                let mut sample_idx = 0_usize;
+                let mut batch_off = start_off;
+                while sample_idx < tr.sample_sizes.len() {
+                    let mut batch_end_idx = sample_idx;
+                    let mut batch_bytes = 0_usize;
+                    while batch_end_idx < tr.sample_sizes.len() {
+                        let s_len = tr.sample_sizes[batch_end_idx] as usize;
+                        if batch_bytes > 0
+                            && batch_bytes.saturating_add(s_len) > METT_BATCH_CAP_BYTES
+                        {
+                            break;
+                        }
+                        batch_bytes = batch_bytes.saturating_add(s_len);
+                        batch_end_idx += 1;
+                    }
+                    mett_batch_buf.resize(batch_bytes, 0);
+                    read_at_exact(
+                        &file,
+                        &mut mett_batch_buf[..batch_bytes],
+                        batch_off,
+                        "read mett metadata batch",
+                    )?;
+                    let mut rel = 0_usize;
+                    for &sz in &tr.sample_sizes[sample_idx..batch_end_idx] {
+                        let s_len = sz as usize;
+                        let Ok(parsed) = serde_json::from_slice::<MettImuCounter>(
+                            &mett_batch_buf[rel..rel + s_len],
+                        ) else {
+                            payload_bounds_ok = false;
+                            break;
+                        };
+                        frag_imu_count = frag_imu_count.saturating_add(parsed.0);
+                        rel += s_len;
+                    }
+                    if !payload_bounds_ok {
+                        break;
+                    }
+                    batch_off = batch_off.saturating_add(batch_bytes as u64);
+                    sample_idx = batch_end_idx;
+                }
             }
             if !payload_bounds_ok {
                 break;

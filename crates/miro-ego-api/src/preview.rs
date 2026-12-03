@@ -20,6 +20,20 @@ pub const MJPEG_CONTENT_TYPE: &str = "multipart/x-mixed-replace; boundary=miro-e
 pub struct PreviewFrame {
     pub sequence: u64,
     pub jpeg: Arc<Bytes>,
+    /// Pre-built continuation boundary header `"\r\n--miro-ego-preview\r\nContent-Type: image/jpeg\r\nContent-Length: <len>\r\n\r\n"`.
+    /// First part slices `[2..]`; subsequent parts emit the full buffer to terminate the prior frame
+    /// without a separate 2-byte `\r\n` chunk.
+    part_header: Bytes,
+}
+
+impl PreviewFrame {
+    fn first_part_header(&self) -> Bytes {
+        self.part_header.slice(2..)
+    }
+
+    fn continuation_part_header(&self) -> Bytes {
+        self.part_header.clone()
+    }
 }
 
 const PREVIEW_DEMAND_HOLD: Duration = Duration::from_secs(5);
@@ -112,10 +126,12 @@ impl MjpegPreviewHub {
         if jpeg.is_empty() {
             return Err(ApiError::bad_request("preview JPEG must be non-empty"));
         }
+        let part_header = encode_mjpeg_continuation_header(jpeg.len());
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let frame = PreviewFrame {
             sequence: seq,
             jpeg: Arc::new(jpeg),
+            part_header,
         };
         self.tx.send_replace(Some(frame));
         Ok(seq)
@@ -136,14 +152,18 @@ impl MjpegPreviewHub {
 
 const MJPEG_PART_TRAILER: Bytes = Bytes::from_static(b"\r\n");
 
-/// Format only the multipart MJPEG part header for a JPEG payload of `jpeg_len` bytes.
-pub fn encode_mjpeg_part_header(jpeg_len: usize) -> Bytes {
+fn encode_mjpeg_continuation_header(jpeg_len: usize) -> Bytes {
     let mut buf = BytesMut::with_capacity(96);
     let _ = write!(
         buf,
-        "--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {jpeg_len}\r\n\r\n"
+        "\r\n--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {jpeg_len}\r\n\r\n"
     );
     buf.freeze()
+}
+
+/// Format only the multipart MJPEG part header for a JPEG payload of `jpeg_len` bytes.
+pub fn encode_mjpeg_part_header(jpeg_len: usize) -> Bytes {
+    encode_mjpeg_continuation_header(jpeg_len).slice(2..)
 }
 
 /// Format one multipart MJPEG part as 3 zero-copy `Bytes` chunks (`header`, `jpeg`, `"\r\n"`),
@@ -174,95 +194,145 @@ fn advance_mjpeg_pace_deadline(
     (next_allowed + min_period).max(now)
 }
 
-async fn send_mjpeg_frame_chunks(
-    tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-    jpeg: &Bytes,
-) -> bool {
-    for chunk in encode_mjpeg_part_chunks(jpeg) {
-        tokio::select! {
-            biased;
-            _ = crate::sse::wait_for_shutdown(shutdown_rx) => return false,
-            res = tx.send(Ok(chunk)) => {
-                if res.is_err() {
-                    return false;
-                }
-            }
-        }
-    }
-    true
+enum MjpegStreamStep {
+    EmitHeader { header: Bytes, jpeg: Bytes },
+    EmitJpeg(Bytes),
+    AwaitNext,
 }
 
-/// Build an async zero-copy MJPEG `multipart/x-mixed-replace` stream.
+struct MjpegStreamState {
+    _permit: OwnedSemaphorePermit,
+    _viewer_guard: MjpegViewerGuard,
+    rx: watch::Receiver<Option<PreviewFrame>>,
+    shutdown_rx: watch::Receiver<bool>,
+    min_period: Duration,
+    next_allowed: tokio::time::Instant,
+    last_seq: u64,
+    step: MjpegStreamStep,
+}
+
+/// Build an async zero-copy MJPEG `multipart/x-mixed-replace` stream directly from the
+/// `watch::Receiver` (no extra Tokio task, no intermediate `mpsc::channel`, and 2 zero-copy
+/// chunks per frame with `\r\n` folded onto each subsequent part header).
 ///
-/// Holds the preview concurrency `permit` until the viewer disconnects, `shutdown_rx` triggers,
-/// or the stream ends.
+/// Holds the preview concurrency `permit` and viewer count guard until the viewer disconnects,
+/// `shutdown_rx` triggers, or the stream ends.
 pub fn mjpeg_stream_body(
     hub: Arc<MjpegPreviewHub>,
     requested_fps: Option<u32>,
     initial_frame: PreviewFrame,
     permit: OwnedSemaphorePermit,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> axum::body::Body {
     let effective_fps = requested_fps
         .map(|f| f.clamp(1, hub.max_fps()))
         .unwrap_or_else(|| hub.max_fps());
     let min_period = Duration::from_secs_f64(1.0 / f64::from(effective_fps));
-    let mut rx = hub.subscribe();
+    let rx = hub.subscribe();
     let viewer_guard = MjpegViewerGuard::new(Arc::clone(&hub));
-    // 3 slots holds 1 live frame x 3 zero-copy chunks (`header`, `jpeg`, `"\r\n"`), preventing
-    // stale frame accumulation and multi-frame lag over slow Wi-Fi while watch drops older frames.
-    let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(3);
+    let initial_state = MjpegStreamState {
+        _permit: permit,
+        _viewer_guard: viewer_guard,
+        rx,
+        shutdown_rx,
+        min_period,
+        next_allowed: tokio::time::Instant::now() + min_period,
+        last_seq: initial_frame.sequence,
+        step: MjpegStreamStep::EmitHeader {
+            header: initial_frame.first_part_header(),
+            jpeg: (*initial_frame.jpeg).clone(),
+        },
+    };
 
-    tokio::spawn(async move {
-        let _permit = permit;
-        let _viewer_guard = viewer_guard;
-        let mut last_seq = initial_frame.sequence;
-        let mut next_allowed = tokio::time::Instant::now() + min_period;
-        if !send_mjpeg_frame_chunks(&tx, &mut shutdown_rx, initial_frame.jpeg.as_ref()).await {
-            return;
+    let stream = futures_util::stream::unfold(initial_state, |mut state| async move {
+        if *state.shutdown_rx.borrow_and_update() {
+            return None;
+        }
+        match std::mem::replace(&mut state.step, MjpegStreamStep::AwaitNext) {
+            MjpegStreamStep::EmitHeader { header, jpeg } => {
+                state.step = MjpegStreamStep::EmitJpeg(jpeg);
+                return Some((Ok::<Bytes, std::io::Error>(header), state));
+            }
+            MjpegStreamStep::EmitJpeg(jpeg) => {
+                return Some((Ok::<Bytes, std::io::Error>(jpeg), state));
+            }
+            MjpegStreamStep::AwaitNext => {}
         }
 
         loop {
-            tokio::select! {
-                biased;
-                _ = crate::sse::wait_for_shutdown(&mut shutdown_rx) => return,
-                _ = tx.closed() => return,
-                changed = rx.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                    let now = tokio::time::Instant::now();
-                    if now < next_allowed {
-                        tokio::select! {
-                            biased;
-                            _ = crate::sse::wait_for_shutdown(&mut shutdown_rx) => return,
-                            _ = tx.closed() => return,
-                            _ = tokio::time::sleep_until(next_allowed) => {}
+            let maybe_newer = state
+                .rx
+                .borrow_and_update()
+                .clone()
+                .filter(|f| f.sequence != state.last_seq);
+            let frame = if let Some(f) = maybe_newer {
+                f
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = crate::sse::wait_for_shutdown(&mut state.shutdown_rx) => return None,
+                    changed = state.rx.changed() => {
+                        if changed.is_err() {
+                            return None;
                         }
                     }
-                    let maybe_frame = rx.borrow_and_update().clone();
-                    let Some(frame) = maybe_frame else {
-                        continue;
-                    };
-                    if frame.sequence == last_seq {
-                        continue;
-                    }
-                    last_seq = frame.sequence;
-                    next_allowed = advance_mjpeg_pace_deadline(
-                        next_allowed,
-                        min_period,
-                        tokio::time::Instant::now(),
-                    );
-                    if !send_mjpeg_frame_chunks(&tx, &mut shutdown_rx, frame.jpeg.as_ref()).await {
-                        return;
+                }
+                let now = tokio::time::Instant::now();
+                if now < state.next_allowed {
+                    tokio::select! {
+                        biased;
+                        _ = crate::sse::wait_for_shutdown(&mut state.shutdown_rx) => return None,
+                        _ = tokio::time::sleep_until(state.next_allowed) => {}
                     }
                 }
+                let Some(f) = state.rx.borrow_and_update().clone() else {
+                    continue;
+                };
+                if f.sequence == state.last_seq {
+                    continue;
+                }
+                f
+            };
+
+            let now = tokio::time::Instant::now();
+            if now < state.next_allowed {
+                tokio::select! {
+                    biased;
+                    _ = crate::sse::wait_for_shutdown(&mut state.shutdown_rx) => return None,
+                    _ = tokio::time::sleep_until(state.next_allowed) => {}
+                }
+                let Some(freshed) = state.rx.borrow_and_update().clone() else {
+                    continue;
+                };
+                if freshed.sequence == state.last_seq {
+                    continue;
+                }
+                state.last_seq = freshed.sequence;
+                state.next_allowed = advance_mjpeg_pace_deadline(
+                    state.next_allowed,
+                    state.min_period,
+                    tokio::time::Instant::now(),
+                );
+                let header = freshed.continuation_part_header();
+                let jpeg = (*freshed.jpeg).clone();
+                state.step = MjpegStreamStep::EmitJpeg(jpeg);
+                return Some((Ok::<Bytes, std::io::Error>(header), state));
             }
+
+            state.last_seq = frame.sequence;
+            state.next_allowed = advance_mjpeg_pace_deadline(
+                state.next_allowed,
+                state.min_period,
+                tokio::time::Instant::now(),
+            );
+            let header = frame.continuation_part_header();
+            let jpeg = (*frame.jpeg).clone();
+            state.step = MjpegStreamStep::EmitJpeg(jpeg);
+            return Some((Ok::<Bytes, std::io::Error>(header), state));
         }
     });
 
-    axum::body::Body::from_stream(PreviewByteStream(out_rx))
+    axum::body::Body::from_stream(stream)
 }
 
 const MAX_H264_GOP_FRAGMENTS: usize = 120;
@@ -484,6 +554,7 @@ pub fn h264_stream_body_with_gop(
                 }
             }
         }
+        let mut awaiting_keyframe = gop_fragments.is_empty();
         for gop_frag in gop_fragments {
             let chunk = (*gop_frag).clone();
             tokio::select! {
@@ -496,7 +567,6 @@ pub fn h264_stream_body_with_gop(
                 }
             }
         }
-        let mut awaiting_keyframe = false;
         loop {
             tokio::select! {
                 biased;
@@ -644,20 +714,13 @@ mod tests {
         let body = mjpeg_stream_body(Arc::clone(&hub), Some(60), initial, permit, shutdown_rx);
         let mut stream = body.into_data_stream();
 
-        // Initial frame must arrive as 3 zero-copy chunks with identical wire bytes.
+        // Initial frame arrives as 2 zero-copy chunks (`header`, `jpeg`), avoiding a tiny 2-byte `\r\n` trailer.
         let h1 = stream.next().await.unwrap().unwrap();
         let p1 = stream.next().await.unwrap().unwrap();
-        let t1 = stream.next().await.unwrap().unwrap();
         assert_eq!(p1.as_ptr(), ptr1, "initial JPEG chunk must be zero-copy");
         assert_eq!(p1.len(), len1);
-        assert_eq!(t1.as_ref(), b"\r\n");
-        let mut wire1 = Vec::new();
-        wire1.extend_from_slice(&h1);
-        wire1.extend_from_slice(&p1);
-        wire1.extend_from_slice(&t1);
-        assert_eq!(wire1.as_slice(), expected1.as_ref());
 
-        // Subsequent live frame also reuses backing Bytes pointer with zero allocation/copy.
+        // Subsequent live frame prepends `\r\n` to its boundary header and reuses backing JPEG pointer zero-copy.
         let mut raw2 = vec![0xcd_u8; 8192];
         raw2[0] = 0xff;
         raw2[1] = 0xd8;
@@ -671,15 +734,24 @@ mod tests {
 
         let h2 = stream.next().await.unwrap().unwrap();
         let p2 = stream.next().await.unwrap().unwrap();
-        let t2 = stream.next().await.unwrap().unwrap();
+        assert!(
+            h2.starts_with(b"\r\n--miro-ego-preview\r\n"),
+            "continuation header must fold prior part CRLF"
+        );
         assert_eq!(p2.as_ptr(), ptr2, "live JPEG chunk must be zero-copy");
         assert_eq!(p2.len(), len2);
-        assert_eq!(t2.as_ref(), b"\r\n");
-        let mut wire2 = Vec::new();
-        wire2.extend_from_slice(&h2);
-        wire2.extend_from_slice(&p2);
-        wire2.extend_from_slice(&t2);
-        assert_eq!(wire2.as_slice(), expected2.as_ref());
+
+        // Concatenated wire bytes match exact multipart/x-mixed-replace framing.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&h1);
+        wire.extend_from_slice(&p1);
+        wire.extend_from_slice(&h2);
+        wire.extend_from_slice(&p2);
+        wire.extend_from_slice(b"\r\n");
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&expected1);
+        expected.extend_from_slice(&expected2);
+        assert_eq!(wire, expected);
 
         let _ = shutdown_tx.send(true);
     }

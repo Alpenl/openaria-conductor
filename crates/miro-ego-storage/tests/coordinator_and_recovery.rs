@@ -1,5 +1,5 @@
 use miro_ego_core::ids::{new_uuid_v4, new_uuid_v7};
-use miro_ego_core::paths::DataVolumePaths;
+use miro_ego_core::paths::{DataVolumePaths, RECORDING_VOLUME_LABEL};
 use miro_ego_core::schema_validation::SchemaValidator;
 use miro_ego_storage::artifact_io::open_manifest;
 use miro_ego_storage::catalog::BinarySessionCatalog;
@@ -14,7 +14,9 @@ use miro_ego_storage::coordinator::{
 };
 use miro_ego_storage::recovery::{RecoveryDefaults, RecoveryItemOutcome, StagingRecoveryManager};
 use miro_ego_storage::util::sha256_hex;
-use miro_ego_storage::volume::{ExfatVolumeManager, FsCapacity, VolumePolicy, VolumeProbe};
+use miro_ego_storage::volume::{
+    ExfatVolumeManager, FsCapacity, PhysicalVolumeIdentity, VolumePolicy, VolumeProbe,
+};
 use miro_ego_storage::{
     RecoveryManager, SessionCatalog, StorageError, StorageResult, VolumeManager,
 };
@@ -132,6 +134,18 @@ impl VolumeProbe for DynamicProbe {
 
     fn probe_system(&self, _state_root: &Path) -> io::Result<(u64, u64)> {
         Ok((4 * 1024 * 1024 * 1024, 100_000))
+    }
+
+    fn probe_physical_identity(
+        &self,
+        _mountpoint: &Path,
+        _device_id: u64,
+    ) -> PhysicalVolumeIdentity {
+        PhysicalVolumeIdentity {
+            label: Some(RECORDING_VOLUME_LABEL.to_owned()),
+            uuid: None,
+            partuuid: None,
+        }
     }
 }
 

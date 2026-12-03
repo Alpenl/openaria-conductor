@@ -942,6 +942,7 @@ fn run_serve(args: ServeArgs) -> Result<(), String> {
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .max_blocking_threads(40)
         .enable_all()
         .build()
         .map_err(|err| format!("failed to build tokio runtime: {err}"))?;
@@ -1401,6 +1402,9 @@ pub fn build_network_controller_config(
             SecurityConfig::Customer { .. } => MdnsScheme::Https,
             SecurityConfig::Lab { .. } => MdnsScheme::Http,
         };
+        if !cfg.device.device_label.trim().is_empty() {
+            ctrl_cfg = ctrl_cfg.with_device_label(cfg.device.device_label.clone());
+        }
     }
     ctrl_cfg.avahi_dir = match avahi_dir_override {
         Some(dir) => Some(dir),
@@ -1986,7 +1990,7 @@ pub fn validate_session_dir(session_dir: &Path) -> Result<Value, String> {
                     )
                 })?;
         if schema_name == "miro-ego.device-session.v2" && desc.role == "media.session" {
-            validate_fmp4_box_structure(&canonical_dir.join(&desc.path))?;
+            validate_fmp4_box_structure(verified.file(), &desc.path)?;
         }
         total_bytes = total_bytes.saturating_add(verified.descriptor.bytes);
         verified_artifacts.push(json!({
@@ -2008,14 +2012,12 @@ pub fn validate_session_dir(session_dir: &Path) -> Result<Value, String> {
     }))
 }
 
-fn validate_fmp4_box_structure(path: &Path) -> Result<(), String> {
+fn validate_fmp4_box_structure(mut file: &fs::File, display_path: &str) -> Result<(), String> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut file =
-        fs::File::open(path).map_err(|err| format!("failed to open {}: {err}", path.display()))?;
     let file_len = file
         .metadata()
-        .map_err(|err| format!("failed to stat {}: {err}", path.display()))?
+        .map_err(|err| format!("failed to stat {display_path}: {err}"))?
         .len();
     let mut pos = 0_u64;
     let mut saw_ftyp = false;
@@ -2025,16 +2027,16 @@ fn validate_fmp4_box_structure(path: &Path) -> Result<(), String> {
 
     while pos.saturating_add(8) <= file_len {
         file.seek(SeekFrom::Start(pos))
-            .map_err(|err| format!("seek {} box: {err}", path.display()))?;
+            .map_err(|err| format!("seek {display_path} box: {err}"))?;
         let mut hdr = [0_u8; 8];
         file.read_exact(&mut hdr)
-            .map_err(|err| format!("read {} box header: {err}", path.display()))?;
+            .map_err(|err| format!("read {display_path} box header: {err}"))?;
         let sz32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let tag = [hdr[4], hdr[5], hdr[6], hdr[7]];
         let (hdr_len, total_size) = if sz32 == 1 {
             let mut ext = [0_u8; 8];
             file.read_exact(&mut ext)
-                .map_err(|err| format!("read {} ext box size: {err}", path.display()))?;
+                .map_err(|err| format!("read {display_path} ext box size: {err}"))?;
             (16_u64, u64::from_be_bytes(ext))
         } else if sz32 == 0 {
             (8_u64, file_len - pos)
@@ -2042,10 +2044,10 @@ fn validate_fmp4_box_structure(path: &Path) -> Result<(), String> {
             (8_u64, u64::from(sz32))
         };
         if total_size < hdr_len || pos.saturating_add(total_size) > file_len {
-            return Err(format!("truncated ISO-BMFF box in {}", path.display()));
+            return Err(format!("truncated ISO-BMFF box in {display_path}"));
         }
         if pos == 0 && &tag != b"ftyp" {
-            return Err(format!("{} does not start with ftyp box", path.display()));
+            return Err(format!("{display_path} does not start with ftyp box"));
         }
         match &tag {
             b"ftyp" => saw_ftyp = true,
@@ -2059,8 +2061,7 @@ fn validate_fmp4_box_structure(path: &Path) -> Result<(), String> {
 
     if pos != file_len || !saw_ftyp || !saw_moov || !saw_moof || !saw_mdat {
         return Err(format!(
-            "{} missing required fMP4 boxes (ftyp={saw_ftyp}, moov={saw_moov}, moof={saw_moof}, mdat={saw_mdat})",
-            path.display()
+            "{display_path} missing required fMP4 boxes (ftyp={saw_ftyp}, moov={saw_moov}, moof={saw_moof}, mdat={saw_mdat})"
         ));
     }
     Ok(())
@@ -2417,6 +2418,41 @@ mod tests {
             let n2 = rx_abs.recv(&mut buf).unwrap();
             assert_eq!(&buf[..n2], b"READY=1");
         }
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn validate_fmp4_box_structure_reads_pinned_fd_without_reopening_path() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-fmp4-fd-test-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fmp4_path = dir.join("session.mp4");
+        let mut valid_fmp4 = Vec::new();
+        for tag in [b"ftyp", b"moov", b"moof", b"mdat"] {
+            valid_fmp4.extend_from_slice(&8_u32.to_be_bytes());
+            valid_fmp4.extend_from_slice(tag);
+        }
+        fs::write(&fmp4_path, &valid_fmp4).unwrap();
+
+        // Pin the verified file descriptor, then unlink & replace the directory entry with garbage
+        // to prove `validate_fmp4_box_structure` reads strictly from the pinned fd (API-06).
+        let pinned_file = fs::File::open(&fmp4_path).unwrap();
+        fs::remove_file(&fmp4_path).unwrap();
+        fs::write(&fmp4_path, b"not-an-fmp4-after-swap").unwrap();
+
+        validate_fmp4_box_structure(&pinned_file, "session.mp4")
+            .expect("pinned fd must validate original fMP4 bytes even after path replacement");
+
+        // Conversely, an open fd pointing at garbage must be rejected.
+        let swapped_file = fs::File::open(&fmp4_path).unwrap();
+        assert!(validate_fmp4_box_structure(&swapped_file, "session.mp4").is_err());
 
         fs::remove_dir_all(dir).unwrap();
     }

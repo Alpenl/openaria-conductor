@@ -58,7 +58,7 @@ impl ShmEncoderCaptureBackend {
         let _ = mjpeg_hub.publish(Bytes::from_static(SYNTHETIC_JPEG_FRAME));
         if let Some(hub) = &h264_hub {
             hub.set_init_segment_blocking(Bytes::from_static(SYNTHETIC_FMP4_INIT));
-            let _ = hub.publish_fragment(Bytes::from_static(SYNTHETIC_FMP4_MOOF));
+            let _ = hub.publish_keyframe_fragment(Bytes::from_static(SYNTHETIC_FMP4_MOOF));
         }
         let seg_frames = segment_frames.max(1);
         Self {
@@ -284,7 +284,8 @@ impl CaptureBackend for ShmEncoderCaptureBackend {
 
                     let _ = mjpeg_hub.publish(Bytes::from_static(SYNTHETIC_JPEG_FRAME));
                     if let Some(ref hub) = h264_hub {
-                        let _ = hub.publish_fragment(Bytes::from_static(SYNTHETIC_FMP4_MOOF));
+                        let _ =
+                            hub.publish_keyframe_fragment(Bytes::from_static(SYNTHETIC_FMP4_MOOF));
                     }
 
                     seq = seq.saturating_add(1);
@@ -411,7 +412,7 @@ impl MockCaptureBackend {
         let _ = mjpeg_hub.publish(Bytes::from_static(SYNTHETIC_JPEG_FRAME));
         if let Some(hub) = &h264_hub {
             hub.set_init_segment_blocking(Bytes::from_static(SYNTHETIC_FMP4_INIT));
-            let _ = hub.publish_fragment(Bytes::from_static(SYNTHETIC_FMP4_MOOF));
+            let _ = hub.publish_keyframe_fragment(Bytes::from_static(SYNTHETIC_FMP4_MOOF));
         }
         Self {
             fps: fps.max(1),
@@ -487,7 +488,7 @@ impl ActiveCaptureHandle for MockActiveHandle {
             .mjpeg_hub
             .publish(Bytes::from_static(SYNTHETIC_JPEG_FRAME));
         if let Some(hub) = &self.h264_hub {
-            let _ = hub.publish_fragment(Bytes::from_static(SYNTHETIC_FMP4_MOOF));
+            let _ = hub.publish_keyframe_fragment(Bytes::from_static(SYNTHETIC_FMP4_MOOF));
         }
 
         let now_ns = monotonic_ns().unwrap_or(self.started_monotonic_ns);

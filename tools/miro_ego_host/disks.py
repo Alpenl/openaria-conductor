@@ -7,6 +7,7 @@ enforces strict Linux whole-disk-to-partition matching, and streams SHA-256 dige
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -22,8 +23,38 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 BLOCK = 4 * 1024 * 1024
+_ZERO_BLOCK = bytes(BLOCK)
+_ZERO_VIEW = memoryview(_ZERO_BLOCK)
 MIN_FLASH_CARD_BYTES = 8 * 1024**3
 MAX_FLASH_CARD_BYTES = 512 * 1024**3
+
+_WINDOWS_PROBE_DISK_SCRIPT = (
+    "$p = $env:MIRO_EGO_PROBE_PATH; "
+    "$d = $env:MIRO_EGO_PROBE_DRIVE; "
+    "$item = Get-Item -LiteralPath $p -Force; "
+    "$full = $item.FullName.TrimEnd('\\') + '\\'; "
+    "$matches_ap = @(Get-Partition -ErrorAction SilentlyContinue "
+    "| Where-Object { $_.AccessPaths } "
+    "| ForEach-Object { "
+    "$part = $_; "
+    "foreach ($ap in $part.AccessPaths) { "
+    "if ($ap -and $ap -notlike '\\\\?\\Volume*') { "
+    "$norm = $ap.TrimEnd('\\') + '\\'; "
+    "if ($full.StartsWith($norm, [System.StringComparison]::OrdinalIgnoreCase)) { "
+    "[PSCustomObject]@{ Len = $norm.Length; DiskNumber = $part.DiskNumber } "
+    "} } } }); "
+    "$nums = @(); "
+    "if ($matches_ap.Count -gt 0) { "
+    "$maxLen = ($matches_ap | Measure-Object -Property Len -Maximum).Maximum; "
+    "$nums = @($matches_ap | Where-Object { $_.Len -eq $maxLen } "
+    "| Select-Object -ExpandProperty DiskNumber); "
+    "} else { "
+    "$nums = @(Get-Partition -DriveLetter $d -ErrorAction SilentlyContinue "
+    "| Select-Object -ExpandProperty DiskNumber); "
+    "} "
+    "ConvertTo-Json -Compress -InputObject "
+    "@($nums | Where-Object { $null -ne $_ } | Select-Object -Unique)"
+)
 
 _LINUX_PROTECTED_MOUNTS = frozenset(
     {
@@ -49,19 +80,25 @@ class Disk:
     model: str
 
 
-def run(*args: str) -> bytes:
+def run(*args: str, env: dict[str, str] | None = None) -> bytes:
     """Execute a host inspection/unmount command and return raw stdout."""
-    return subprocess.check_output(args)
+    if env is None:
+        return subprocess.check_output(args)
+    return subprocess.check_output(args, env={**os.environ, **env})
 
 
-def powershell(script: str) -> bytes:
-    """Execute a non-interactive PowerShell snippet with Stop error policy."""
+def powershell(script: str, *, env: dict[str, str] | None = None) -> bytes:
+    """Execute a non-interactive PowerShell snippet via UTF-16LE -EncodedCommand."""
+    encoded = base64.b64encode(
+        ("$ErrorActionPreference='Stop'; " + script).encode("utf-16-le")
+    ).decode("ascii")
     return run(
         "powershell.exe",
         "-NoProfile",
         "-NonInteractive",
-        "-Command",
-        "$ErrorActionPreference='Stop'; " + script,
+        "-EncodedCommand",
+        encoded,
+        env=env,
     )
 
 
@@ -536,34 +573,12 @@ def check_path_not_on_disk(disk_path: str, target_path: Path, *, message: str) -
         drive = probe.drive.removeprefix("\\\\?\\")
         if not re.fullmatch(r"[A-Za-z]:", drive):
             raise RuntimeError("Choose a local fixed drive")
-        escaped = str(probe).replace("'", "''")
-        ps_script = (
-            f"$p = '{escaped}'; "
-            "$item = Get-Item -LiteralPath $p -Force; "
-            "$full = $item.FullName.TrimEnd('\\') + '\\'; "
-            "$matches_ap = @(Get-Partition -ErrorAction SilentlyContinue "
-            "| Where-Object { $_.AccessPaths } "
-            "| ForEach-Object { "
-            "$part = $_; "
-            "foreach ($ap in $part.AccessPaths) { "
-            "if ($ap -and $ap -notlike '\\\\?\\Volume*') { "
-            "$norm = $ap.TrimEnd('\\') + '\\'; "
-            "if ($full.StartsWith($norm, [System.StringComparison]::OrdinalIgnoreCase)) { "
-            "[PSCustomObject]@{ Len = $norm.Length; DiskNumber = $part.DiskNumber } "
-            "} } } }); "
-            "$nums = @(); "
-            "if ($matches_ap.Count -gt 0) { "
-            "$maxLen = ($matches_ap | Measure-Object -Property Len -Maximum).Maximum; "
-            "$nums = @($matches_ap | Where-Object { $_.Len -eq $maxLen } "
-            "| Select-Object -ExpandProperty DiskNumber); "
-            "} else { "
-            f"$nums = @(Get-Partition -DriveLetter '{drive[0]}' -ErrorAction SilentlyContinue "
-            "| Select-Object -ExpandProperty DiskNumber); "
-            "} "
-            "ConvertTo-Json -Compress -InputObject "
-            "@($nums | Where-Object { $null -ne $_ } | Select-Object -Unique)"
+        disk_numbers = _parse_windows_disk_numbers(
+            powershell(
+                _WINDOWS_PROBE_DISK_SCRIPT,
+                env={"MIRO_EGO_PROBE_PATH": str(probe), "MIRO_EGO_PROBE_DRIVE": drive[0]},
+            )
         )
-        disk_numbers = _parse_windows_disk_numbers(powershell(ps_script))
         if int(disk_path.removeprefix(r"\\.\PhysicalDrive")) in disk_numbers:
             raise RuntimeError(message)
 
@@ -578,22 +593,37 @@ def transfer(
     src: BinaryIO | None,
     size: int,
     progress: Callable[[int, int], None],
+    *,
+    expected_sha256: str | None = None,
 ) -> None:
     """Write *size* bytes from *src* (or zeros when *src* is None) to *dst* and fsync."""
+    hasher = hashlib.sha256() if (src is not None and expected_sha256 is not None) else None
     done = 0
     while done < size:
         count = min(BLOCK, size - done)
-        data = src.read(count) if src is not None else bytes(count)
-        if len(data) != count:
-            raise RuntimeError("Short input read")
+        if src is not None:
+            data: bytes | memoryview = src.read(count)
+            if len(data) != count:
+                raise RuntimeError("Short input read")
+            if hasher is not None:
+                hasher.update(data)
+        else:
+            data = _ZERO_BLOCK if count == BLOCK else _ZERO_VIEW[:count]
+        view = data if isinstance(data, memoryview) else memoryview(data)
         offset = 0
         while offset < count:
-            written = dst.write(data[offset:])
+            written = dst.write(view[offset:] if offset else data)
             if not written:
                 raise RuntimeError("Short disk write")
             offset += written
         done += count
         progress(done, size)
+    if (
+        hasher is not None
+        and expected_sha256 is not None
+        and hasher.hexdigest() != expected_sha256.lower()
+    ):
+        raise RuntimeError("Image SHA-256 mismatch")
     dst.flush()
     os.fsync(dst.fileno())
 
@@ -611,9 +641,11 @@ def verify(
         chunk = stream.read(min(BLOCK, size - done))
         if not chunk:
             raise RuntimeError("Short verification read")
-        if expected is None and chunk != bytes(len(chunk)):
-            raise RuntimeError("Erase verification failed")
-        if expected is not None:
+        if expected is None:
+            zero_expected = _ZERO_BLOCK if len(chunk) == BLOCK else _ZERO_VIEW[: len(chunk)]
+            if chunk != zero_expected:
+                raise RuntimeError("Erase verification failed")
+        else:
             hasher.update(chunk)
         done += len(chunk)
         progress(done, size)
@@ -672,14 +704,16 @@ def write_card(
         if image is not None:
             if not expected:
                 raise RuntimeError("Image SHA-256 is required for write verification")
+            expected_lower = expected.lower()
+            image_size = image.stat().st_size
             card.seek(0)
             print("Writing system image...")
             with image.open("rb") as src:
-                transfer(card, src, image.stat().st_size, progress)
+                transfer(card, src, image_size, progress, expected_sha256=expected_lower)
             _flush_block_cache(card)
             card.seek(0)
             print("Verifying system image...")
-            verify(card, image.stat().st_size, expected.lower(), progress)
+            verify(card, image_size, expected_lower, progress)
     print("Verified. Safely remove the card. Do not accept OS format prompts.")
 
 
@@ -690,6 +724,7 @@ def operate(
     *,
     quick: bool = False,
     fit_checker: Callable[[Path, int], None] | None = None,
+    verify_source_before_write: bool = True,
 ) -> None:
     """Interactive confirmation, unmount/lock, raw erase/flash, and readback verification."""
     if quick and image is None:
@@ -706,7 +741,9 @@ def operate(
         image_size = resolved_image.stat().st_size
         if image_size > disk.size or image_size < 1024**2:
             raise RuntimeError("Image size does not fit card")
-        if not expected or sha256_file(resolved_image) != expected.lower():
+        if not expected:
+            raise RuntimeError("Image SHA-256 mismatch")
+        if verify_source_before_write and sha256_file(resolved_image) != expected.lower():
             raise RuntimeError("Image SHA-256 mismatch")
         if fit_checker is not None:
             fit_checker(resolved_image, disk.size)

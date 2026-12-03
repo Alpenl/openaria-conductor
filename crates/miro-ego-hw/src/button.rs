@@ -767,6 +767,16 @@ impl GpioPin for CharDevGpioPin {
                     ),
                 });
             }
+            if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                return Err(HwError::Io {
+                    message: format!(
+                        "poll(2) error on GPIO line {} ({}): revents={:#x}",
+                        self.line_offset,
+                        self.chip_path.display(),
+                        pfd.revents
+                    ),
+                });
+            }
             if (pfd.revents & libc::POLLIN) != 0 {
                 // Drain queued `gpio_v2_line_event` records non-blockingly so level-triggered
                 // `POLLIN` clears before the next quiescent sleep.
@@ -2632,6 +2642,14 @@ mod tests {
         // Event buffer was drained, so an immediate short wait times out cleanly.
         assert!(!pin.wait_edge(Duration::from_millis(20)).unwrap());
         writer.join().unwrap();
+
+        // After writer closes the write end of the pipe, poll observes POLLHUP and wait_edge
+        // must surface an I/O error instead of silently returning Ok(false) (CAP-10).
+        let err = pin.wait_edge(Duration::from_millis(100)).unwrap_err();
+        assert!(
+            matches!(err, HwError::Io { ref message } if message.contains("revents=")),
+            "expected HwError::Io with revents on POLLHUP, got {err:?}"
+        );
 
         // 2. Kernel returning EINVAL for edge flags falls back cleanly to plain v2 input.
         let fallback_ops = Arc::new(EdgeMockOps {

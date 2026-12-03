@@ -55,6 +55,7 @@ After=local-fs.target hobot-resizefs.service
 [Service]
 Type=oneshot
 UMask=0077
+ExecStartPre=-/bin/mount -o remount,umask=0077 /boot/config
 ExecStart=/usr/bin/python3 -B /boot/config/miro-ego/firstboot.py
 TimeoutStartSec=30min
 StandardOutput=append:/var/lib/miro-ego-factory/firstboot/install.log
@@ -142,16 +143,20 @@ def atomic_json(
 
 
 def extract_bundle(archive: str | Path, destination: Path) -> None:
-    """Validate every tar member before extraction; refuse links or path traversal."""
-    with tarfile.open(archive) as tar:
-        members = tar.getmembers()
-        if (
-            len(members) > provision.MAX_BUNDLE_MEMBERS
-            or sum(m.size for m in members) > provision.MAX_BUNDLE_TOTAL_BYTES
-        ):
-            raise RuntimeError("Oversized bundle")
+    """Validate every tar member incrementally before extraction; refuse links or traversal."""
+    with tarfile.open(archive, mode="r:") as tar:
+        members: list[tarfile.TarInfo] = []
         seen: set[PurePosixPath] = set()
-        for member in members:
+        total_bytes = 0
+        for member in tar:
+            if member.size < 0:
+                raise RuntimeError("Invalid negative member size")
+            total_bytes += member.size
+            if (
+                len(members) + 1 > provision.MAX_BUNDLE_MEMBERS
+                or total_bytes > provision.MAX_BUNDLE_TOTAL_BYTES
+            ):
+                raise RuntimeError("Oversized bundle")
             if member.name in (".", "./") and member.isdir():
                 continue
             rel = PurePosixPath(member.name[2:] if member.name.startswith("./") else member.name)
@@ -160,10 +165,10 @@ def extract_bundle(archive: str | Path, destination: Path) -> None:
             if not (member.isfile() or member.isdir()):
                 raise RuntimeError("Unsafe bundle member")
             seen.add(rel)
+            members.append(member)
+
         destination.mkdir(mode=0o700)
         for member in members:
-            if member.name in (".", "./") and member.isdir():
-                continue
             rel = PurePosixPath(member.name[2:] if member.name.startswith("./") else member.name)
             target = destination / rel
             if member.isdir():
@@ -173,9 +178,28 @@ def extract_bundle(archive: str | Path, destination: Path) -> None:
                 extracted = tar.extractfile(member)
                 if extracted is None:
                     raise RuntimeError(f"Failed to read bundle file: {rel}")
-                with extracted as src, target.open("xb") as dst:
-                    shutil.copyfileobj(src, dst)
-                target.chmod(0o700 if member.mode & 0o111 else 0o600)
+                flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0)
+                )
+                mode = 0o700 if member.mode & 0o111 else 0o600
+                fd = os.open(target, flags, 0o600)
+                with extracted as src, os.fdopen(fd, "wb") as dst:
+                    remaining = member.size
+                    while remaining > 0:
+                        chunk = src.read(min(64 * 1024, remaining))
+                        if not chunk:
+                            raise RuntimeError(f"Short read extracting bundle file: {rel}")
+                        dst.write(chunk)
+                        remaining -= len(chunk)
+                    dst.flush()
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(dst.fileno(), mode)
+                if not hasattr(os, "fchmod"):
+                    target.chmod(mode)
 
 
 def run(*args: str, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
@@ -248,6 +272,33 @@ def ensure_device_login(helper: Path | None = None) -> bool:
     return True
 
 
+def _secure_wipe_and_unlink(path: Path) -> None:
+    """Overwrite a regular non-symlink file in place with zeros + fsync before unlinking."""
+    if path.is_symlink() or not path.is_file():
+        path.unlink(missing_ok=True)
+        return
+    flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        path.unlink(missing_ok=True)
+        return
+    try:
+        size = os.fstat(fd).st_size
+        zeros = bytes(min(size, 64 * 1024)) if size > 0 else b""
+        remaining = size
+        while remaining > 0:
+            chunk = zeros if remaining >= len(zeros) else zeros[:remaining]
+            written = os.write(fd, chunk)
+            if written <= 0:
+                break
+            remaining -= written
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    path.unlink(missing_ok=True)
+
+
 def cleanup_boot_partition(
     boot: Path,
     *,
@@ -256,9 +307,10 @@ def cleanup_boot_partition(
 ) -> list[str]:
     """Delete transient first-boot payloads from p1 ``CONFIG``, keeping only status & notice.
 
-    Removes ``bundle.tar``, ``profile.bin``, ``manifest.json``, ``*.deb``, ``*.py``,
-    and ``__pycache__/`` so only ``status.json`` and ``DO_NOT_DELETE.txt`` remain
-    under ``/boot/config/miro-ego/``. Resets ``hobot_config.sh`` to a clean no-op.
+    Zero-overwrites ``profile.bin`` in place before unlinking and removes ``bundle.tar``,
+    ``manifest.json``, ``*.deb``, ``*.py``, and ``__pycache__/`` so only ``status.json`` and
+    ``DO_NOT_DELETE.txt`` remain under ``/boot/config/miro-ego/``. Resets ``hobot_config.sh``
+    to a clean no-op.
     """
     atomic_json(
         boot / "status.json",
@@ -284,9 +336,17 @@ def cleanup_boot_partition(
                 continue
             if entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry)
+            elif entry.name == "profile.bin":
+                _secure_wipe_and_unlink(entry)
             else:
                 entry.unlink(missing_ok=True)
             removed.append(entry.name)
+        if os.name == "posix":
+            dir_fd = os.open(boot, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
 
     if hook_path is not None and hook_path.exists():
         _atomic_write_text(hook_path, provision.CLEAN_HOOK, mode=0o755, strict_mode=False)
@@ -378,19 +438,33 @@ def execute() -> None:
         if bundle.exists():
             shutil.rmtree(bundle)
         bundle_section = manifest.get("bundle")
+        env_trusted_key = (os.environ.get("MIRO_EGO_RELEASE_PUBLIC_KEY_HEX") or "").strip() or None
         manifest_trusted_key = (
-            bundle_section.get("trusted_public_key_hex")
+            bundle_section.get("trusted_public_key_hex").strip()
             if isinstance(bundle_section, dict)
+            and isinstance(bundle_section.get("trusted_public_key_hex"), str)
+            and bundle_section.get("trusted_public_key_hex").strip()
             else None
         )
-        trusted_public_key_hex = (
-            manifest_trusted_key
-            or (os.environ.get("MIRO_EGO_RELEASE_PUBLIC_KEY_HEX") or "").strip()
-            or provision.default_release_public_key_hex()
+        if (
+            env_trusted_key is not None
+            and manifest_trusted_key is not None
+            and env_trusted_key.lower() != manifest_trusted_key.lower()
+        ):
+            raise RuntimeError(
+                "Unsigned manifest trusted_public_key_hex conflicts with "
+                "MIRO_EGO_RELEASE_PUBLIC_KEY_HEX"
+            )
+        trusted_public_key_hex = env_trusted_key or manifest_trusted_key
+        allow_dev_signing_key = bool(
+            env_trusted_key is None
+            and isinstance(bundle_section, dict)
+            and bundle_section.get("allow_dev_signing_key") is True
         )
         provision.require_native_bundle(
             archive,
             trusted_public_key_hex=trusted_public_key_hex,
+            allow_dev_signing_key=allow_dev_signing_key,
         )
         extract_bundle(archive, bundle)
         run("sha256sum", "-c", "SHA256SUMS", cwd=bundle)

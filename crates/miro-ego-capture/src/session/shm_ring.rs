@@ -11,6 +11,8 @@
 //!   - `64..72`: `write_idx: AtomicU64` (producer monotonic)
 //!   - `128..136`: `read_idx: AtomicU64` (consumer monotonic)
 //!   - `192..200`: `dropped_frames: AtomicU64`
+//!   - `256..260`: `consumer_waiting: AtomicU32` (`1` when consumer parked in `poll`)
+//!   - `320..324`: `producer_waiting: AtomicU32` (`1` when producer parked in `poll`)
 //! - Slot descriptor table at offset `4096`, `slot_count` entries of `64` bytes each (`#[repr(C)]`):
 //!   - `0..8`: `frame_seq: u64`
 //!   - `8..16`: `monotonic_ns: u64`
@@ -174,7 +176,11 @@ pub struct ShmHeader {
     pub read_idx: AtomicU64,
     _pad2: [u8; 56],
     pub dropped_frames: AtomicU64,
-    _pad3: [u8; 3896],
+    _pad3: [u8; 56],
+    pub consumer_waiting: AtomicU32,
+    _pad4: [u8; 60],
+    pub producer_waiting: AtomicU32,
+    _pad5: [u8; 3772],
 }
 
 /// Shared-memory slot descriptor (exactly 64 bytes, matching `miro_ego_shm_slot_t`).
@@ -205,6 +211,8 @@ const _: () = {
     assert!(std::mem::offset_of!(ShmHeader, write_idx) == 64);
     assert!(std::mem::offset_of!(ShmHeader, read_idx) == 128);
     assert!(std::mem::offset_of!(ShmHeader, dropped_frames) == 192);
+    assert!(std::mem::offset_of!(ShmHeader, consumer_waiting) == 256);
+    assert!(std::mem::offset_of!(ShmHeader, producer_waiting) == 320);
 
     assert!(std::mem::size_of::<ShmSlotDescriptor>() == SHM_SLOT_DESC_BYTES);
     assert!(std::mem::offset_of!(ShmSlotDescriptor, frame_seq) == 0);
@@ -349,6 +357,20 @@ impl MmapRegion {
         unsafe { &*std::ptr::addr_of!((*hdr_ptr).dropped_frames) }
     }
 
+    fn consumer_waiting_atomic(&self) -> &AtomicU32 {
+        let hdr_ptr = self.header_ptr();
+        // SAFETY: `self.len >= SHM_HEADER_BYTES`, `mmap` returns page-aligned memory,
+        // and `consumer_waiting` is a 64-byte-aligned `AtomicU32` accessed only via atomics.
+        unsafe { &*std::ptr::addr_of!((*hdr_ptr).consumer_waiting) }
+    }
+
+    fn producer_waiting_atomic(&self) -> &AtomicU32 {
+        let hdr_ptr = self.header_ptr();
+        // SAFETY: `self.len >= SHM_HEADER_BYTES`, `mmap` returns page-aligned memory,
+        // and `producer_waiting` is a 64-byte-aligned `AtomicU32` accessed only via atomics.
+        unsafe { &*std::ptr::addr_of!((*hdr_ptr).producer_waiting) }
+    }
+
     fn slot_ptr(&self, slot_index: u32) -> *mut ShmSlotDescriptor {
         let byte_offset = SHM_HEADER_BYTES + (slot_index as usize) * SHM_SLOT_DESC_BYTES;
         // SAFETY: Caller validates `slot_index < slot_count` and mapping covers slot table.
@@ -419,6 +441,14 @@ impl ShmRingProducer {
             std::ptr::write(
                 std::ptr::addr_of_mut!((*hdr_ptr).dropped_frames),
                 AtomicU64::new(0),
+            );
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*hdr_ptr).consumer_waiting),
+                AtomicU32::new(0),
+            );
+            std::ptr::write(
+                std::ptr::addr_of_mut!((*hdr_ptr).producer_waiting),
+                AtomicU32::new(0),
             );
 
             for slot in 0..layout.slot_count {
@@ -591,8 +621,10 @@ impl ShmRingProducer {
         let next_write_idx = write_idx.wrapping_add(1);
         self.region
             .write_idx_atomic()
-            .store(next_write_idx, Ordering::Release);
-        signal_eventfd(self.kick_fd.as_raw_fd())?;
+            .store(next_write_idx, Ordering::SeqCst);
+        if self.region.consumer_waiting_atomic().load(Ordering::SeqCst) != 0 {
+            signal_eventfd(self.kick_fd.as_raw_fd())?;
+        }
         Ok(PushStatus::Pushed {
             write_idx: next_write_idx,
             slot_index,
@@ -720,8 +752,10 @@ impl ShmRingProducer {
         let next_write_idx = write_idx.wrapping_add(1);
         self.region
             .write_idx_atomic()
-            .store(next_write_idx, Ordering::Release);
-        signal_eventfd(self.kick_fd.as_raw_fd())?;
+            .store(next_write_idx, Ordering::SeqCst);
+        if self.region.consumer_waiting_atomic().load(Ordering::SeqCst) != 0 {
+            signal_eventfd(self.kick_fd.as_raw_fd())?;
+        }
         Ok(PushStatus::Pushed {
             write_idx: next_write_idx,
             slot_index,
@@ -746,12 +780,6 @@ impl ShmRingProducer {
                 PushStatus::Pushed { write_idx, .. } => return Ok(write_idx),
                 PushStatus::Full => {
                     check(true)?;
-                    drain_eventfd(self.done_fd.as_raw_fd())?;
-                    if let PushStatus::Pushed { write_idx, .. } =
-                        self.try_push_sync_bundle(bundle)?
-                    {
-                        return Ok(write_idx);
-                    }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         self.record_dropped_frame();
@@ -760,6 +788,15 @@ impl ShmRingProducer {
                             "timed out waiting for encoder to free a SHM slot",
                         )
                         .into());
+                    }
+                    let _wait_guard =
+                        WaitingFlagGuard::enter(self.region.producer_waiting_atomic());
+                    let write_idx = self.region.write_idx_atomic().load(Ordering::Relaxed);
+                    let read_idx = self.region.read_idx_atomic().load(Ordering::SeqCst);
+                    if write_idx < read_idx
+                        || (write_idx - read_idx) < u64::from(self.layout.slot_count)
+                    {
+                        continue;
                     }
                     let _ = wait_and_drain_eventfd(
                         self.done_fd.as_raw_fd(),
@@ -833,16 +870,6 @@ impl ShmRingProducer {
                 PushStatus::Pushed { write_idx, .. } => return Ok(write_idx),
                 PushStatus::Full => {
                     check(true)?;
-                    // Only touch `done_fd` when the ring is actually full: drain any accumulated
-                    // completion notifications first and re-check `read_idx` before blocking in
-                    // `poll()` so non-full steady-state pushes never pay `done_fd` syscalls and
-                    // stale eventfd counts never cause an extra spin iteration or lost wakeup.
-                    drain_eventfd(self.done_fd.as_raw_fd())?;
-                    if let PushStatus::Pushed { write_idx, .. } =
-                        self.try_push(frame_seq, monotonic_ns, flags, payload)?
-                    {
-                        return Ok(write_idx);
-                    }
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         self.record_dropped_frame();
@@ -851,6 +878,15 @@ impl ShmRingProducer {
                             "timed out waiting for encoder to free a SHM slot",
                         )
                         .into());
+                    }
+                    let _wait_guard =
+                        WaitingFlagGuard::enter(self.region.producer_waiting_atomic());
+                    let write_idx = self.region.write_idx_atomic().load(Ordering::Relaxed);
+                    let read_idx = self.region.read_idx_atomic().load(Ordering::SeqCst);
+                    if write_idx < read_idx
+                        || (write_idx - read_idx) < u64::from(self.layout.slot_count)
+                    {
+                        continue;
                     }
                     let _ = wait_and_drain_eventfd(
                         self.done_fd.as_raw_fd(),
@@ -869,7 +905,7 @@ impl ShmRingProducer {
     pub fn signal_eof(&self) -> Result<(), ShmRingError> {
         self.region
             .flags_atomic()
-            .fetch_or(SHM_FLAG_EOF, Ordering::Release);
+            .fetch_or(SHM_FLAG_EOF, Ordering::SeqCst);
         signal_eventfd(self.kick_fd.as_raw_fd())
     }
 
@@ -914,6 +950,12 @@ impl ShmRingProducer {
         self.region.read_idx_atomic().store(0, Ordering::Release);
         self.region
             .dropped_frames_atomic()
+            .store(0, Ordering::Release);
+        self.region
+            .consumer_waiting_atomic()
+            .store(0, Ordering::Release);
+        self.region
+            .producer_waiting_atomic()
             .store(0, Ordering::Release);
         self.region.flags_atomic().store(0, Ordering::Release);
         Ok(())
@@ -1135,8 +1177,10 @@ impl ShmRingConsumer {
 
         self.region
             .read_idx_atomic()
-            .store(read_idx.wrapping_add(1), Ordering::Release);
-        signal_eventfd(self.done_fd.as_raw_fd())?;
+            .store(read_idx.wrapping_add(1), Ordering::SeqCst);
+        if self.region.producer_waiting_atomic().load(Ordering::SeqCst) != 0 {
+            signal_eventfd(self.done_fd.as_raw_fd())?;
+        }
 
         Ok(PopStatus::Frame(ConsumedFrame {
             frame_seq: desc.frame_seq,
@@ -1160,11 +1204,36 @@ impl ShmRingConsumer {
                     if remaining.is_zero() {
                         return Ok(PopStatus::Empty);
                     }
+                    let _wait_guard =
+                        WaitingFlagGuard::enter(self.region.consumer_waiting_atomic());
+                    let read_idx = self.region.read_idx_atomic().load(Ordering::Relaxed);
+                    let write_idx = self.region.write_idx_atomic().load(Ordering::SeqCst);
+                    let flags = self.region.flags_atomic().load(Ordering::SeqCst);
+                    if write_idx != read_idx || (flags & SHM_FLAG_EOF) != 0 {
+                        continue;
+                    }
                     let _ = wait_and_drain_eventfd(self.kick_fd.as_raw_fd(), remaining)?;
                 }
                 status => return Ok(status),
             }
         }
+    }
+}
+
+struct WaitingFlagGuard<'a> {
+    flag: &'a AtomicU32,
+}
+
+impl<'a> WaitingFlagGuard<'a> {
+    fn enter(flag: &'a AtomicU32) -> Self {
+        flag.store(1, Ordering::SeqCst);
+        Self { flag }
+    }
+}
+
+impl Drop for WaitingFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1746,5 +1815,55 @@ mod tests {
             consumer.pop_wait(Duration::from_millis(200)).unwrap(),
             PopStatus::Eof
         );
+    }
+
+    #[test]
+    fn skips_eventfd_signals_when_peer_is_not_parked() {
+        let mut producer = ShmRingProducer::create(ShmRingConfig {
+            slot_count: 4,
+            slot_capacity: 128,
+        })
+        .unwrap();
+        let (shm, kick, done) = producer.clone_consumer_fds().unwrap();
+        let mut consumer = ShmRingConsumer::attach(shm, kick, done).unwrap();
+
+        // Non-blocking push/pop steady state with neither side parked must not touch eventfds.
+        for seq in 0..8_u64 {
+            assert!(matches!(
+                producer
+                    .try_push(seq, 1000 + seq, 0, &[seq as u8; 16])
+                    .unwrap(),
+                PushStatus::Pushed { .. }
+            ));
+            let PopStatus::Frame(frame) = consumer.try_pop().unwrap() else {
+                panic!("expected frame {seq}");
+            };
+            assert_eq!(frame.frame_seq, seq);
+        }
+        assert!(
+            !super::wait_and_drain_eventfd(producer.kick_raw_fd(), Duration::ZERO).unwrap(),
+            "kick_fd must remain unsignaled when consumer is not parked"
+        );
+        assert!(
+            !super::wait_and_drain_eventfd(producer.done_raw_fd(), Duration::ZERO).unwrap(),
+            "done_fd must remain unsignaled when producer is not parked"
+        );
+
+        // When consumer parks, push signals kick_fd and wakes it promptly.
+        let (shm2, kick2, done2) = producer.clone_consumer_fds().unwrap();
+        let handle = thread::spawn(move || {
+            let mut c = ShmRingConsumer::attach(shm2, kick2, done2).unwrap();
+            c.pop_wait(Duration::from_secs(2)).unwrap()
+        });
+        thread::sleep(Duration::from_millis(15));
+        assert!(matches!(
+            producer.try_push(99, 9999, 0, b"wake").unwrap(),
+            PushStatus::Pushed { .. }
+        ));
+        let PopStatus::Frame(woken) = handle.join().unwrap() else {
+            panic!("parked consumer did not wake");
+        };
+        assert_eq!(woken.frame_seq, 99);
+        assert_eq!(woken.payload, b"wake");
     }
 }

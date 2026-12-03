@@ -228,6 +228,65 @@ static void test_nv12_split_and_preview(void)
     assert(l_disjoint.size == 8 * 12);
     free(disjoint_y);
     free(disjoint_uv);
+
+    /* CAP-01: Padded src NV12 (vstride=12 > height=8) succeeds when size covers uv_offset+uv_bytes,
+     * and fails closed (zeroing dst.size) when src.size only covers unpadded 1.5*stride*height
+     * or when src.uv overlaps inside the Y plane. */
+    uint8_t padded_src[16 * 16];
+    memset(padded_src, 0, sizeof(padded_src));
+    for (int y = 0; y < 8; y += 1) {
+        memset(padded_src + y * 16, 111, 8);
+        memset(padded_src + y * 16 + 8, 222, 8);
+    }
+    uint8_t *padded_src_uv = padded_src + 16 * 12; /* 4 padded Y rows */
+    for (int y = 0; y < 4; y += 1) {
+        for (int x = 0; x < 16; x += 2) {
+            padded_src_uv[y * 16 + x] = 55;
+            padded_src_uv[y * 16 + x + 1] = 199;
+        }
+    }
+    miro_ego_nv12_frame_t s_padded_ok = {
+        .y = padded_src,
+        .uv = padded_src_uv,
+        .width = 16,
+        .height = 8,
+        .stride = 16,
+        .size = 16 * 12 + 16 * 4,
+    };
+    l_f.size = sizeof(l_buf);
+    r_f.size = sizeof(r_buf);
+    assert(miro_ego_split_stereo_nv12(&s_padded_ok, &l_f, &r_f) == 0);
+    assert(l_f.y[0] == 111 && r_f.y[0] == 222 && l_f.uv[0] == 55 && l_f.uv[1] == 199);
+    p_f.size = sizeof(p_buf);
+    assert(miro_ego_downscale_nv12_half(&l_padded, &p_f) == 0);
+
+    /* Undersized padded src: uv_offset == 192 <= size(192), but uv_offset + uv_bytes(64) == 256 > 192 */
+    miro_ego_nv12_frame_t s_padded_oob = s_padded_ok;
+    s_padded_oob.size = 16 * 12; /* unpadded 1.5*16*8 == 192, misses padded UV rows! */
+    l_f.size = sizeof(l_buf);
+    assert(miro_ego_split_eye_nv12(&s_padded_oob, &l_f, 8, 8, 0) == -1 && l_f.size == 0);
+    l_f.size = sizeof(l_buf);
+    r_f.size = sizeof(r_buf);
+    assert(miro_ego_split_stereo_nv12(&s_padded_oob, &l_f, &r_f) == -1 &&
+           l_f.size == 0 && r_f.size == 0);
+    miro_ego_nv12_frame_t l_padded_oob = l_padded;
+    l_padded_oob.size = 8 * 12; /* uv_offset == 96 <= 96, but 96 + 32 > 96 */
+    p_f.size = sizeof(p_buf);
+    assert(miro_ego_downscale_nv12_half(&l_padded_oob, &p_f) == -1 && p_f.size == 0);
+
+    /* Overlapping src.uv inside Y plane (uv_offset < src_y_bytes) rejected */
+    miro_ego_nv12_frame_t s_overlap = s_padded_ok;
+    s_overlap.uv = padded_src + 16 * 4;
+    l_f.size = sizeof(l_buf);
+    assert(miro_ego_split_eye_nv12(&s_overlap, &l_f, 8, 8, 0) == -1 && l_f.size == 0);
+    l_f.size = sizeof(l_buf);
+    r_f.size = sizeof(r_buf);
+    assert(miro_ego_split_stereo_nv12(&s_overlap, &l_f, &r_f) == -1 &&
+           l_f.size == 0 && r_f.size == 0);
+    miro_ego_nv12_frame_t l_overlap = l_padded;
+    l_overlap.uv = padded_l + 8 * 4;
+    p_f.size = sizeof(p_buf);
+    assert(miro_ego_downscale_nv12_half(&l_overlap, &p_f) == -1 && p_f.size == 0);
 }
 
 /* ------------------------------------------------------- FLAC & fMP4 --- */
@@ -377,6 +436,115 @@ static void test_fmp4_writer_h264_and_hevc(void)
         miro_ego_fmp4_destroy(&mx);
         unlink(path);
     }
+
+    /* CAP-04 & CAP-05 & CAP-12 regressions:
+     * 1) Oversized (>UINT16_MAX) SPS/PPS/VPS rejected in avcC/hvcC and Annex-B parser.
+     * 2) Fragment exceeding signed INT32_MAX trun.data_offset rejected without mutating moof_seq.
+     * 3) has_audio=1 requires timescale==48000 (while has_audio=0 permits other timescales).
+     * 4) Direct append + build_fragment_header matches build_fragment byte-for-byte. */
+    {
+        char path[] = "/tmp/miro_ego_fmp4_cap04_XXXXXX";
+        int fd = mkstemp(path);
+        assert(fd >= 0);
+
+        miro_ego_fmp4_t mx;
+        /* CAP-05: non-48kHz audio rejected; video-only non-48kHz accepted */
+        assert(miro_ego_fmp4_init(&mx, fd, 0, 1, 64, 32, 90000u) == -1);
+        assert(miro_ego_fmp4_init(&mx, fd, 0, 1, 64, 32, 44100u) == -1);
+        assert(miro_ego_fmp4_init(&mx, fd, 0, 0, 64, 32, 90000u) == 0);
+        miro_ego_fmp4_destroy(&mx);
+
+        /* CAP-04: oversized SPS (> 65535 bytes) rejected in avc1 and hvc1 headers */
+        uint8_t *big_ps = calloc(1u, 65536u);
+        assert(big_ps != NULL);
+        big_ps[0] = 0x67u;
+        big_ps[1] = 0x42u;
+        big_ps[2] = 0xc0u;
+        big_ps[3] = 0x1eu;
+        miro_ego_video_ps_t bad_ps[2] = {
+            {.sps = big_ps, .sps_len = 65536u, .pps = big_ps, .pps_len = 4u, .vps = NULL, .vps_len = 0u},
+            {.sps = big_ps, .sps_len = 4u, .pps = big_ps, .pps_len = 4u, .vps = NULL, .vps_len = 0u},
+        };
+        miro_ego_bbuf_t hdr = {0};
+        assert(miro_ego_fmp4_init(&mx, fd, 0, 0, 64, 32, 48000u) == 0);
+        assert(miro_ego_fmp4_build_header(&mx, bad_ps, &hdr, 0) == -1);
+        miro_ego_fmp4_destroy(&mx);
+
+        assert(miro_ego_fmp4_init(&mx, fd, 1, 0, 64, 32, 48000u) == 0);
+        assert(miro_ego_fmp4_build_header(&mx, bad_ps, &hdr, 0) == -1);
+        miro_ego_fmp4_destroy(&mx);
+
+        /* Oversized Annex-B SPS rejected by miro_ego_annexb_to_avcc */
+        uint8_t *big_annexb = calloc(1u, 4u + 65536u);
+        assert(big_annexb != NULL);
+        big_annexb[3] = 1u;
+        big_annexb[4] = 0x67u;
+        miro_ego_video_ps_t parsed_ps = {0};
+        miro_ego_bbuf_t parsed_avcc = {0};
+        int idr = 0;
+        assert(miro_ego_annexb_to_avcc(0, big_annexb, 4u + 65536u, &parsed_ps, &parsed_avcc, &idr) == -1);
+        miro_ego_video_ps_free(&parsed_ps);
+        miro_ego_bbuf_free(&parsed_avcc);
+        free(big_annexb);
+        free(big_ps);
+
+        /* CAP-04: fragment total exceeding INT32_MAX rejected cleanly without mutating moof_seq */
+        assert(miro_ego_fmp4_init(&mx, fd, 0, 0, 64, 32, 48000u) == 0);
+        assert(miro_ego_fmp4_record_sample(&mx, 0, 1600u, 16u, 0x02000000u) == 0);
+        mx.tracks[0].payload.len = (size_t)INT32_MAX;
+        miro_ego_bbuf_t huge_frag = {0};
+        assert(miro_ego_fmp4_build_fragment(&mx, &huge_frag, NULL, NULL) == -1);
+        assert(mx.moof_seq == 0u);
+        mx.tracks[0].payload.len = 0u;
+        miro_ego_bbuf_free(&huge_frag);
+        miro_ego_fmp4_destroy(&mx);
+
+        /* CAP-12: direct append + build_fragment_header matches build_fragment byte-for-byte */
+        miro_ego_fmp4_t mx_a, mx_b;
+        assert(miro_ego_fmp4_init(&mx_a, fd, 0, 0, 64, 32, 48000u) == 0);
+        assert(miro_ego_fmp4_init(&mx_b, fd, 0, 0, 64, 32, 48000u) == 0);
+        miro_ego_video_ps_t psa[2] = {{0}, {0}};
+        miro_ego_video_ps_t psb[2] = {{0}, {0}};
+        miro_ego_bbuf_t tmp_avcc = {0};
+        int idr_a = 0, idr_b = 0;
+        size_t wlen0 = 0u, wlen1 = 0u;
+        assert(miro_ego_annexb_to_avcc(0, h264_idr, sizeof(h264_idr), &psa[0], &tmp_avcc, &idr_a) == 0);
+        assert(miro_ego_fmp4_push_sample(&mx_a, 0, 1600u, tmp_avcc.data, (uint32_t)tmp_avcc.len, 0x02000000u) == 0);
+        assert(miro_ego_fmp4_push_sample(&mx_a, 1, 1600u, tmp_avcc.data, (uint32_t)tmp_avcc.len, 0x02000000u) == 0);
+        assert(miro_ego_fmp4_push_sample(&mx_a, 2, 1600u, (const uint8_t *)"{}", 2u, 0x02000000u) == 0);
+
+        assert(miro_ego_annexb_append_avcc(0, h264_idr, sizeof(h264_idr), &psb[0], &mx_b.tracks[0].payload, &idr_b, &wlen0) == 0);
+        assert(miro_ego_annexb_append_avcc(0, h264_idr, sizeof(h264_idr), &psb[1], &mx_b.tracks[1].payload, &idr_b, &wlen1) == 0);
+        assert(idr_a == 1 && idr_b == 1 && wlen0 == tmp_avcc.len && wlen1 == tmp_avcc.len);
+        assert(miro_ego_fmp4_record_sample(&mx_b, 0, 1600u, (uint32_t)wlen0, 0x02000000u) == 0);
+        assert(miro_ego_fmp4_record_sample(&mx_b, 1, 1600u, (uint32_t)wlen1, 0x02000000u) == 0);
+        assert(miro_ego_fmp4_push_sample(&mx_b, 2, 1600u, (const uint8_t *)"{}", 2u, 0x02000000u) == 0);
+
+        miro_ego_bbuf_t frag_a = {0};
+        miro_ego_bbuf_t frag_b_hdr = {0};
+        size_t total_b = 0u;
+        assert(miro_ego_fmp4_build_fragment(&mx_a, &frag_a, NULL, NULL) == 0);
+        assert(miro_ego_fmp4_build_fragment_header(&mx_b, &frag_b_hdr, NULL, NULL, &total_b) == 0);
+        assert(total_b == frag_a.len);
+        assert(memcmp(frag_a.data, frag_b_hdr.data, frag_b_hdr.len) == 0);
+        size_t off = frag_b_hdr.len;
+        for (int t = 0; t < mx_b.num_tracks; t += 1) {
+            assert(memcmp(frag_a.data + off, mx_b.tracks[t].payload.data, mx_b.tracks[t].payload.len) == 0);
+            off += mx_b.tracks[t].payload.len;
+        }
+        assert(off == frag_a.len);
+
+        miro_ego_bbuf_free(&tmp_avcc);
+        miro_ego_bbuf_free(&frag_a);
+        miro_ego_bbuf_free(&frag_b_hdr);
+        miro_ego_video_ps_free(&psa[0]);
+        miro_ego_video_ps_free(&psb[0]);
+        miro_ego_video_ps_free(&psb[1]);
+        miro_ego_fmp4_destroy(&mx_a);
+        miro_ego_fmp4_destroy(&mx_b);
+        close(fd);
+        unlink(path);
+    }
 }
 
 /* ----------------------------------------------------------- IDR & JSON --- */
@@ -439,6 +607,18 @@ static void test_json_escaping_and_cli(void)
     assert(miro_ego_parse_rc_mode("fixqp", &rc) == 0 && rc == 2);
     assert(miro_ego_parse_rc_mode("avbr", &rc) == 0 && rc == 3);
     assert(miro_ego_parse_rc_mode("invalid", &rc) == -1);
+
+    /* CAP-03: output_file basename validation */
+    assert(miro_ego_is_valid_output_filename("session.mp4") == 1);
+    assert(miro_ego_is_valid_output_filename(NULL) == 0);
+    assert(miro_ego_is_valid_output_filename("") == 0);
+    assert(miro_ego_is_valid_output_filename(".") == 0);
+    assert(miro_ego_is_valid_output_filename("..") == 0);
+    assert(miro_ego_is_valid_output_filename("/etc/passwd") == 0);
+    assert(miro_ego_is_valid_output_filename("../escape.mp4") == 0);
+    assert(miro_ego_is_valid_output_filename("sub/session.mp4") == 0);
+    assert(miro_ego_is_valid_output_filename("sub\\session.mp4") == 0);
+    assert(miro_ego_is_valid_output_filename("bad\nname.mp4") == 0);
 }
 
 static void test_packet_queue(void)

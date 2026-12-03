@@ -16,6 +16,7 @@ use tokio::sync::watch;
 
 pub const DEFAULT_IDEMPOTENCY_CAPACITY: usize = 512;
 pub const DEFAULT_IDEMPOTENCY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const DEFAULT_MAX_IN_FLIGHT_IDEMPOTENCY: usize = 32;
 
 /// Shared idempotency scope across `/network/apply`, `/network/retry`, and `/network/forget`.
 pub const NETWORK_MUTATION_SCOPE: &str = "network-mutation";
@@ -30,19 +31,20 @@ struct CoalesceKey {
 #[derive(Debug, Clone)]
 struct CompletedRecord {
     operation_id: String,
-    canonical_body: Vec<u8>,
+    canonical_body: Arc<[u8]>,
     outcome: CommandOutcome,
     expires_at: Instant,
 }
 
 struct InFlightRecord {
     operation_id: String,
-    canonical_body: Vec<u8>,
+    canonical_body: Arc<[u8]>,
     rx: watch::Receiver<Option<ApiResult<CommandOutcome>>>,
 }
 
 struct CoalescerInner {
     capacity: usize,
+    max_in_flight: usize,
     ttl: Duration,
     completed: HashMap<CoalesceKey, CompletedRecord>,
     order: VecDeque<CoalesceKey>,
@@ -62,7 +64,7 @@ struct LeaderGuard {
     coalescer: Arc<IdempotencyCoalescer>,
     key: CoalesceKey,
     operation_id: String,
-    canonical_body: Vec<u8>,
+    canonical_body: Arc<[u8]>,
     cache_completed: bool,
     tx: Option<watch::Sender<Option<ApiResult<CommandOutcome>>>>,
 }
@@ -135,10 +137,15 @@ impl Default for IdempotencyCoalescer {
 
 impl IdempotencyCoalescer {
     pub fn new(capacity: usize, ttl: Duration) -> Self {
+        Self::with_max_in_flight(capacity, ttl, DEFAULT_MAX_IN_FLIGHT_IDEMPOTENCY)
+    }
+
+    pub fn with_max_in_flight(capacity: usize, ttl: Duration, max_in_flight: usize) -> Self {
         let cap = capacity.max(1);
         Self {
             inner: Mutex::new(CoalescerInner {
                 capacity: cap,
+                max_in_flight: max_in_flight.max(1),
                 ttl: ttl.max(Duration::from_millis(50)),
                 completed: HashMap::with_capacity(cap.min(64)),
                 order: VecDeque::with_capacity(cap.min(64)),
@@ -260,7 +267,7 @@ impl IdempotencyCoalescer {
         };
 
         if let Some(done) = guard.completed.get(&key) {
-            if done.operation_id == operation_id && done.canonical_body == canonical_body {
+            if done.operation_id == operation_id && done.canonical_body.as_ref() == canonical_body {
                 let mut replayed = done.outcome.clone();
                 replayed.replayed = true;
                 return Ok(BeginStep::Replay(replayed));
@@ -269,18 +276,30 @@ impl IdempotencyCoalescer {
         }
 
         if let Some(inflight) = guard.in_flight.get(&key) {
-            if inflight.operation_id == operation_id && inflight.canonical_body == canonical_body {
+            if inflight.operation_id == operation_id
+                && inflight.canonical_body.as_ref() == canonical_body
+            {
                 return Ok(BeginStep::Follower(inflight.rx.clone()));
             }
             return Err(build_conflict_error(scope, None));
         }
 
+        if guard.in_flight.len() >= guard.max_in_flight {
+            return Err(ApiError::service_unavailable(
+                "command_capacity_exhausted",
+                "too many concurrent idempotent commands in flight; retry later",
+            )
+            .with_header("Retry-After", "1")
+            .with_error_code_header());
+        }
+
+        let shared_body: Arc<[u8]> = Arc::from(canonical_body);
         let (tx, rx) = watch::channel(None);
         guard.in_flight.insert(
             key.clone(),
             InFlightRecord {
                 operation_id: operation_id.to_owned(),
-                canonical_body: canonical_body.to_vec(),
+                canonical_body: Arc::clone(&shared_body),
                 rx: rx.clone(),
             },
         );
@@ -289,7 +308,7 @@ impl IdempotencyCoalescer {
                 coalescer: Arc::clone(self),
                 key,
                 operation_id: operation_id.to_owned(),
-                canonical_body: canonical_body.to_vec(),
+                canonical_body: shared_body,
                 cache_completed,
                 tx: Some(tx),
             },
@@ -456,5 +475,82 @@ mod tests {
             .unwrap();
         assert!(replay_res.replayed);
         assert_eq!(replay_res.body, Some(json!({"ok": true})));
+    }
+
+    #[tokio::test]
+    async fn inflight_cap_rejects_new_keys_with_503_retry_after_while_allowing_followers() {
+        let coalescer = Arc::new(IdempotencyCoalescer::with_max_in_flight(
+            16,
+            Duration::from_secs(60),
+            1,
+        ));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let c1 = Arc::clone(&coalescer);
+        let started_c = Arc::clone(&started);
+        let release_c = Arc::clone(&release);
+        let leader = tokio::spawn(async move {
+            c1.execute(
+                "op-1",
+                "capture",
+                "startCapture",
+                "key-full-1",
+                b"{}",
+                move || async move {
+                    started_c.notify_one();
+                    release_c.notified().await;
+                    Ok(CommandOutcome {
+                        status_code: 202,
+                        body: Some(json!({"ok": true})),
+                        replayed: false,
+                    })
+                },
+            )
+            .await
+        });
+        started.notified().await;
+
+        // Distinct in-flight key is rejected with 503 + Retry-After: 1 when full.
+        let err = coalescer
+            .execute(
+                "op-1",
+                "capture",
+                "startCapture",
+                "key-full-2",
+                b"{}",
+                || async { unreachable!("must reject before running work") },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code, 503);
+        assert_eq!(err.code, "command_capacity_exhausted");
+        assert!(
+            err.headers
+                .iter()
+                .flat_map(|v| v.iter())
+                .any(|(k, v)| k.eq_ignore_ascii_case("Retry-After") && v == "1")
+        );
+
+        // Follower of the already in-flight key still coalesces cleanly.
+        let c_f = Arc::clone(&coalescer);
+        let follower = tokio::spawn(async move {
+            c_f.execute(
+                "op-1",
+                "capture",
+                "startCapture",
+                "key-full-1",
+                b"{}",
+                || async { unreachable!("follower must coalesce") },
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        release.notify_one();
+
+        let leader_res = leader.await.unwrap().unwrap();
+        let follower_res = follower.await.unwrap().unwrap();
+        assert!(!leader_res.replayed);
+        assert!(follower_res.replayed);
     }
 }

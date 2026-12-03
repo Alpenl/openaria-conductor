@@ -45,6 +45,7 @@ static atomic_ullong g_codec_active_count = 0;
 static atomic_ullong g_codec_peak_count = 0;
 static atomic_ullong g_zero_frame_pause_count = 0;
 static atomic_ullong g_invalid_transition_count = 0;
+static atomic_int g_last_decoder_output_queue_timeout_ms = -1;
 static pthread_once_t g_env_once = PTHREAD_ONCE_INIT;
 static const char *g_stats_path = NULL;
 
@@ -147,6 +148,7 @@ void mock_hobot_reset(const mock_hobot_config_t *cfg)
     atomic_store(&g_codec_peak_count, 0ULL);
     atomic_store(&g_zero_frame_pause_count, 0ULL);
     atomic_store(&g_invalid_transition_count, 0ULL);
+    atomic_store(&g_last_decoder_output_queue_timeout_ms, -1);
     pthread_mutex_unlock(&g_mock_lock);
 }
 
@@ -238,6 +240,11 @@ unsigned long long mock_hobot_zero_frame_pause_count(void)
 unsigned long long mock_hobot_invalid_transition_count(void)
 {
     return atomic_load(&g_invalid_transition_count);
+}
+
+int mock_hobot_last_decoder_output_queue_timeout_ms(void)
+{
+    return atomic_load(&g_last_decoder_output_queue_timeout_ms);
 }
 
 typedef enum {
@@ -719,7 +726,6 @@ hb_s32 hb_mm_mc_queue_output_buffer(media_codec_context_t *context,
                                     media_codec_buffer_t *buffer, int timeout_ms)
 {
     (void)buffer;
-    (void)timeout_ms;
     mock_codec_t *mc = (mock_codec_t *)context->instance_handle;
     if (mc == NULL) {
         return -EINVAL;
@@ -729,6 +735,15 @@ hb_s32 hb_mm_mc_queue_output_buffer(media_codec_context_t *context,
     pthread_mutex_unlock(&mc->lock);
     if (cur_state != MOCK_CODEC_STARTED) {
         mock_fail_invalid_transition("hb_mm_mc_queue_output_buffer", cur_state);
+    }
+    if (!mc->is_encoder) {
+        atomic_store(&g_last_decoder_output_queue_timeout_ms, timeout_ms);
+        pthread_mutex_lock(&g_mock_lock);
+        const int forced_err = g_cfg.force_decoder_output_queue_error;
+        pthread_mutex_unlock(&g_mock_lock);
+        if (forced_err != 0) {
+            return forced_err;
+        }
     }
     return 0;
 }

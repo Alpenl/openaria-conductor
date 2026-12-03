@@ -32,6 +32,9 @@ const MAX_ENCODER_BITRATE_KBPS: u64 = 100_000;
 const MAX_ENCODER_SEGMENT_FRAMES: u64 = 1_000_000;
 const MAX_ENCODER_INTRA_PERIOD: u64 = 300;
 const MAX_ENCODER_VBV_MS: u64 = 3_000;
+const MAX_ENCODER_TIMESCALE: u32 = 1_000_000;
+const SYNCED_AUDIO_TIMESCALE: u32 = 48_000;
+const MAX_FDATASYNC_EVERY_FRAGMENTS: u32 = 60;
 const DEFAULT_MIN_QP: u8 = 20;
 const DEFAULT_MAX_QP: u8 = 51;
 const DEFAULT_INTRA_QP: u8 = 22;
@@ -376,6 +379,7 @@ pub struct EncoderProcess {
     transport_mode: EncoderTransport,
     persistent: bool,
     sync_dir: bool,
+    fdatasync_every_fragments: u32,
     session_active: bool,
     eof_signaled: bool,
     shm_slot_capacity: u32,
@@ -472,6 +476,7 @@ pub struct PersistentSessionConfig {
     pub initial_qp: u8,
     pub vbv_ms: u64,
     pub sync_dir: bool,
+    pub fdatasync_every_fragments: u32,
 }
 
 impl PersistentSessionConfig {
@@ -506,6 +511,7 @@ impl PersistentSessionConfig {
             initial_qp: encoding.initial_qp,
             vbv_ms: u64::from(encoding.vbv_ms),
             sync_dir: true,
+            fdatasync_every_fragments: 1,
         }
     }
 
@@ -514,6 +520,14 @@ impl PersistentSessionConfig {
     /// only the parent directory sync (for coordinator-managed seals that run `syncfs` on publish).
     pub fn with_sync_dir(mut self, sync_dir: bool) -> Self {
         self.sync_dir = sync_dir;
+        self
+    }
+
+    /// Controls how frequently `miro-ego-encoder` calls `fdatasync(out_fd)` during streaming
+    /// (`1` = every fragment, default; `2..=60` = every N fragments). Final seal always executes
+    /// a durable `fdatasync(out_fd)` regardless of cadence.
+    pub fn with_fdatasync_every_fragments(mut self, every: u32) -> Self {
+        self.fdatasync_every_fragments = every;
         self
     }
 }
@@ -605,6 +619,7 @@ impl EncoderProcess {
             transport_mode,
             persistent: false,
             sync_dir: true,
+            fdatasync_every_fragments: 1,
             session_active: false,
             eof_signaled: false,
             shm_slot_capacity,
@@ -665,6 +680,7 @@ impl EncoderProcess {
             transport_mode: EncoderTransport::ShmRing(config.shm_config),
             persistent: true,
             sync_dir: true,
+            fdatasync_every_fragments: 1,
             session_active: false,
             eof_signaled: false,
             shm_slot_capacity: config.shm_config.slot_capacity,
@@ -707,7 +723,13 @@ impl EncoderProcess {
         timescale: u32,
         audio_tracks: u8,
     ) -> Result<(), EncoderProcessError> {
-        if self.child.is_some() || output_file.is_empty() || timescale == 0 || audio_tracks > 1 {
+        if self.child.is_some()
+            || !is_valid_output_filename(output_file)
+            || timescale == 0
+            || timescale > MAX_ENCODER_TIMESCALE
+            || audio_tracks > 1
+            || (audio_tracks > 0 && timescale != SYNCED_AUDIO_TIMESCALE)
+        {
             return Err(EncoderProcessError::new(
                 "invalid_argument",
                 "invalid fMP4 encoder options",
@@ -770,6 +792,45 @@ impl EncoderProcess {
 
     pub fn sync_dir(&self) -> bool {
         self.sync_dir
+    }
+
+    /// Controls how frequently a one-shot `miro-ego-encoder` process calls `fdatasync(out_fd)`
+    /// while streaming fragments (`1` = every fragment, default; `2..=60` = every N fragments).
+    /// Final seal always performs `fdatasync(out_fd)` regardless of cadence.
+    pub fn set_fdatasync_every_fragments(&mut self, every: u32) -> Result<(), EncoderProcessError> {
+        if self.child.is_some() {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "encoder fdatasync_every_fragments cannot be changed after spawn",
+            ));
+        }
+        if self.persistent {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "persistent encoder fdatasync_every_fragments is configured per session via PersistentSessionConfig::with_fdatasync_every_fragments",
+            ));
+        }
+        if !(1..=MAX_FDATASYNC_EVERY_FRAGMENTS).contains(&every) {
+            return Err(EncoderProcessError::new(
+                "invalid_argument",
+                format!("fdatasync_every_fragments must be in 1..={MAX_FDATASYNC_EVERY_FRAGMENTS}"),
+            ));
+        }
+        self.fdatasync_every_fragments = every;
+        Ok(())
+    }
+
+    /// Builder-style variant of [`EncoderProcess::set_fdatasync_every_fragments`] for one-shot encoders.
+    pub fn with_fdatasync_every_fragments(
+        mut self,
+        every: u32,
+    ) -> Result<Self, EncoderProcessError> {
+        self.set_fdatasync_every_fragments(every)?;
+        Ok(self)
+    }
+
+    pub fn fdatasync_every_fragments(&self) -> u32 {
+        self.fdatasync_every_fragments
     }
 
     fn validate_qp_bounds(&self) -> Result<(), EncoderProcessError> {
@@ -945,6 +1006,10 @@ impl EncoderProcess {
         command.args(&self.args);
         if !self.persistent && !self.sync_dir {
             command.arg("--no-dir-sync");
+        }
+        if !self.persistent && self.fdatasync_every_fragments > 1 {
+            command.arg("--fdatasync-every-fragments");
+            command.arg(self.fdatasync_every_fragments.to_string());
         }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         command.process_group(0);
@@ -1209,7 +1274,7 @@ impl EncoderProcess {
             state.reset_for_session();
         }
 
-        let cmd_json = json!({
+        let mut cmd_json = json!({
             "cmd": "start_session",
             "out_dir": session.out_dir.to_string_lossy(),
             "output_file": session.output_file,
@@ -1230,6 +1295,14 @@ impl EncoderProcess {
             "vbv_ms": session.vbv_ms,
             "sync_dir": session.sync_dir,
         });
+        if session.fdatasync_every_fragments != 1 {
+            if let Some(obj) = cmd_json.as_object_mut() {
+                obj.insert(
+                    "fdatasync_every_fragments".to_owned(),
+                    json!(session.fdatasync_every_fragments),
+                );
+            }
+        }
         let mut line = serde_json::to_string(&cmd_json).map_err(|err| {
             EncoderProcessError::new(
                 "invalid_argument",
@@ -1336,6 +1409,12 @@ impl EncoderProcess {
     }
 
     pub fn configure(&mut self, args: &[String]) -> Result<(), EncoderProcessError> {
+        if self.persistent {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "persistent encoder settings are configured per session via start_session",
+            ));
+        }
         if self.child.is_some() || args.len() % 2 != 0 {
             return Err(EncoderProcessError::new(
                 "invalid_argument",
@@ -2505,11 +2584,20 @@ fn validate_warm_encoder_config(config: &WarmEncoderConfig) -> Result<(), Encode
     Ok(())
 }
 
+fn is_valid_output_filename(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    !name
+        .bytes()
+        .any(|b| b == b'/' || b == b'\\' || b < 0x20 || b == 0x7f)
+}
+
 fn validate_persistent_session_config(
     session: &PersistentSessionConfig,
 ) -> Result<(), EncoderProcessError> {
     if session.out_dir.as_os_str().is_empty()
-        || session.output_file.is_empty()
+        || !is_valid_output_filename(&session.output_file)
         || session.width == 0
         || session.width % 4 != 0
         || session.width > MAX_ENCODER_DIMENSION
@@ -2523,7 +2611,11 @@ fn validate_persistent_session_config(
         || session.fragment_frames == 0
         || session.fragment_frames > MAX_ENCODER_SEGMENT_FRAMES
         || session.timescale == 0
+        || session.timescale > MAX_ENCODER_TIMESCALE
         || session.audio_tracks > 1
+        || (session.audio_tracks > 0 && session.timescale != SYNCED_AUDIO_TIMESCALE)
+        || session.fdatasync_every_fragments == 0
+        || session.fdatasync_every_fragments > MAX_FDATASYNC_EVERY_FRAGMENTS
         || session.intra_period > MAX_ENCODER_INTRA_PERIOD
         || session.vbv_ms == 0
         || session.vbv_ms > MAX_ENCODER_VBV_MS
@@ -4845,6 +4937,185 @@ exit 0
         assert_eq!(fail_err.code, "pipeline_open_failed");
         assert!(!fail_err.is_persistent_unsupported());
         assert!(!manager_fail.is_persistent_unsupported());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_output_path_traversal_audio_timescale_mismatch_persistent_configure_and_validates_fdatasync_cadence()
+     {
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-cap-sec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let encoding = super::RecordingEncoding::default();
+        let mut oneshot = EncoderProcess::new(EncoderConfig {
+            out_dir: &root,
+            executable: std::path::Path::new("/bin/true"),
+            width: 64,
+            height: 32,
+            fps: 30,
+            bitrate_kbps: 4000,
+            segment_frames: 30,
+            path_prefix: "",
+        })
+        .unwrap();
+
+        // CAP-03: reject path traversal, absolute paths, subdirectories, '.', '..', control chars.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "/tmp/escape.mp4",
+            "../escape.mp4",
+            "sub/session.mp4",
+            "sub\\session.mp4",
+            "bad\n.mp4",
+        ] {
+            assert_eq!(
+                oneshot
+                    .set_fmp4_options(bad, 30, 48_000, 0)
+                    .unwrap_err()
+                    .code,
+                "invalid_argument",
+                "one-shot must reject output_file={bad:?}"
+            );
+            let bad_session = super::PersistentSessionConfig::from_recording_encoding(
+                root.clone(),
+                bad,
+                64,
+                32,
+                30,
+                30,
+                48_000,
+                0,
+                &encoding,
+            );
+            assert_eq!(
+                super::validate_persistent_session_config(&bad_session)
+                    .unwrap_err()
+                    .code,
+                "invalid_argument",
+                "persistent must reject output_file={bad:?}"
+            );
+        }
+
+        // CAP-05: reject audio_tracks=1 with non-48000 timescale and timescale > 1_000_000.
+        assert_eq!(
+            oneshot
+                .set_fmp4_options("session.mp4", 30, 90_000, 1)
+                .unwrap_err()
+                .code,
+            "invalid_argument"
+        );
+        assert_eq!(
+            oneshot
+                .set_fmp4_options("session.mp4", 30, 1_000_001, 0)
+                .unwrap_err()
+                .code,
+            "invalid_argument"
+        );
+        oneshot
+            .set_fmp4_options("session.mp4", 30, 48_000, 1)
+            .unwrap();
+        let bad_audio_session = super::PersistentSessionConfig::from_recording_encoding(
+            root.clone(),
+            "session.mp4",
+            64,
+            32,
+            30,
+            30,
+            90_000,
+            1,
+            &encoding,
+        );
+        assert_eq!(
+            super::validate_persistent_session_config(&bad_audio_session)
+                .unwrap_err()
+                .code,
+            "invalid_argument"
+        );
+
+        // CAP-07: calling configure() on a persistent EncoderProcess must fail with invalid_state
+        // instead of misaligning `--persistent` in base_args.
+        let warm_cfg = super::WarmEncoderConfig::from_recording_encoding(
+            std::path::PathBuf::from("/bin/true"),
+            64,
+            32,
+            30,
+            &encoding,
+        )
+        .unwrap();
+        let mut persistent = EncoderProcess::new_persistent(warm_cfg).unwrap();
+        let before_args = persistent.args.clone();
+        assert_eq!(
+            persistent
+                .configure(&["--codec".to_owned(), "hevc".to_owned()])
+                .unwrap_err()
+                .code,
+            "invalid_state"
+        );
+        assert_eq!(persistent.args, before_args);
+
+        // CAP-16: fdatasync_every_fragments defaults to 1, validates 1..=60, and rejects persistent.
+        assert_eq!(oneshot.fdatasync_every_fragments(), 1);
+        assert_eq!(
+            oneshot.set_fdatasync_every_fragments(0).unwrap_err().code,
+            "invalid_argument"
+        );
+        assert_eq!(
+            oneshot.set_fdatasync_every_fragments(61).unwrap_err().code,
+            "invalid_argument"
+        );
+        oneshot.set_fdatasync_every_fragments(5).unwrap();
+        assert_eq!(oneshot.fdatasync_every_fragments(), 5);
+        assert_eq!(
+            persistent
+                .set_fdatasync_every_fragments(5)
+                .unwrap_err()
+                .code,
+            "invalid_state"
+        );
+
+        let valid_session = super::PersistentSessionConfig::from_recording_encoding(
+            root.clone(),
+            "session.mp4",
+            64,
+            32,
+            30,
+            30,
+            48_000,
+            1,
+            &encoding,
+        );
+        assert_eq!(valid_session.fdatasync_every_fragments, 1);
+        assert!(super::validate_persistent_session_config(&valid_session).is_ok());
+        assert!(
+            super::validate_persistent_session_config(
+                &valid_session.clone().with_fdatasync_every_fragments(5)
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            super::validate_persistent_session_config(
+                &valid_session.clone().with_fdatasync_every_fragments(0)
+            )
+            .unwrap_err()
+            .code,
+            "invalid_argument"
+        );
+        assert_eq!(
+            super::validate_persistent_session_config(
+                &valid_session.with_fdatasync_every_fragments(61)
+            )
+            .unwrap_err()
+            .code,
+            "invalid_argument"
+        );
 
         std::fs::remove_dir_all(root).unwrap();
     }

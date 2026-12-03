@@ -932,19 +932,35 @@ fn catalog_payload_validation_missing_logs_dir_scanned_bound_and_handle_leases()
         404
     );
 
-    // Recreate `logs/`, plant > 4096 files outside the requested prefix, and verify `*scanned`
-    // increments BEFORE prefix filtering so `truncated == true` triggers deterministically!
+    // STO-15: Recreate `logs/`, plant > 4096 files outside the requested prefix (`other/`),
+    // and verify prefix pruning avoids descending into `other/` so `list_logs(Some("wanted/"))`
+    // is NOT prematurely truncated, while > 4096 matching files under `wanted/` DO set `truncated`.
     let logs_dir = tmp.paths().logs_dir();
     fs::create_dir_all(logs_dir.join("other")).unwrap();
     for i in 0..4_100 {
         fs::write(logs_dir.join(format!("other/f_{i:04}.log")), b"x").unwrap();
     }
+    fs::create_dir_all(logs_dir.join("wanted")).unwrap();
+    fs::write(logs_dir.join("wanted/keep.log"), b"ok\n").unwrap();
     let filtered = log_store
         .list_logs(Some("wanted/"), Some(50), None)
         .unwrap();
-    assert!(filtered.items.is_empty());
+    assert_eq!(filtered.items.len(), 1);
+    assert_eq!(filtered.items[0].name, "wanted/keep.log");
     assert!(
-        filtered.truncated,
-        "*scanned must count entries visited before prefix filtering"
+        !filtered.truncated,
+        "incompatible sibling directory must be pruned before scanning"
+    );
+
+    for i in 0..4_100 {
+        fs::write(logs_dir.join(format!("wanted/w_{i:04}.log")), b"y").unwrap();
+    }
+    let filtered_truncated = log_store
+        .list_logs(Some("wanted/"), Some(50), None)
+        .unwrap();
+    assert_eq!(filtered_truncated.items.len(), 50);
+    assert!(
+        filtered_truncated.truncated,
+        "matching prefix exceeding MAX_SCANNED_FILES must still report truncated == true"
     );
 }

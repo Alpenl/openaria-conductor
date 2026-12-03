@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 /// Linux `<linux/fs.h>` `FS_IOC_GETFSLABEL = _IOR(0x94, 49, char[256])`.
 const FS_IOC_GETFSLABEL: libc::Ioctl = 0x8100_9431_u32 as libc::Ioctl;
 const MOUNTINFO_CACHE_TTL: Duration = Duration::from_millis(500);
+const WRITABLE_CACHE_TTL: Duration = Duration::from_millis(500);
 
 /// Kernel / block-layer physical filesystem identity observed independently of `volume.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -190,6 +191,18 @@ impl Default for VolumePolicy {
     }
 }
 
+/// Passive mount observation collected while the volume is released for `SafeSwap`,
+/// without opening the mountpoint directory so `umount /data` can never race with `EBUSY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleasedMountObservation {
+    /// Mountpoint is present in `/proc/self/mountinfo` with this `mount:<id>:<maj>:<min>` identity.
+    Mounted { mount_identity: String },
+    /// Mountpoint is absent from `/proc/self/mountinfo` (unmounted).
+    Unmounted,
+    /// Probe does not support passive mountinfo observation (e.g. unit-test mock probe).
+    Unsupported,
+}
+
 /// Platform filesystem probe abstracted so unit tests can simulate exFAT, unmounted,
 /// read-only (`errors=remount-ro`), or low-space conditions deterministically.
 pub trait VolumeProbe: Send + Sync {
@@ -201,6 +214,11 @@ pub trait VolumeProbe: Send + Sync {
         _device_id: u64,
     ) -> PhysicalVolumeIdentity {
         PhysicalVolumeIdentity::default()
+    }
+    /// Observe whether `mountpoint` is still mounted (and its mount identity) without
+    /// opening `mountpoint` itself. Used during `SafeSwap` release to avoid `umount` `EBUSY` races.
+    fn observe_released_mount(&self, _mountpoint: &Path) -> ReleasedMountObservation {
+        ReleasedMountObservation::Unsupported
     }
 }
 
@@ -266,6 +284,19 @@ impl VolumeProbe for PosixVolumeProbe {
 
     fn probe_physical_identity(&self, mountpoint: &Path, device_id: u64) -> PhysicalVolumeIdentity {
         probe_linux_physical_identity(mountpoint, device_id)
+    }
+
+    fn observe_released_mount(&self, mountpoint: &Path) -> ReleasedMountObservation {
+        // Strictly inspect `/proc/self/mountinfo` without opening `mountpoint`, preventing
+        // kernel directory-FD `EBUSY` races with `umount /data` during `SafeSwap` (STO-06).
+        let target = normalize_mountinfo_target(mountpoint);
+        match fs::read_to_string("/proc/self/mountinfo") {
+            Ok(content) => match parse_mountinfo_passive_identity(&content, &target) {
+                Some(mount_identity) => ReleasedMountObservation::Mounted { mount_identity },
+                None => ReleasedMountObservation::Unmounted,
+            },
+            Err(_) => ReleasedMountObservation::Unsupported,
+        }
     }
 }
 
@@ -471,6 +502,32 @@ pub(crate) fn escape_mountinfo_path(path: &str) -> String {
     out
 }
 
+pub(crate) fn normalize_mountinfo_target(mountpoint: &Path) -> String {
+    let raw = mountpoint.to_string_lossy();
+    let trimmed = if raw == "/" {
+        "/"
+    } else {
+        raw.trim_end_matches('/')
+    };
+    escape_mountinfo_path(trimmed)
+}
+
+/// Extract the topmost `mount:<id>:<maj>:<min>` identity for `mountpoint_escaped` directly
+/// from `/proc/self/mountinfo` without requiring a directory FD or `st_dev`.
+pub(crate) fn parse_mountinfo_passive_identity(
+    mountinfo_text: &str,
+    mountpoint_escaped: &str,
+) -> Option<String> {
+    let mut last_for_target: Option<(&str, &str)> = None;
+    for line in mountinfo_text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 6 && fields[4] == mountpoint_escaped {
+            last_for_target = Some((fields[0], fields[2]));
+        }
+    }
+    last_for_target.map(|(mount_id, maj_min)| format!("mount:{mount_id}:{maj_min}"))
+}
+
 pub(crate) fn parse_mountinfo_for_target(
     mountinfo_text: &str,
     mountpoint_escaped: &str,
@@ -603,6 +660,8 @@ pub struct ExfatVolumeManager {
     released: Arc<AtomicBool>,
     open_handles: Arc<AtomicUsize>,
     cached_admission: Arc<Mutex<Option<CachedVolumeAdmission>>>,
+    writable_cache: Arc<Mutex<Option<(Instant, bool)>>>,
+    volume_id_sig_cache: Arc<Mutex<Option<(VolumeMetaFileSig, String)>>>,
 }
 
 impl std::fmt::Debug for ExfatVolumeManager {
@@ -633,6 +692,8 @@ impl ExfatVolumeManager {
             released: Arc::new(AtomicBool::new(false)),
             open_handles: Arc::new(AtomicUsize::new(0)),
             cached_admission: Arc::new(Mutex::new(None)),
+            writable_cache: Arc::new(Mutex::new(None)),
+            volume_id_sig_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -640,11 +701,32 @@ impl ExfatVolumeManager {
         &self.policy
     }
 
+    /// Invalidate the short-lived `is_mounted_and_writable()` cache (e.g. on disk I/O error).
+    pub fn invalidate_writable_cache(&self) {
+        match self.writable_cache.lock() {
+            Ok(mut guard) => *guard = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+    }
+
+    fn update_writable_cache(&self, writable: bool) {
+        let entry = Some((Instant::now(), writable));
+        match self.writable_cache.lock() {
+            Ok(mut guard) => *guard = entry,
+            Err(poisoned) => *poisoned.into_inner() = entry,
+        }
+    }
+
     /// Invalidate any cached volume admission and mountinfo snapshot so the next
     /// [`Self::admit_cached`] call performs full physical-identity, `volume.json`, and
     /// canonical-directory verification.
     pub fn invalidate_admission_cache(&self) {
         match self.cached_admission.lock() {
+            Ok(mut guard) => *guard = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
+        self.invalidate_writable_cache();
+        match self.volume_id_sig_cache.lock() {
             Ok(mut guard) => *guard = None,
             Err(poisoned) => *poisoned.into_inner() = None,
         }
@@ -692,9 +774,26 @@ impl ExfatVolumeManager {
     /// Fast mount & write-availability check used by audit/receipt/log paths so:
     /// 1) unmounted `/data` NEVER falls back to writing on the root ext4 filesystem, and
     /// 2) a `SafeSwap`-released volume (`is_volume_released() == true`) reports `false`
-    ///    so zero new handles or writes touch `/data` after release.
+    ///    immediately via a single atomic load without opening `/data`, and
+    /// 3) hot callers (such as `AuditLogger`) reuse a short TTL cache (invalidated on
+    ///    `SafeSwap` release, admission invalidation, or disk I/O errors) to avoid per-event
+    ///    `statfs`/`mountinfo` syscall overhead (STO-12).
     pub fn is_mounted_and_writable(&self) -> bool {
-        !self.is_volume_released() && self.inspect_capacity_checked().is_ok()
+        if self.is_volume_released() {
+            return false;
+        }
+        let cached = match self.writable_cache.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        };
+        if let Some((checked_at, writable)) = cached
+            && checked_at.elapsed() < WRITABLE_CACHE_TTL
+        {
+            return writable;
+        }
+        let ok = self.inspect_capacity_checked().is_ok();
+        self.update_writable_cache(ok);
+        ok
     }
 
     /// Raw physical mount & writability check ignoring [`Self::is_volume_released`],
@@ -703,9 +802,28 @@ impl ExfatVolumeManager {
         self.inspect_capacity_checked().is_ok()
     }
 
+    /// Passively observe whether the released mountpoint is still mounted (and its mount ID)
+    /// via `/proc/self/mountinfo` without opening the mountpoint directory (`STO-06`).
+    pub fn observe_released_mount(
+        &self,
+        released_mount_identity: Option<&str>,
+    ) -> ReleasedMountObservation {
+        let expects_mountinfo_entry = self.policy.require_mountpoint
+            || released_mount_identity.is_some_and(|id| id.starts_with("mount:"));
+        if !expects_mountinfo_entry {
+            return ReleasedMountObservation::Unsupported;
+        }
+        self.probe.observe_released_mount(self.paths.mountpoint())
+    }
+
     /// Probe raw volume capacity/mount identity (ignoring `released` and policy writability errors)
     /// so supervisor loops can observe unmount -> remount transitions without stale mountinfo.
     pub fn probe_raw_volume(&self) -> Option<FsCapacity> {
+        self.invalidate_writable_cache();
+        match self.volume_id_sig_cache.lock() {
+            Ok(mut guard) => *guard = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
+        }
         clear_mountinfo_cache();
         let mountpoint = self.paths.mountpoint();
         let lstat = fs::symlink_metadata(mountpoint).ok()?;
@@ -726,6 +844,67 @@ impl ExfatVolumeManager {
         Ok(meta)
     }
 
+    /// Fast `volume_id` lookup guarded by `lstat` signature on `/data/.miro-ego/volume.json`
+    /// so hot idempotency checks avoid re-opening and strict-parsing JSON when unchanged (STO-15).
+    pub fn read_volume_id_cached(&self) -> StorageResult<String> {
+        let meta_path = self.paths.volume_metadata_file();
+        let meta_stat = match fs::symlink_metadata(&meta_path) {
+            Ok(st) => st,
+            Err(err) => {
+                match self.volume_id_sig_cache.lock() {
+                    Ok(mut guard) => *guard = None,
+                    Err(poisoned) => *poisoned.into_inner() = None,
+                }
+                return Err(StorageError::VolumeInvalid {
+                    message: format!("volume metadata unreadable or missing: {err}"),
+                });
+            }
+        };
+        if meta_stat.file_type().is_symlink() || !meta_stat.is_file() {
+            match self.volume_id_sig_cache.lock() {
+                Ok(mut guard) => *guard = None,
+                Err(poisoned) => *poisoned.into_inner() = None,
+            }
+            return Err(StorageError::VolumeInvalid {
+                message: "volume metadata must be a non-symlink regular file".to_owned(),
+            });
+        }
+        let sig = VolumeMetaFileSig {
+            dev: meta_stat.dev(),
+            ino: meta_stat.ino(),
+            len: meta_stat.len(),
+            mtime: meta_stat.mtime(),
+            mtime_nsec: meta_stat.mtime_nsec(),
+            ctime: meta_stat.ctime(),
+            ctime_nsec: meta_stat.ctime_nsec(),
+        };
+        let cached = match self.volume_id_sig_cache.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some((cached_sig, cached_vid)) = cached
+            && cached_sig == sig
+        {
+            return Ok(cached_vid);
+        }
+        let meta = match self.read_metadata() {
+            Ok(m) => m,
+            Err(err) => {
+                match self.volume_id_sig_cache.lock() {
+                    Ok(mut guard) => *guard = None,
+                    Err(poisoned) => *poisoned.into_inner() = None,
+                }
+                return Err(err);
+            }
+        };
+        let vid = meta.volume_id;
+        match self.volume_id_sig_cache.lock() {
+            Ok(mut guard) => *guard = Some((sig, vid.clone())),
+            Err(poisoned) => *poisoned.into_inner() = Some((sig, vid.clone())),
+        }
+        Ok(vid)
+    }
+
     fn verify_physical_identity(&self, device_id: u64) -> StorageResult<PhysicalVolumeIdentity> {
         let strict_physical_mount = self.policy.require_exfat || self.policy.require_mountpoint;
         if !strict_physical_mount
@@ -741,35 +920,64 @@ impl ExfatVolumeManager {
         let phys = self
             .probe
             .probe_physical_identity(self.paths.mountpoint(), device_id);
-        if strict_physical_mount
-            && let Some(ref obs_label) = phys.label
-            && obs_label != &self.policy.expected_label
-        {
-            return Err(StorageError::VolumeInvalid {
-                message: format!(
-                    "physical filesystem label '{obs_label}' does not match expected '{}'",
-                    self.policy.expected_label
-                ),
-            });
+        if strict_physical_mount {
+            match phys.label.as_deref() {
+                Some(obs_label) if obs_label == self.policy.expected_label => {}
+                Some(obs_label) => {
+                    return Err(StorageError::VolumeInvalid {
+                        message: format!(
+                            "physical filesystem label '{obs_label}' does not match expected '{}'",
+                            self.policy.expected_label
+                        ),
+                    });
+                }
+                None => {
+                    return Err(StorageError::VolumeInvalid {
+                        message: format!(
+                            "physical filesystem label unavailable or empty; expected '{}'",
+                            self.policy.expected_label
+                        ),
+                    });
+                }
+            }
         }
-        if let (Some(exp_uuid), Some(obs_uuid)) = (&self.policy.expected_uuid, &phys.uuid)
-            && !obs_uuid.eq_ignore_ascii_case(exp_uuid)
-        {
-            return Err(StorageError::VolumeInvalid {
-                message: format!(
-                    "physical filesystem UUID '{obs_uuid}' does not match expected '{exp_uuid}'"
-                ),
-            });
+        if let Some(exp_uuid) = &self.policy.expected_uuid {
+            match phys.uuid.as_deref() {
+                Some(obs_uuid) if obs_uuid.eq_ignore_ascii_case(exp_uuid) => {}
+                Some(obs_uuid) => {
+                    return Err(StorageError::VolumeInvalid {
+                        message: format!(
+                            "physical filesystem UUID '{obs_uuid}' does not match expected '{exp_uuid}'"
+                        ),
+                    });
+                }
+                None => {
+                    return Err(StorageError::VolumeInvalid {
+                        message: format!(
+                            "physical filesystem UUID unavailable; expected '{exp_uuid}'"
+                        ),
+                    });
+                }
+            }
         }
-        if let (Some(exp_partuuid), Some(obs_partuuid)) =
-            (&self.policy.expected_partuuid, &phys.partuuid)
-            && !obs_partuuid.eq_ignore_ascii_case(exp_partuuid)
-        {
-            return Err(StorageError::VolumeInvalid {
-                message: format!(
-                    "physical partition PARTUUID '{obs_partuuid}' does not match expected '{exp_partuuid}'"
-                ),
-            });
+        if let Some(exp_partuuid) = &self.policy.expected_partuuid {
+            match phys.partuuid.as_deref() {
+                Some(obs_partuuid) if obs_partuuid.eq_ignore_ascii_case(exp_partuuid) => {}
+                Some(obs_partuuid) => {
+                    return Err(StorageError::VolumeInvalid {
+                        message: format!(
+                            "physical partition PARTUUID '{obs_partuuid}' does not match expected '{exp_partuuid}'"
+                        ),
+                    });
+                }
+                None => {
+                    return Err(StorageError::VolumeInvalid {
+                        message: format!(
+                            "physical partition PARTUUID unavailable; expected '{exp_partuuid}'"
+                        ),
+                    });
+                }
+            }
         }
         Ok(phys)
     }
@@ -795,16 +1003,12 @@ impl ExfatVolumeManager {
                     })?;
                 validate_volume_metadata_base(&existing, &self.policy.expected_label)?;
                 let mut backfilled = false;
-                let fill_uuid = phys.uuid.or_else(|| self.policy.expected_uuid.clone());
-                if existing.uuid.is_none() && fill_uuid.is_some() {
-                    existing.uuid = fill_uuid;
+                if existing.uuid.is_none() && phys.uuid.is_some() {
+                    existing.uuid = phys.uuid;
                     backfilled = true;
                 }
-                let fill_partuuid = phys
-                    .partuuid
-                    .or_else(|| self.policy.expected_partuuid.clone());
-                if existing.partuuid.is_none() && fill_partuuid.is_some() {
-                    existing.partuuid = fill_partuuid;
+                if existing.partuuid.is_none() && phys.partuuid.is_some() {
+                    existing.partuuid = phys.partuuid;
                     backfilled = true;
                 }
                 validate_volume_metadata(&existing, &self.policy)?;
@@ -828,11 +1032,10 @@ impl ExfatVolumeManager {
                     volume_id: new_uuid_v4(),
                     label: self.policy.expected_label.clone(),
                     initialized_at: Some(now_rfc3339_utc()),
-                    uuid: phys.uuid.or_else(|| self.policy.expected_uuid.clone()),
-                    partuuid: phys
-                        .partuuid
-                        .or_else(|| self.policy.expected_partuuid.clone()),
+                    uuid: phys.uuid,
+                    partuuid: phys.partuuid,
                 };
+                validate_volume_metadata(&created, &self.policy)?;
                 let mut bytes = serde_json::to_vec_pretty(&created).map_err(|e| {
                     StorageError::VolumeInvalid {
                         message: format!("serialize volume metadata failed: {e}"),
@@ -908,8 +1111,10 @@ impl ExfatVolumeManager {
 
         if let Err(err) = self.validate_capacity(&cap) {
             self.invalidate_admission_cache();
+            self.update_writable_cache(false);
             return Err(err);
         }
+        self.update_writable_cache(true);
         Ok((cap, root_ino))
     }
 
@@ -927,13 +1132,11 @@ impl ExfatVolumeManager {
         let uuid = meta
             .as_ref()
             .and_then(|m| m.uuid.clone())
-            .or_else(|| self.policy.expected_uuid.clone())
             .or_else(|| meta.as_ref().map(|m| m.volume_id.clone()))
             .unwrap_or_default();
         let partuuid = meta
             .as_ref()
             .and_then(|m| m.partuuid.clone())
-            .or_else(|| self.policy.expected_partuuid.clone())
             .unwrap_or_default();
 
         let info = VolumeInfo {
@@ -1034,6 +1237,7 @@ impl ExfatVolumeManager {
                 self.paths.hidden_meta_dir(),
                 self.paths.index_dir(),
                 self.paths.staging_dir(),
+                self.paths.deleting_dir(),
                 self.paths.quarantine_dir(),
                 self.paths.audit_dir(),
                 self.paths.receipts_dir(),
@@ -1083,16 +1287,8 @@ impl ExfatVolumeManager {
                     volume_id: meta.volume_id,
                     generation_id,
                     label: meta.label,
-                    uuid: meta
-                        .uuid
-                        .or(phys.uuid)
-                        .or_else(|| self.policy.expected_uuid.clone())
-                        .unwrap_or_default(),
-                    partuuid: meta
-                        .partuuid
-                        .or(phys.partuuid)
-                        .or_else(|| self.policy.expected_partuuid.clone())
-                        .unwrap_or_default(),
+                    uuid: meta.uuid.or(phys.uuid).unwrap_or_default(),
+                    partuuid: meta.partuuid.or(phys.partuuid).unwrap_or_default(),
                     device_id: cap.device_id,
                     mount_identity: cap.mount_identity,
                     is_exfat: cap.is_exfat,
@@ -1350,6 +1546,7 @@ impl VolumeManager for ExfatVolumeManager {
             self.paths.hidden_meta_dir(),
             self.paths.index_dir(),
             self.paths.staging_dir(),
+            self.paths.deleting_dir(),
             self.paths.quarantine_dir(),
             self.paths.audit_dir(),
             self.paths.receipts_dir(),
@@ -1507,7 +1704,11 @@ mod tests {
                     mounted: true,
                 }),
                 sys: Mutex::new((4 * 1024 * 1024 * 1024, 50_000)),
-                phys: Mutex::new(PhysicalVolumeIdentity::default()),
+                phys: Mutex::new(PhysicalVolumeIdentity {
+                    label: Some(RECORDING_VOLUME_LABEL.to_owned()),
+                    uuid: None,
+                    partuuid: None,
+                }),
                 volume_probes: AtomicUsize::new(0),
                 system_probes: AtomicUsize::new(0),
                 physical_probes: AtomicUsize::new(0),
@@ -1793,6 +1994,110 @@ mod tests {
         assert_eq!(meta.uuid, None);
         assert_eq!(meta.partuuid, None);
         assert!(relaxed_mgr.admit(None).is_ok());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn passive_mountinfo_parser_tracks_mounts_without_opening_target() {
+        let mountinfo = "\
+22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/mmcblk0p2 rw
+89 22 179:3 / /data rw,nosuid,nodev,noexec shared:42 - exfat /dev/mmcblk1p1 rw,uid=1000
+95 22 179:4 / /mnt/my\\040card rw shared:43 - exfat /dev/sda1 rw
+";
+        assert_eq!(
+            parse_mountinfo_passive_identity(
+                mountinfo,
+                &normalize_mountinfo_target(Path::new("/data"))
+            ),
+            Some("mount:89:179:3".to_owned())
+        );
+        assert_eq!(
+            parse_mountinfo_passive_identity(
+                mountinfo,
+                &normalize_mountinfo_target(Path::new("/data/"))
+            ),
+            Some("mount:89:179:3".to_owned())
+        );
+        assert_eq!(
+            parse_mountinfo_passive_identity(
+                mountinfo,
+                &normalize_mountinfo_target(Path::new("/mnt/my card"))
+            ),
+            Some("mount:95:179:4".to_owned())
+        );
+        assert_eq!(
+            parse_mountinfo_passive_identity(
+                mountinfo,
+                &normalize_mountinfo_target(Path::new("/missing"))
+            ),
+            None
+        );
+
+        // Stacked mounts on the same target must return the topmost (last) mount entry.
+        let stacked = "\
+89 22 179:3 / /data rw - exfat /dev/mmcblk1p1 rw
+102 89 179:5 / /data rw - exfat /dev/mmcblk1p2 rw
+";
+        assert_eq!(
+            parse_mountinfo_passive_identity(stacked, "/data"),
+            Some("mount:102:179:5".to_owned())
+        );
+    }
+
+    #[test]
+    fn writable_check_cache_and_volume_id_lstat_cache_reduce_syscalls() {
+        let seq = VOL_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("miro-ego-vol-caches-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let paths = DataVolumePaths::new(&root);
+        let probe = Arc::new(CountingProbe::new(&root, 16 * 1024 * 1024 * 1024));
+        let mgr = ExfatVolumeManager::with_probe(
+            paths.clone(),
+            VolumePolicy::relaxed_for_tests(0),
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        );
+        let _ = mgr.ensure_layout().unwrap();
+
+        // Repeated `is_mounted_and_writable()` within 500 ms TTL hits cache (1 probe total).
+        probe.volume_probes.store(0, Ordering::Release);
+        for _ in 0..8 {
+            assert!(mgr.is_mounted_and_writable());
+        }
+        assert_eq!(probe.volume_probes.load(Ordering::Acquire), 1);
+
+        // Explicit invalidation forces fresh probe.
+        mgr.invalidate_writable_cache();
+        assert!(mgr.is_mounted_and_writable());
+        assert_eq!(probe.volume_probes.load(Ordering::Acquire), 2);
+
+        // Release flag short-circuits immediately with zero probes.
+        mgr.set_volume_released(true);
+        assert!(!mgr.is_mounted_and_writable());
+        assert_eq!(probe.volume_probes.load(Ordering::Acquire), 2);
+        mgr.set_volume_released(false);
+
+        // `read_volume_id_cached()` tracks volume.json edits cleanly via lstat signature.
+        let initial_vid = mgr.read_metadata().unwrap().volume_id;
+        assert_eq!(mgr.read_volume_id_cached().unwrap(), initial_vid);
+        assert_eq!(mgr.read_volume_id_cached().unwrap(), initial_vid);
+
+        let new_vid = new_uuid_v4();
+        let edited = serde_json::json!({
+            "schema": VOLUME_METADATA_SCHEMA,
+            "volume_id": new_vid,
+            "label": RECORDING_VOLUME_LABEL,
+            "extra_padding_to_change_size": "yes"
+        });
+        fs::write(
+            paths.volume_metadata_file(),
+            serde_json::to_vec_pretty(&edited).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mgr.read_volume_id_cached().unwrap(), new_vid);
 
         let _ = fs::remove_dir_all(&root);
     }

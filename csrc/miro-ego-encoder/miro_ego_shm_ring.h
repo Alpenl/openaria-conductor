@@ -11,6 +11,8 @@
  *       64..72 : _Atomic uint64_t write_idx (producer monotonic)
  *      128..136: _Atomic uint64_t read_idx  (consumer monotonic)
  *      192..200: _Atomic uint64_t dropped_frames
+ *      256..260: _Atomic uint32_t consumer_waiting (1 when consumer parked in poll)
+ *      320..324: _Atomic uint32_t producer_waiting (1 when producer parked in poll)
  *   - Slot descriptor table at offset 4096, each 64 bytes:
  *       0..8   : uint64_t frame_seq
  *       8..16  : uint64_t monotonic_ns
@@ -64,7 +66,11 @@ typedef struct {
     _Alignas(64) _Atomic uint64_t read_idx;
     uint8_t _pad2[56];
     _Alignas(64) _Atomic uint64_t dropped_frames;
-    uint8_t _pad3[MIRO_EGO_SHM_HEADER_SIZE - 200u];
+    uint8_t _pad3[56];
+    _Alignas(64) _Atomic uint32_t consumer_waiting;
+    uint8_t _pad4[60];
+    _Alignas(64) _Atomic uint32_t producer_waiting;
+    uint8_t _pad5[MIRO_EGO_SHM_HEADER_SIZE - 324u];
 } miro_ego_shm_header_t;
 
 typedef struct {
@@ -91,6 +97,8 @@ _Static_assert(offsetof(miro_ego_shm_header_t, flags) == 20u, "flags offset");
 _Static_assert(offsetof(miro_ego_shm_header_t, write_idx) == 64u, "write_idx offset");
 _Static_assert(offsetof(miro_ego_shm_header_t, read_idx) == 128u, "read_idx offset");
 _Static_assert(offsetof(miro_ego_shm_header_t, dropped_frames) == 192u, "dropped_frames offset");
+_Static_assert(offsetof(miro_ego_shm_header_t, consumer_waiting) == 256u, "consumer_waiting offset");
+_Static_assert(offsetof(miro_ego_shm_header_t, producer_waiting) == 320u, "producer_waiting offset");
 
 _Static_assert(sizeof(miro_ego_shm_slot_t) == 64u, "MEGO_SHM slot must be 64 bytes");
 _Static_assert(offsetof(miro_ego_shm_slot_t, frame_seq) == 0u, "frame_seq offset");

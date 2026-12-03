@@ -199,6 +199,7 @@ impl ScanRpcGate {
 pub struct NetworkRpcServer {
     socket_path: Option<PathBuf>,
     stop: Arc<AtomicBool>,
+    wake_fd: Arc<WakeEventFd>,
     accept_thread: Option<JoinHandle<()>>,
     active_workers: Arc<AtomicUsize>,
 }
@@ -302,11 +303,13 @@ impl NetworkRpcServer {
             })?;
 
         let stop = Arc::new(AtomicBool::new(false));
+        let wake_fd = Arc::new(WakeEventFd::new()?);
         let active_workers = Arc::new(AtomicUsize::new(0));
         let mutation_lock = Arc::new(Mutex::new(()));
         let scan_gate = ScanRpcGate::new(config.max_concurrent_connections);
 
         let stop_loop = Arc::clone(&stop);
+        let wake_loop = Arc::clone(&wake_fd);
         let workers_loop = Arc::clone(&active_workers);
         let accept_thread = thread::Builder::new()
             .name("miro-ego-net-rpc".to_owned())
@@ -351,13 +354,17 @@ impl NetworkRpcServer {
                             }
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                            poll_listener_readable(listener.as_raw_fd(), Duration::from_millis(20));
+                            poll_listener_or_wake(listener.as_raw_fd(), &wake_loop, None);
                         }
                         Err(_) => {
                             if stop_loop.load(Ordering::Acquire) {
                                 break;
                             }
-                            poll_listener_readable(listener.as_raw_fd(), Duration::from_millis(20));
+                            poll_listener_or_wake(
+                                listener.as_raw_fd(),
+                                &wake_loop,
+                                Some(Duration::from_millis(50)),
+                            );
                         }
                     }
                 }
@@ -372,6 +379,7 @@ impl NetworkRpcServer {
         Ok(Self {
             socket_path,
             stop,
+            wake_fd,
             accept_thread: Some(accept_thread),
             active_workers,
         })
@@ -388,6 +396,7 @@ impl NetworkRpcServer {
 
     fn shutdown_inner(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.wake_fd.wake();
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
@@ -556,15 +565,90 @@ fn peer_uid_authorized(stream: &UnixStream) -> Result<(), String> {
     Err(format!("peer uid {} is not authorized", cred.uid))
 }
 
-fn poll_listener_readable(fd: libc::c_int, timeout: Duration) {
-    let timeout_ms = i32::try_from(timeout.as_millis().min(1000)).unwrap_or(20);
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
+struct WakeEventFd {
+    fd: libc::c_int,
+}
+
+impl WakeEventFd {
+    fn new() -> NetworkResult<Self> {
+        // SAFETY: `eventfd` is a standard Linux syscall returning a new fd or -1.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(NetworkError::Backend {
+                message: format!(
+                    "failed creating network RPC wake eventfd: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+        Ok(Self { fd })
+    }
+
+    fn as_raw_fd(&self) -> libc::c_int {
+        self.fd
+    }
+
+    fn wake(&self) {
+        let val: u64 = 1;
+        // SAFETY: writing an 8-byte u64 counter increment to a valid nonblocking eventfd.
+        let _ = unsafe {
+            libc::write(
+                self.fd,
+                (&raw const val).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+    }
+
+    fn drain(&self) {
+        let mut buf: u64 = 0;
+        loop {
+            // SAFETY: reading an 8-byte u64 counter from a valid nonblocking eventfd.
+            let rc = unsafe {
+                libc::read(
+                    self.fd,
+                    (&raw mut buf).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if rc <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for WakeEventFd {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` is owned exclusively by this `WakeEventFd`.
+        unsafe {
+            let _ = libc::close(self.fd);
+        }
+    }
+}
+
+fn poll_listener_or_wake(listener_fd: libc::c_int, wake: &WakeEventFd, timeout: Option<Duration>) {
+    let timeout_ms: libc::c_int = match timeout {
+        None => -1,
+        Some(dur) => i32::try_from(dur.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX),
     };
-    // SAFETY: `pfd` is a valid stack `pollfd` referencing an open `UnixListener` fd.
-    let _ = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+    let mut pfds = [
+        libc::pollfd {
+            fd: listener_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    // SAFETY: `pfds` is a valid stack array referencing open listener and eventfd descriptors.
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+    if rc > 0 && (pfds[1].revents & libc::POLLIN) != 0 {
+        wake.drain();
+    }
 }
 
 fn handle_connection(
@@ -693,6 +777,21 @@ fn dispatch_raw_payload_with_scan_gate(
                 Err(err) => error_from_network_error("scan", &err),
             }
         }
+        "rescue_reconnect" => match mutation_lock.try_lock() {
+            Ok(_guard) => execute_operation(&request, controller),
+            Err(std::sync::TryLockError::WouldBlock) => RpcResponse::ok(
+                "rescue_reconnect",
+                200,
+                json!({
+                    "action": "skipped",
+                    "reason": "controller_busy",
+                }),
+            ),
+            Err(std::sync::TryLockError::Poisoned(err)) => {
+                let _guard = err.into_inner();
+                execute_operation(&request, controller)
+            }
+        },
         "health"
         | "status"
         | "watchdog_mode"
@@ -1914,5 +2013,62 @@ mod tests {
             );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn eventfd_shutdown_and_nonblocking_rescue_reconnect_try_lock() {
+        let root = temp_dir("eventfd-trylock");
+        let sock = root.join("net-control.sock");
+        let backend = NmcliBackend::new(
+            Arc::new(StaticMockRunner),
+            root.join("profiles"),
+            "wlan0",
+            "eth0",
+        );
+        let state = NetworkStateStore::open_or_init(root.join("state.json")).unwrap();
+        let ctrl = Arc::new(
+            AuthoritativeNetworkController::new(
+                backend,
+                state,
+                ControllerConfig::new("rdk-x5-eventfd", root.join("run")),
+            )
+            .unwrap(),
+        );
+
+        // DEP-16: When mutation_lock is already held, rescue_reconnect MUST NOT block and returns
+        // `{"action":"skipped","reason":"controller_busy"}` immediately via try_lock.
+        let mutation_lock = Mutex::new(());
+        let _held = mutation_lock.lock().unwrap();
+        let payload = serde_json::to_vec(&RpcRequest {
+            schema: CONTROL_REQUEST_SCHEMA.to_owned(),
+            operation: "rescue_reconnect".to_owned(),
+            principal_id: None,
+            idempotency_key: None,
+            body: None,
+        })
+        .unwrap();
+        let started = Instant::now();
+        let resp = dispatch_raw_payload(&payload, &ctrl, &mutation_lock);
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(resp.ok);
+        assert_eq!(resp.body.as_ref().unwrap()["action"], "skipped");
+        assert_eq!(resp.body.as_ref().unwrap()["reason"], "controller_busy");
+        drop(_held);
+
+        // DEP-17: NetworkRpcServer sleeps indefinitely on poll(listener, eventfd, -1) and wakes
+        // immediately on shutdown().
+        let srv =
+            NetworkRpcServer::bind(&sock, Arc::clone(&ctrl), RpcServerConfig::default()).unwrap();
+        let client = NetworkRpcClient::new(&sock);
+        assert_eq!(client.health().unwrap()["mutation_enabled"], true);
+        let shutdown_start = Instant::now();
+        srv.shutdown();
+        assert!(
+            shutdown_start.elapsed() < Duration::from_millis(500),
+            "eventfd shutdown took too long: {:?}",
+            shutdown_start.elapsed()
+        );
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

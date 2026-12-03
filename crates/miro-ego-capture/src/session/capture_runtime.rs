@@ -114,6 +114,12 @@ impl SyncedImuQueue {
 
     pub fn drain_up_to(&self, max_monotonic_ns: u64) -> Vec<ImuSample> {
         let mut out = Vec::new();
+        self.drain_up_to_into(max_monotonic_ns, &mut out);
+        out
+    }
+
+    pub fn drain_up_to_into(&self, max_monotonic_ns: u64, out: &mut Vec<ImuSample>) {
+        out.clear();
         if let Ok(mut guard) = self.inner.lock() {
             while let Some(front) = guard.front() {
                 if front.host_monotonic_ns > max_monotonic_ns {
@@ -124,14 +130,30 @@ impl SyncedImuQueue {
                 }
             }
         }
-        out
+    }
+
+    pub fn discard_up_to(&self, max_monotonic_ns: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            while let Some(front) = guard.front() {
+                if front.host_monotonic_ns > max_monotonic_ns {
+                    break;
+                }
+                let _ = guard.pop_front();
+            }
+        }
     }
 
     pub fn drain_all(&self) -> Vec<ImuSample> {
+        let mut out = Vec::new();
+        self.drain_all_into(&mut out);
+        out
+    }
+
+    pub fn drain_all_into(&self, out: &mut Vec<ImuSample>) {
+        out.clear();
         if let Ok(mut guard) = self.inner.lock() {
-            return guard.drain(..).collect();
+            out.extend(guard.drain(..));
         }
-        Vec::new()
     }
 
     pub fn dropped_overflow(&self) -> u64 {
@@ -298,6 +320,7 @@ struct SplitSinkRecording {
     sink: Option<Arc<Mutex<recording::RecordingSink>>>,
     encoder: Arc<Mutex<stereo_encoder::EncoderProcess>>,
     encoder_abort: stereo_encoder::EncoderAbortHandle,
+    encoder_bytes_written: Arc<AtomicU64>,
     segment_planner: Arc<Mutex<recording::RecordingSegmentPlanner>>,
     recording_start_monotonic_ns: u64,
     capture_stopped_monotonic_ns: Arc<AtomicU64>,
@@ -572,10 +595,12 @@ impl Runtime {
                 "recording target requires a RecordingSink when synced mode is disabled",
             ));
         }
-        let encoder_abort = encoder
-            .lock()
-            .map_err(|_| RuntimeError::new("encoder_failed", "encoder process mutex is poisoned"))?
-            .abort_handle();
+        let (encoder_abort, encoder_bytes_written) = {
+            let guard = encoder.lock().map_err(|_| {
+                RuntimeError::new("encoder_failed", "encoder process mutex is poisoned")
+            })?;
+            (guard.abort_handle(), guard.bytes_written_counter())
+        };
         let mut record_worker = self.record_worker.lock().map_err(|_| {
             RuntimeError::new(
                 "capture_runtime_poisoned",
@@ -634,6 +659,7 @@ impl Runtime {
             sink,
             encoder,
             encoder_abort,
+            encoder_bytes_written,
             segment_planner,
             recording_start_monotonic_ns,
             capture_stopped_monotonic_ns,
@@ -1423,6 +1449,23 @@ struct PendingSyncedFrame {
     hw_sample_start: u64,
 }
 
+struct SyncedScratch {
+    pcm: Vec<u8>,
+    imu: Vec<ImuSample>,
+    meta: Vec<u8>,
+}
+
+impl SyncedScratch {
+    fn new() -> Self {
+        Self {
+            pcm: Vec::new(),
+            imu: Vec::with_capacity(32),
+            meta: Vec::with_capacity(1024),
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn serialize_synced_frame_meta(
     seq: u64,
@@ -1436,6 +1479,39 @@ fn serialize_synced_frame_meta(
     imu_samples: &[ImuSample],
 ) -> Vec<u8> {
     let mut buf = Vec::with_capacity(192 + imu_samples.len() * 44);
+    serialize_synced_frame_meta_into(
+        seq,
+        vseq,
+        mono_ns,
+        raw_ns,
+        hw_s,
+        dur,
+        frame,
+        cam_ctr,
+        imu_samples,
+        &mut buf,
+    );
+    buf
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serialize_synced_frame_meta_into(
+    seq: u64,
+    vseq: u64,
+    mono_ns: u64,
+    raw_ns: u64,
+    hw_s: u64,
+    dur: u32,
+    frame: &Frame,
+    cam_ctr: Option<u32>,
+    imu_samples: &[ImuSample],
+    buf: &mut Vec<u8>,
+) {
+    buf.clear();
+    let needed = 192 + imu_samples.len() * 44;
+    if buf.capacity() < needed {
+        buf.reserve(needed - buf.len());
+    }
     let _ = write!(
         buf,
         "{{\"seq\":{seq},\"vseq\":{vseq},\"mono_ns\":{mono_ns},\"raw_ns\":{raw_ns},\
@@ -1463,7 +1539,6 @@ fn serialize_synced_frame_meta(
         );
     }
     buf.extend_from_slice(b"]}");
-    buf
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1474,10 +1549,8 @@ fn submit_synced_frame_pair(
     s_start: u64,
     dur: u32,
     pcm_timeout: Duration,
-    imu_samples: &[ImuSample],
     allow_stop_abort: bool,
-    observed_fragments: &mut usize,
-    observed_fragment_bytes: &mut u64,
+    scratch: &mut SyncedScratch,
 ) -> Result<WriteFrameOutcome, RuntimeError> {
     let frame = &item.frame;
     if frame.raw_side_by_side.is_empty() {
@@ -1498,16 +1571,15 @@ fn submit_synced_frame_pair(
         0.0
     };
 
-    let pcm_bytes = if let Some(audio) = &synced.audio {
+    if let Some(audio) = &synced.audio {
         let s_end = s_start.saturating_add(u64::from(dur));
-        let pcm = audio
-            .wait_and_read_pcm_slice(s_start, s_end, pcm_timeout)
+        audio
+            .wait_and_read_pcm_slice_into(s_start, s_end, pcm_timeout, &mut scratch.pcm)
             .map_err(|e| RuntimeError::new(e.code, e.message))?;
         audio.drop_samples_before(s_end);
-        pcm
     } else {
-        Vec::new()
-    };
+        scratch.pcm.clear();
+    }
 
     let reserved = {
         let mut writer = recording.active_take.lock().map_err(|_| {
@@ -1533,7 +1605,7 @@ fn submit_synced_frame_pair(
         .current_source_frame
         .camera_counter_raw
         .or_else(|| recording::avi1_counter(payload));
-    let meta = serialize_synced_frame_meta(
+    serialize_synced_frame_meta_into(
         reserved.record_sequence,
         reserved.source_sequence,
         reserved.host_monotonic_ns,
@@ -1542,7 +1614,8 @@ fn submit_synced_frame_pair(
         dur,
         frame,
         cam_ctr,
-        imu_samples,
+        &scratch.imu,
+        &mut scratch.meta,
     );
 
     {
@@ -1556,8 +1629,8 @@ fn submit_synced_frame_pair(
             sample_number: s_start,
             duration_ticks: dur,
             jpeg: payload,
-            pcm: &pcm_bytes,
-            meta: &meta,
+            pcm: &scratch.pcm,
+            meta: &scratch.meta,
         };
         if let Err(error) = encoder.submit_sync_bundle_with_stop_check(bundle, || {
             allow_stop_abort && stopped_flag.load(Ordering::Acquire) != 0
@@ -1574,22 +1647,14 @@ fn submit_synced_frame_pair(
             }
             return Err(encoder_runtime_error(error));
         }
-        if let Some(bytes_counter) = &synced.bytes_written {
-            if let Ok(new_fragments) = encoder.fragments_since(*observed_fragments) {
-                if !new_fragments.is_empty() {
-                    *observed_fragments += new_fragments.len();
-                    for frag in new_fragments {
-                        *observed_fragment_bytes =
-                            observed_fragment_bytes.saturating_add(frag.bytes);
-                    }
-                    bytes_counter.store(*observed_fragment_bytes, Ordering::Release);
-                }
-            }
-        }
+    }
+    if let Some(bytes_counter) = &synced.bytes_written {
+        let written_bytes = recording.encoder_bytes_written.load(Ordering::Acquire);
+        bytes_counter.store(written_bytes, Ordering::Release);
     }
     synced
         .imu_queue
-        .record_emitted(u64::try_from(imu_samples.len()).unwrap_or(0));
+        .record_emitted(u64::try_from(scratch.imu.len()).unwrap_or(0));
     let _plan = {
         let mut planner = recording.segment_planner.lock().map_err(|_| {
             RuntimeError::new(
@@ -1601,8 +1666,8 @@ fn submit_synced_frame_pair(
     };
     let total_bytes = u64::try_from(payload.len())
         .unwrap_or(u64::MAX)
-        .saturating_add(u64::try_from(pcm_bytes.len()).unwrap_or(u64::MAX))
-        .saturating_add(u64::try_from(meta.len()).unwrap_or(u64::MAX));
+        .saturating_add(u64::try_from(scratch.pcm.len()).unwrap_or(u64::MAX))
+        .saturating_add(u64::try_from(scratch.meta.len()).unwrap_or(u64::MAX));
     {
         let mut writer = recording.active_take.lock().map_err(|_| {
             RuntimeError::new(
@@ -1640,16 +1705,14 @@ fn compute_synced_interval(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn flush_pending_synced_frame(
     recording: &SplitSinkRecording,
     shared: &Arc<Shared>,
     synced: &SyncedCaptureConfig,
-    prev: PendingSyncedFrame,
+    prev: &PendingSyncedFrame,
     last_synced_dur: Option<u32>,
     imu_cutoff_ns: Option<u64>,
-    observed_fragments: &mut usize,
-    observed_fragment_bytes: &mut u64,
+    scratch: &mut SyncedScratch,
 ) -> Result<WriteFrameOutcome, RuntimeError> {
     let clean = !recording.encoder_abort.is_aborted()
         && shared
@@ -1668,10 +1731,12 @@ fn flush_pending_synced_frame(
     let dur = last_synced_dur
         .unwrap_or(default_dur)
         .clamp(16, max_tail_dur);
-    let imu_samples = match imu_cutoff_ns {
-        None => synced.imu_queue.drain_all(),
-        Some(cutoff_ns) => synced.imu_queue.drain_up_to(cutoff_ns),
-    };
+    match imu_cutoff_ns {
+        None => synced.imu_queue.drain_all_into(&mut scratch.imu),
+        Some(cutoff_ns) => synced
+            .imu_queue
+            .drain_up_to_into(cutoff_ns, &mut scratch.imu),
+    }
     submit_synced_frame_pair(
         recording,
         synced,
@@ -1679,10 +1744,8 @@ fn flush_pending_synced_frame(
         prev.hw_sample_start,
         dur,
         Duration::from_millis(120),
-        &imu_samples,
         false,
-        observed_fragments,
-        observed_fragment_bytes,
+        scratch,
     )
 }
 
@@ -1695,8 +1758,7 @@ fn run_record_loop(
     let mut synced_pending: Option<PendingSyncedFrame> = None;
     let mut last_synced_dur: Option<u32> = None;
     let mut next_unanchored_tick: u64 = 0;
-    let mut observed_fragments: usize = 0;
-    let mut observed_fragment_bytes: u64 = 0;
+    let mut scratch = SyncedScratch::new();
 
     while let Some(work) = queue.pop() {
         if recording.paused.load(Ordering::Acquire) {
@@ -1726,11 +1788,10 @@ fn run_record_loop(
                     &recording,
                     &shared,
                     synced,
-                    prev,
+                    &prev,
                     last_synced_dur,
                     Some(pause_imu_cutoff),
-                    &mut observed_fragments,
-                    &mut observed_fragment_bytes,
+                    &mut scratch,
                 ) {
                     Ok(WriteFrameOutcome::Written) => {
                         next_unanchored_tick = planned_next_tick;
@@ -1745,7 +1806,16 @@ fn run_record_loop(
                         }
                         return;
                     }
-                    Err(error) => {
+                    Err(mut error) => {
+                        decorate_source_gap_error(
+                            &mut error,
+                            &prev.item.frame,
+                            prev.item.previous_source_frame,
+                            prev.item.current_source_frame,
+                            prev.item.validation_source_gap,
+                            prev.item.validation_queue_rejected,
+                            &shared,
+                        );
                         let remaining = queue.close_and_drain_remaining_frames();
                         for _ in 0..remaining {
                             let _ = finish_recording_frame(&shared);
@@ -1764,7 +1834,7 @@ fn run_record_loop(
             }
             if let RecordWork::Frame(item) = work {
                 if let Some(synced) = &recording.synced {
-                    let _ = synced.imu_queue.drain_up_to(item.frame.host_monotonic_ns);
+                    synced.imu_queue.discard_up_to(item.frame.host_monotonic_ns);
                     if let Some(audio) = &synced.audio
                         && let Some(s_cur) =
                             audio.map_raw_ns_to_sample(item.frame.host_monotonic_raw_ns)
@@ -1804,10 +1874,10 @@ fn run_record_loop(
                     let _ = finish_recording_frame(&shared);
                     continue;
                 }
-                let prev_sf = item.previous_source_frame;
-                let curr_sf = item.current_source_frame;
-                let v_gap = item.validation_source_gap;
-                let v_q = item.validation_queue_rejected;
+                let mut prev_sf = item.previous_source_frame;
+                let mut curr_sf = item.current_source_frame;
+                let mut v_gap = item.validation_source_gap;
+                let mut v_q = item.validation_queue_rejected;
                 let write_started = start_stage(metrics.as_ref());
                 let mut err_frame: Option<Frame> = None;
                 let write_result = if let Some(synced) = &recording.synced {
@@ -1822,8 +1892,9 @@ fn run_record_loop(
                         if dur <= default_dur.saturating_add(default_dur / 2) {
                             last_synced_dur = Some(dur);
                         }
-                        let imu_samples =
-                            synced.imu_queue.drain_up_to(item.frame.host_monotonic_ns);
+                        synced
+                            .imu_queue
+                            .drain_up_to_into(item.frame.host_monotonic_ns, &mut scratch.imu);
                         let res = submit_synced_frame_pair(
                             &recording,
                             synced,
@@ -1831,10 +1902,8 @@ fn run_record_loop(
                             prev.hw_sample_start,
                             dur,
                             Duration::from_millis(250),
-                            &imu_samples,
                             true,
-                            &mut observed_fragments,
-                            &mut observed_fragment_bytes,
+                            &mut scratch,
                         );
                         match res {
                             Ok(WriteFrameOutcome::Written) => {
@@ -1846,7 +1915,11 @@ fn run_record_loop(
                                 Ok(WriteFrameOutcome::Written)
                             }
                             other => {
-                                err_frame = Some(item.frame);
+                                prev_sf = prev.item.previous_source_frame;
+                                curr_sf = prev.item.current_source_frame;
+                                v_gap = prev.item.validation_source_gap;
+                                v_q = prev.item.validation_queue_rejected;
+                                err_frame = Some(prev.item.frame);
                                 other
                             }
                         }
@@ -1859,7 +1932,7 @@ fn run_record_loop(
                         if let Some(audio) = &synced.audio {
                             audio.drop_samples_before(s0);
                         }
-                        let _ = synced.imu_queue.drain_up_to(item.frame.host_monotonic_ns);
+                        synced.imu_queue.discard_up_to(item.frame.host_monotonic_ns);
                         synced_pending = Some(PendingSyncedFrame {
                             item,
                             hw_sample_start: s0,
@@ -1920,16 +1993,24 @@ fn run_record_loop(
 
     // Flush the trailing 1-frame lookahead item on clean stop.
     if let (Some(synced), Some(prev)) = (&recording.synced, synced_pending.take()) {
-        if let Err(error) = flush_pending_synced_frame(
+        if let Err(mut error) = flush_pending_synced_frame(
             &recording,
             &shared,
             synced,
-            prev,
+            &prev,
             last_synced_dur,
             None,
-            &mut observed_fragments,
-            &mut observed_fragment_bytes,
+            &mut scratch,
         ) {
+            decorate_source_gap_error(
+                &mut error,
+                &prev.item.frame,
+                prev.item.previous_source_frame,
+                prev.item.current_source_frame,
+                prev.item.validation_source_gap,
+                prev.item.validation_queue_rejected,
+                &shared,
+            );
             report_recording_failure(&shared, error, Some(Arc::clone(&recording.on_failure)));
         }
     }
@@ -2525,6 +2606,7 @@ mod tests {
             .configure(&["--intra-period".to_owned(), "3".to_owned()])
             .unwrap();
         let encoder_abort = encoder.abort_handle();
+        let encoder_bytes_written = encoder.bytes_written_counter();
         SplitSinkRecording {
             active_take: Arc::new(Mutex::new(
                 active_take::ActiveTakeWriter::new("session").unwrap(),
@@ -2534,6 +2616,7 @@ mod tests {
             ))),
             encoder: Arc::new(Mutex::new(encoder)),
             encoder_abort,
+            encoder_bytes_written,
             segment_planner: Arc::new(Mutex::new(
                 recording::RecordingSegmentPlanner::new(3).unwrap(),
             )),
@@ -4288,6 +4371,139 @@ mod tests {
 
         let summary = active_take.lock().unwrap().finish().unwrap();
         assert_eq!(summary.frames_written, 2);
+
+        encoder.lock().unwrap().abort();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn synced_source_gap_error_attributes_pending_frame_not_lookahead_frame() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("synced-gap-attribution");
+        fs::create_dir_all(&root).unwrap();
+        let helper = root.join("fake-encoder.sh");
+        fs::write(
+            &helper,
+            "#!/bin/sh\nprintf '{\"event\":\"ready\"}\\n'\ncat >/dev/null\n",
+        )
+        .unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut enc = stereo_encoder::EncoderProcess::with_transport(
+            stereo_encoder::EncoderConfig {
+                out_dir: &root,
+                executable: &helper,
+                width: 3840,
+                height: 1080,
+                fps: 30,
+                bitrate_kbps: 8192,
+                segment_frames: 3,
+                path_prefix: "",
+            },
+            stereo_encoder::EncoderTransport::StdinPipe,
+        )
+        .unwrap();
+        enc.configure(&["--intra-period".to_owned(), "3".to_owned()])
+            .unwrap();
+        enc.start().unwrap();
+        let encoder = Arc::new(Mutex::new(enc));
+
+        let runtime = Runtime::new(
+            Arc::new(Stream::test_idle(4)),
+            Arc::new(LatestBuffer::new(120).unwrap()),
+            1,
+            Duration::from_millis(10),
+            None,
+        )
+        .unwrap();
+        runtime.shared.state.lock().unwrap().running = true;
+
+        let callbacks = Arc::new(TestFailureSink::default());
+        let active_take = Arc::new(Mutex::new(
+            active_take::ActiveTakeWriter::new("session").unwrap(),
+        ));
+        let planner = Arc::new(Mutex::new(
+            recording::RecordingSegmentPlanner::new(3).unwrap(),
+        ));
+        let stopped = Arc::new(AtomicU64::new(0));
+        let imu_q = Arc::new(SyncedImuQueue::new());
+
+        runtime
+            .start_recording(RecordingTarget {
+                active_take: Arc::clone(&active_take),
+                sink: None,
+                encoder: Arc::clone(&encoder),
+                segment_planner: Arc::clone(&planner),
+                recording_start_monotonic_ns: 1_000_000,
+                on_failure: Arc::clone(&callbacks) as Arc<dyn FailureSink>,
+                imu: None,
+                imu_timeout: Duration::from_millis(10),
+                audio: None,
+                capture_stopped_monotonic_ns: Arc::clone(&stopped),
+                recover_source_gaps: false,
+                synced: Some(SyncedCaptureConfig {
+                    audio: None,
+                    imu_queue: Arc::clone(&imu_q),
+                    timescale: 48_000,
+                    fps: 30,
+                    frames_written: None,
+                    bytes_written: None,
+                }),
+            })
+            .unwrap();
+
+        let make_frame = |seq: u64, ts_ns: u64| Frame {
+            host_monotonic_raw_ns: ts_ns,
+            ..evidence_frame(seq, Some(seq as u32))
+        };
+        // Frame 10 -> buffered in lookahead.
+        process_frame(
+            &runtime.preview,
+            &runtime.shared,
+            make_frame(10, 30_000_000),
+            None,
+        )
+        .unwrap();
+        // Frame 15 (gap of 4 after 10) -> flushes frame 10 (ok), becomes new lookahead pending frame.
+        process_frame(
+            &runtime.preview,
+            &runtime.shared,
+            make_frame(15, 63_333_333),
+            None,
+        )
+        .unwrap();
+        // Frame 16 (no gap after 15) -> triggers submission of pending frame 15 which fails with source_sequence_gap.
+        process_frame(
+            &runtime.preview,
+            &runtime.shared,
+            make_frame(16, 96_666_666),
+            None,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while callbacks.calls.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "timed out waiting for failure");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let _ = runtime.stop_recording(Duration::from_secs(2));
+        let calls = callbacks.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "source_sequence_gap");
+        assert!(
+            calls[0]
+                .1
+                .contains("previous_sequence=10, current_sequence=15, source_gap=4"),
+            "CAP-08: error must attribute pending frame 15 (gap=4), got: {}",
+            calls[0].1
+        );
+        assert!(
+            !calls[0].1.contains("current_sequence=16"),
+            "CAP-08: error must NOT blame lookahead frame 16, got: {}",
+            calls[0].1
+        );
 
         encoder.lock().unwrap().abort();
         let _ = fs::remove_dir_all(root);

@@ -59,6 +59,51 @@ impl Drop for SafeSwapBusyGuard<'_> {
     }
 }
 
+/// RAII cleanup guard ensuring that any panic or unexpected error inside the stop finalizer
+/// never leaves the coordinator wedged in `CapturePhase::Stopping` or leaks `_maintenance_lock`
+/// (`STO-09`).
+struct StoppingCleanupGuard<'a> {
+    coordinator: &'a CaptureCoordinator,
+    armed: bool,
+}
+
+impl<'a> StoppingCleanupGuard<'a> {
+    fn new(coordinator: &'a CaptureCoordinator) -> Self {
+        Self {
+            coordinator,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StoppingCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = match self.coordinator.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.phase == CapturePhase::Stopping {
+            let released_active = guard.active.take();
+            if !guard.volume_released {
+                self.coordinator.volume.set_volume_released(false);
+            }
+            guard.last_failure_reason =
+                Some("stop finalizer exited unexpectedly while in Stopping phase".to_owned());
+            let _ = guard.transition(CapturePhase::Failed);
+            self.coordinator.phase_cv.notify_all();
+            drop(guard);
+            drop(released_active);
+        }
+    }
+}
+
 impl CaptureCoordinator {
     /// Idempotently stop, seal (zero-reread), and publish the active recording synchronously.
     ///
@@ -368,26 +413,30 @@ impl CaptureCoordinator {
             let spawn_res = thread::Builder::new()
                 .name("miro-ego-stop-finalizer".to_owned())
                 .spawn(move || {
+                    let mut stop_guard = StoppingCleanupGuard::new(&coord);
                     let job = thread_job_slot
                         .lock()
                         .ok()
                         .and_then(|mut guard| guard.take());
                     if let Some((m, h, prog, epoch)) = job {
-                        let _ = coord.complete_stopping_session(
-                            m,
-                            h,
-                            prog,
-                            epoch,
-                            StopReason::User,
-                            None,
-                        );
+                        if coord
+                            .complete_stopping_session(m, h, prog, epoch, StopReason::User, None)
+                            .is_ok()
+                        {
+                            stop_guard.disarm();
+                        }
                     }
                 });
             if spawn_res.is_err() {
+                let mut stop_guard = StoppingCleanupGuard::new(self);
                 let fallback_job = job_slot.lock().ok().and_then(|mut guard| guard.take());
                 if let Some((m, h, prog, epoch)) = fallback_job {
-                    let _ =
-                        self.complete_stopping_session(m, h, prog, epoch, StopReason::User, None);
+                    if self
+                        .complete_stopping_session(m, h, prog, epoch, StopReason::User, None)
+                        .is_ok()
+                    {
+                        stop_guard.disarm();
+                    }
                 } else {
                     let mut guard = match self.state.lock() {
                         Ok(g) => g,
@@ -398,6 +447,7 @@ impl CaptureCoordinator {
                         let _ = guard.transition(CapturePhase::Idle);
                         self.phase_cv.notify_all();
                     }
+                    stop_guard.disarm();
                 }
             }
         }
@@ -637,14 +687,21 @@ impl CaptureCoordinator {
 
         // Pre-release durable receipt commit while `/data` is still writable on disk and
         // `volume.is_volume_released() == true` blocks any new handle acquisitions.
-        let _ = self.catalog.compact();
+        // STO-07: Fail closed and roll back `volume_released` if compaction or receipt write fails.
+        if let Err(err) = self.catalog.compact() {
+            self.volume.set_volume_released(false);
+            return Err(err);
+        }
         let idem_tuple = idempotency_key.map(|k| (principal_id, k, req_hash, Value::Null));
-        self.receipts.commit_safe_swap_bundle(
+        if let Err(err) = self.receipts.commit_safe_swap_bundle(
             idem_tuple,
             candidate_receipt.clone(),
             Some(&adm.volume_id),
             adm.writable,
-        );
+        ) {
+            self.volume.set_volume_released(false);
+            return Err(err);
+        }
         self.close_all_volume_handles_for_safe_swap();
         let post_remaining = self.open_handle_count();
         if post_remaining > 0 {
@@ -761,6 +818,7 @@ impl CaptureCoordinator {
         stop_reason: StopReason,
         idem_ctx: Option<(&str, &str, &str)>,
     ) -> StorageResult<Option<CaptureStatusSnapshot>> {
+        let mut stop_guard = StoppingCleanupGuard::new(self);
         let session_id = meta.session_id.clone();
         let volume_id = meta.admission.volume_id.clone();
         let generation_id = meta.admission.generation_id.clone();
@@ -777,6 +835,7 @@ impl CaptureCoordinator {
                 media_lost,
                 false,
             );
+            stop_guard.disarm();
             let wrapped = Some(failed_snap);
             if let Some((principal_id, key, req_hash)) = idem_ctx
                 && let Ok(json_val) = serde_json::to_value(&wrapped)
@@ -813,6 +872,7 @@ impl CaptureCoordinator {
                     media_lost,
                     true,
                 );
+                stop_guard.disarm();
                 let wrapped = Some(failed_snap);
                 if let Some((principal_id, key, req_hash)) = idem_ctx
                     && let Ok(json_val) = serde_json::to_value(&wrapped)
@@ -888,6 +948,7 @@ impl CaptureCoordinator {
                     media_lost,
                     true,
                 );
+                stop_guard.disarm();
                 let wrapped = Some(failed_snap);
                 if let Some((principal_id, key, req_hash)) = idem_ctx
                     && let Ok(json_val) = serde_json::to_value(&wrapped)
@@ -905,32 +966,58 @@ impl CaptureCoordinator {
             }
         };
 
+        // Keep `guard.active` populated across `runtime_observation()` and `SafeSwap` drain
+        // until the final atomic `Stopping -> Idle` transition so `capture_status()` never
+        // transiently reports `device_state: "blocked"` (STO-09). For non-SafeSwap stops,
+        // release `_maintenance_lock` immediately after publishing while keeping `guard.active`.
         let admission_writable = meta.admission.writable;
-        let mut held_maintenance_lock = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
-            guard
-                .active
-                .as_mut()
-                .and_then(|ctx| ctx._maintenance_lock.take())
-        };
         if stop_reason != StopReason::SafeSwap {
-            drop(held_maintenance_lock.take());
+            let released_lock = {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
+                guard
+                    .active
+                    .as_mut()
+                    .and_then(|ctx| ctx._maintenance_lock.take())
+            };
+            drop(released_lock);
         }
-
-        let released_ctx = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
-            guard.active.take()
-        };
-        drop(released_ctx);
 
         let runtime_json = self.backend.runtime_observation().to_openapi_runtime_json();
         let (wrapped, done_rev, safe_swap_receipt) = if stop_reason == StopReason::SafeSwap {
+            let abort_safe_swap_to_idle =
+                |stop_guard: &mut StoppingCleanupGuard<'_>,
+                 runtime_json: Value,
+                 err: StorageError|
+                 -> StorageResult<Option<CaptureStatusSnapshot>> {
+                    self.volume.set_volume_released(false);
+                    let (idle_snap, idle_rev, released_ctx) = {
+                        let mut guard = self.state.lock().map_err(|_| {
+                            StorageError::Core(CoreError::poisoned("coordinator_state"))
+                        })?;
+                        let released_ctx = guard.active.take();
+                        guard.volume_released = false;
+                        guard.released_mount_signature = None;
+                        guard.saw_unmount_since_release = false;
+                        guard.transition(CapturePhase::Idle)?;
+                        stop_guard.disarm();
+                        self.phase_cv.notify_all();
+                        let snap = self.build_status_snapshot_locked(&guard, runtime_json);
+                        (snap, guard.source_revision, released_ctx)
+                    };
+                    drop(released_ctx);
+                    self.events.emit(
+                        &authority_epoch,
+                        idle_rev,
+                        CaptureEventType::Snapshot,
+                        None,
+                        serde_json::to_value(&idle_snap.snapshot).unwrap_or(Value::Null),
+                    );
+                    Err(err)
+                };
+
             // Flush coalesced audit entries onto Card A while `volume.is_mounted_and_writable()`
             // is still `true`, then assert `released = true` and close any racing handles.
             self.close_all_volume_handles_for_safe_swap();
@@ -945,38 +1032,25 @@ impl CaptureCoordinator {
             }
             let remaining = self.open_handle_count();
             if remaining > 0 {
-                self.volume.set_volume_released(false);
-                let (idle_snap, idle_rev) = {
-                    let mut guard = self.state.lock().map_err(|_| {
-                        StorageError::Core(CoreError::poisoned("coordinator_state"))
-                    })?;
-                    guard.volume_released = false;
-                    guard.released_mount_signature = None;
-                    guard.saw_unmount_since_release = false;
-                    guard.transition(CapturePhase::Idle)?;
-                    self.phase_cv.notify_all();
-                    let snap = self.build_status_snapshot_locked(&guard, runtime_json);
-                    (snap, guard.source_revision)
-                };
-                self.events.emit(
-                    &authority_epoch,
-                    idle_rev,
-                    CaptureEventType::Snapshot,
-                    None,
-                    serde_json::to_value(&idle_snap.snapshot).unwrap_or(Value::Null),
-                );
-                return Err(StorageError::service_unavailable(
-                    "volume_busy",
-                    format!(
-                        "cannot release volume for safe swap: {remaining} open file handle(s) did not drain within timeout"
+                return abort_safe_swap_to_idle(
+                    &mut stop_guard,
+                    runtime_json,
+                    StorageError::service_unavailable(
+                        "volume_busy",
+                        format!(
+                            "cannot release volume for safe swap: {remaining} open file handle(s) did not drain within timeout"
+                        ),
                     ),
-                ));
+                );
             }
 
             // Keep `CapturePhase::Stopping` and `volume.is_volume_released() == true`
             // asserted continuously while compacting catalog, committing receipt bundle,
             // closing handles, and re-verifying zero open handles.
-            let _ = self.catalog.compact();
+            // STO-07: Fail closed and roll back `volume_released` if compaction or receipt commit fails.
+            if let Err(err) = self.catalog.compact() {
+                return abort_safe_swap_to_idle(&mut stop_guard, runtime_json, err);
+            }
             let receipt = SafeSwapReceipt {
                 schema: SAFE_SWAP_RECEIPT_SCHEMA.to_owned(),
                 session_id: session_id.clone(),
@@ -1011,12 +1085,14 @@ impl CaptureCoordinator {
             let idem_json = serde_json::to_value(&pre_wrapped).unwrap_or(Value::Null);
             let idem_tuple =
                 idem_ctx.map(|(principal_id, k, req_hash)| (principal_id, k, req_hash, idem_json));
-            self.receipts.commit_safe_swap_bundle(
+            if let Err(err) = self.receipts.commit_safe_swap_bundle(
                 idem_tuple,
                 Some(receipt.clone()),
                 Some(&volume_id),
                 admission_writable,
-            );
+            ) {
+                return abort_safe_swap_to_idle(&mut stop_guard, runtime_json, err);
+            }
             self.close_all_volume_handles_for_safe_swap();
             let post_remaining = self.open_handle_count();
             if post_remaining > 0 {
@@ -1024,39 +1100,24 @@ impl CaptureCoordinator {
                     idem_ctx.map(|(principal_id, k, _)| (principal_id, k)),
                     admission_writable,
                 );
-                self.volume.set_volume_released(false);
-                let (idle_snap, idle_rev) = {
-                    let mut guard = self.state.lock().map_err(|_| {
-                        StorageError::Core(CoreError::poisoned("coordinator_state"))
-                    })?;
-                    guard.volume_released = false;
-                    guard.released_mount_signature = None;
-                    guard.saw_unmount_since_release = false;
-                    guard.transition(CapturePhase::Idle)?;
-                    self.phase_cv.notify_all();
-                    let snap = self.build_status_snapshot_locked(&guard, runtime_json);
-                    (snap, guard.source_revision)
-                };
-                self.events.emit(
-                    &authority_epoch,
-                    idle_rev,
-                    CaptureEventType::Snapshot,
-                    None,
-                    serde_json::to_value(&idle_snap.snapshot).unwrap_or(Value::Null),
-                );
-                return Err(StorageError::service_unavailable(
-                    "volume_busy",
-                    format!(
-                        "cannot release volume for safe swap: {post_remaining} open file handle(s) detected after receipt commit"
+                return abort_safe_swap_to_idle(
+                    &mut stop_guard,
+                    runtime_json,
+                    StorageError::service_unavailable(
+                        "volume_busy",
+                        format!(
+                            "cannot release volume for safe swap: {post_remaining} open file handle(s) detected after receipt commit"
+                        ),
                     ),
-                ));
+                );
             }
 
-            let (final_snapshot, done_rev) = {
+            let (final_snapshot, done_rev, released_ctx) = {
                 let mut guard = self
                     .state
                     .lock()
                     .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
+                let released_ctx = guard.active.take();
                 guard.volume_released = true;
                 guard.released_mount_signature = Some((
                     meta.admission.volume_id.clone(),
@@ -1065,23 +1126,27 @@ impl CaptureCoordinator {
                 ));
                 guard.saw_unmount_since_release = false;
                 guard.transition(CapturePhase::Idle)?;
+                stop_guard.disarm();
                 self.phase_cv.notify_all();
                 let snap = self.build_status_snapshot_locked(&guard, runtime_json);
-                (snap, guard.source_revision)
+                (snap, guard.source_revision, released_ctx)
             };
-            drop(held_maintenance_lock.take());
+            drop(released_ctx);
             (Some(final_snapshot), done_rev, Some(receipt))
         } else {
-            let (final_snapshot, done_rev) = {
+            let (final_snapshot, done_rev, released_ctx) = {
                 let mut guard = self
                     .state
                     .lock()
                     .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
+                let released_ctx = guard.active.take();
                 guard.transition(CapturePhase::Idle)?;
+                stop_guard.disarm();
                 self.phase_cv.notify_all();
                 let snap = self.build_status_snapshot_locked(&guard, runtime_json);
-                (snap, guard.source_revision)
+                (snap, guard.source_revision, released_ctx)
             };
+            drop(released_ctx);
             let wrapped = Some(final_snapshot);
             if let Some((principal_id, key, req_hash)) = idem_ctx
                 && let Ok(json_val) = serde_json::to_value(&wrapped)

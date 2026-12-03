@@ -49,6 +49,7 @@ impl RunningServer {
         runtime: GatewayRuntimeConfig,
     ) -> Self {
         let mut cfg = GatewayServerConfig::http("127.0.0.1:0".parse().unwrap());
+        cfg.allow_insecure_customer_http = true;
         cfg.runtime = runtime;
         let server = GatewayServer::bind(cfg, backend, security).await.unwrap();
         let addr = server.local_addr();
@@ -1443,7 +1444,7 @@ async fn mjpeg_and_h264_preview_streaming_and_unsupported_fallback() {
     let h264_clone = Arc::clone(&h264_hub);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(60)).await;
-        let _ = h264_clone.publish_fragment(Bytes::from_static(b"moof-mdat-fragment-1"));
+        let _ = h264_clone.publish_keyframe_fragment(Bytes::from_static(b"moof-mdat-fragment-1"));
     });
 
     let mut rec_h264 = Vec::new();
@@ -2971,6 +2972,7 @@ async fn p1_13_slowloris_body_timeout_401_403_conn_close_and_keepalive_idle_hard
     );
 
     let mut cfg = GatewayServerConfig::http("127.0.0.1:0".parse().unwrap());
+    cfg.allow_insecure_customer_http = true;
     cfg.max_connections = 2;
     cfg.request_body_timeout = Duration::from_millis(120);
     cfg.keep_alive_idle_timeout = Duration::from_millis(160);
@@ -4759,7 +4761,7 @@ async fn wave4_inflight_idempotency_coalescing_degraded_audit_gop_replay_and_fra
         fn record_audit(&self, e: miro_ego_api::AuditEvent) -> miro_ego_api::ApiResult<()> {
             self.inner.record_audit(e)
         }
-        fn record_audit_durable(
+        async fn record_audit_durable(
             &self,
             e: miro_ego_api::AuditEvent,
         ) -> miro_ego_api::ApiResult<bool> {
@@ -5372,6 +5374,578 @@ async fn r3_track_c_csp_network_ethernet_sse_connected_and_delete_disconnect() {
         serde_json::from_slice::<Value>(&b_retry).unwrap()["deleted_session_ids"][0],
         sample_sid
     );
+
+    let _ = stop_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv_handle).await;
+}
+
+#[tokio::test]
+async fn audit_api_security_resilience_and_perf_regressions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    // 1. API-09: Customer profile without TLS fails closed unless explicitly overridden.
+    let admin = Principal::all_v1_operations("admin").unwrap();
+    let mut tokens = HashMap::new();
+    tokens.insert("customer-secret-token-xyz".to_owned(), admin);
+    let customer_sec = Arc::new(
+        SecurityPolicy::customer(tokens, HashSet::new(), Some("csrf-secret-xyz".to_owned()))
+            .unwrap(),
+    );
+    let bind_err = GatewayServer::bind(
+        GatewayServerConfig::http("127.0.0.1:0".parse().unwrap()),
+        Arc::new(MockGatewayBackend::new()),
+        Arc::clone(&customer_sec),
+    )
+    .await
+    .err()
+    .expect("Customer profile without TLS must fail closed by default");
+    assert_eq!(bind_err.status_code, 400);
+
+    // 2. API-01 + API-07 custom backend:
+    //    - owns_completed_idempotency() == true so 202 firmware/network mutations are not cached in RAM
+    //    - firmware_check blocks on a barrier so we can verify client disconnect keeps the permit pinned
+    struct AuditRegressionBackend {
+        inner: MockGatewayBackend,
+        firmware_update_calls: Arc<AtomicUsize>,
+        network_apply_calls: Arc<AtomicUsize>,
+        fw_check_entered: Arc<Notify>,
+        fw_check_release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl GatewayBackend for AuditRegressionBackend {
+        fn owns_completed_idempotency(&self) -> bool {
+            true
+        }
+        async fn device_info(
+            &self,
+            p: miro_ego_api::SecurityProfile,
+        ) -> miro_ego_api::ApiResult<Value> {
+            self.inner.device_info(p).await
+        }
+        async fn capture_status(&self) -> miro_ego_api::ApiResult<Value> {
+            self.inner.capture_status().await
+        }
+        async fn capture_snapshot_event(&self) -> miro_ego_api::ApiResult<Value> {
+            self.inner.capture_snapshot_event().await
+        }
+        async fn capture_readiness(&self) -> miro_ego_api::ApiResult<Value> {
+            self.inner.capture_readiness().await
+        }
+        async fn capture_safe_swap(&self) -> miro_ego_api::ApiResult<Option<Value>> {
+            self.inner.capture_safe_swap().await
+        }
+        async fn start_capture(
+            &self,
+            c: miro_ego_api::IdempotentCommand,
+        ) -> miro_ego_api::ApiResult<miro_ego_api::CommandOutcome> {
+            self.inner.start_capture(c).await
+        }
+        async fn stop_capture(
+            &self,
+            c: miro_ego_api::IdempotentCommand,
+        ) -> miro_ego_api::ApiResult<miro_ego_api::CommandOutcome> {
+            self.inner.stop_capture(c).await
+        }
+        async fn capture_timer(&self) -> miro_ego_api::ApiResult<Value> {
+            self.inner.capture_timer().await
+        }
+        async fn set_capture_timer(
+            &self,
+            enabled: bool,
+            duration_s: u64,
+        ) -> miro_ego_api::ApiResult<Value> {
+            self.inner.set_capture_timer(enabled, duration_s).await
+        }
+        async fn camera_focus(&self) -> miro_ego_api::ApiResult<Option<Value>> {
+            self.inner.camera_focus().await
+        }
+        async fn set_camera_focus(
+            &self,
+            c: miro_ego_api::IdempotentCommand,
+        ) -> miro_ego_api::ApiResult<miro_ego_api::CommandOutcome> {
+            self.inner.set_camera_focus(c).await
+        }
+        fn capture_event_buffer(&self) -> Arc<miro_ego_api::EventReplayBuffer> {
+            self.inner.capture_event_buffer()
+        }
+        fn preview_mjpeg_hub(&self) -> Option<Arc<miro_ego_api::MjpegPreviewHub>> {
+            self.inner.preview_mjpeg_hub()
+        }
+        fn preview_h264_hub(&self) -> Option<Arc<miro_ego_api::H264PreviewHub>> {
+            self.inner.preview_h264_hub()
+        }
+        async fn list_sessions(
+            &self,
+            q: miro_ego_api::ListSessionsQuery,
+        ) -> miro_ego_api::ApiResult<Value> {
+            self.inner.list_sessions(q).await
+        }
+        async fn open_session_manifest(
+            &self,
+            id: &str,
+        ) -> miro_ego_api::ApiResult<miro_ego_api::RawManifest> {
+            self.inner.open_session_manifest(id).await
+        }
+        async fn artifact_io_busy_state(&self) -> miro_ego_api::ApiResult<Option<String>> {
+            self.inner.artifact_io_busy_state().await
+        }
+        async fn open_session_artifact(
+            &self,
+            sid: &str,
+            aid: &str,
+        ) -> miro_ego_api::ApiResult<miro_ego_api::OpenRepresentation> {
+            self.inner.open_session_artifact(sid, aid).await
+        }
+        async fn delete_sessions(
+            &self,
+            c: miro_ego_api::IdempotentCommand,
+        ) -> miro_ego_api::ApiResult<miro_ego_api::CommandOutcome> {
+            self.inner.delete_sessions(c).await
+        }
+        async fn retained_unsuccessful_outcome(
+            &self,
+            sid: &str,
+        ) -> miro_ego_api::ApiResult<Option<Value>> {
+            self.inner.retained_unsuccessful_outcome(sid).await
+        }
+        async fn list_logs(
+            &self,
+            q: miro_ego_api::ListLogsQuery,
+        ) -> miro_ego_api::ApiResult<Value> {
+            self.inner.list_logs(q).await
+        }
+        async fn open_log_file(
+            &self,
+            _n: &str,
+        ) -> miro_ego_api::ApiResult<miro_ego_api::OpenRepresentation> {
+            self.fw_check_entered.notify_one();
+            self.fw_check_release.notified().await;
+            Ok(miro_ego_api::OpenRepresentation::from_memory(
+                "text/plain",
+                "\"etag-daemon-log\"",
+                Bytes::from_static(b"ok-log"),
+            ))
+        }
+        async fn clock_status(&self, p: &str) -> miro_ego_api::ApiResult<Value> {
+            self.inner.clock_status(p).await
+        }
+        async fn clock_inspect(&self, p: &str) -> miro_ego_api::ApiResult<Value> {
+            self.inner.clock_inspect(p).await
+        }
+        async fn clock_sync(&self, p: &str, b: Value) -> miro_ego_api::ApiResult<Value> {
+            self.inner.clock_sync(p, b).await
+        }
+        async fn voice_status(&self) -> miro_ego_api::ApiResult<Value> {
+            self.inner.voice_status().await
+        }
+        async fn set_voice_volume(&self, v: u8) -> miro_ego_api::ApiResult<Value> {
+            self.inner.set_voice_volume(v).await
+        }
+        async fn network_status(&self) -> miro_ego_api::ApiResult<Value> {
+            self.inner.network_status().await
+        }
+        fn network_event_buffer(&self) -> Arc<miro_ego_api::NetworkEventReplayBuffer> {
+            self.inner.network_event_buffer()
+        }
+        async fn network_scan(&self) -> miro_ego_api::ApiResult<Value> {
+            self.inner.network_scan().await
+        }
+        async fn create_network_credential(
+            &self,
+            p: &str,
+            pw: &str,
+        ) -> miro_ego_api::ApiResult<Value> {
+            self.inner.create_network_credential(p, pw).await
+        }
+        async fn apply_network_desired_state(
+            &self,
+            c: miro_ego_api::IdempotentCommand,
+        ) -> miro_ego_api::ApiResult<miro_ego_api::CommandOutcome> {
+            let n = self.network_apply_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let state = if n == 1 { "accepted" } else { "succeeded" };
+            Ok(miro_ego_api::CommandOutcome {
+                status_code: 202,
+                body: Some(json!({
+                    "schema": "miro-ego.network-transaction.v1",
+                    "transaction_id": "tx-live-1",
+                    "state": state,
+                    "call_count": n,
+                    "key": c.idempotency_key
+                })),
+                replayed: n > 1,
+            })
+        }
+        async fn retry_network_transaction(
+            &self,
+            c: miro_ego_api::IdempotentCommand,
+        ) -> miro_ego_api::ApiResult<miro_ego_api::CommandOutcome> {
+            self.inner.retry_network_transaction(c).await
+        }
+        async fn forget_network_client_profile(
+            &self,
+            c: miro_ego_api::IdempotentCommand,
+        ) -> miro_ego_api::ApiResult<miro_ego_api::CommandOutcome> {
+            self.inner.forget_network_client_profile(c).await
+        }
+        async fn firmware_status(&self) -> miro_ego_api::ApiResult<Value> {
+            self.inner.firmware_status().await
+        }
+        async fn firmware_check(&self, force: bool) -> miro_ego_api::ApiResult<Value> {
+            self.inner.firmware_check(force).await
+        }
+        async fn firmware_update(
+            &self,
+            c: miro_ego_api::IdempotentCommand,
+        ) -> miro_ego_api::ApiResult<miro_ego_api::CommandOutcome> {
+            let n = self.firmware_update_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let state = if n == 1 { "accepted" } else { "succeeded" };
+            Ok(miro_ego_api::CommandOutcome {
+                status_code: 202,
+                body: Some(json!({
+                    "schema": "miro-ego.firmware-job.v1",
+                    "job_id": "fw-live-1",
+                    "state": state,
+                    "call_count": n,
+                    "key": c.idempotency_key
+                })),
+                replayed: n > 1,
+            })
+        }
+        async fn firmware_rollback(
+            &self,
+            c: miro_ego_api::IdempotentCommand,
+        ) -> miro_ego_api::ApiResult<miro_ego_api::CommandOutcome> {
+            self.inner.firmware_rollback(c).await
+        }
+        fn record_audit(&self, e: miro_ego_api::AuditEvent) -> miro_ego_api::ApiResult<()> {
+            self.inner.record_audit(e)
+        }
+        fn get_web_asset(&self, n: &str) -> Option<miro_ego_api::StaticAsset> {
+            self.inner.get_web_asset(n)
+        }
+    }
+
+    let fw_calls = Arc::new(AtomicUsize::new(0));
+    let net_calls = Arc::new(AtomicUsize::new(0));
+    let fw_entered = Arc::new(Notify::new());
+    let fw_release = Arc::new(Notify::new());
+
+    let mock = MockGatewayBackend::with_options(true);
+    let h264_hub = mock.preview_h264_hub().unwrap();
+    // Ensure GOP buffer is empty (init segment only) to test API-10.
+    h264_hub.set_init_segment_blocking(Bytes::from_static(b"INIT_EMPTY_GOP"));
+
+    let backend: Arc<dyn GatewayBackend> = Arc::new(AuditRegressionBackend {
+        inner: mock,
+        firmware_update_calls: Arc::clone(&fw_calls),
+        network_apply_calls: Arc::clone(&net_calls),
+        fw_check_entered: Arc::clone(&fw_entered),
+        fw_check_release: Arc::clone(&fw_release),
+    });
+
+    let mut cfg = GatewayServerConfig::http("127.0.0.1:0".parse().unwrap());
+    cfg.allowed_hosts = vec!["rig-07.local".to_owned()];
+    cfg.runtime.max_concurrent_downloads = 1;
+    let srv = GatewayServer::bind(cfg, backend, Arc::new(SecurityPolicy::lab_default()))
+        .await
+        .unwrap();
+    let addr = srv.local_addr();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        let _ = srv
+            .serve_with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .await;
+    });
+
+    // 3. API-04: bare `local` and unconfigured `*.local` are rejected with 403; configured device `.local` works.
+    for bad_host in ["local", "evil.local", "evil..local"] {
+        let (st, _, b) = http_request(
+            addr,
+            Method::GET,
+            "/api/v1/device",
+            &[("Host", bad_host)],
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "Host {bad_host} must be rejected"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&b).unwrap()["error"]["code"],
+            "origin_forbidden"
+        );
+    }
+    let (st_ok_host, _, _) = http_request(
+        addr,
+        Method::GET,
+        "/api/v1/device",
+        &[("Host", "rig-07.local")],
+        None,
+    )
+    .await;
+    assert_eq!(st_ok_host, StatusCode::OK);
+
+    // 4. API-03: Hyper max_buf_size (16 KiB) rejects oversized >16 KiB HTTP headers.
+    let mut big_hdr_tcp = TcpStream::connect(addr).await.unwrap();
+    let big_val = "A".repeat(20 * 1024);
+    let big_req = format!(
+        "GET /api/v1/device HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Oversized: {big_val}\r\n\r\n",
+        addr.port()
+    );
+    let _ = big_hdr_tcp.write_all(big_req.as_bytes()).await;
+    let mut resp_big = Vec::new();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        big_hdr_tcp.read_to_end(&mut resp_big),
+    )
+    .await;
+    let big_text = String::from_utf8_lossy(&resp_big);
+    assert!(
+        big_text.is_empty() || big_text.contains("431") || big_text.contains("400"),
+        "oversized >16 KiB header must be rejected, got: {big_text}"
+    );
+    drop(big_hdr_tcp);
+
+    // 5. API-07: When owns_completed_idempotency() == true, retrying 202 firmware/network
+    //    endpoints hits the backend and returns the updated live state instead of stale RAM 202.
+    let fw_body = Bytes::from(
+        json!({
+            "commit": "0123456789abcdef0123456789abcdef01234567"
+        })
+        .to_string(),
+    );
+    let (st_fw1, _, b_fw1) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/firmware/update",
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "fw-live-key-1"),
+        ],
+        Some(fw_body.clone()),
+    )
+    .await;
+    assert_eq!(st_fw1, StatusCode::ACCEPTED);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b_fw1).unwrap()["state"],
+        "accepted"
+    );
+
+    let (st_fw2, hdr_fw2, b_fw2) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/firmware/update",
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "fw-live-key-1"),
+        ],
+        Some(fw_body),
+    )
+    .await;
+    assert_eq!(st_fw2, StatusCode::ACCEPTED);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b_fw2).unwrap()["state"],
+        "succeeded"
+    );
+    assert_eq!(
+        hdr_fw2
+            .get("Idempotency-Replayed")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    assert_eq!(fw_calls.load(Ordering::SeqCst), 2);
+
+    let net_body = Bytes::from(
+        json!({
+            "schema": "miro-ego.network-apply-request.v1",
+            "desired": {
+                "mode": "hotspot",
+                "wifi_client": null,
+                "ethernet": null
+            }
+        })
+        .to_string(),
+    );
+    let (st_n1, _, b_n1) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/network/apply",
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "net-live-key-1"),
+        ],
+        Some(net_body.clone()),
+    )
+    .await;
+    assert_eq!(st_n1, StatusCode::ACCEPTED);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b_n1).unwrap()["state"],
+        "accepted"
+    );
+
+    let (st_n2, _, b_n2) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/network/apply",
+        &[
+            ("Content-Type", "application/json"),
+            ("Idempotency-Key", "net-live-key-1"),
+        ],
+        Some(net_body),
+    )
+    .await;
+    assert_eq!(st_n2, StatusCode::ACCEPTED);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b_n2).unwrap()["state"],
+        "succeeded"
+    );
+    assert_eq!(net_calls.load(Ordering::SeqCst), 2);
+
+    // 6. API-01: Disconnecting client during open_log_file keeps OwnedSemaphorePermit pinned
+    //    until the detached backend task completes!
+    let mut drop_tcp = TcpStream::connect(addr).await.unwrap();
+    let log_req = format!(
+        "GET /api/v1/logs/daemon.log HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        addr.port()
+    );
+    drop_tcp.write_all(log_req.as_bytes()).await.unwrap();
+    fw_entered.notified().await;
+    // Drop client socket abruptly while open_log_file is blocked.
+    drop(drop_tcp);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // A second log download must see 503 download_capacity_exhausted (max_concurrent_downloads = 1)
+    // because the permit is still pinned by the detached task!
+    let (st_busy, hdr_busy, b_busy) =
+        http_request(addr, Method::GET, "/api/v1/logs/daemon.log", &[], None).await;
+    assert_eq!(st_busy, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b_busy).unwrap()["error"]["code"],
+        "download_capacity_exhausted"
+    );
+    assert_eq!(
+        hdr_busy.get("Retry-After").and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+
+    // Release blocked backend task; permit is released and subsequent request succeeds.
+    fw_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let release_next = Arc::clone(&fw_release);
+    let entered_next = Arc::clone(&fw_entered);
+    tokio::spawn(async move {
+        entered_next.notified().await;
+        release_next.notify_one();
+    });
+    let (st_ok_after, _, _) =
+        http_request(addr, Method::GET, "/api/v1/logs/daemon.log", &[], None).await;
+    assert_eq!(st_ok_after, StatusCode::OK);
+
+    // 7. API-10: Late-joining H.264 stream with empty GOP buffer drops non-keyframe delta
+    //    fragments until the first keyframe arrives.
+    let mut tcp_h264 = TcpStream::connect(addr).await.unwrap();
+    let req_h264 = format!(
+        "GET /api/v1/preview/h264 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+        addr.port()
+    );
+    tcp_h264.write_all(req_h264.as_bytes()).await.unwrap();
+    let h264_pub = Arc::clone(&h264_hub);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        h264_pub.publish_fragment(Bytes::from_static(b"ORPHAN_DELTA_SKIP"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        h264_pub.publish_keyframe_fragment(Bytes::from_static(b"FIRST_IDR_FRAME"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        h264_pub.publish_fragment(Bytes::from_static(b"FOLLOWUP_DELTA_OK"));
+    });
+    let mut rec_h264 = Vec::new();
+    let mut buf = [0_u8; 4096];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let n = tokio::time::timeout(Duration::from_millis(400), tcp_h264.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        if n == 0 {
+            break;
+        }
+        rec_h264.extend_from_slice(&buf[..n]);
+        if String::from_utf8_lossy(&rec_h264).contains("FOLLOWUP_DELTA_OK") {
+            break;
+        }
+    }
+    let text_h264 = String::from_utf8_lossy(&rec_h264);
+    assert!(text_h264.contains("INIT_EMPTY_GOP"), "got:\n{text_h264}");
+    assert!(
+        !text_h264.contains("ORPHAN_DELTA_SKIP"),
+        "pre-IDR delta must be dropped when GOP buffer is empty, got:\n{text_h264}"
+    );
+    assert!(text_h264.contains("FIRST_IDR_FRAME"), "got:\n{text_h264}");
+    assert!(text_h264.contains("FOLLOWUP_DELTA_OK"), "got:\n{text_h264}");
+    drop(tcp_h264);
+
+    // 8. API-16: Web console static assets return `Cache-Control: no-cache` and support
+    //    RFC 9110 `If-None-Match` returning `304 Not Modified` with empty body.
+    let (st_js, hdr_js, body_js) = http_request(addr, Method::GET, "/app.js", &[], None).await;
+    assert_eq!(st_js, StatusCode::OK);
+    assert!(!body_js.is_empty());
+    assert_eq!(
+        hdr_js.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    let etag = hdr_js
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_owned();
+
+    let (st_304, hdr_304, body_304) = http_request(
+        addr,
+        Method::GET,
+        "/app.js",
+        &[("If-None-Match", &etag)],
+        None,
+    )
+    .await;
+    assert_eq!(st_304, StatusCode::NOT_MODIFIED);
+    assert!(body_304.is_empty());
+    assert_eq!(
+        hdr_304.get("etag").and_then(|v| v.to_str().ok()),
+        Some(etag.as_str())
+    );
+    assert_eq!(
+        hdr_304.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+
+    let weak_etag = format!("W/{etag}");
+    let (st_304_weak, _, body_304_weak) = http_request(
+        addr,
+        Method::GET,
+        "/app.js",
+        &[("If-None-Match", &weak_etag)],
+        None,
+    )
+    .await;
+    assert_eq!(st_304_weak, StatusCode::NOT_MODIFIED);
+    assert!(body_304_weak.is_empty());
+
+    let (st_mismatch, _, body_mismatch) = http_request(
+        addr,
+        Method::GET,
+        "/app.js",
+        &[("If-None-Match", "\"stale-etag\"")],
+        None,
+    )
+    .await;
+    assert_eq!(st_mismatch, StatusCode::OK);
+    assert_eq!(body_mismatch, body_js);
 
     let _ = stop_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), srv_handle).await;

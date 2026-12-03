@@ -21,7 +21,7 @@ const KNOWN_IMU_UNIT: u8 = 3;
 const KNOWN_IMU_SELECTOR: u8 = 1;
 const SAMPLES_PER_PACKET: usize = 2;
 const DEVICE_TIMESTAMP_MODULUS: u64 = 1 << 24;
-const DEFAULT_STALE_POLL: Duration = Duration::from_millis(1);
+const DEFAULT_STALE_POLL: Duration = Duration::from_micros(2500);
 const DEFAULT_SAMPLE_PERIOD_NS: u64 = 2_500_000;
 const XU_GUID_BYTES: [u8; 16] = [
     0x2c, 0xf4, 0xc2, 0xd5, 0x08, 0x18, 0x9f, 0x4d, 0xbe, 0x56, 0x75, 0x3e, 0x27, 0x1c, 0x92, 0x44,

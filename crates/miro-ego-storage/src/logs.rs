@@ -34,7 +34,10 @@ pub const MAX_LOG_NAME_LEN: usize = 255;
 pub const MAX_LOG_PREFIX_LEN: usize = 128;
 const MAX_SCAN_DEPTH: usize = 6;
 const MAX_SCANNED_FILES: usize = 4096;
+const MAX_VISITED_ENTRIES: usize = 65_536;
 const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+/// Default upper bound for [`OpenedLogFile::read_with_range`] in-memory buffering (16 MiB).
+pub const DEFAULT_MAX_LOG_READ_RANGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Single diagnostic log file entry matching OpenAPI `LogFileEntry`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +84,11 @@ impl OpenedLogFile {
         self.lease.take()
     }
 
+    /// Consume this handle and return the underlying pinned [`File`] and optional volume lease.
+    pub fn into_file(self) -> (File, Option<VolumeHandleLease>) {
+        (self.file, self.lease)
+    }
+
     /// Compute exact SHA-256 hex digest and quoted ETag over the pinned log descriptor.
     pub fn compute_sha256_and_etag(&self) -> StorageResult<(String, String)> {
         let mut hasher = Sha256::new();
@@ -111,8 +119,8 @@ impl OpenedLogFile {
                 "diagnostic log changed during digest calculation",
             ));
         }
-        self.evict_page_cache();
-        let _ = fadvise_sequential(self.file.as_raw_fd(), 0, 0);
+        // Defer page-cache eviction until after body streaming completes so the
+        // immediate read does not re-fetch pages from SD card (STO-15).
         let digest = hex_encode(hasher.finalize().as_slice());
         let etag = format!("\"{digest}\"");
         Ok((digest, etag))
@@ -155,12 +163,32 @@ impl OpenedLogFile {
         Ok(out)
     }
 
-    /// Read an optional single byte range (or complete file when `range_header` is `None`).
+    /// Read an optional single byte range (or complete file when `range_header` is `None`),
+    /// capped at [`DEFAULT_MAX_LOG_READ_RANGE_BYTES`].
+    ///
+    /// For larger logs, stream via `pread` or call [`Self::read_with_range_bounded`].
     pub fn read_with_range(
         &self,
         range_header: Option<&str>,
         if_range_header: Option<&str>,
         etag: &str,
+    ) -> StorageResult<(Option<ByteRange>, Vec<u8>)> {
+        self.read_with_range_bounded(
+            range_header,
+            if_range_header,
+            etag,
+            DEFAULT_MAX_LOG_READ_RANGE_BYTES,
+        )
+    }
+
+    /// Read an optional single byte range (or complete file when `range_header` is `None`)
+    /// up to `max_bytes`, failing closed with `range_too_large` if exceeded.
+    pub fn read_with_range_bounded(
+        &self,
+        range_header: Option<&str>,
+        if_range_header: Option<&str>,
+        etag: &str,
+        max_bytes: usize,
     ) -> StorageResult<(Option<ByteRange>, Vec<u8>)> {
         let range =
             parse_single_byte_range(range_header, if_range_header, etag, self.identity.size)?;
@@ -168,6 +196,14 @@ impl OpenedLogFile {
             Some(r) => (r.start, r.len()),
             None => (0, self.identity.size),
         };
+        if length > max_bytes as u64 {
+            return Err(StorageError::invalid_input(
+                "range_too_large",
+                format!(
+                    "requested log range ({length} bytes) exceeds maximum buffered limit of {max_bytes} bytes"
+                ),
+            ));
+        }
         let len_usize = usize::try_from(length).map_err(|_| {
             StorageError::invalid_input("range_too_large", "requested log range too large")
         })?;
@@ -333,6 +369,7 @@ impl LogStore {
 
         let mut collected: Vec<(i128, LogFileEntry)> = Vec::new();
         let mut scanned = 0_usize;
+        let mut visited = 0_usize;
         scan_logs_recursive(
             &logs_root,
             &root_dir,
@@ -341,13 +378,16 @@ impl LogStore {
             0,
             normalized_prefix,
             &mut scanned,
+            &mut visited,
             &mut collected,
         )?;
 
         // Sort newest modified_at first, deterministic ascending name tie-break.
         collected.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
 
-        let truncated = collected.len() > effective_limit || scanned >= MAX_SCANNED_FILES;
+        let truncated = collected.len() > effective_limit
+            || scanned >= MAX_SCANNED_FILES
+            || visited >= MAX_VISITED_ENTRIES;
         let items: Vec<LogFileEntry> = collected
             .into_iter()
             .take(effective_limit)
@@ -452,6 +492,15 @@ impl LogStore {
     }
 }
 
+/// Returns `true` if a file at `rel_path` OR any descendant under directory `rel_path/`
+/// could possibly start with `filter_prefix`.
+fn entry_or_subdir_could_match_prefix(rel_path: &str, filter_prefix: &str) -> bool {
+    rel_path.starts_with(filter_prefix)
+        || filter_prefix
+            .strip_prefix(rel_path)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_logs_recursive(
     dir_path: &Path,
@@ -461,9 +510,10 @@ fn scan_logs_recursive(
     depth: usize,
     filter_prefix: Option<&str>,
     scanned: &mut usize,
+    visited: &mut usize,
     out: &mut Vec<(i128, LogFileEntry)>,
 ) -> StorageResult<()> {
-    if depth > MAX_SCAN_DEPTH || *scanned >= MAX_SCANNED_FILES {
+    if depth > MAX_SCAN_DEPTH || *scanned >= MAX_SCANNED_FILES || *visited >= MAX_VISITED_ENTRIES {
         return Ok(());
     }
 
@@ -493,9 +543,21 @@ fn scan_logs_recursive(
     });
 
     for name in names {
-        if *scanned >= MAX_SCANNED_FILES {
+        if *scanned >= MAX_SCANNED_FILES || *visited >= MAX_VISITED_ENTRIES {
             break;
         }
+        let rel_path = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if let Some(prefix) = filter_prefix
+            && !entry_or_subdir_could_match_prefix(&rel_path, prefix)
+        {
+            continue;
+        }
+        *visited += 1;
+
         let Ok(c_name) = CString::new(name.as_str()) else {
             continue;
         };
@@ -507,12 +569,6 @@ fn scan_logs_recursive(
         if file_type == libc::S_IFLNK || st.st_dev != root_dev {
             continue;
         }
-
-        let rel_path = if rel_prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{rel_prefix}/{name}")
-        };
 
         if file_type == libc::S_IFDIR {
             if let Ok(child_dir) = openat_retry(
@@ -530,6 +586,7 @@ fn scan_logs_recursive(
                             depth + 1,
                             filter_prefix,
                             scanned,
+                            visited,
                             out,
                         )?;
                     }
@@ -546,15 +603,15 @@ fn scan_logs_recursive(
         if nlink != 1 || rel_path.len() > MAX_LOG_NAME_LEN {
             continue;
         }
-        let Ok(bytes) = u64::try_from(st.st_size) else {
-            continue;
-        };
-        *scanned += 1;
         if let Some(prefix) = filter_prefix {
             if !rel_path.starts_with(prefix) {
                 continue;
             }
         }
+        let Ok(bytes) = u64::try_from(st.st_size) else {
+            continue;
+        };
+        *scanned += 1;
         let mtime_ns = i128::from(st.st_mtime) * 1_000_000_000 + i128::from(st.st_mtime_nsec);
         out.push((
             mtime_ns,

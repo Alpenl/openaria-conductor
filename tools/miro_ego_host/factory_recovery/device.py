@@ -196,9 +196,27 @@ def _probe_live_capture_idle(config: dict[str, Any]) -> None:
     security = config.get("security")
     is_customer = isinstance(security, dict) and security.get("profile") == "customer"
     scheme = "https" if is_customer else "http"
-    ssl_ctx = ssl._create_unverified_context() if is_customer else None
+    ssl_ctx: ssl.SSLContext | None = None
     headers = {"Accept": "application/json"}
     if is_customer and isinstance(security, dict):
+        cert_cfg = security.get("tls_certificate_file")
+        if not isinstance(cert_cfg, str) or not cert_cfg.startswith("/etc/miro-ego/"):
+            return
+        cert_rel = cert_cfg.removeprefix("/")
+        if not allowed(cert_rel):
+            return
+        cert_path = Path("/", cert_rel)
+        if not cert_path.exists() or cert_path.is_symlink() or not cert_path.is_file():
+            return
+        try:
+            ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ssl_ctx.check_hostname = False
+            ssl_ctx.verify_mode = ssl.CERT_REQUIRED
+            ssl_ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+            ssl_ctx.load_verify_locations(cafile=str(cert_path))
+        except (OSError, ssl.SSLError):
+            return
         bearer_cfg = security.get("bearer_token_file")
         if isinstance(bearer_cfg, str) and bearer_cfg.startswith("/"):
             tok_path = Path("/", bearer_cfg.lstrip("/"))
@@ -411,7 +429,9 @@ def _resolve_service_ids(
 
 
 def _file_target_mode(name: str) -> int:
-    if name in _PUBLIC_FILES or name.endswith(".conf"):
+    if name.startswith(("etc/NetworkManager/system-connections/", "etc/netplan/")):
+        return 0o600
+    if name in _PUBLIC_FILES:
         return 0o644
     if (
         name in _GROUP_READABLE_CONFIG_FILES
@@ -484,6 +504,24 @@ def apply_service_permissions(
             if ids is not None:
                 _chown_if_root(child, 0, 0, force=force_chown)
 
+    if force_chown or (hasattr(os, "geteuid") and os.geteuid() == 0):
+        for private_net_dir_rel in ("etc/NetworkManager/system-connections", "etc/netplan"):
+            private_net_dir = Path("/", private_net_dir_rel)
+            if (
+                private_net_dir.exists()
+                and not private_net_dir.is_symlink()
+                and private_net_dir.is_dir()
+            ):
+                private_net_dir.chmod(0o700)
+                if ids is not None:
+                    _chown_if_root(private_net_dir, 0, 0, force=force_chown)
+                for child in private_net_dir.iterdir():
+                    if child.is_symlink() or not child.is_file():
+                        continue
+                    child.chmod(0o600)
+                    if ids is not None:
+                        _chown_if_root(child, 0, 0, force=force_chown)
+
 
 def write_files(
     files: dict[str, bytes],
@@ -508,13 +546,18 @@ def write_files(
                 break
             cursor = cursor.parent
         path.parent.mkdir(parents=True, exist_ok=True)
-        if name.startswith(("etc/miro-ego/", "var/lib/miro-ego/", "var/lib/miro-ego-network/")):
+        if name.startswith(("etc/NetworkManager/system-connections/", "etc/netplan/")):
+            dir_mode = 0o700
+        elif name.startswith(("etc/miro-ego/", "var/lib/miro-ego/", "var/lib/miro-ego-network/")):
             dir_mode = 0o750
         else:
             dir_mode = 0o755
         for created_dir in reversed(missing_dirs):
             created_dir.chmod(dir_mode)
+        if name.startswith(("etc/NetworkManager/system-connections/", "etc/netplan/")):
+            path.parent.chmod(0o700)
 
+        target_mode = _file_target_mode(name)
         temporary = path.with_name(path.name + ".miro-ego-restore-" + uuid.uuid4().hex)
         flags = (
             os.O_WRONLY
@@ -526,15 +569,17 @@ def write_files(
         try:
             fd = os.open(temporary, flags, 0o600)
             with os.fdopen(fd, "wb") as out:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(out.fileno(), target_mode)
                 out.write(raw)
                 out.flush()
                 os.fsync(out.fileno())
+            if not hasattr(os, "fchmod"):
+                temporary.chmod(target_mode)
             os.replace(temporary, path)
         finally:
             with contextlib.suppress(OSError):
                 temporary.unlink(missing_ok=True)
-
-        path.chmod(_file_target_mode(name))
 
         if os.name == "posix":
             dir_fd = os.open(path.parent, os.O_RDONLY)

@@ -26,11 +26,14 @@ pub async fn get_network_status(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    if let Err(resp) = ctx.authorize_read(&state, &headers, "getNetworkStatus", None) {
+    if let Err(resp) = ctx
+        .authorize_read(&state, &headers, "getNetworkStatus", None)
+        .await
+    {
         return *resp;
     }
-    match state.backend.network_status().await {
-        Ok(body) => ctx.json_response(StatusCode::OK, &body, &[]),
+    match state.backend.network_status_json().await {
+        Ok(payload) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
         Err(err) => ctx.error_response(err),
     }
 }
@@ -42,11 +45,14 @@ pub async fn scan_networks(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    if let Err(resp) = ctx.authorize_read(&state, &headers, "scanNetworks", None) {
+    if let Err(resp) = ctx
+        .authorize_read(&state, &headers, "scanNetworks", None)
+        .await
+    {
         return *resp;
     }
-    match state.backend.network_scan().await {
-        Ok(body) => ctx.json_response(StatusCode::OK, &body, &[]),
+    match state.backend.network_scan_json().await {
+        Ok(payload) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
         Err(err) => ctx.error_response(err),
     }
 }
@@ -58,11 +64,13 @@ pub async fn stream_network_events(
 ) -> Response<Body> {
     let (parts, _) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let principal =
-        match ctx.authorize_read_headers(&state, &parts.headers, "streamNetworkEvents", None) {
-            Ok(p) => p,
-            Err(resp) => return *resp,
-        };
+    let principal = match ctx
+        .authorize_read_headers(&state, &parts.headers, "streamNetworkEvents", None)
+        .await
+    {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
     if parts.uri.query().is_some_and(|q| !q.is_empty()) {
         ctx.audit(
             &state,
@@ -70,7 +78,8 @@ pub async fn stream_network_events(
             None,
             "invalid_request",
             Some(&principal),
-        );
+        )
+        .await;
         return ctx.error_response(ApiError::bad_request(
             "SSE endpoint does not accept query parameters",
         ));
@@ -83,7 +92,8 @@ pub async fn stream_network_events(
                 None,
                 "invalid_request",
                 Some(&principal),
-            );
+            )
+            .await;
             return ctx.error_response(ApiError::bad_request("Last-Event-ID may appear only once"));
         }
         HeaderExtract::Missing => None,
@@ -96,12 +106,16 @@ pub async fn stream_network_events(
                     None,
                     &err.code,
                     Some(&principal),
-                );
+                )
+                .await;
                 return ctx.error_response(err);
             }
         },
     };
-    if let Err(resp) = ctx.record_allowed(&state, "streamNetworkEvents", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "streamNetworkEvents", None, &principal)
+        .await
+    {
         return *resp;
     }
     let Ok(permit) = Arc::clone(&state.sse_semaphore).try_acquire_owned() else {
@@ -161,11 +175,10 @@ pub async fn create_network_credential(
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let principal = match ctx.authorize_write_headers(
-        &state,
-        &parts.headers,
-        "createNetworkCredentialReference",
-    ) {
+    let principal = match ctx
+        .authorize_write_headers(&state, &parts.headers, "createNetworkCredentialReference")
+        .await
+    {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -184,7 +197,8 @@ pub async fn create_network_credential(
                 None,
                 &err.code,
                 Some(&principal),
-            );
+            )
+            .await;
             return ctx.error_response(err);
         }
     };
@@ -197,12 +211,14 @@ pub async fn create_network_credential(
                 None,
                 &err.code,
                 Some(&principal),
-            );
+            )
+            .await;
             return ctx.error_response(err);
         }
     };
-    if let Err(resp) =
-        ctx.record_allowed(&state, "createNetworkCredentialReference", None, &principal)
+    if let Err(resp) = ctx
+        .record_allowed(&state, "createNetworkCredentialReference", None, &principal)
+        .await
     {
         return *resp;
     }
@@ -248,11 +264,13 @@ pub async fn apply_network_desired_state(
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let (principal, key) =
-        match ctx.authorize_command_headers(&state, &parts.headers, "applyNetworkDesiredState") {
-            Ok(v) => v,
-            Err(resp) => return *resp,
-        };
+    let (principal, key) = match ctx
+        .authorize_command_headers(&state, &parts.headers, "applyNetworkDesiredState")
+        .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
     let (json, canonical) = match read_strict_json_object_with_timeout(
         &parts.headers,
         body,
@@ -268,7 +286,8 @@ pub async fn apply_network_desired_state(
                 None,
                 &err.code,
                 Some(&principal),
-            );
+            )
+            .await;
             return ctx.error_response(err);
         }
     };
@@ -279,10 +298,14 @@ pub async fn apply_network_desired_state(
             None,
             &err.code,
             Some(&principal),
-        );
+        )
+        .await;
         return ctx.error_response(err);
     }
-    if let Err(resp) = ctx.record_allowed(&state, "applyNetworkDesiredState", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "applyNetworkDesiredState", None, &principal)
+        .await
+    {
         return *resp;
     }
     let principal_id = principal.principal_id().to_owned();
@@ -293,17 +316,32 @@ pub async fn apply_network_desired_state(
         canonical_body: canonical.clone(),
     };
     let backend = Arc::clone(&state.backend);
-    let res = state
-        .idempotency_coalescer
-        .execute(
-            &principal_id,
-            NETWORK_MUTATION_SCOPE,
-            "applyNetworkDesiredState",
-            &key,
-            &canonical,
-            || async move { backend.apply_network_desired_state(cmd).await },
-        )
-        .await;
+    let owns_completed = backend.owns_completed_idempotency();
+    let res = if owns_completed {
+        state
+            .idempotency_coalescer
+            .execute_inflight_only(
+                &principal_id,
+                "applyNetworkDesiredState",
+                "applyNetworkDesiredState",
+                &key,
+                &canonical,
+                || async move { backend.apply_network_desired_state(cmd).await },
+            )
+            .await
+    } else {
+        state
+            .idempotency_coalescer
+            .execute(
+                &principal_id,
+                NETWORK_MUTATION_SCOPE,
+                "applyNetworkDesiredState",
+                &key,
+                &canonical,
+                || async move { backend.apply_network_desired_state(cmd).await },
+            )
+            .await
+    };
     match res {
         Ok(outcome) => {
             let headers = if outcome.replayed {
@@ -328,11 +366,13 @@ pub async fn retry_network_transaction(
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let (principal, key) =
-        match ctx.authorize_command_headers(&state, &parts.headers, "retryNetworkTransaction") {
-            Ok(v) => v,
-            Err(resp) => return *resp,
-        };
+    let (principal, key) = match ctx
+        .authorize_command_headers(&state, &parts.headers, "retryNetworkTransaction")
+        .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
     let (json, canonical) = match read_strict_json_object_with_timeout(
         &parts.headers,
         body,
@@ -348,7 +388,8 @@ pub async fn retry_network_transaction(
                 None,
                 &err.code,
                 Some(&principal),
-            );
+            )
+            .await;
             return ctx.error_response(err);
         }
     };
@@ -359,10 +400,14 @@ pub async fn retry_network_transaction(
             None,
             &err.code,
             Some(&principal),
-        );
+        )
+        .await;
         return ctx.error_response(err);
     }
-    if let Err(resp) = ctx.record_allowed(&state, "retryNetworkTransaction", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "retryNetworkTransaction", None, &principal)
+        .await
+    {
         return *resp;
     }
     let principal_id = principal.principal_id().to_owned();
@@ -373,17 +418,32 @@ pub async fn retry_network_transaction(
         canonical_body: canonical.clone(),
     };
     let backend = Arc::clone(&state.backend);
-    let res = state
-        .idempotency_coalescer
-        .execute(
-            &principal_id,
-            NETWORK_MUTATION_SCOPE,
-            "retryNetworkTransaction",
-            &key,
-            &canonical,
-            || async move { backend.retry_network_transaction(cmd).await },
-        )
-        .await;
+    let owns_completed = backend.owns_completed_idempotency();
+    let res = if owns_completed {
+        state
+            .idempotency_coalescer
+            .execute_inflight_only(
+                &principal_id,
+                "retryNetworkTransaction",
+                "retryNetworkTransaction",
+                &key,
+                &canonical,
+                || async move { backend.retry_network_transaction(cmd).await },
+            )
+            .await
+    } else {
+        state
+            .idempotency_coalescer
+            .execute(
+                &principal_id,
+                NETWORK_MUTATION_SCOPE,
+                "retryNetworkTransaction",
+                &key,
+                &canonical,
+                || async move { backend.retry_network_transaction(cmd).await },
+            )
+            .await
+    };
     match res {
         Ok(outcome) => {
             let headers = if outcome.replayed {
@@ -408,11 +468,13 @@ pub async fn forget_network_client_profile(
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let (principal, key) =
-        match ctx.authorize_command_headers(&state, &parts.headers, "forgetNetworkClientProfile") {
-            Ok(v) => v,
-            Err(resp) => return *resp,
-        };
+    let (principal, key) = match ctx
+        .authorize_command_headers(&state, &parts.headers, "forgetNetworkClientProfile")
+        .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
     let (json, canonical) = match read_strict_json_object_with_timeout(
         &parts.headers,
         body,
@@ -428,7 +490,8 @@ pub async fn forget_network_client_profile(
                 None,
                 &err.code,
                 Some(&principal),
-            );
+            )
+            .await;
             return ctx.error_response(err);
         }
     };
@@ -439,10 +502,14 @@ pub async fn forget_network_client_profile(
             None,
             &err.code,
             Some(&principal),
-        );
+        )
+        .await;
         return ctx.error_response(err);
     }
-    if let Err(resp) = ctx.record_allowed(&state, "forgetNetworkClientProfile", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "forgetNetworkClientProfile", None, &principal)
+        .await
+    {
         return *resp;
     }
     let principal_id = principal.principal_id().to_owned();
@@ -453,17 +520,32 @@ pub async fn forget_network_client_profile(
         canonical_body: canonical.clone(),
     };
     let backend = Arc::clone(&state.backend);
-    let res = state
-        .idempotency_coalescer
-        .execute(
-            &principal_id,
-            NETWORK_MUTATION_SCOPE,
-            "forgetNetworkClientProfile",
-            &key,
-            &canonical,
-            || async move { backend.forget_network_client_profile(cmd).await },
-        )
-        .await;
+    let owns_completed = backend.owns_completed_idempotency();
+    let res = if owns_completed {
+        state
+            .idempotency_coalescer
+            .execute_inflight_only(
+                &principal_id,
+                "forgetNetworkClientProfile",
+                "forgetNetworkClientProfile",
+                &key,
+                &canonical,
+                || async move { backend.forget_network_client_profile(cmd).await },
+            )
+            .await
+    } else {
+        state
+            .idempotency_coalescer
+            .execute(
+                &principal_id,
+                NETWORK_MUTATION_SCOPE,
+                "forgetNetworkClientProfile",
+                &key,
+                &canonical,
+                || async move { backend.forget_network_client_profile(cmd).await },
+            )
+            .await
+    };
     match res {
         Ok(outcome) => {
             let headers = if outcome.replayed {

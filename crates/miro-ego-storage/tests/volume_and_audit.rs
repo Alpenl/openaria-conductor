@@ -1,7 +1,9 @@
 use miro_ego_core::paths::{DataVolumePaths, RECORDING_VOLUME_LABEL};
 use miro_ego_core::schema_validation::SchemaValidator;
 use miro_ego_storage::audit::{ApiAuditEvent, AuditConfig, AuditLogger, AuditWriteTarget};
-use miro_ego_storage::volume::{ExfatVolumeManager, FsCapacity, VolumePolicy, VolumeProbe};
+use miro_ego_storage::volume::{
+    ExfatVolumeManager, FsCapacity, PhysicalVolumeIdentity, VolumePolicy, VolumeProbe,
+};
 use miro_ego_storage::{VOLUME_METADATA_SCHEMA, VolumeManager};
 use std::fs;
 use std::io;
@@ -44,6 +46,7 @@ impl Drop for TempVolume {
 struct MockProbe {
     cap: Arc<Mutex<FsCapacity>>,
     system: Arc<Mutex<(u64, u64)>>,
+    phys: Arc<Mutex<PhysicalVolumeIdentity>>,
 }
 
 impl MockProbe {
@@ -62,11 +65,21 @@ impl MockProbe {
                 mounted: true,
             })),
             system: Arc::new(Mutex::new((4 * 1024 * 1024 * 1024, 100_000))),
+            phys: Arc::new(Mutex::new(PhysicalVolumeIdentity {
+                label: Some(RECORDING_VOLUME_LABEL.to_owned()),
+                uuid: None,
+                partuuid: None,
+            })),
         }
     }
 
     fn update(&self, f: impl FnOnce(&mut FsCapacity)) {
         let mut guard = self.cap.lock().unwrap();
+        f(&mut guard);
+    }
+
+    fn update_phys(&self, f: impl FnOnce(&mut PhysicalVolumeIdentity)) {
+        let mut guard = self.phys.lock().unwrap();
         f(&mut guard);
     }
 }
@@ -79,12 +92,24 @@ impl VolumeProbe for MockProbe {
     fn probe_system(&self, _state_root: &Path) -> io::Result<(u64, u64)> {
         Ok(*self.system.lock().unwrap())
     }
+
+    fn probe_physical_identity(
+        &self,
+        _mountpoint: &Path,
+        _device_id: u64,
+    ) -> PhysicalVolumeIdentity {
+        self.phys.lock().unwrap().clone()
+    }
 }
 
 #[test]
 fn volume_init_creates_canonical_layout_and_preserves_volume_id() {
     let tmp = TempVolume::new("init");
     let probe = MockProbe::for_dir(&tmp.root, 16 * 1024 * 1024 * 1024);
+    probe.update_phys(|p| {
+        p.uuid = Some("ABCD-1234".to_owned());
+        p.partuuid = Some("12345678-03".to_owned());
+    });
     let mut policy = VolumePolicy::production(2 * 1024 * 1024 * 1024, 1024);
     policy.system_state_root = Some(tmp.root.clone());
     policy.expected_uuid = Some("ABCD-1234".to_owned());
@@ -100,6 +125,7 @@ fn volume_init_creates_canonical_layout_and_preserves_volume_id() {
         tmp.paths().hidden_meta_dir(),
         tmp.paths().index_dir(),
         tmp.paths().staging_dir(),
+        tmp.paths().deleting_dir(),
         tmp.paths().quarantine_dir(),
         tmp.paths().audit_dir(),
         tmp.paths().receipts_dir(),
@@ -370,7 +396,19 @@ fn volume_admit_enforces_expected_uuid_and_partuuid_and_sweeps_stale_tmps() {
     fs::write(&stale2, b"orphan").unwrap();
     fs::write(&stale3, b"orphan").unwrap();
 
-    // Running `ensure_layout()` sweeps stale `.tmp` files and backfills missing uuid/partuuid.
+    // STO-04: Without observed physical UUID/PARTUUID, even `ensure_layout()` MUST fail closed
+    // rather than backfilling `policy.expected_*` into a foreign card's `volume.json`.
+    assert_eq!(
+        mgr_strict.ensure_layout().unwrap_err().code(),
+        "volume_invalid"
+    );
+
+    // Once the physical volume actually reports the expected UUID/PARTUUID, `ensure_layout()`
+    // sweeps stale `.tmp` files and persists the observed physical identity into `volume.json`.
+    probe.update_phys(|p| {
+        p.uuid = Some("CAFE-9999".to_owned());
+        p.partuuid = Some("deadbeef-01".to_owned());
+    });
     let _ = mgr_strict.ensure_layout().unwrap();
     assert!(!stale1.exists());
     assert!(!stale2.exists());

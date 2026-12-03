@@ -6,9 +6,11 @@
 //! health checks, automatic rollback on activation failure, and crash transaction recovery.
 
 use crate::bundle::{
-    DefaultOfflinePackageHook, OfflinePackageHook, VerifiedBundle, copy_and_verify_safe,
-    validate_commit_sha, verify_bundle_dir, verify_bundle_manifest,
+    DefaultOfflinePackageHook, OfflinePackageHook, VerifiedBundle, compare_semver_strict,
+    copy_and_verify_into_staging_direct, validate_commit_sha, verify_bundle_dir,
+    verify_bundle_manifest,
 };
+use crate::ota::sweep_stale_ota_staging_dirs_except;
 use crate::{
     DeployError, DeployResult, FIRMWARE_STATUS_SCHEMA, FirmwareManager, ReleaseInfo, UpdateStage,
 };
@@ -19,8 +21,8 @@ use miro_ego_core::paths::{
     SYSTEM_CONFIG_DIR, SYSTEM_INSTALL_ROOT, SYSTEM_RUN_DIR, SYSTEM_STATE_DIR,
 };
 use miro_ego_core::sys::fs::{
-    fsync_directory, open_directory_safe, openat_retry, read_bounded_bytes, read_bounded_json,
-    write_bytes_atomic,
+    dup_cloexec, fstat, fstatat_nofollow, fsync_directory, open_directory_safe, openat_retry,
+    read_bounded_bytes, read_bounded_json, syncfs_fd, write_bytes_atomic,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
@@ -28,11 +30,11 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
@@ -262,12 +264,24 @@ const NETWORK_SERVICE_UNIT: &str = "miro-ego-network.service";
 const BUTTON_UNIT: &str = "miro-ego-button.service";
 const WATCHDOG_SERVICE_UNIT: &str = "miro-ego-wifi-watchdog.service";
 const WATCHDOG_TIMER_UNIT: &str = "miro-ego-wifi-watchdog.timer";
-pub const DEFAULT_SYSTEM_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_SYSTEM_COMMAND_TIMEOUT: Duration = Duration::from_secs(180);
+/// Minimum timeout enforced for `systemctl enable --now ...` activation so dirty exFAT repair
+/// (`miro-ego-data-volume.service` 120s) + offline Wi-Fi fallback (`miro-ego-network.service` 120s)
+/// never trigger spurious rollback timeouts.
+pub const ACTIVATION_SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Trait-abstracted `systemctl` / system bootstrap controller for hermetic testing.
 pub trait SystemctlRunner: Send + Sync {
     fn run_systemctl(&self, args: &[&str]) -> DeployResult<()>;
     fn unit_load_state(&self, unit: &str) -> DeployResult<String>;
+
+    /// Execute `systemctl` with at least `min_timeout` (used during service activation where
+    /// dependent units may run `fsck.exfat` or offline Wi-Fi reconciliation). Defaults to
+    /// [`Self::run_systemctl`] for test mocks.
+    fn run_systemctl_with_timeout(&self, args: &[&str], min_timeout: Duration) -> DeployResult<()> {
+        let _ = min_timeout;
+        self.run_systemctl(args)
+    }
 
     /// Query `LoadState` for multiple units in one `systemctl show` call where supported.
     /// Defaults to calling [`Self::unit_load_state`] per unit for mocks.
@@ -287,7 +301,7 @@ pub trait SystemctlRunner: Send + Sync {
     }
 }
 
-/// Real OS `systemctl` & bootstrap runner with bounded 60s execution timeout.
+/// Real OS `systemctl` & bootstrap runner with bounded execution timeout.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealSystemctlRunner;
 
@@ -389,7 +403,12 @@ fn run_command_bounded(
 
 impl SystemctlRunner for BoundedSystemctlRunner {
     fn run_systemctl(&self, args: &[&str]) -> DeployResult<()> {
-        let (code, _stdout, stderr) = run_command_bounded("systemctl", args, self.timeout)?;
+        self.run_systemctl_with_timeout(args, self.timeout)
+    }
+
+    fn run_systemctl_with_timeout(&self, args: &[&str], min_timeout: Duration) -> DeployResult<()> {
+        let effective = self.timeout.max(min_timeout);
+        let (code, _stdout, stderr) = run_command_bounded("systemctl", args, effective)?;
         if code != 0 {
             return Err(DeployError::Failed {
                 message: format!(
@@ -462,6 +481,10 @@ impl SystemctlRunner for BoundedSystemctlRunner {
 impl SystemctlRunner for RealSystemctlRunner {
     fn run_systemctl(&self, args: &[&str]) -> DeployResult<()> {
         Self::with_timeout(DEFAULT_SYSTEM_COMMAND_TIMEOUT).run_systemctl(args)
+    }
+
+    fn run_systemctl_with_timeout(&self, args: &[&str], min_timeout: Duration) -> DeployResult<()> {
+        Self::with_timeout(DEFAULT_SYSTEM_COMMAND_TIMEOUT.max(min_timeout)).run_systemctl(args)
     }
 
     fn unit_load_state(&self, unit: &str) -> DeployResult<String> {
@@ -1075,6 +1098,7 @@ pub struct ReleaseManager {
     health: Arc<dyn HealthChecker>,
     offline_hook: Arc<dyn OfflinePackageHook>,
     enforce_pinned_key_in_customer_profile: bool,
+    allow_downgrade: bool,
 }
 
 impl ReleaseManager {
@@ -1089,6 +1113,7 @@ impl ReleaseManager {
             health,
             offline_hook: Arc::new(DefaultOfflinePackageHook),
             enforce_pinned_key_in_customer_profile: !cfg!(test),
+            allow_downgrade: false,
         }
     }
 
@@ -1099,9 +1124,81 @@ impl ReleaseManager {
         self
     }
 
+    /// Explicitly allow version downgrades or same-version replays for local development/testing.
+    /// Always ignored (enforced `false`) in `customer` security profile.
+    pub fn with_allow_downgrade(mut self, allow: bool) -> Self {
+        self.allow_downgrade = allow;
+        self
+    }
+
     pub fn with_offline_hook(mut self, hook: Arc<dyn OfflinePackageHook>) -> Self {
         self.offline_hook = hook;
         self
+    }
+
+    /// Enforce monotonic SemVer 2.0 anti-downgrade policy across online and offline installs.
+    ///
+    /// Fails closed if either the installed release version or `target_version` is not valid
+    /// SemVer. For distinct commits, strictly requires `target_version > current_version`.
+    /// For same-commit installs, rejects unless `allow_same_commit` is true AND
+    /// `target_version >= current_version`.
+    pub(crate) fn check_anti_downgrade(
+        &self,
+        target_version: &str,
+        target_commit: &str,
+        allow_same_commit: bool,
+    ) -> DeployResult<()> {
+        let Some(old_commit) = self.read_link_commit("current")? else {
+            return Ok(());
+        };
+        let is_customer = self.is_customer_tls_configured();
+        let downgrade_override = !is_customer
+            && (self.allow_downgrade || std::env::var_os("MIRO_EGO_ALLOW_DOWNGRADE").is_some());
+        if downgrade_override {
+            return Ok(());
+        }
+
+        let same_commit = old_commit == target_commit;
+        if same_commit && !allow_same_commit {
+            return Err(DeployError::Blocked {
+                message: format!("already_installed: commit {target_commit} is already active"),
+            });
+        }
+
+        let cur_meta = self.read_release_metadata(&old_commit).map_err(|err| {
+            DeployError::Blocked {
+                message: format!(
+                    "downgrade_rejected: cannot read active release metadata for {old_commit}: {err}"
+                ),
+            }
+        })?;
+        let Some(ordering) = compare_semver_strict(target_version, &cur_meta.version) else {
+            return Err(DeployError::Blocked {
+                message: format!(
+                    "downgrade_rejected: unparseable semver version (current={:?}, target={:?})",
+                    cur_meta.version, target_version
+                ),
+            });
+        };
+
+        if same_commit {
+            if ordering == std::cmp::Ordering::Less {
+                return Err(DeployError::Blocked {
+                    message: format!(
+                        "downgrade_rejected: target version {target_version} is older than installed {}",
+                        cur_meta.version
+                    ),
+                });
+            }
+        } else if ordering != std::cmp::Ordering::Greater {
+            return Err(DeployError::Blocked {
+                message: format!(
+                    "downgrade_rejected: target version {target_version} ({target_commit}) is not newer than installed {} ({old_commit})",
+                    cur_meta.version
+                ),
+            });
+        }
+        Ok(())
     }
 
     pub fn paths(&self) -> &ReleaseManagerPaths {
@@ -1165,7 +1262,7 @@ impl ReleaseManager {
         locks: &mut HeldDeployLocks,
     ) -> DeployResult<DeploymentStatus> {
         self.ensure_layout()?;
-        let _ = self.recover_locked()?;
+        let _ = self.recover_locked_preserving(Some(&verified.root))?;
 
         if self.enforce_pinned_key_in_customer_profile
             && crate::bundle::is_using_default_dev_signing_key()
@@ -1186,44 +1283,34 @@ impl ReleaseManager {
         let replacing_live_commit = old_current.as_deref() == Some(new_commit.as_str())
             && self.paths.releases_dir().join(&new_commit).exists();
 
-        // Single-pass staging: when staging a distinct commit, copy & verify SHA-256 into
-        // `releases/<new_commit>` BEFORE quiescing live services so a corrupt payload never
-        // interrupts running services. When replacing the live commit in-place, verify payload
-        // digests before quiescing.
-        let staged_before_quiesce = if !replacing_live_commit {
-            Some(self.stage_release(verified)?)
-        } else {
-            if !verified.payloads_verified() {
-                let _ = verify_bundle_dir(&verified.root)?;
-            }
-            None
-        };
+        // Enforce monotonic anti-downgrade across BOTH online and offline installs.
+        self.check_anti_downgrade(verified.version(), &new_commit, replacing_live_commit)?;
+
+        // Single-pass staging into a private `.staging-<uuid>` directory BEFORE quiescing live
+        // services so corrupt payloads never interrupt running services AND same-commit
+        // replacements never double-read the bundle or move live `releases/<commit>` before
+        // persisting `install-transaction.json`!
+        let prepared_stage = self.prepare_staged_release(verified)?;
 
         // Quiesce running services BEFORE mutating/replacing any live release directory or unit!
         let quiesced =
             old_current.is_some() && (activate || release_changed || replacing_live_commit);
-        if quiesced {
-            self.quiesce_services()?;
+        if quiesced && let Err(err) = self.quiesce_services() {
+            if let PreparedRelease::StagedTemp { ref stage_dir, .. } = prepared_stage {
+                let _ = fs::remove_dir_all(stage_dir);
+            }
+            return Err(err);
         }
 
-        let (release_dir, backup_dir) = match staged_before_quiesce {
-            Some(pair) => pair,
-            None => match self.stage_release(verified) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    if quiesced {
-                        locks.drop_maintenance();
-                        let _ = self.start_services(false);
-                    }
-                    return Err(err);
-                }
-            },
+        let releases = self.paths.releases_dir();
+        let final_dir = releases.join(&new_commit);
+        let planned_backup_name = match &prepared_stage {
+            PreparedRelease::StagedTemp { .. } if final_dir.exists() => Some(format!(
+                ".{new_commit}.backup-{}",
+                new_uuid_v4().replace('-', "")
+            )),
+            _ => None,
         };
-        let backup_dir_name = backup_dir
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .map(str::to_owned);
         let tx = InstallTransaction {
             schema: INSTALL_TRANSACTION_SCHEMA.to_owned(),
             transaction_id: new_uuid_v4(),
@@ -1232,9 +1319,34 @@ impl ReleaseManager {
             old_previous: old_previous.clone(),
             new_current: new_commit.clone(),
             state: TransactionState::Prepared,
-            backup_dir_name,
+            backup_dir_name: planned_backup_name.clone(),
         };
-        self.write_transaction(&tx)?;
+        // Persist `install-transaction.json` (`state: Prepared`, with `backup_dir_name`) BEFORE
+        // moving `releases/<commit>` aside to `.backup-*` so power loss at any point recovers cleanly!
+        if let Err(err) = self.write_transaction(&tx) {
+            if let PreparedRelease::StagedTemp { ref stage_dir, .. } = prepared_stage {
+                let _ = fs::remove_dir_all(stage_dir);
+            }
+            if quiesced {
+                locks.drop_maintenance();
+                let _ = self.start_services(false);
+            }
+            return Err(err);
+        }
+
+        let (release_dir, backup_dir) =
+            match self.promote_prepared_release(prepared_stage, planned_backup_name.as_deref()) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = fs::remove_file(self.paths.transaction_file());
+                    let _ = fsync_directory(&self.paths.deploy_state_root);
+                    if quiesced {
+                        locks.drop_maintenance();
+                        let _ = self.start_services(false);
+                    }
+                    return Err(err);
+                }
+            };
 
         let old_release_dir = if release_changed {
             old_current
@@ -1270,6 +1382,9 @@ impl ReleaseManager {
         let effective_changes = match switch_res {
             Ok(changes) => changes,
             Err(err) => {
+                // Collect `installed-assets.json` of the failed replacement BEFORE deleting it so
+                // newly added drop-ins/units are cleaned up on rollback (`DEP-08`).
+                let failed_assets = self.collect_release_owned_assets(&release_dir);
                 if let Some(bak) = backup_dir {
                     let _ = fs::remove_dir_all(&release_dir);
                     let _ = fs::rename(&bak, &release_dir);
@@ -1277,7 +1392,7 @@ impl ReleaseManager {
                 }
                 if let Some(old) = &old_current {
                     let old_dir = self.paths.releases_dir().join(old);
-                    let _ = self.sync_assets_between_releases(Some(&release_dir), &old_dir);
+                    let _ = self.sync_assets_removing_stale(&failed_assets, &old_dir);
                 }
                 let _ =
                     self.revert_to_previous_links(old_current.as_deref(), old_previous.as_deref());
@@ -1511,6 +1626,13 @@ impl ReleaseManager {
     }
 
     fn recover_locked(&self) -> DeployResult<DeploymentStatus> {
+        self.recover_locked_preserving(None)
+    }
+
+    fn recover_locked_preserving(
+        &self,
+        preserve_ota_path: Option<&Path>,
+    ) -> DeployResult<DeploymentStatus> {
         self.ensure_service_ownership_if_root()?;
         let mut assets_restored = false;
         if let Some(tx) = self.read_transaction()? {
@@ -1525,43 +1647,43 @@ impl ReleaseManager {
                     // syncing assets or sweeping orphaned `.backup-*` entries!
                     if let Some(old) = &tx.old_current {
                         let old_dir = self.paths.releases_dir().join(old);
-                        let restored_same_commit_backup = if old == &tx.new_current {
-                            if let Some(bak_name) = tx.backup_dir_name.as_deref().filter(|n| {
+                        let mut failed_same_commit_assets: Option<HashSet<String>> = None;
+                        if old == &tx.new_current
+                            && let Some(bak_name) = tx.backup_dir_name.as_deref().filter(|n| {
                                 n.starts_with('.')
                                     && n.contains(".backup-")
                                     && !n.contains('/')
                                     && !n.contains('\\')
-                            }) {
-                                let bak_path = self.paths.releases_dir().join(bak_name);
-                                if bak_path.is_dir() {
-                                    let _ = fs::remove_dir_all(&old_dir);
-                                    fs::rename(&bak_path, &old_dir).map_err(|err| {
-                                        DeployError::Failed {
-                                            message: format!(
-                                                "failed restoring same-commit backup {} -> {}: {err}",
-                                                bak_path.display(),
-                                                old_dir.display()
-                                            ),
-                                        }
-                                    })?;
-                                    let _ = fsync_directory(&self.paths.releases_dir());
-                                    true
-                                } else {
-                                    false
-                                }
-                            } else {
-                                false
+                            })
+                        {
+                            let bak_path = self.paths.releases_dir().join(bak_name);
+                            if bak_path.is_dir() {
+                                // Collect failed replacement's installed-assets ledger BEFORE
+                                // removing `old_dir` so newly added drop-ins are removed cleanly.
+                                failed_same_commit_assets =
+                                    Some(self.collect_release_owned_assets(&old_dir));
+                                let _ = fs::remove_dir_all(&old_dir);
+                                fs::rename(&bak_path, &old_dir).map_err(|err| {
+                                    DeployError::Failed {
+                                        message: format!(
+                                            "failed restoring same-commit backup {} -> {}: {err}",
+                                            bak_path.display(),
+                                            old_dir.display()
+                                        ),
+                                    }
+                                })?;
+                                let _ = fsync_directory(&self.paths.releases_dir());
                             }
-                        } else {
-                            false
-                        };
+                        }
                         if self.release_is_complete(old) {
-                            let from_dir = if restored_same_commit_backup {
-                                None
+                            if let Some(failed_assets) = failed_same_commit_assets {
+                                self.sync_assets_removing_stale(&failed_assets, &old_dir)?;
                             } else {
-                                Some(new_dir.as_path())
-                            };
-                            self.sync_assets_between_releases(from_dir, &old_dir)?;
+                                self.sync_assets_between_releases(
+                                    Some(new_dir.as_path()),
+                                    &old_dir,
+                                )?;
+                            }
                             assets_restored = true;
                             self.revert_to_previous_links(
                                 Some(old.as_str()),
@@ -1605,6 +1727,41 @@ impl ReleaseManager {
             }
         }
 
+        // Defense-in-depth (`DEP-08`): if `current` is dangling/incomplete without a transaction
+        // file on disk but a complete `.<current>.backup-*` directory exists, restore it BEFORE
+        // sweeping orphaned `.backup-*` directories.
+        if let Ok(Some(cur_commit)) = self.read_link_commit("current")
+            && !self.release_is_complete(&cur_commit)
+        {
+            let prefix = format!(".{cur_commit}.backup-");
+            if let Ok(entries) = fs::read_dir(self.paths.releases_dir()) {
+                for entry in entries.filter_map(Result::ok) {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with(&prefix) {
+                        continue;
+                    }
+                    let bak_path = entry.path();
+                    if fs::symlink_metadata(&bak_path)
+                        .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+                        .unwrap_or(false)
+                        && bak_path.join("release.json").is_file()
+                        && bak_path.join("bin/miro-ego").is_file()
+                        && bak_path.join("bin/miro-ego-encoder").is_file()
+                    {
+                        let cur_dir = self.paths.releases_dir().join(&cur_commit);
+                        let failed_assets = self.collect_release_owned_assets(&cur_dir);
+                        let _ = fs::remove_dir_all(&cur_dir);
+                        if fs::rename(&bak_path, &cur_dir).is_ok() {
+                            let _ = fsync_directory(&self.paths.releases_dir());
+                            let _ = self.sync_assets_removing_stale(&failed_assets, &cur_dir);
+                            assets_restored = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
         if assets_restored {
             let _ = self.systemctl.run_systemctl(&["daemon-reload"]);
             let _ = self.bootstrap_system();
@@ -1626,6 +1783,16 @@ impl ReleaseManager {
                     }
                 }
             }
+        }
+
+        // Sweep any stale `.ota-*` directories left by killed/crashed OTA workers (`DEP-09`),
+        // preserving the active OTA bundle directory when called during `install_verified_with_locks`.
+        sweep_stale_ota_staging_dirs_except(&self.paths.deploy_state_root, preserve_ota_path);
+        let data_updates = self.paths.system_root.join("data/updates");
+        if self.paths.system_root != Path::new("/")
+            || crate::ota::verify_updates_root_mounted(&data_updates).is_ok()
+        {
+            sweep_stale_ota_staging_dirs_except(&data_updates, preserve_ota_path);
         }
 
         self.sync_public_firmware_status(None);
@@ -1669,14 +1836,27 @@ impl ReleaseManager {
 
                 let rollback_result: DeployResult<()> = if let Some(old) = old_current {
                     if release_changed {
-                        self.restore_previous_release(Some(new_current), old, old_previous)
+                        let failed_dir = self.paths.releases_dir().join(new_current);
+                        let failed_assets = self.collect_release_owned_assets(&failed_dir);
+                        self.restore_previous_release_with_stale_assets(
+                            &failed_assets,
+                            old,
+                            old_previous,
+                        )
                     } else if let Some(bak) = backup_dir {
                         let target_dir = self.paths.releases_dir().join(old);
+                        // Collect failed replacement's installed-assets ledger BEFORE removing
+                        // `target_dir` so newly introduced drop-ins/units are removed (`DEP-08`).
+                        let failed_assets = self.collect_release_owned_assets(&target_dir);
                         let _ = fs::remove_dir_all(&target_dir);
                         match fs::rename(bak, &target_dir) {
                             Ok(()) => {
                                 let _ = fsync_directory(&self.paths.releases_dir());
-                                self.restore_previous_release(None, old, old_previous)
+                                self.restore_previous_release_with_stale_assets(
+                                    &failed_assets,
+                                    old,
+                                    old_previous,
+                                )
                             }
                             Err(err) => Err(DeployError::Failed {
                                 message: format!(
@@ -1726,16 +1906,15 @@ impl ReleaseManager {
         }
     }
 
-    fn restore_previous_release(
+    fn restore_previous_release_with_stale_assets(
         &self,
-        failed_current: Option<&str>,
+        failed_assets: &HashSet<String>,
         old_current: &str,
         old_previous: Option<&str>,
     ) -> DeployResult<()> {
         self.quiesce_services()?;
-        let failed_dir = failed_current.map(|c| self.paths.releases_dir().join(c));
         let old_dir = self.paths.releases_dir().join(old_current);
-        self.sync_assets_between_releases(failed_dir.as_deref(), &old_dir)?;
+        self.sync_assets_removing_stale(failed_assets, &old_dir)?;
         self.revert_to_previous_links(Some(old_current), old_previous)?;
         self.systemctl.run_systemctl(&["daemon-reload"])?;
         self.bootstrap_system()?;
@@ -1743,7 +1922,7 @@ impl ReleaseManager {
         Ok(())
     }
 
-    fn stage_release(&self, verified: &VerifiedBundle) -> DeployResult<(PathBuf, Option<PathBuf>)> {
+    fn prepare_staged_release(&self, verified: &VerifiedBundle) -> DeployResult<PreparedRelease> {
         let releases = self.paths.releases_dir();
         let final_dir = releases.join(verified.commit());
         if final_dir.exists() && self.release_is_complete(verified.commit()) {
@@ -1752,7 +1931,7 @@ impl ReleaseManager {
                     if !verified.payloads_verified() {
                         let _ = verify_bundle_dir(&verified.root)?;
                     }
-                    return Ok((final_dir, None));
+                    return Ok(PreparedRelease::ReuseExisting(final_dir));
                 }
             }
         }
@@ -1764,21 +1943,19 @@ impl ReleaseManager {
         ));
         create_dir_with_mode(&stage_dir, 0o755)?;
 
-        let stage_result = (|| -> DeployResult<Option<PathBuf>> {
+        let stage_res = (|| -> DeployResult<()> {
+            let mut created_subdirs = HashSet::<PathBuf>::new();
             for entry in verified.all_entries() {
                 let rel = Path::new(&entry.path);
                 let dst = stage_dir.join(&entry.path);
                 if let Some(parent) = dst.parent() {
                     ensure_dir_tree_mode(parent, &stage_dir, 0o755)?;
+                    created_subdirs.insert(parent.to_path_buf());
                 }
                 let is_binary = entry.path.starts_with("bin/");
-                let mode = if entry.executable || is_binary {
-                    0o755
-                } else {
-                    0o644
-                };
-                let _ = copy_and_verify_safe(
-                    Some(&verified.root),
+                let mode = staged_mode_for_bundle_entry(entry, is_binary);
+                let _ = copy_and_verify_into_staging_direct(
+                    &verified.root,
                     rel,
                     &dst,
                     mode,
@@ -1799,44 +1976,103 @@ impl ReleaseManager {
                     message: format!("failed serializing release.json: {err}"),
                 })?;
             meta_bytes.push(b'\n');
-            write_bytes_atomic(&stage_dir.join("release.json"), &meta_bytes, 0o644, true).map_err(
-                |err| DeployError::Failed {
+            write_bytes_atomic(&stage_dir.join("release.json"), &meta_bytes, 0o644, false)
+                .map_err(|err| DeployError::Failed {
                     message: format!("failed writing release.json: {err}"),
-                },
-            )?;
-
-            let _ = fsync_directory(&stage_dir);
-            let mut backup: Option<PathBuf> = None;
-            if final_dir.exists() {
-                let bak = releases.join(format!(
-                    ".{}.backup-{}",
-                    verified.commit(),
-                    new_uuid_v4().replace('-', "")
-                ));
-                fs::rename(&final_dir, &bak).map_err(|err| DeployError::Failed {
-                    message: format!("failed moving previous release aside: {err}"),
                 })?;
-                backup = Some(bak);
-            }
-            if let Err(err) = fs::rename(&stage_dir, &final_dir) {
-                if let Some(bak) = backup {
-                    let _ = fs::rename(bak, &final_dir);
+
+            // Single batched durability barrier (`DEP-18`) instead of ~70 per-file ext4 fsyncs.
+            let stage_fd = open_directory_safe(&stage_dir).map_err(|err| DeployError::Failed {
+                message: format!(
+                    "failed opening staged release dir {} for sync: {err}",
+                    stage_dir.display()
+                ),
+            })?;
+            if let Err(sync_err) = syncfs_fd(stage_fd.as_raw_fd()) {
+                let unsupported = matches!(
+                    sync_err.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)
+                );
+                if !unsupported {
+                    return Err(DeployError::Failed {
+                        message: format!(
+                            "failed syncing staged release filesystem {}: {sync_err}",
+                            stage_dir.display()
+                        ),
+                    });
                 }
-                return Err(DeployError::Failed {
-                    message: format!("failed promoting staged release: {err}"),
-                });
+                for dir in &created_subdirs {
+                    let _ = fsync_directory(dir);
+                }
             }
-            let _ = fsync_directory(&releases);
-            Ok(backup)
+            let _ = fsync_directory(&stage_dir);
+            Ok(())
         })();
 
-        match stage_result {
-            Ok(backup) => Ok((final_dir, backup)),
+        match stage_res {
+            Ok(()) => Ok(PreparedRelease::StagedTemp {
+                stage_dir,
+                final_dir,
+            }),
             Err(err) => {
                 let _ = fs::remove_dir_all(&stage_dir);
                 Err(err)
             }
         }
+    }
+
+    fn promote_prepared_release(
+        &self,
+        prepared: PreparedRelease,
+        backup_dir_name: Option<&str>,
+    ) -> DeployResult<(PathBuf, Option<PathBuf>)> {
+        match prepared {
+            PreparedRelease::ReuseExisting(final_dir) => Ok((final_dir, None)),
+            PreparedRelease::StagedTemp {
+                stage_dir,
+                final_dir,
+            } => {
+                let releases = self.paths.releases_dir();
+                let mut backup: Option<PathBuf> = None;
+                if final_dir.exists() {
+                    let bak = match backup_dir_name {
+                        Some(name) => releases.join(name),
+                        None => releases.join(format!(
+                            ".{}.backup-{}",
+                            final_dir
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("release"),
+                            new_uuid_v4().replace('-', "")
+                        )),
+                    };
+                    if let Err(err) = fs::rename(&final_dir, &bak) {
+                        let _ = fs::remove_dir_all(&stage_dir);
+                        return Err(DeployError::Failed {
+                            message: format!("failed moving previous release aside: {err}"),
+                        });
+                    }
+                    backup = Some(bak);
+                }
+                if let Err(err) = fs::rename(&stage_dir, &final_dir) {
+                    if let Some(bak) = backup {
+                        let _ = fs::rename(bak, &final_dir);
+                    }
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return Err(DeployError::Failed {
+                        message: format!("failed promoting staged release: {err}"),
+                    });
+                }
+                let _ = fsync_directory(&releases);
+                Ok((final_dir, backup))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn stage_release(&self, verified: &VerifiedBundle) -> DeployResult<(PathBuf, Option<PathBuf>)> {
+        let prepared = self.prepare_staged_release(verified)?;
+        self.promote_prepared_release(prepared, None)
     }
 
     /// Synchronize system/config assets when switching from `from_release_dir` to `to_release_dir`,
@@ -1852,14 +2088,22 @@ impl ReleaseManager {
             Some(dir) => self.collect_release_owned_assets(dir),
             None => HashSet::new(),
         };
+        self.sync_assets_removing_stale(&from_assets, to_release_dir)
+    }
+
+    fn sync_assets_removing_stale(
+        &self,
+        from_assets: &HashSet<String>,
+        to_release_dir: &Path,
+    ) -> DeployResult<AssetSyncChanges> {
         let (to_installed, mut changes) = self.install_assets_from_release(to_release_dir)?;
         let to_set: HashSet<String> = to_installed.into_iter().collect();
 
         for stale_rel in from_assets {
-            if to_set.contains(&stale_rel) || is_preserved_dest_relative(&stale_rel) {
+            if to_set.contains(stale_rel) || is_preserved_dest_relative(stale_rel) {
                 continue;
             }
-            let target = self.paths.system_root.join(&stale_rel);
+            let target = self.paths.system_root.join(stale_rel);
             if fs::symlink_metadata(&target).is_ok() {
                 fs::remove_file(&target).map_err(|err| DeployError::Failed {
                     message: format!(
@@ -1867,7 +2111,7 @@ impl ReleaseManager {
                         target.display()
                     ),
                 })?;
-                changes.record_dest(&stale_rel);
+                changes.record_dest(stale_rel);
                 self.cleanup_empty_dropin_parent(&target);
             }
         }
@@ -2293,7 +2537,8 @@ impl ReleaseManager {
             .paths
             .system_root
             .join("usr/local/sbin/miro-ego-device-login");
-        if changes.device_login && device_login.is_file() {
+        // Never invoke the optional lab/factory login helper in `customer` security profile (`DEP-02`).
+        if changes.device_login && device_login.is_file() && !self.is_customer_tls_configured() {
             let prog = device_login.to_string_lossy().into_owned();
             self.systemctl.run_bootstrap_command(&prog, &[])?;
         }
@@ -2318,58 +2563,70 @@ impl ReleaseManager {
         if unsafe { libc::geteuid() } != 0 {
             return Ok(());
         }
-        chown_path(&self.paths.deploy_state_root, 0, 0);
+        if let Ok(deploy_fd) = open_directory_safe(&self.paths.deploy_state_root) {
+            // SAFETY: `deploy_fd` is an open directory fd verified non-symlink.
+            let _ = unsafe { libc::fchown(deploy_fd.as_raw_fd(), 0, 0) };
+        }
         let (Some(uid), Some(gid)) = lookup_miro_ego_uid_gid() else {
             return Ok(());
         };
-        chown_path(&self.paths.config_root, 0, gid);
-        for name in [
-            "device.json",
-            "settings.json",
-            "button.json",
-            "network.json",
-            "bearer.token",
-            "calibration.json",
-        ] {
-            let p = self.paths.config_root.join(name);
-            if fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink()) {
-                chown_path(&p, 0, gid);
+
+        if let Ok(cfg_fd) = open_directory_safe(&self.paths.config_root) {
+            // SAFETY: `cfg_fd` is an open directory fd verified non-symlink.
+            let _ = unsafe { libc::fchown(cfg_fd.as_raw_fd(), 0, gid) };
+            for name in [
+                "device.json",
+                "settings.json",
+                "button.json",
+                "network.json",
+                "bearer.token",
+                "calibration.json",
+            ] {
+                chown_regular_entry_dirfd(cfg_fd.as_raw_fd(), name, 0, gid);
+            }
+            chown_tree_dirfd(cfg_fd.as_raw_fd(), 0, gid, false, &[], 0);
+
+            let device_cfg_path = self.paths.config_root.join("device.json");
+            for referenced in collect_device_config_referenced_paths(&device_cfg_path) {
+                let resolved = self.resolve_system_path(&referenced);
+                if let Ok(rel) = resolved.strip_prefix(&self.paths.config_root) {
+                    chown_regular_rel_dirfd(cfg_fd.as_raw_fd(), rel, 0, gid);
+                }
             }
         }
-        chown_subdirs_nofollow(&self.paths.config_root, 0, gid);
 
-        let device_cfg_path = self.paths.config_root.join("device.json");
-        for referenced in collect_device_config_referenced_paths(&device_cfg_path) {
-            let resolved = self.resolve_system_path(&referenced);
-            if fs::symlink_metadata(&resolved)
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-            {
-                chown_path(&resolved, 0, gid);
-            }
+        // Traverse `state_root` strictly via directory fds (`openat(O_DIRECTORY|O_NOFOLLOW)` +
+        // `fdopendir` + `fchown`/`fchownat`), skipping `firmware-status-public.json` so unprivileged
+        // `miro-ego` never acquires ownership of the root-authored mirror (`DEP-01`).
+        if let Ok(state_fd) = open_directory_safe(&self.paths.state_root) {
+            // SAFETY: `state_fd` is an open directory fd verified non-symlink.
+            let _ = unsafe { libc::fchown(state_fd.as_raw_fd(), uid, gid) };
+            chown_tree_dirfd(
+                state_fd.as_raw_fd(),
+                uid,
+                gid,
+                true,
+                &[b"firmware-status-public.json"],
+                0,
+            );
+            // Pin root-authored `firmware-status-public.json` (`root:miro-ego 0640`) via
+            // `openat(O_NOFOLLOW)` + `fstat` + `fchown`/`fchmod` (never path-based `set_permissions`).
+            pin_root_group_file_dirfd(
+                state_fd.as_raw_fd(),
+                "firmware-status-public.json",
+                gid,
+                0o640,
+            );
         }
 
-        chown_path(&self.paths.state_root, uid, gid);
-        chown_regular_tree_nofollow(&self.paths.state_root, uid, gid);
-        // Keep the root-authored public firmware mirror owned by `root:miro-ego 0640` so
-        // unprivileged `miro-ego.service` reads it without being granted ownership.
-        let public_fw_status = self.paths.firmware_public_status_file();
-        if fs::symlink_metadata(&public_fw_status)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-        {
-            chown_path(&public_fw_status, 0, gid);
-            let _ = fs::set_permissions(&public_fw_status, fs::Permissions::from_mode(0o640));
-        }
-        chown_path(&self.paths.run_dir, 0, gid);
-        // On Linux `fchownat` clears the setgid (`0o2000`) bit; re-apply `0o2750` afterwards.
-        create_dir_with_mode(&self.paths.run_dir, 0o2750)?;
-        // Repair pre-existing `/run/miro-ego/clock-state.json` from older `0640 root:root`
-        // releases so live upgrades immediately grant group-read access to `User=miro-ego`.
-        let clock_state_path = self.paths.run_dir.join("clock-state.json");
-        if fs::symlink_metadata(&clock_state_path)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
-        {
-            chown_path(&clock_state_path, 0, gid);
-            let _ = fs::set_permissions(&clock_state_path, fs::Permissions::from_mode(0o640));
+        if let Ok(run_fd) = open_directory_safe(&self.paths.run_dir) {
+            // SAFETY: `run_fd` is an open directory fd verified non-symlink.
+            let _ = unsafe { libc::fchown(run_fd.as_raw_fd(), 0, gid) };
+            // On Linux `fchown` clears the setgid (`0o2000`) bit; re-apply `0o2750` on the same fd.
+            let _ = unsafe { libc::fchmod(run_fd.as_raw_fd(), 0o2750) };
+            // Repair pre-existing `/run/miro-ego/clock-state.json` from older `0640 root:root`
+            // releases via fd-pinned `openat(O_NOFOLLOW)` + `fchown`/`fchmod`.
+            pin_root_group_file_dirfd(run_fd.as_raw_fd(), "clock-state.json", gid, 0o640);
         }
         Ok(())
     }
@@ -2462,7 +2719,8 @@ impl ReleaseManager {
             pre_health_args.push(DEPLOY_SOCKET_UNIT);
         }
         pre_health_args.extend_from_slice(CORE_UNITS);
-        self.systemctl.run_systemctl(&pre_health_args)?;
+        self.systemctl
+            .run_systemctl_with_timeout(&pre_health_args, ACTIVATION_SYSTEMCTL_TIMEOUT)?;
         if check_health {
             self.health.check_health()?;
         }
@@ -2731,22 +2989,54 @@ impl ReleaseManager {
         raw.push(b'\n');
 
         let dest = self.paths.firmware_public_status_file();
-        let Some(parent) = dest.parent() else {
+        let (Some(parent), Some(dest_name)) = (dest.parent(), dest.file_name()) else {
             return;
         };
         if fs::create_dir_all(parent).is_err() {
             return;
         }
-        let tmp = parent.join(format!(
+        let Ok(parent_dir) = open_directory_safe(parent) else {
+            return;
+        };
+        let Ok(dest_name_c) = CString::new(dest_name.as_bytes()) else {
+            return;
+        };
+        let tmp_name = format!(
             ".firmware-status-public.{}.tmp",
             new_uuid_v4().replace('-', "")
-        ));
+        );
+        let Ok(tmp_name_c) = CString::new(tmp_name.as_bytes()) else {
+            return;
+        };
         let write_ok = (|| -> std::io::Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            file.set_permissions(fs::Permissions::from_mode(0o640))?;
+            let raw_fd = loop {
+                // SAFETY: `parent_dir` is an open directory fd and `tmp_name_c` is NUL-terminated.
+                let fd = unsafe {
+                    libc::openat(
+                        parent_dir.as_raw_fd(),
+                        tmp_name_c.as_ptr(),
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        0o640 as libc::mode_t,
+                    )
+                };
+                if fd >= 0 {
+                    break fd;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            };
+            // SAFETY: `raw_fd` is a newly created owned descriptor.
+            let mut file = unsafe { File::from_raw_fd(raw_fd) };
+            // SAFETY: `file` is an open regular descriptor.
+            if unsafe { libc::fchmod(file.as_raw_fd(), 0o640) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             if unsafe { libc::geteuid() } == 0
                 && let (_, Some(gid)) = lookup_miro_ego_uid_gid()
             {
@@ -2756,12 +3046,26 @@ impl ReleaseManager {
             file.write_all(&raw)?;
             file.sync_all()?;
             drop(file);
-            fs::rename(&tmp, &dest)?;
-            let _ = fsync_directory(parent);
+            // SAFETY: `parent_dir` is an open directory fd and both C strings are NUL-terminated.
+            if unsafe {
+                libc::renameat(
+                    parent_dir.as_raw_fd(),
+                    tmp_name_c.as_ptr(),
+                    parent_dir.as_raw_fd(),
+                    dest_name_c.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let _ = parent_dir.sync_all();
             Ok(())
         })();
         if write_ok.is_err() {
-            let _ = fs::remove_file(&tmp);
+            // SAFETY: `parent_dir` is an open directory fd and `tmp_name_c` is NUL-terminated.
+            unsafe {
+                let _ = libc::unlinkat(parent_dir.as_raw_fd(), tmp_name_c.as_ptr(), 0);
+            }
         }
     }
 }
@@ -2831,6 +3135,34 @@ impl FirmwareManager for ReleaseManager {
             commit_sha: commit,
             stage: UpdateStage::RolledBack,
         })
+    }
+}
+
+enum PreparedRelease {
+    ReuseExisting(PathBuf),
+    StagedTemp {
+        stage_dir: PathBuf,
+        final_dir: PathBuf,
+    },
+}
+
+/// Determine explicit POSIX mode when staging a bundle file under `/opt/miro-ego/releases/<commit>/`,
+/// respecting restrictive modes from `DEPLOYMENT_ASSETS` (such as `0o700` for
+/// `deploy/miro-ego/miro-ego-device-login`) so sensitive scripts are never staged world-readably
+/// (`DEP-02`).
+fn staged_mode_for_bundle_entry(entry: &crate::bundle::BundleFileEntry, is_binary: bool) -> u32 {
+    if let Some(asset_name) = entry.path.strip_prefix("deploy/miro-ego/")
+        && !asset_name.contains('/')
+        && let Some(spec) = DEPLOYMENT_ASSETS
+            .iter()
+            .find(|a| a.source_name == asset_name)
+    {
+        return spec.mode;
+    }
+    if entry.executable || is_binary {
+        0o755
+    } else {
+        0o644
     }
 }
 
@@ -2975,37 +3307,203 @@ fn collect_device_config_referenced_paths(device_cfg_path: &Path) -> Vec<PathBuf
     out
 }
 
-fn chown_subdirs_nofollow(root: &Path, uid: u32, gid: u32) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let p = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
-                chown_path(&p, uid, gid);
-                chown_subdirs_nofollow(&p, uid, gid);
+struct DirHandleGuard(*mut libc::DIR);
+
+impl Drop for DirHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was opened via `fdopendir` and is closed exactly once.
+            unsafe {
+                libc::closedir(self.0);
             }
         }
     }
 }
 
-fn chown_regular_tree_nofollow(root: &Path, uid: u32, gid: u32) {
-    let Ok(entries) = fs::read_dir(root) else {
+const MAX_CHOWN_TREE_DEPTH: usize = 64;
+
+/// Dirfd-pinned recursive ownership helper (`openat(O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)` +
+/// `fdopendir` + `fchown`/`fchownat(dirfd, ..., AT_SYMLINK_NOFOLLOW)`). Immune to intermediate
+/// directory symlink swapping inside `miro-ego`-writable directories (`DEP-01`).
+fn chown_tree_dirfd(
+    dir_fd: RawFd,
+    uid: u32,
+    gid: u32,
+    include_regular_files: bool,
+    skip_root_names: &[&[u8]],
+    depth: usize,
+) {
+    if depth >= MAX_CHOWN_TREE_DEPTH {
+        return;
+    }
+    let Ok(dup_fd) = dup_cloexec(dir_fd) else {
         return;
     };
-    for entry in entries.filter_map(Result::ok) {
-        let p = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.file_type().is_symlink() {
-                continue;
+    // SAFETY: `dup_fd` is a valid owned directory descriptor; `fdopendir` takes ownership on success.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        // SAFETY: `fdopendir` failed, so we still own `dup_fd`.
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return;
+    }
+    let _dir_guard = DirHandleGuard(dirp);
+
+    loop {
+        // SAFETY: `dirp` is a valid open `DIR*` owned exclusively by this stack frame.
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: `d_name` in a non-null `dirent` is NUL-terminated.
+        let name_c = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let name_bytes = name_c.to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        if depth == 0 && skip_root_names.contains(&name_bytes) {
+            continue;
+        }
+        let Ok(st) = fstatat_nofollow(dir_fd, name_c) else {
+            continue;
+        };
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFLNK => continue,
+            libc::S_IFDIR => {
+                if let Ok(sub_dir) = openat_retry(
+                    dir_fd,
+                    name_c,
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                ) {
+                    // SAFETY: `sub_dir` is an open non-symlink directory fd pinned to `dir_fd`.
+                    let _ = unsafe { libc::fchown(sub_dir.as_raw_fd(), uid, gid) };
+                    chown_tree_dirfd(
+                        sub_dir.as_raw_fd(),
+                        uid,
+                        gid,
+                        include_regular_files,
+                        &[],
+                        depth + 1,
+                    );
+                }
             }
-            if meta.file_type().is_file() {
-                chown_path(&p, uid, gid);
-            } else if meta.file_type().is_dir() {
-                chown_path(&p, uid, gid);
-                chown_regular_tree_nofollow(&p, uid, gid);
+            libc::S_IFREG if include_regular_files => {
+                #[allow(clippy::useless_conversion)]
+                let nlink = u64::from(st.st_nlink);
+                if nlink != 1 {
+                    continue;
+                }
+                if let Ok(file) = openat_retry(
+                    dir_fd,
+                    name_c,
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                ) && let Ok(fst) = fstat(file.as_raw_fd())
+                {
+                    #[allow(clippy::useless_conversion)]
+                    let fnlink = u64::from(fst.st_nlink);
+                    if (fst.st_mode & libc::S_IFMT) == libc::S_IFREG && fnlink == 1 {
+                        // SAFETY: `file` is an open regular non-hardlinked fd.
+                        let _ = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+                    }
+                } else {
+                    // Fallback strictly pinned to `dir_fd` with `AT_SYMLINK_NOFOLLOW`.
+                    // SAFETY: `dir_fd` is an open directory fd and `name_c` is NUL-terminated.
+                    let _ = unsafe {
+                        libc::fchownat(dir_fd, name_c.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW)
+                    };
+                }
             }
+            _ => {}
+        }
+    }
+}
+
+fn chown_regular_entry_dirfd(dir_fd: RawFd, name: &str, uid: u32, gid: u32) {
+    let Ok(name_c) = CString::new(name.as_bytes()) else {
+        return;
+    };
+    if let Ok(file) = openat_retry(
+        dir_fd,
+        &name_c,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+    ) && let Ok(fst) = fstat(file.as_raw_fd())
+    {
+        #[allow(clippy::useless_conversion)]
+        let nlink = u64::from(fst.st_nlink);
+        if (fst.st_mode & libc::S_IFMT) == libc::S_IFREG && nlink == 1 {
+            // SAFETY: `file` is an open non-symlink regular file descriptor.
+            let _ = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+        }
+    }
+}
+
+fn chown_regular_rel_dirfd(root_fd: RawFd, rel: &Path, uid: u32, gid: u32) {
+    let comps: Vec<_> = rel
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
+    if comps.is_empty() {
+        return;
+    }
+    let Ok(dup_root) = dup_cloexec(root_fd) else {
+        return;
+    };
+    // SAFETY: `dup_root` is a freshly duplicated owned directory fd.
+    let mut cur = unsafe { File::from_raw_fd(dup_root) };
+    for (idx, comp) in comps.iter().enumerate() {
+        let Component::Normal(seg) = comp else {
+            return;
+        };
+        let Ok(seg_c) = CString::new(seg.as_bytes()) else {
+            return;
+        };
+        let is_last = idx + 1 == comps.len();
+        if is_last {
+            if let Ok(file) = openat_retry(
+                cur.as_raw_fd(),
+                &seg_c,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            ) && let Ok(fst) = fstat(file.as_raw_fd())
+            {
+                #[allow(clippy::useless_conversion)]
+                let nlink = u64::from(fst.st_nlink);
+                if (fst.st_mode & libc::S_IFMT) == libc::S_IFREG && nlink == 1 {
+                    // SAFETY: `file` is an open regular non-hardlinked descriptor.
+                    let _ = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+                }
+            }
+            return;
+        }
+        let Ok(next) = openat_retry(
+            cur.as_raw_fd(),
+            &seg_c,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ) else {
+            return;
+        };
+        cur = next;
+    }
+}
+
+/// Pin an existing root-authored file (`root:<gid> <mode>`) strictly via `openat(O_NOFOLLOW)` +
+/// `fstat` (`S_ISREG && st_nlink == 1 && st_uid == 0`) + `fchown` + `fchmod`.
+fn pin_root_group_file_dirfd(dir_fd: RawFd, name: &str, gid: u32, mode: u32) {
+    let Ok(name_c) = CString::new(name.as_bytes()) else {
+        return;
+    };
+    if let Ok(file) = openat_retry(
+        dir_fd,
+        &name_c,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+    ) && let Ok(fst) = fstat(file.as_raw_fd())
+    {
+        #[allow(clippy::useless_conversion)]
+        let nlink = u64::from(fst.st_nlink);
+        if (fst.st_mode & libc::S_IFMT) == libc::S_IFREG && nlink == 1 && fst.st_uid == 0 {
+            // SAFETY: `file` is an open root-owned regular descriptor.
+            let _ = unsafe { libc::fchown(file.as_raw_fd(), 0, gid) };
+            let _ = unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) };
         }
     }
 }
@@ -3075,20 +3573,6 @@ pub(crate) fn lookup_miro_ego_uid_gid() -> (Option<u32>, Option<u32>) {
         return (None, None);
     };
     (lookup_uid_r(&name_c), lookup_gid_r(&name_c))
-}
-
-fn chown_path(path: &Path, uid: u32, gid: u32) {
-    if let Ok(path_c) = CString::new(path.as_os_str().as_bytes()) {
-        unsafe {
-            let _ = libc::fchownat(
-                libc::AT_FDCWD,
-                path_c.as_ptr(),
-                uid,
-                gid,
-                libc::AT_SYMLINK_NOFOLLOW,
-            );
-        }
-    }
 }
 
 fn create_dir_with_mode(path: &Path, mode: u32) -> DeployResult<()> {
@@ -3802,15 +4286,29 @@ mod tests {
             root.join("usr/lib/systemd/system/miro-ego-deploy.service")
                 .is_file()
         );
+        // Sensitive helper script must be staged `0o700` (never world-readable `0o755`) (`DEP-02`).
+        let staged_login = paths
+            .releases_dir()
+            .join(&commit)
+            .join("deploy/miro-ego/miro-ego-device-login");
+        assert_eq!(
+            fs::symlink_metadata(&staged_login)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
 
         let calls = sysctl.bootstrap_calls.lock().unwrap();
         assert!(calls.iter().any(|(p, _)| p == "systemd-sysusers"));
         assert!(calls.iter().any(|(p, _)| p == "systemd-tmpfiles"));
         assert!(calls.iter().any(|(p, _)| p == "udevadm"));
         assert!(
-            calls
+            !calls
                 .iter()
-                .any(|(p, _)| p.ends_with("miro-ego-device-login"))
+                .any(|(p, _)| p.ends_with("miro-ego-device-login")),
+            "miro-ego-device-login must never be executed in customer profile"
         );
 
         stop_srv.store(true, Ordering::Release);
@@ -4059,9 +4557,16 @@ mod tests {
         );
         build_valid_bundle(
             &b1_reinstall,
-            "0.3.0-patch1",
+            "0.3.0+patch1",
             &c1,
-            &[("miro-ego.service", b"[Unit]\nDescription=broken\n", false)],
+            &[
+                ("miro-ego.service", b"[Unit]\nDescription=broken\n", false),
+                (
+                    "deploy/miro-ego/miro-ego.service.d/88-failed-same-commit.conf",
+                    b"[Service]\nEnvironment=LEAKED=1\n",
+                    false,
+                ),
+            ],
         );
 
         let health = Arc::new(ToggleHealth {
@@ -4106,12 +4611,18 @@ mod tests {
         assert!(fail_health.saw_switched.load(Ordering::SeqCst));
         assert!(paths.activation_failure_file().is_file());
 
-        // Backup of original 0.3.0 release MUST have been restored!
+        // Backup of original 0.3.0 release MUST have been restored and failed drop-in pruned!
         let restored_meta = mgr.read_release_metadata(&c1).unwrap();
         assert_eq!(restored_meta.version, "0.3.0");
         let unit_txt =
             fs::read_to_string(root.join("usr/lib/systemd/system/miro-ego.service")).unwrap();
         assert!(unit_txt.contains("Description=orig"));
+        assert!(
+            !root
+                .join("etc/systemd/system/miro-ego.service.d/88-failed-same-commit.conf")
+                .exists(),
+            "same-commit activation rollback must remove newly introduced drop-ins"
+        );
 
         // Ensure drop-in allowlist & bundle path check reject arbitrary drop-in dirs and CRLF tokens.
         assert!(!crate::bundle::is_allowed_bundle_asset_path(
@@ -4336,7 +4847,7 @@ mod tests {
 
         let c2 = "2".repeat(40);
         let b2 = root.join("bundles/v2");
-        build_valid_bundle(&b2, "0.3.0", &c2, assets);
+        build_valid_bundle(&b2, "0.3.1", &c2, assets);
         mgr.install(&b2, true).unwrap();
 
         let sc_calls = sysctl.commands.lock().unwrap().clone();
@@ -4382,7 +4893,7 @@ mod tests {
         let b3_without_dropin = root.join("bundles/v3-without-dropin");
         build_valid_bundle(
             &b3_with_dropin,
-            "0.3.1",
+            "0.3.2",
             &c3,
             &[(
                 "deploy/miro-ego/miro-ego.service.d/99-temp.conf",
@@ -4390,7 +4901,7 @@ mod tests {
                 false,
             )],
         );
-        build_valid_bundle(&b3_without_dropin, "0.3.1-clean", &c3, &[]);
+        build_valid_bundle(&b3_without_dropin, "0.3.2+clean", &c3, &[]);
         mgr.install(&b3_with_dropin, true).unwrap();
         let dropin_dest = root.join("etc/systemd/system/miro-ego.service.d/99-temp.conf");
         assert!(dropin_dest.is_file());
@@ -4398,6 +4909,106 @@ mod tests {
         assert!(
             !dropin_dest.exists(),
             "same-commit reinstall must prune drop-ins removed from the release"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn enforces_monotonic_anti_downgrade_and_recovers_dangling_backup_and_stale_ota() {
+        let (root, paths) = temp_env("anti-downgrade-and-recover");
+        let health = Arc::new(ToggleHealth {
+            healthy: AtomicBool::new(true),
+        });
+        let mgr = ReleaseManager::new(paths.clone(), MockSystemctl::new(), health);
+
+        let c_030 = "1".repeat(40);
+        let c_029 = "2".repeat(40);
+        let c_030_replay = "3".repeat(40);
+        let c_030_pre = "4".repeat(40);
+        let c_bad_ver = "5".repeat(40);
+        let c_031 = "6".repeat(40);
+
+        let b_030 = root.join("bundles/0.3.0");
+        let b_029 = root.join("bundles/0.2.9");
+        let b_030_replay = root.join("bundles/0.3.0-replay");
+        let b_030_pre = root.join("bundles/0.3.0-patch1");
+        let b_bad_ver = root.join("bundles/bad-ver");
+        let b_031 = root.join("bundles/0.3.1");
+
+        build_valid_bundle(&b_030, "0.3.0", &c_030, &[]);
+        build_valid_bundle(&b_029, "0.2.9", &c_029, &[]);
+        build_valid_bundle(&b_030_replay, "0.3.0", &c_030_replay, &[]);
+        build_valid_bundle(&b_030_pre, "0.3.0-patch1", &c_030_pre, &[]);
+        build_valid_bundle(&b_bad_ver, "not-a-semver", &c_bad_ver, &[]);
+        build_valid_bundle(&b_031, "0.3.1", &c_031, &[]);
+
+        mgr.install(&b_030, true).unwrap();
+
+        // Older version rejected (`DEP-06`).
+        let err_old = mgr.install(&b_029, true).unwrap_err();
+        assert!(
+            err_old.to_string().contains("downgrade_rejected"),
+            "got: {err_old}"
+        );
+
+        // Same-version different-commit replay rejected (`DEP-06`).
+        let err_same = mgr.install(&b_030_replay, true).unwrap_err();
+        assert!(
+            err_same.to_string().contains("downgrade_rejected"),
+            "got: {err_same}"
+        );
+
+        // Prerelease of same version rejected (`DEP-06`).
+        let err_pre = mgr.install(&b_030_pre, true).unwrap_err();
+        assert!(
+            err_pre.to_string().contains("downgrade_rejected"),
+            "got: {err_pre}"
+        );
+
+        // Unparseable version fails closed (`DEP-06`).
+        let err_bad = mgr.install(&b_bad_ver, true).unwrap_err();
+        assert!(
+            err_bad.to_string().contains("downgrade_rejected"),
+            "got: {err_bad}"
+        );
+
+        // Strictly newer version succeeds.
+        mgr.install(&b_031, true).unwrap();
+        assert_eq!(
+            mgr.status().unwrap().current.as_deref(),
+            Some(c_031.as_str())
+        );
+
+        // Dangling `current` with `.backup-*` present and NO tx file recovers backup instead of
+        // deleting it as orphan (`DEP-08`), and stale `.ota-*` dirs are swept (`DEP-09`).
+        let cur_dir = paths.releases_dir().join(&c_031);
+        let bak_dir = paths
+            .releases_dir()
+            .join(format!(".{c_031}.backup-{}", "a".repeat(32)));
+        fs::rename(&cur_dir, &bak_dir).unwrap();
+        let stale_ota = paths.deploy_state_root.join(".ota-stale-crash");
+        fs::create_dir_all(&stale_ota).unwrap();
+
+        let rec = mgr.recover(false).unwrap();
+        assert_eq!(rec.current.as_deref(), Some(c_031.as_str()));
+        assert!(cur_dir.join("release.json").is_file());
+        assert!(!bak_dir.exists());
+        assert!(!stale_ota.exists());
+
+        // `sync_public_firmware_status` atomically replaces a symlink without following it (`DEP-01`).
+        let external = root.join("outside-target.txt");
+        fs::write(&external, b"untouched").unwrap();
+        let mirror_path = paths.firmware_public_status_file();
+        let _ = fs::remove_file(&mirror_path);
+        symlink(&external, &mirror_path).unwrap();
+        mgr.sync_public_firmware_status(None);
+        assert_eq!(fs::read_to_string(&external).unwrap(), "untouched");
+        assert!(
+            fs::symlink_metadata(&mirror_path)
+                .unwrap()
+                .file_type()
+                .is_file()
         );
 
         fs::remove_dir_all(root).unwrap();

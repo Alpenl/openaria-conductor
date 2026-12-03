@@ -14,6 +14,7 @@ use axum::extract::State;
 use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
 use axum::middleware::Next;
+use bytes::Bytes;
 use miro_ego_core::ids::new_uuid_v4;
 use miro_ego_core::sys::fs::{DEFAULT_IO_BUFFER_BYTES, parse_strict_json_value};
 use serde_json::Value;
@@ -155,7 +156,7 @@ impl RequestCtx {
         ctx
     }
 
-    pub fn audit(
+    pub async fn audit(
         &mut self,
         state: &GatewayState,
         operation_id: &str,
@@ -170,7 +171,7 @@ impl RequestCtx {
             resource_id.map(str::to_owned),
             outcome,
         );
-        match state.backend.record_audit_durable(event) {
+        match state.backend.record_audit_durable(event).await {
             Ok(true) => true,
             Ok(false) => {
                 self.audit_failed = true;
@@ -184,21 +185,24 @@ impl RequestCtx {
     }
 
     /// Record the fail-closed `"allowed"` audit event after request parameters/body pass validation.
-    pub fn record_allowed(
+    pub async fn record_allowed(
         &mut self,
         state: &GatewayState,
         operation_id: &str,
         resource_id: Option<&str>,
         principal: &Principal,
     ) -> Result<(), Box<Response<Body>>> {
-        if !self.audit(state, operation_id, resource_id, "allowed", Some(principal)) {
+        if !self
+            .audit(state, operation_id, resource_id, "allowed", Some(principal))
+            .await
+        {
             return Err(Box::new(self.error_response(ApiError::audit_unavailable())));
         }
         Ok(())
     }
 
     /// Authorize a read operation (`Host`, `Origin`, `Authorization`, permission, and fail-closed audit).
-    pub fn authorize_read(
+    pub async fn authorize_read(
         &mut self,
         state: &GatewayState,
         headers: &HeaderMap,
@@ -206,11 +210,12 @@ impl RequestCtx {
         resource_id: Option<&str>,
     ) -> Result<Principal, Box<Response<Body>>> {
         self.authorize_inner(state, headers, operation_id, resource_id, true)
+            .await
     }
 
     /// Authorize read headers (`Host`, `Origin`, `Authorization`, permission) BEFORE validating
     /// query/header syntax so malformed requests emit `"invalid_request"` instead of `"allowed"`.
-    pub fn authorize_read_headers(
+    pub async fn authorize_read_headers(
         &mut self,
         state: &GatewayState,
         headers: &HeaderMap,
@@ -218,39 +223,44 @@ impl RequestCtx {
         resource_id: Option<&str>,
     ) -> Result<Principal, Box<Response<Body>>> {
         self.authorize_inner(state, headers, operation_id, resource_id, false)
+            .await
     }
 
     /// Authorize a write operation (`Host`, `Origin`, `Authorization`, permission, `X-CSRF-Token`,
     /// and fail-closed audit).
-    pub fn authorize_write(
+    pub async fn authorize_write(
         &mut self,
         state: &GatewayState,
         headers: &HeaderMap,
         operation_id: &str,
     ) -> Result<Principal, Box<Response<Body>>> {
         self.authorize_write_inner(state, headers, operation_id, true, true)
+            .await
     }
 
     /// Authorize write headers (`Host`, `Origin`, `Authorization`, permission, `X-CSRF-Token`)
     /// BEFORE reading and validating the JSON body.
-    pub fn authorize_write_headers(
+    pub async fn authorize_write_headers(
         &mut self,
         state: &GatewayState,
         headers: &HeaderMap,
         operation_id: &str,
     ) -> Result<Principal, Box<Response<Body>>> {
         self.authorize_write_inner(state, headers, operation_id, true, false)
+            .await
     }
 
     /// Authorize idempotent command headers (`Host`, `Origin`, `Authorization`, permission,
     /// `X-CSRF-Token`, `Idempotency-Key`) BEFORE reading and validating the JSON body.
-    pub fn authorize_command_headers(
+    pub async fn authorize_command_headers(
         &mut self,
         state: &GatewayState,
         headers: &HeaderMap,
         operation_id: &str,
     ) -> Result<(Principal, String), Box<Response<Body>>> {
-        let principal = self.authorize_write_inner(state, headers, operation_id, true, false)?;
+        let principal = self
+            .authorize_write_inner(state, headers, operation_id, true, false)
+            .await?;
         let key = match single_header_str(headers, "idempotency-key") {
             HeaderExtract::Single(key) if is_valid_idempotency_key(key) => key.to_owned(),
             _ => {
@@ -260,7 +270,8 @@ impl RequestCtx {
                     None,
                     "invalid_request",
                     Some(&principal),
-                );
+                )
+                .await;
                 return Err(Box::new(self.error_response(ApiError::bad_request(
                     "Idempotency-Key header is missing or invalid",
                 ))));
@@ -269,7 +280,7 @@ impl RequestCtx {
         Ok((principal, key))
     }
 
-    fn authorize_write_inner(
+    async fn authorize_write_inner(
         &mut self,
         state: &GatewayState,
         headers: &HeaderMap,
@@ -277,15 +288,17 @@ impl RequestCtx {
         require_unscoped_permission: bool,
         emit_allowed_audit: bool,
     ) -> Result<Principal, Box<Response<Body>>> {
-        let (principal, authenticated_bearer) =
-            self.authenticate_caller(state, headers, operation_id, None)?;
+        let (principal, authenticated_bearer_digest) = self
+            .authenticate_caller(state, headers, operation_id, None)
+            .await?;
         let permitted = if require_unscoped_permission {
             principal.permits(operation_id, None)
         } else {
             principal.has_operation_permission(operation_id)
         };
         if !permitted {
-            self.audit(state, operation_id, None, "forbidden", Some(&principal));
+            self.audit(state, operation_id, None, "forbidden", Some(&principal))
+                .await;
             return Err(Box::new(self.error_response(ApiError::forbidden(
                 "forbidden",
                 "principal is not authorized for this operation or resource",
@@ -303,7 +316,8 @@ impl RequestCtx {
                         None,
                         "origin_forbidden",
                         Some(&principal),
-                    );
+                    )
+                    .await;
                     return Err(Box::new(self.error_response(ApiError::forbidden(
                         "origin_forbidden",
                         "customer mutation request must provide a single allowed Origin header",
@@ -330,7 +344,7 @@ impl RequestCtx {
         };
 
         let csrf_required = state.security.profile() == SecurityProfile::Customer
-            || state.security.csrf_token().is_some()
+            || state.security.has_csrf_token()
             || is_cross_origin;
 
         let csrf_header = single_header_str(headers, "x-csrf-token");
@@ -341,7 +355,7 @@ impl RequestCtx {
                 !csrf_required
                     || state
                         .security
-                        .verify_csrf_for_caller(Some(val), authenticated_bearer.as_deref())
+                        .verify_csrf_for_caller(Some(val), authenticated_bearer_digest.as_ref())
             }
         };
         if !csrf_ok {
@@ -351,14 +365,18 @@ impl RequestCtx {
                 None,
                 "csrf_forbidden",
                 Some(&principal),
-            );
+            )
+            .await;
             return Err(Box::new(self.error_response(ApiError::forbidden(
                 "csrf_forbidden",
                 "X-CSRF-Token is missing or invalid",
             ))));
         }
 
-        if emit_allowed_audit && !self.audit(state, operation_id, None, "allowed", Some(&principal))
+        if emit_allowed_audit
+            && !self
+                .audit(state, operation_id, None, "allowed", Some(&principal))
+                .await
         {
             return Err(Box::new(self.error_response(ApiError::audit_unavailable())));
         }
@@ -367,13 +385,15 @@ impl RequestCtx {
 
     /// Authorize an idempotent command operation (all write checks + required `Idempotency-Key`
     /// verified BEFORE emitting the fail-closed `"allowed"` audit event).
-    pub fn authorize_command(
+    pub async fn authorize_command(
         &mut self,
         state: &GatewayState,
         headers: &HeaderMap,
         operation_id: &str,
     ) -> Result<(Principal, String), Box<Response<Body>>> {
-        let principal = self.authorize_write_inner(state, headers, operation_id, true, false)?;
+        let principal = self
+            .authorize_write_inner(state, headers, operation_id, true, false)
+            .await?;
         let key = match single_header_str(headers, "idempotency-key") {
             HeaderExtract::Single(key) if is_valid_idempotency_key(key) => key.to_owned(),
             _ => {
@@ -383,13 +403,17 @@ impl RequestCtx {
                     None,
                     "invalid_request",
                     Some(&principal),
-                );
+                )
+                .await;
                 return Err(Box::new(self.error_response(ApiError::bad_request(
                     "Idempotency-Key header is missing or invalid",
                 ))));
             }
         };
-        if !self.audit(state, operation_id, None, "allowed", Some(&principal)) {
+        if !self
+            .audit(state, operation_id, None, "allowed", Some(&principal))
+            .await
+        {
             return Err(Box::new(self.error_response(ApiError::audit_unavailable())));
         }
         Ok((principal, key))
@@ -399,13 +423,15 @@ impl RequestCtx {
     /// command (`deleteSessions`) before per-target resource IDs are inspected in the JSON body.
     /// Emits `"invalid_request"` if `Idempotency-Key` is missing/invalid; `"allowed"` is emitted
     /// after body and resource-level authorization succeed.
-    pub fn authorize_resource_command_headers(
+    pub async fn authorize_resource_command_headers(
         &mut self,
         state: &GatewayState,
         headers: &HeaderMap,
         operation_id: &str,
     ) -> Result<(Principal, String), Box<Response<Body>>> {
-        let principal = self.authorize_write_inner(state, headers, operation_id, false, false)?;
+        let principal = self
+            .authorize_write_inner(state, headers, operation_id, false, false)
+            .await?;
         match single_header_str(headers, "idempotency-key") {
             HeaderExtract::Single(key) if is_valid_idempotency_key(key) => {
                 Ok((principal, key.to_owned()))
@@ -417,7 +443,8 @@ impl RequestCtx {
                     None,
                     "invalid_request",
                     Some(&principal),
-                );
+                )
+                .await;
                 Err(Box::new(self.error_response(ApiError::bad_request(
                     "Idempotency-Key header is missing or invalid",
                 ))))
@@ -428,15 +455,18 @@ impl RequestCtx {
     /// Authenticate a caller (`Host`, `Origin`, Bearer token) and verify operation-level permission
     /// BEFORE validating parameterized path segments. Guarantees unauthenticated Customer callers
     /// always fail closed with `401 Unauthorized` even for malformed session IDs or log traversal paths.
-    pub fn authenticate_for_operation(
+    pub async fn authenticate_for_operation(
         &mut self,
         state: &GatewayState,
         headers: &HeaderMap,
         operation_id: &str,
     ) -> Result<Principal, Box<Response<Body>>> {
-        let (principal, _) = self.authenticate_caller(state, headers, operation_id, None)?;
+        let (principal, _) = self
+            .authenticate_caller(state, headers, operation_id, None)
+            .await?;
         if !principal.has_operation_permission(operation_id) {
-            self.audit(state, operation_id, None, "forbidden", Some(&principal));
+            self.audit(state, operation_id, None, "forbidden", Some(&principal))
+                .await;
             return Err(Box::new(self.error_response(ApiError::forbidden(
                 "forbidden",
                 "principal is not authorized for this operation or resource",
@@ -447,7 +477,7 @@ impl RequestCtx {
 
     /// Enforce resource-scoped permission and fail-closed `"allowed"` audit after path parameters
     /// have been validated for an already-authenticated principal.
-    pub fn authorize_resource_read(
+    pub async fn authorize_resource_read(
         &mut self,
         state: &GatewayState,
         principal: &Principal,
@@ -461,31 +491,36 @@ impl RequestCtx {
                 resource_id,
                 "forbidden",
                 Some(principal),
-            );
+            )
+            .await;
             return Err(Box::new(self.error_response(ApiError::forbidden(
                 "forbidden",
                 "principal is not authorized for this operation or resource",
             ))));
         }
-        if !self.audit(state, operation_id, resource_id, "allowed", Some(principal)) {
+        if !self
+            .audit(state, operation_id, resource_id, "allowed", Some(principal))
+            .await
+        {
             return Err(Box::new(self.error_response(ApiError::audit_unavailable())));
         }
         Ok(())
     }
 
-    fn authenticate_caller(
+    async fn authenticate_caller(
         &mut self,
         state: &GatewayState,
         headers: &HeaderMap,
         operation_id: &str,
         resource_id: Option<&str>,
-    ) -> Result<(Principal, Option<String>), Box<Response<Body>>> {
+    ) -> Result<(Principal, Option<[u8; 32]>), Box<Response<Body>>> {
         // 1. Host allowlist (anti-DNS-rebinding)
         let host_value = match single_header(headers, header::HOST) {
             HeaderExtract::Single(h) if is_allowed_gateway_host(h, &state.allowed_hosts) => Some(h),
             HeaderExtract::Missing => None,
             HeaderExtract::Single(_) | HeaderExtract::Multiple => {
-                self.audit(state, operation_id, resource_id, "origin_forbidden", None);
+                self.audit(state, operation_id, resource_id, "origin_forbidden", None)
+                    .await;
                 return Err(Box::new(self.error_response(ApiError::forbidden(
                     "origin_forbidden",
                     "request Host header is not allowed",
@@ -497,7 +532,8 @@ impl RequestCtx {
         match single_header(headers, header::ORIGIN) {
             HeaderExtract::Missing => {}
             HeaderExtract::Multiple => {
-                self.audit(state, operation_id, resource_id, "origin_forbidden", None);
+                self.audit(state, operation_id, resource_id, "origin_forbidden", None)
+                    .await;
                 return Err(Box::new(self.error_response(ApiError::forbidden(
                     "origin_forbidden",
                     "multiple Origin headers are not allowed",
@@ -513,7 +549,8 @@ impl RequestCtx {
                     )
                 });
                 if !same_origin && !state.security.allowed_origins().contains(origin) {
-                    self.audit(state, operation_id, resource_id, "origin_forbidden", None);
+                    self.audit(state, operation_id, resource_id, "origin_forbidden", None)
+                        .await;
                     return Err(Box::new(self.error_response(ApiError::forbidden(
                         "origin_forbidden",
                         "request Origin is not allowed",
@@ -527,23 +564,25 @@ impl RequestCtx {
             HeaderExtract::Single(val) => Some(val),
             HeaderExtract::Missing => None,
             HeaderExtract::Multiple => {
-                self.audit(state, operation_id, resource_id, "unauthorized", None);
+                self.audit(state, operation_id, resource_id, "unauthorized", None)
+                    .await;
                 return Err(Box::new(self.error_response(ApiError::unauthorized(
                     "multiple Authorization headers are not allowed",
                 ))));
             }
         };
-        let Some((principal, bearer_tok)) = state.security.authenticate_with_token(auth_header)
+        let Some((principal, bearer_digest)) = state.security.authenticate_with_token(auth_header)
         else {
-            self.audit(state, operation_id, resource_id, "unauthorized", None);
+            self.audit(state, operation_id, resource_id, "unauthorized", None)
+                .await;
             return Err(Box::new(self.error_response(ApiError::unauthorized(
                 "bearer credential is missing or invalid",
             ))));
         };
-        Ok((principal.clone(), bearer_tok.map(str::to_owned)))
+        Ok((principal.clone(), bearer_digest))
     }
 
-    fn authorize_inner(
+    async fn authorize_inner(
         &mut self,
         state: &GatewayState,
         headers: &HeaderMap,
@@ -551,7 +590,9 @@ impl RequestCtx {
         resource_id: Option<&str>,
         emit_allowed_audit: bool,
     ) -> Result<Principal, Box<Response<Body>>> {
-        let (principal, _) = self.authenticate_caller(state, headers, operation_id, resource_id)?;
+        let (principal, _) = self
+            .authenticate_caller(state, headers, operation_id, resource_id)
+            .await?;
 
         // 4. Operation / resource permission
         if !principal.permits(operation_id, resource_id) {
@@ -561,7 +602,8 @@ impl RequestCtx {
                 resource_id,
                 "forbidden",
                 Some(&principal),
-            );
+            )
+            .await;
             return Err(Box::new(self.error_response(ApiError::forbidden(
                 "forbidden",
                 "principal is not authorized for this operation or resource",
@@ -570,13 +612,15 @@ impl RequestCtx {
 
         // 5. Fail-closed audit sink on allowed read requests
         if emit_allowed_audit
-            && !self.audit(
-                state,
-                operation_id,
-                resource_id,
-                "allowed",
-                Some(&principal),
-            )
+            && !self
+                .audit(
+                    state,
+                    operation_id,
+                    resource_id,
+                    "allowed",
+                    Some(&principal),
+                )
+                .await
         {
             return Err(Box::new(self.error_response(ApiError::audit_unavailable())));
         }
@@ -591,6 +635,15 @@ impl RequestCtx {
         extra_headers: &[(&str, &str)],
     ) -> Response<Body> {
         let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+        self.json_bytes_response(status, Bytes::from(payload), extra_headers)
+    }
+
+    pub fn json_bytes_response(
+        &self,
+        status: StatusCode,
+        payload: Bytes,
+        extra_headers: &[(&str, &str)],
+    ) -> Response<Body> {
         let len = payload.len();
         let mut builder = Response::builder()
             .status(status)
@@ -800,7 +853,7 @@ fn sort_json_value(value: &Value) -> Value {
 }
 
 /// Handle `OPTIONS` preflight requests against one declarative route's allowed methods & headers.
-pub fn handle_options_preflight(
+pub async fn handle_options_preflight(
     state: &GatewayState,
     headers: &HeaderMap,
     allowed_methods: &[&str],
@@ -813,7 +866,8 @@ pub fn handle_options_preflight(
         HeaderExtract::Single(h) if is_allowed_gateway_host(h, &state.allowed_hosts) => Some(h),
         HeaderExtract::Missing => None,
         HeaderExtract::Single(_) | HeaderExtract::Multiple => {
-            ctx.audit(state, "options", None, "origin_forbidden", None);
+            ctx.audit(state, "options", None, "origin_forbidden", None)
+                .await;
             return ctx.error_response(ApiError::forbidden(
                 "origin_forbidden",
                 "request Host header is not allowed",
@@ -827,7 +881,8 @@ pub fn handle_options_preflight(
             return ctx.empty_response(StatusCode::NO_CONTENT, &[("Allow", &allow_header)]);
         }
         HeaderExtract::Multiple => {
-            ctx.audit(state, "options", None, "origin_forbidden", None);
+            ctx.audit(state, "options", None, "origin_forbidden", None)
+                .await;
             return ctx.error_response(ApiError::forbidden(
                 "origin_forbidden",
                 "multiple Origin headers are not allowed",
@@ -845,7 +900,8 @@ pub fn handle_options_preflight(
         )
     });
     if !same_origin && !state.security.allowed_origins().contains(origin) {
-        ctx.audit(state, "options", None, "origin_forbidden", None);
+        ctx.audit(state, "options", None, "origin_forbidden", None)
+            .await;
         return ctx.error_response(ApiError::forbidden(
             "origin_forbidden",
             "request Origin is not allowed",
@@ -931,7 +987,8 @@ pub async fn gateway_framing_and_host_middleware(
         HeaderExtract::Missing => {}
         HeaderExtract::Single(h) if is_allowed_gateway_host(h, &state.allowed_hosts) => {}
         HeaderExtract::Single(_) | HeaderExtract::Multiple => {
-            ctx.audit(&state, "gatewayHost", None, "origin_forbidden", None);
+            ctx.audit(&state, "gatewayHost", None, "origin_forbidden", None)
+                .await;
             return ctx.error_response(ApiError::forbidden(
                 "origin_forbidden",
                 "request Host header is not allowed",

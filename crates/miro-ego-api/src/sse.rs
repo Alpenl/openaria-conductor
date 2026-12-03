@@ -63,36 +63,75 @@ pub struct SseEvent {
     pub schema: &'static str,
     pub event_type: String,
     pub source_event: Value,
+    encoded: Option<Arc<Bytes>>,
+}
+
+struct BorrowedSseData<'a> {
+    schema: &'static str,
+    delivery_str: &'a str,
+    fields: &'a Map<String, Value>,
+}
+
+impl serde::Serialize for BorrowedSseData<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("schema", self.schema)?;
+        map.serialize_entry("sse_delivery_id", self.delivery_str)?;
+        for (k, v) in self.fields {
+            if k != "schema" && k != "sse_delivery_id" {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
+}
+
+fn encode_sse_frame(
+    delivery_id: u64,
+    schema: &'static str,
+    event_type: &str,
+    source_event: &Value,
+) -> ApiResult<Bytes> {
+    let Value::Object(fields) = source_event else {
+        return Err(ApiError::internal(
+            "invalid_source_event",
+            "SSE source event must be a JSON object",
+        ));
+    };
+    let delivery_str = delivery_id.to_string();
+    let mut buf = Vec::with_capacity(128 + fields.len() * 32);
+    buf.extend_from_slice(b"id: ");
+    buf.extend_from_slice(delivery_str.as_bytes());
+    buf.extend_from_slice(b"\nevent: ");
+    buf.extend_from_slice(event_type.as_bytes());
+    buf.extend_from_slice(b"\ndata: ");
+    let borrowed = BorrowedSseData {
+        schema,
+        delivery_str: &delivery_str,
+        fields,
+    };
+    serde_json::to_writer(&mut buf, &borrowed).map_err(|err| {
+        ApiError::internal(
+            "invalid_source_event",
+            format!("serialize SSE event: {err}"),
+        )
+    })?;
+    buf.extend_from_slice(b"\n\n");
+    Ok(Bytes::from(buf))
 }
 
 impl SseEvent {
     pub fn encode(&self) -> ApiResult<Bytes> {
-        let delivery_str = self.delivery_id.to_string();
-        let mut obj = match &self.source_event {
-            Value::Object(map) => map.clone(),
-            _ => {
-                return Err(ApiError::internal(
-                    "invalid_source_event",
-                    "SSE source event must be a JSON object",
-                ));
-            }
-        };
-        obj.insert("schema".to_owned(), Value::String(self.schema.to_owned()));
-        obj.insert(
-            "sse_delivery_id".to_owned(),
-            Value::String(delivery_str.clone()),
-        );
-        let json_data = serde_json::to_string(&Value::Object(obj)).map_err(|err| {
-            ApiError::internal(
-                "invalid_source_event",
-                format!("serialize SSE event: {err}"),
-            )
-        })?;
-        let frame = format!(
-            "id: {delivery_str}\nevent: {}\ndata: {json_data}\n\n",
-            self.event_type
-        );
-        Ok(Bytes::from(frame))
+        if let Some(ref cached) = self.encoded {
+            return Ok((**cached).clone());
+        }
+        encode_sse_frame(
+            self.delivery_id,
+            self.schema,
+            &self.event_type,
+            &self.source_event,
+        )
     }
 }
 
@@ -102,6 +141,7 @@ struct BufferedEvent {
     publish_index: u64,
     event_type: String,
     source_event: Value,
+    encoded: Arc<Bytes>,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +158,8 @@ struct ReplayInner {
     next_delivery_id: u64,
     publish_count: u64,
 }
+
+pub(crate) type EncodedReplayBatch = Vec<(u64, Arc<Bytes>)>;
 
 /// Bounded 128-slot replay ring + `tokio::sync::broadcast` fanout for `miro-ego.capture-event.v1`.
 pub struct EventReplayBuffer {
@@ -161,14 +203,27 @@ impl EventReplayBuffer {
         Ok(guard.next_delivery_id)
     }
 
-    /// Publish one validated daemon capture source event, assigning the next monotonic delivery ID.
+    /// Publish one validated daemon capture source event, assigning the next monotonic delivery ID
+    /// and pre-encoding the wire SSE frame once into `Arc<Bytes>` for zero-copy multi-subscriber fanout.
     pub fn publish(&self, source_event: Value) -> ApiResult<u64> {
+        if !source_event.is_object() {
+            return Err(ApiError::internal(
+                "invalid_source_event",
+                "SSE source event must be a JSON object",
+            ));
+        }
         let event_type = extract_event_type(&source_event)?;
         let delivery_id = {
             let mut guard = self.inner.lock().map_err(|_| {
                 ApiError::internal("state_poisoned", "capture replay buffer poisoned")
             })?;
             let id = guard.next_delivery_id;
+            let encoded = Arc::new(encode_sse_frame(
+                id,
+                CAPTURE_EVENT_SCHEMA,
+                &event_type,
+                &source_event,
+            )?);
             guard.next_delivery_id = guard.next_delivery_id.saturating_add(1);
             let publish_index = guard.publish_count;
             guard.publish_count = guard.publish_count.saturating_add(1);
@@ -180,6 +235,7 @@ impl EventReplayBuffer {
                 publish_index,
                 event_type,
                 source_event,
+                encoded,
             });
             id
         };
@@ -251,6 +307,19 @@ impl EventReplayBuffer {
             .lock()
             .map_err(|_| ApiError::internal("state_poisoned", "capture replay buffer poisoned"))?;
         Ok(replay_after_locked(&guard, cursor_id))
+    }
+
+    /// Collect pre-encoded `(delivery_id, Arc<Bytes>)` frames strictly after `cursor_id` without
+    /// cloning `Value` trees or re-running JSON serialization per subscriber.
+    pub(crate) fn try_encoded_events_after(
+        &self,
+        cursor_id: u64,
+    ) -> ApiResult<Option<EncodedReplayBatch>> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ApiError::internal("state_poisoned", "capture replay buffer poisoned"))?;
+        Ok(replay_encoded_after_locked(&guard, cursor_id))
     }
 
     pub fn issue_resync_snapshot<F>(&self, snapshot_fn: F) -> ApiResult<SseEvent>
@@ -414,15 +483,19 @@ fn allocate_resync_anchor_locked(
             guard.resync_anchors.remove(&evicted);
         }
     }
+    let encoded = encode_sse_frame(delivery_id, schema, "snapshot", &source_event)
+        .ok()
+        .map(Arc::new);
     SseEvent {
         delivery_id,
         schema,
         event_type: "snapshot".to_owned(),
         source_event,
+        encoded,
     }
 }
 
-fn replay_after_locked(guard: &ReplayInner, cursor: u64) -> Option<Vec<SseEvent>> {
+fn replay_slice_after_locked(guard: &ReplayInner, cursor: u64) -> Option<Vec<&BufferedEvent>> {
     if let Some(anchor) = guard.resync_anchors.get(&cursor) {
         if guard.events.is_empty() {
             return if anchor.next_publish_index == guard.publish_count {
@@ -447,17 +520,7 @@ fn replay_after_locked(guard: &ReplayInner, cursor: u64) -> Option<Vec<SseEvent>
         {
             return None;
         }
-        return Some(
-            slice
-                .into_iter()
-                .map(|ev| SseEvent {
-                    delivery_id: ev.delivery_id,
-                    schema: CAPTURE_EVENT_SCHEMA,
-                    event_type: ev.event_type.clone(),
-                    source_event: ev.source_event.clone(),
-                })
-                .collect(),
-        );
+        return Some(slice);
     }
 
     let first = guard.events.front()?;
@@ -476,15 +539,31 @@ fn replay_after_locked(guard: &ReplayInner, cursor: u64) -> Option<Vec<SseEvent>
     if !buffered_slice_is_contiguous(&tail) {
         return None;
     }
+    Some(tail.into_iter().skip(1).collect())
+}
+
+fn replay_after_locked(guard: &ReplayInner, cursor: u64) -> Option<Vec<SseEvent>> {
+    let slice = replay_slice_after_locked(guard, cursor)?;
     Some(
-        tail.into_iter()
-            .skip(1)
+        slice
+            .into_iter()
             .map(|ev| SseEvent {
                 delivery_id: ev.delivery_id,
                 schema: CAPTURE_EVENT_SCHEMA,
                 event_type: ev.event_type.clone(),
                 source_event: ev.source_event.clone(),
+                encoded: Some(Arc::clone(&ev.encoded)),
             })
+            .collect(),
+    )
+}
+
+fn replay_encoded_after_locked(guard: &ReplayInner, cursor: u64) -> Option<Vec<(u64, Arc<Bytes>)>> {
+    let slice = replay_slice_after_locked(guard, cursor)?;
+    Some(
+        slice
+            .into_iter()
+            .map(|ev| (ev.delivery_id, Arc::clone(&ev.encoded)))
             .collect(),
     )
 }
@@ -653,6 +732,20 @@ impl NetworkEventReplayBuffer {
         Ok(network_replay_after_locked(&guard.replay, cursor_id))
     }
 
+    pub(crate) fn try_encoded_events_after(
+        &self,
+        cursor_id: u64,
+    ) -> ApiResult<Option<EncodedReplayBatch>> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| ApiError::internal("state_poisoned", "network replay buffer poisoned"))?;
+        Ok(network_replay_encoded_after_locked(
+            &guard.replay,
+            cursor_id,
+        ))
+    }
+
     pub fn issue_resync_snapshot(
         &self,
         status: Value,
@@ -684,7 +777,10 @@ fn network_slice_is_contiguous(events: &[&BufferedEvent]) -> bool {
         .all(|pair| network_pair_is_contiguous(&pair[0].source_event, &pair[1].source_event))
 }
 
-fn network_replay_after_locked(replay: &ReplayInner, cursor: u64) -> Option<Vec<SseEvent>> {
+fn network_replay_slice_after_locked(
+    replay: &ReplayInner,
+    cursor: u64,
+) -> Option<Vec<&BufferedEvent>> {
     if let Some(anchor) = replay.resync_anchors.get(&cursor) {
         if replay.events.is_empty() {
             return if anchor.next_publish_index == replay.publish_count {
@@ -709,17 +805,7 @@ fn network_replay_after_locked(replay: &ReplayInner, cursor: u64) -> Option<Vec<
         {
             return None;
         }
-        return Some(
-            slice
-                .into_iter()
-                .map(|ev| SseEvent {
-                    delivery_id: ev.delivery_id,
-                    schema: NETWORK_EVENT_SCHEMA,
-                    event_type: ev.event_type.clone(),
-                    source_event: ev.source_event.clone(),
-                })
-                .collect(),
-        );
+        return Some(slice);
     }
     let first = replay.events.front()?;
     let last = replay.events.back()?;
@@ -737,15 +823,34 @@ fn network_replay_after_locked(replay: &ReplayInner, cursor: u64) -> Option<Vec<
     if !network_slice_is_contiguous(&tail) {
         return None;
     }
+    Some(tail.into_iter().skip(1).collect())
+}
+
+fn network_replay_after_locked(replay: &ReplayInner, cursor: u64) -> Option<Vec<SseEvent>> {
+    let slice = network_replay_slice_after_locked(replay, cursor)?;
     Some(
-        tail.into_iter()
-            .skip(1)
+        slice
+            .into_iter()
             .map(|ev| SseEvent {
                 delivery_id: ev.delivery_id,
                 schema: NETWORK_EVENT_SCHEMA,
                 event_type: ev.event_type.clone(),
                 source_event: ev.source_event.clone(),
+                encoded: Some(Arc::clone(&ev.encoded)),
             })
+            .collect(),
+    )
+}
+
+fn network_replay_encoded_after_locked(
+    replay: &ReplayInner,
+    cursor: u64,
+) -> Option<Vec<(u64, Arc<Bytes>)>> {
+    let slice = network_replay_slice_after_locked(replay, cursor)?;
+    Some(
+        slice
+            .into_iter()
+            .map(|ev| (ev.delivery_id, Arc::clone(&ev.encoded)))
             .collect(),
     )
 }
@@ -917,6 +1022,12 @@ fn observe_network_locked(guard: &mut NetworkReplayInner, status: Value) -> ApiR
     };
 
     let delivery_id = guard.replay.next_delivery_id;
+    let encoded = Arc::new(encode_sse_frame(
+        delivery_id,
+        NETWORK_EVENT_SCHEMA,
+        &event_type,
+        &source_event,
+    )?);
     guard.replay.next_delivery_id = guard.replay.next_delivery_id.saturating_add(1);
     let publish_index = guard.replay.publish_count;
     guard.replay.publish_count = guard.replay.publish_count.saturating_add(1);
@@ -928,6 +1039,7 @@ fn observe_network_locked(guard: &mut NetworkReplayInner, status: Value) -> ApiR
         publish_index,
         event_type,
         source_event,
+        encoded,
     });
 
     if let Some(prev) = &guard.last_status
@@ -1079,50 +1191,53 @@ pub fn capture_sse_body(
                 _ = wait_for_shutdown(&mut shutdown_rx) => return,
                 _ = tx.closed() => return,
                 recv = sub.recv() => {
-                    match recv {
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let batch = match buffer.try_events_after(cursor) {
-                                Ok(Some(events)) => events,
-                                Ok(None) => {
-                                    let backend_ref = Arc::clone(&backend);
-                                    let resync_fut = buffer
-                                        .issue_resync_snapshot_with_cursor_async(
-                                            Some(cursor),
-                                            || {
-                                                let b = Arc::clone(&backend_ref);
-                                                async move { b.capture_snapshot_event().await }
-                                            },
-                                        );
-                                    tokio::select! {
-                                        biased;
-                                        _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                                        res = resync_fut => match res {
-                                            Ok(snap) => vec![snap],
-                                            Err(_) => return,
-                                        },
-                                    }
-                                }
-                                Err(_) => return,
-                            };
-                            for event in batch {
-                                match event.encode() {
-                                    Ok(chunk) => {
-                                        cursor = event.delivery_id;
-                                        tokio::select! {
-                                            biased;
-                                            _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                                            res = tx.send(Ok(chunk)) => {
-                                                if res.is_err() {
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                    }
+                    let should_drain = match recv {
+                        Ok(published_id) => published_id > cursor,
+                        Err(broadcast::error::RecvError::Lagged(_)) => true,
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    };
+                    if !should_drain {
+                        continue;
+                    }
+                    let batch = match buffer.try_encoded_events_after(cursor) {
+                        Ok(Some(events)) => events,
+                        Ok(None) => {
+                            let backend_ref = Arc::clone(&backend);
+                            let resync_fut = buffer
+                                .issue_resync_snapshot_with_cursor_async(
+                                    Some(cursor),
+                                    || {
+                                        let b = Arc::clone(&backend_ref);
+                                        async move { b.capture_snapshot_event().await }
+                                    },
+                                );
+                            let snap = tokio::select! {
+                                biased;
+                                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                                res = resync_fut => match res {
+                                    Ok(snap) => snap,
                                     Err(_) => return,
+                                },
+                            };
+                            match snap.encode() {
+                                Ok(chunk) => vec![(snap.delivery_id, Arc::new(chunk))],
+                                Err(_) => return,
+                            }
+                        }
+                        Err(_) => return,
+                    };
+                    for (delivery_id, encoded) in batch {
+                        cursor = delivery_id;
+                        let chunk = (*encoded).clone();
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                            res = tx.send(Ok(chunk)) => {
+                                if res.is_err() {
+                                    return;
                                 }
                             }
                         }
-                        Err(broadcast::error::RecvError::Closed) => return,
                     }
                 }
                 _ = heartbeat.tick() => {
@@ -1202,43 +1317,48 @@ pub fn network_sse_body(
                 _ = wait_for_shutdown(&mut shutdown_rx) => return,
                 _ = tx.closed() => return,
                 recv = sub.recv() => {
-                    match recv {
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let batch = match buffer.try_events_after(cursor) {
-                                Ok(Some(events)) => events,
-                                Ok(None) => {
-                                    let status_fut = backend.network_status();
-                                    let status_res = tokio::select! {
-                                        biased;
-                                        _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                                        res = status_fut => res,
-                                    };
-                                    match status_res.and_then(|s| buffer.issue_resync_snapshot(s, Some(cursor))) {
-                                        Ok(snap) => vec![snap],
-                                        Err(_) => return,
-                                    }
-                                }
+                    let should_drain = match recv {
+                        Ok(published_id) => published_id > cursor,
+                        Err(broadcast::error::RecvError::Lagged(_)) => true,
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    };
+                    if !should_drain {
+                        continue;
+                    }
+                    let batch = match buffer.try_encoded_events_after(cursor) {
+                        Ok(Some(events)) => events,
+                        Ok(None) => {
+                            let status_fut = backend.network_status();
+                            let status_res = tokio::select! {
+                                biased;
+                                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                                res = status_fut => res,
+                            };
+                            let snap = match status_res
+                                .and_then(|s| buffer.issue_resync_snapshot(s, Some(cursor)))
+                            {
+                                Ok(snap) => snap,
                                 Err(_) => return,
                             };
-                            for event in batch {
-                                match event.encode() {
-                                    Ok(chunk) => {
-                                        cursor = event.delivery_id;
-                                        tokio::select! {
-                                            biased;
-                                            _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                                            res = tx.send(Ok(chunk)) => {
-                                                if res.is_err() {
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(_) => return,
+                            match snap.encode() {
+                                Ok(chunk) => vec![(snap.delivery_id, Arc::new(chunk))],
+                                Err(_) => return,
+                            }
+                        }
+                        Err(_) => return,
+                    };
+                    for (delivery_id, encoded) in batch {
+                        cursor = delivery_id;
+                        let chunk = (*encoded).clone();
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                            res = tx.send(Ok(chunk)) => {
+                                if res.is_err() {
+                                    return;
                                 }
                             }
                         }
-                        Err(broadcast::error::RecvError::Closed) => return,
                     }
                 }
                 _ = heartbeat.tick() => {
@@ -1349,5 +1469,29 @@ mod tests {
             .unwrap();
         assert_eq!(resynced.len(), 1);
         assert_eq!(resynced[0].event_type, "snapshot");
+    }
+
+    #[test]
+    fn preencoded_sse_frames_share_underlying_bytes_pointer_across_subscribers() {
+        let buf = EventReplayBuffer::new(16);
+        let epoch = miro_ego_core::ids::new_uuid_v4();
+        let sid = miro_ego_core::ids::new_uuid_v7();
+        let id1 = buf.publish(sample_state(&epoch, 1, &sid)).unwrap();
+        let id2 = buf.publish(sample_state(&epoch, 2, &sid)).unwrap();
+
+        let sub_a = buf.try_encoded_events_after(id1).unwrap().unwrap();
+        let sub_b = buf.try_encoded_events_after(id1).unwrap().unwrap();
+        assert_eq!(sub_a.len(), 1);
+        assert_eq!(sub_a[0].0, id2);
+        assert_eq!(sub_b.len(), 1);
+        assert_eq!(sub_b[0].0, id2);
+        assert!(
+            Arc::ptr_eq(&sub_a[0].1, &sub_b[0].1),
+            "subscribers must share pre-encoded Arc<Bytes> without re-serializing"
+        );
+        let wire = std::str::from_utf8(&sub_a[0].1).unwrap();
+        assert!(wire.starts_with(&format!("id: {id2}\nevent: state\ndata: ")));
+        assert!(wire.ends_with("\n\n"));
+        assert!(wire.contains(&format!("\"sse_delivery_id\":\"{id2}\"")));
     }
 }

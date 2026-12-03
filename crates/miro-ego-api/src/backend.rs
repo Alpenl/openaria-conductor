@@ -115,12 +115,22 @@ impl StaticAsset {
     }
 }
 
+fn encode_value_json_bytes(value: &Value) -> ApiResult<Bytes> {
+    serde_json::to_vec(value)
+        .map(Bytes::from)
+        .map_err(|err| ApiError::internal("serialization_failed", format!("{err}")))
+}
+
 /// Complete async backend trait decoupling the Miro-Ego v1 HTTP gateway from concrete
 /// storage, capture, hardware, network, and firmware implementations.
 #[async_trait]
 pub trait GatewayBackend: Send + Sync + 'static {
     // --- Device ---
     async fn device_info(&self, security_profile: SecurityProfile) -> ApiResult<Value>;
+    async fn device_info_json(&self, security_profile: SecurityProfile) -> ApiResult<Bytes> {
+        let val = self.device_info(security_profile).await?;
+        encode_value_json_bytes(&val)
+    }
 
     /// Return `true` when the backend implements its own durable volume-bound completed
     /// idempotency store (such as `ReceiptStore`) for capture, focus, and session-deletion
@@ -133,9 +143,23 @@ pub trait GatewayBackend: Send + Sync + 'static {
 
     // --- Capture ---
     async fn capture_status(&self) -> ApiResult<Value>;
+    async fn capture_status_json(&self) -> ApiResult<Bytes> {
+        let val = self.capture_status().await?;
+        encode_value_json_bytes(&val)
+    }
     async fn capture_snapshot_event(&self) -> ApiResult<Value>;
     async fn capture_readiness(&self) -> ApiResult<Value>;
+    async fn capture_readiness_json(&self) -> ApiResult<Bytes> {
+        let val = self.capture_readiness().await?;
+        encode_value_json_bytes(&val)
+    }
     async fn capture_safe_swap(&self) -> ApiResult<Option<Value>>;
+    async fn capture_safe_swap_json(&self) -> ApiResult<Option<Bytes>> {
+        match self.capture_safe_swap().await? {
+            Some(val) => Ok(Some(encode_value_json_bytes(&val)?)),
+            None => Ok(None),
+        }
+    }
     async fn start_capture(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome>;
     async fn pause_capture(&self, _cmd: IdempotentCommand) -> ApiResult<CommandOutcome> {
         Err(ApiError::conflict(
@@ -151,14 +175,37 @@ pub trait GatewayBackend: Send + Sync + 'static {
     }
     async fn stop_capture(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome>;
     async fn capture_timer(&self) -> ApiResult<Value>;
+    async fn capture_timer_json(&self) -> ApiResult<Bytes> {
+        let val = self.capture_timer().await?;
+        encode_value_json_bytes(&val)
+    }
     async fn set_capture_timer(&self, enabled: bool, duration_seconds: u64) -> ApiResult<Value>;
     async fn camera_focus(&self) -> ApiResult<Option<Value>>;
+    async fn camera_focus_json(&self) -> ApiResult<Option<Bytes>> {
+        match self.camera_focus().await? {
+            Some(val) => Ok(Some(encode_value_json_bytes(&val)?)),
+            None => Ok(None),
+        }
+    }
     async fn set_camera_focus(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome>;
 
     // --- Sessions & Artifacts ---
     async fn list_sessions(&self, query: ListSessionsQuery) -> ApiResult<Value>;
+    async fn list_sessions_json(&self, query: ListSessionsQuery) -> ApiResult<Bytes> {
+        let val = self.list_sessions(query).await?;
+        encode_value_json_bytes(&val)
+    }
     async fn open_session_manifest(&self, session_id: &str) -> ApiResult<RawManifest>;
     async fn retained_unsuccessful_outcome(&self, session_id: &str) -> ApiResult<Option<Value>>;
+    async fn retained_unsuccessful_outcome_json(
+        &self,
+        session_id: &str,
+    ) -> ApiResult<Option<Bytes>> {
+        match self.retained_unsuccessful_outcome(session_id).await? {
+            Some(val) => Ok(Some(encode_value_json_bytes(&val)?)),
+            None => Ok(None),
+        }
+    }
     /// Return `Some("recording" | "paused" | "finalizing" | "encoding" | "verifying")` when capture
     /// currently owns device I/O resources and artifact downloads must return `423 capture_busy`.
     async fn artifact_io_busy_state(&self) -> ApiResult<Option<String>>;
@@ -177,6 +224,10 @@ pub trait GatewayBackend: Send + Sync + 'static {
 
     // --- Diagnostic Logs ---
     async fn list_logs(&self, query: ListLogsQuery) -> ApiResult<Value>;
+    async fn list_logs_json(&self, query: ListLogsQuery) -> ApiResult<Bytes> {
+        let val = self.list_logs(query).await?;
+        encode_value_json_bytes(&val)
+    }
     async fn open_log_file(&self, name: &str) -> ApiResult<OpenRepresentation>;
 
     // --- Preview & SSE Hubs ---
@@ -204,11 +255,23 @@ pub trait GatewayBackend: Send + Sync + 'static {
 
     // --- Voice ---
     async fn voice_status(&self) -> ApiResult<Value>;
+    async fn voice_status_json(&self) -> ApiResult<Bytes> {
+        let val = self.voice_status().await?;
+        encode_value_json_bytes(&val)
+    }
     async fn set_voice_volume(&self, volume: u8) -> ApiResult<Value>;
 
     // --- Network ---
     async fn network_status(&self) -> ApiResult<Value>;
+    async fn network_status_json(&self) -> ApiResult<Bytes> {
+        let val = self.network_status().await?;
+        encode_value_json_bytes(&val)
+    }
     async fn network_scan(&self) -> ApiResult<Value>;
+    async fn network_scan_json(&self) -> ApiResult<Bytes> {
+        let val = self.network_scan().await?;
+        encode_value_json_bytes(&val)
+    }
     async fn create_network_credential(
         &self,
         principal_id: &str,
@@ -232,9 +295,10 @@ pub trait GatewayBackend: Send + Sync + 'static {
 
     // --- Audit & Static Web Assets ---
     fn record_audit(&self, event: AuditEvent) -> ApiResult<()>;
-    /// Record an audit event and report whether it reached durable storage (`Ok(true)`) or
-    /// degraded to transient RAM fallback (`Ok(false)`, surfacing `Miro-Ego-Audit-Status: unavailable`).
-    fn record_audit_durable(&self, event: AuditEvent) -> ApiResult<bool> {
+    /// Record an audit event asynchronously and report whether it reached durable storage
+    /// (`Ok(true)`) or degraded to transient RAM fallback (`Ok(false)`, surfacing
+    /// `Miro-Ego-Audit-Status: unavailable`).
+    async fn record_audit_durable(&self, event: AuditEvent) -> ApiResult<bool> {
         self.record_audit(event).map(|()| true)
     }
     fn get_web_asset(&self, name: &str) -> Option<StaticAsset>;

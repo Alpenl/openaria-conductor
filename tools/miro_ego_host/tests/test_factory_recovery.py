@@ -325,6 +325,16 @@ class FactoryRecoveryTests(unittest.TestCase):
             out_dir = tmp / "bundle"
             archive = tmp / "bundle.tar"
 
+            # Without explicit seed or allow_dev_signing_key, build_bundle fails closed (REL-13).
+            with self.assertRaisesRegex(ValueError, "allow-dev-signing-key"):
+                build_bundle(
+                    miro_ego_bin=miro_bin,
+                    encoder_bin=enc_bin,
+                    output=tmp / "denied-dev-bundle",
+                    version="0.3.0",
+                    commit="2" * 40,
+                )
+
             summary = build_bundle(
                 miro_ego_bin=miro_bin,
                 encoder_bin=enc_bin,
@@ -332,6 +342,7 @@ class FactoryRecoveryTests(unittest.TestCase):
                 archive=archive,
                 version="0.3.0",
                 commit="2" * 40,
+                allow_dev_signing_key=True,
             )
             self.assertEqual(summary["public_key_hex"], provision.default_release_public_key_hex())
             self.assertTrue((out_dir / "bundle.json.sig").is_file())
@@ -341,7 +352,9 @@ class FactoryRecoveryTests(unittest.TestCase):
             self.assertNotIn(
                 "bundle.json.sig", (out_dir / "SHA256SUMS").read_text(encoding="utf-8")
             )
-            provision.require_native_bundle(archive)
+            with self.assertRaisesRegex(RuntimeError, "Trusted release public key is required"):
+                provision.require_native_bundle(archive)
+            provision.require_native_bundle(archive, allow_dev_signing_key=True)
             manifest = json.loads((out_dir / "bundle.json").read_text(encoding="utf-8"))
             asset_paths = {item["path"] for item in manifest["assets"]}
             self.assertNotIn("bundle.json.sig", asset_paths)
@@ -372,7 +385,7 @@ class FactoryRecoveryTests(unittest.TestCase):
                 custom_summary["public_key_hex"], provision.default_release_public_key_hex()
             )
             with self.assertRaisesRegex(RuntimeError, "signature"):
-                provision.require_native_bundle(custom_archive)
+                provision.require_native_bundle(custom_archive, allow_dev_signing_key=True)
             provision.require_native_bundle(
                 custom_archive, trusted_public_key_hex=custom_summary["public_key_hex"]
             )
@@ -394,6 +407,7 @@ class FactoryRecoveryTests(unittest.TestCase):
                     voice_dir=bad_voice_dir,
                     version="0.3.0",
                     commit="4" * 40,
+                    allow_dev_signing_key=True,
                 )
 
             # Reject mock-SDK encoder binary unless --allow-mock-encoder is explicitly enabled.
@@ -406,6 +420,7 @@ class FactoryRecoveryTests(unittest.TestCase):
                     output=tmp / "rejected-mock-bundle",
                     version="0.3.0",
                     commit="5" * 40,
+                    allow_dev_signing_key=True,
                 )
             mock_archive = tmp / "allowed-mock-bundle.tar"
             build_bundle(
@@ -416,14 +431,15 @@ class FactoryRecoveryTests(unittest.TestCase):
                 version="0.3.0",
                 commit="5" * 40,
                 allow_mock_encoder=True,
+                allow_dev_signing_key=True,
             )
-            provision.require_native_bundle(mock_archive)
+            provision.require_native_bundle(mock_archive, allow_dev_signing_key=True)
 
     def test_native_bundle_validation_checks_aarch64_elf_and_exfat_support(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             good = make_native_bundle(root / "good.tar")
-            provision.require_native_bundle(good)
+            provision.require_native_bundle(good, allow_dev_signing_key=True)
 
             # Reject x86_64 binary (e_machine=62 instead of EM_AARCH64=183).
             x86_bundle = make_native_bundle(
@@ -431,7 +447,7 @@ class FactoryRecoveryTests(unittest.TestCase):
                 miro_ego_bytes=aarch64_elf_stub(elf_machine=62),
             )
             with self.assertRaisesRegex(RuntimeError, "AArch64"):
-                provision.require_native_bundle(x86_bundle)
+                provision.require_native_bundle(x86_bundle, allow_dev_signing_key=True)
 
             # Reject non-ELF binary.
             script_bundle = make_native_bundle(
@@ -439,12 +455,12 @@ class FactoryRecoveryTests(unittest.TestCase):
                 miro_ego_bytes=b"#!/bin/sh\necho fake\n" + b"x" * 64,
             )
             with self.assertRaisesRegex(RuntimeError, "ELF"):
-                provision.require_native_bundle(script_bundle)
+                provision.require_native_bundle(script_bundle, allow_dev_signing_key=True)
 
             # Reject missing bin/miro-ego-encoder.
             no_enc = make_native_bundle(root / "no-enc.tar", include_encoder=False)
             with self.assertRaisesRegex(RuntimeError, "miro-ego-encoder"):
-                provision.require_native_bundle(no_enc)
+                provision.require_native_bundle(no_enc, allow_dev_signing_key=True)
 
             # Reject bad encoder architecture.
             bad_enc = make_native_bundle(
@@ -452,33 +468,33 @@ class FactoryRecoveryTests(unittest.TestCase):
                 encoder_bytes=aarch64_elf_stub(elf_machine=62),
             )
             with self.assertRaisesRegex(RuntimeError, "AArch64"):
-                provision.require_native_bundle(bad_enc)
+                provision.require_native_bundle(bad_enc, allow_dev_signing_key=True)
 
             # Reject missing bundle.json, wrong platform, wrong schema, or unknown fields.
             no_meta = make_native_bundle(root / "no-meta.tar", bundle_schema=None)
             with self.assertRaisesRegex(RuntimeError, "bundle.json"):
-                provision.require_native_bundle(no_meta)
+                provision.require_native_bundle(no_meta, allow_dev_signing_key=True)
 
             wrong_platform = make_native_bundle(
                 root / "wrong-platform.tar",
                 bundle_platform="linux_x86_64",
             )
             with self.assertRaisesRegex(RuntimeError, "platform"):
-                provision.require_native_bundle(wrong_platform)
+                provision.require_native_bundle(wrong_platform, allow_dev_signing_key=True)
 
             wrong_schema = make_native_bundle(
                 root / "wrong-schema.tar",
                 bundle_schema="miro-ego.rdk-x5-bundle.v0",
             )
             with self.assertRaisesRegex(RuntimeError, "schema"):
-                provision.require_native_bundle(wrong_schema)
+                provision.require_native_bundle(wrong_schema, allow_dev_signing_key=True)
 
             unknown_field = make_native_bundle(
                 root / "unknown-field.tar",
                 bundle_extra_fields={"arch": "aarch64"},
             )
             with self.assertRaisesRegex(RuntimeError, "unknown field"):
-                provision.require_native_bundle(unknown_field)
+                provision.require_native_bundle(unknown_field, allow_dev_signing_key=True)
 
             # Reject legacy Python wheel in bundle.
             wheel_bundle = make_native_bundle(
@@ -486,7 +502,7 @@ class FactoryRecoveryTests(unittest.TestCase):
                 extra_files={"legacy-0.1.0-py3-none-any.whl": b"PK\x03\x04"},
             )
             with self.assertRaisesRegex(RuntimeError, "wheel"):
-                provision.require_native_bundle(wheel_bundle)
+                provision.require_native_bundle(wheel_bundle, allow_dev_signing_key=True)
 
             # Reject loop-volume fallback in data-volume script.
             loop_bundle = make_native_bundle(
@@ -497,12 +513,12 @@ class FactoryRecoveryTests(unittest.TestCase):
                 ),
             )
             with self.assertRaisesRegex(RuntimeError, "loop-volume"):
-                provision.require_native_bundle(loop_bundle)
+                provision.require_native_bundle(loop_bundle, allow_dev_signing_key=True)
 
             # Reject missing data-volume assets.
             missing_assets = make_native_bundle(root / "no-assets.tar", helper_bytes=None)
             with self.assertRaisesRegex(RuntimeError, "data-volume"):
-                provision.require_native_bundle(missing_assets)
+                provision.require_native_bundle(missing_assets, allow_dev_signing_key=True)
 
             # Reject tar symlink member.
             symlink_tar = root / "sym.tar"
@@ -512,22 +528,22 @@ class FactoryRecoveryTests(unittest.TestCase):
                 member.linkname = "/etc/shadow"
                 tar.addfile(member)
             with self.assertRaisesRegex(RuntimeError, "Unsafe"):
-                provision.require_native_bundle(symlink_tar)
+                provision.require_native_bundle(symlink_tar, allow_dev_signing_key=True)
 
             # Reject unsigned bundle (missing bundle.json.sig).
             unsigned = make_native_bundle(root / "unsigned.tar", include_sig=False)
             with self.assertRaisesRegex(RuntimeError, "bundle.json.sig"):
-                provision.require_native_bundle(unsigned)
+                provision.require_native_bundle(unsigned, allow_dev_signing_key=True)
 
             # Reject malformed signature text.
             malformed_sig = make_native_bundle(root / "malformed-sig.tar", sig_bytes=b"not-hex\n")
             with self.assertRaisesRegex(RuntimeError, "bundle.json.sig"):
-                provision.require_native_bundle(malformed_sig)
+                provision.require_native_bundle(malformed_sig, allow_dev_signing_key=True)
 
             # Reject bundle signed with untrusted Ed25519 seed (even with valid SHA256SUMS).
             untrusted = make_native_bundle(root / "untrusted.tar", signing_seed=b"\x99" * 32)
             with self.assertRaisesRegex(RuntimeError, "signature"):
-                provision.require_native_bundle(untrusted)
+                provision.require_native_bundle(untrusted, allow_dev_signing_key=True)
 
             # Reject tampered member bytes even when byte size matches bundle.json!
             corrupted_bin = aarch64_elf_stub(payload=b"miro-ego-biX")
@@ -536,7 +552,7 @@ class FactoryRecoveryTests(unittest.TestCase):
                 tamper_after_signing={"bin/miro-ego": corrupted_bin},
             )
             with self.assertRaisesRegex(RuntimeError, "Digest or byte-length mismatch"):
-                provision.require_native_bundle(tampered_payload)
+                provision.require_native_bundle(tampered_payload, allow_dev_signing_key=True)
 
             # Reject undeclared extra file in tar archive.
             undeclared_tar = make_native_bundle(
@@ -544,7 +560,7 @@ class FactoryRecoveryTests(unittest.TestCase):
                 extra_files={"deploy/miro-ego/rogue-script": b"#!/bin/sh\nid\n"},
             )
             with self.assertRaisesRegex(RuntimeError, "undeclared"):
-                provision.require_native_bundle(undeclared_tar)
+                provision.require_native_bundle(undeclared_tar, allow_dev_signing_key=True)
 
             # Reject invalid voice cue stem in bundle.json.
             bad_voice = make_native_bundle(
@@ -552,7 +568,16 @@ class FactoryRecoveryTests(unittest.TestCase):
                 voice_files={"bad cue.wav": b"RIFF$\x00\x00\x00WAVE"},
             )
             with self.assertRaisesRegex(RuntimeError, "Invalid voice asset"):
-                provision.require_native_bundle(bad_voice)
+                provision.require_native_bundle(bad_voice, allow_dev_signing_key=True)
+
+            # Reject gzip-compressed tar archive (REL-17 explicit mode='r:').
+            gz_bundle = root / "compressed.tar.gz"
+            with tarfile.open(gz_bundle, "w:gz") as tar:
+                info = tarfile.TarInfo("bundle.json")
+                info.size = 2
+                tar.addfile(info, io.BytesIO(b"{}"))
+            with self.assertRaises(tarfile.ReadError):
+                provision.require_native_bundle(gz_bundle, allow_dev_signing_key=True)
 
     def test_real_fat32_composition_embeds_miro_ego_payload_and_three_partition_mbr(self) -> None:
         from pyfatfs.PyFat import PyFat
@@ -593,6 +618,7 @@ class FactoryRecoveryTests(unittest.TestCase):
                     profile,
                     output,
                     card_bytes=127_999_672_320,
+                    allow_dev_signing_key=True,
                 )
 
             self.assertEqual(disks.sha256_file(base), original_sha)
@@ -646,6 +672,7 @@ class FactoryRecoveryTests(unittest.TestCase):
                     profile,
                     output,
                     card_bytes=127_999_672_320,
+                    allow_dev_signing_key=True,
                 )
 
     def test_cli_parser_and_ssh_framing_and_prepare_image(self) -> None:
@@ -736,18 +763,49 @@ class FactoryRecoveryTests(unittest.TestCase):
             )
             self.assertEqual(json.loads(out), {"ok": True})
 
-        # prepare_image MD5 verification check.
+        # prepare_image fails closed on MD5 alone without pinned SHA-256 or legacy opt-in (REL-10).
         raw = b"rdk-os-fixture" * 1024
         compressed = lzma.compress(raw)
+        compressed_sha256 = hashlib.sha256(compressed).hexdigest()
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / prepare_image.NAME).write_bytes(compressed)
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "MD5 alone"):
                 prepare_image.prepare(root)
+            with (
+                patch.object(prepare_image, "MD5", hashlib.md5(compressed).hexdigest()),
+                self.assertRaisesRegex(RuntimeError, "MD5 alone"),
+            ):
+                prepare_image.prepare(root)
+            with (
+                patch.object(prepare_image, "MD5", hashlib.md5(compressed).hexdigest()),
+                self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"),
+            ):
+                prepare_image.prepare(root, expected_sha256="0" * 64)
             with patch.object(prepare_image, "MD5", hashlib.md5(compressed).hexdigest()):
-                prepare_image.prepare(root)
+                prepare_image.prepare(root, expected_sha256=compressed_sha256)
             manifest = json.loads((root / "image.json").read_bytes())
             self.assertEqual(manifest["sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(manifest["archive_sha256"], compressed_sha256)
+
+        # Explicit opt-in allow_legacy_md5 works when MD5 matches.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / prepare_image.NAME).write_bytes(compressed)
+            with patch.object(prepare_image, "MD5", hashlib.md5(compressed).hexdigest()):
+                prepare_image.prepare(root, allow_legacy_md5=True)
+            self.assertTrue((root / "image.json").is_file())
+
+        # REL-10: HTTPS->HTTP redirect downgrade must be rejected.
+        import urllib.error
+        import urllib.request
+
+        handler = prepare_image._HttpsOnlyRedirectHandler()
+        req = urllib.request.Request("https://archive.d-robotics.cc/image.img.xz")
+        with self.assertRaisesRegex(urllib.error.URLError, "non-HTTPS redirect"):
+            handler.redirect_request(
+                req, None, 302, "Found", {}, "http://mirror.example.com/image.img.xz"
+            )
 
     def test_customer_profile_backup_restore_permissions_and_https_live_probe(self) -> None:
         cust_profile = factory_profile(board="c" * 64, security_profile="customer", voice_volume=80)
@@ -817,7 +875,10 @@ class FactoryRecoveryTests(unittest.TestCase):
                 self.assertEqual(len(seen_req), 1)
                 self.assertTrue(seen_req[0][0].startswith("https://127.0.0.1:8080/api/v1/"))
                 self.assertEqual(seen_req[0][1], "Bearer customer-secret-token")
+                import ssl as _ssl
+
                 self.assertIsNotNone(seen_req[0][2])
+                self.assertEqual(seen_req[0][2].verify_mode, _ssl.CERT_REQUIRED)  # type: ignore[union-attr]
                 self.assertIn("etc/miro-ego/tls.crt", backed_up["files"])
                 self.assertIn("etc/miro-ego/tls.key", backed_up["files"])
 
@@ -915,6 +976,7 @@ class FactoryRecoveryTests(unittest.TestCase):
                     str(bundle),
                     "--bundle-sha256",
                     bundle_sha,
+                    "--allow-dev-signing-key",
                     "--tools-directory",
                     str(tmp),
                 ]
@@ -989,12 +1051,31 @@ class FactoryRecoveryTests(unittest.TestCase):
         )
 
         recover_svc = (deploy_dir / "miro-ego-recover.service").read_text(encoding="utf-8")
-        self.assertNotIn("ProtectSystem=strict", recover_svc)
-        self.assertNotIn("ProtectHome=yes", recover_svc)
-        self.assertNotIn("NoNewPrivileges=yes", recover_svc)
-        self.assertNotIn("CapabilityBoundingSet=", recover_svc)
-        self.assertIn("AF_NETLINK", recover_svc)
-        self.assertIn("ExecStart=/usr/local/sbin/miro-ego-recover", recover_svc)
+        for line in (
+            "NoNewPrivileges=yes",
+            "PrivateDevices=yes",
+            "PrivateTmp=yes",
+            "ProtectKernelTunables=yes",
+            "ProtectKernelModules=yes",
+            "ProtectControlGroups=yes",
+            "ProtectClock=yes",
+            "LockPersonality=yes",
+            (
+                "CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER "
+                "CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FSETID"
+            ),
+            "AmbientCapabilities=",
+            "AF_NETLINK",
+            "ExecStart=/usr/local/sbin/miro-ego-recover",
+        ):
+            self.assertIn(line, recover_svc)
+        for forbidden in (
+            "RestrictSUIDSGID=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "ReadWritePaths=-/data/updates",
+        ):
+            self.assertNotIn(f"\n{forbidden}", recover_svc)
 
         recover_script = deploy_dir / "miro-ego-recover"
         self.assertTrue(recover_script.is_file())
@@ -1507,10 +1588,13 @@ exit 0
         deploy_dir = repo_root / "deploy" / "miro-ego"
 
         deploy_svc = (deploy_dir / "miro-ego-deploy.service").read_text(encoding="utf-8")
-        self.assertNotIn("ProtectSystem=strict", deploy_svc)
-        self.assertNotIn("ProtectHome=yes", deploy_svc)
-        self.assertNotIn("ReadWritePaths=-", deploy_svc)
         for line in (
+            (
+                "After=local-fs.target systemd-tmpfiles-setup.service "
+                "miro-ego-recover.service miro-ego-data-volume.service miro-ego-deploy.socket"
+            ),
+            "NoNewPrivileges=yes",
+            "PrivateDevices=yes",
             "PrivateTmp=yes",
             "ProtectKernelTunables=yes",
             "ProtectKernelModules=yes",
@@ -1518,8 +1602,48 @@ exit 0
             "ProtectClock=yes",
             "LockPersonality=yes",
             "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+            (
+                "CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER "
+                "CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FSETID"
+            ),
+            "AmbientCapabilities=",
         ):
             self.assertIn(line, deploy_svc)
+        for forbidden in (
+            "RestrictSUIDSGID=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "ReadWritePaths=-/data/updates",
+        ):
+            self.assertNotIn(f"\n{forbidden}", deploy_svc)
+
+        btn_svc = (deploy_dir / "miro-ego-button.service").read_text(encoding="utf-8")
+        self.assertIn("ProtectSystem=strict", btn_svc)
+        self.assertIn("ReadWritePaths=-/sys/class/leds", btn_svc)
+
+        data_vol_svc = (deploy_dir / "miro-ego-data-volume.service").read_text(encoding="utf-8")
+        for line in (
+            "LimitCORE=0",
+            "NoNewPrivileges=yes",
+            "ProtectHostname=yes",
+            "LockPersonality=yes",
+            "RestrictAddressFamilies=AF_UNIX AF_NETLINK",
+        ):
+            self.assertIn(line, data_vol_svc)
+        for forbidden in (
+            "PrivateTmp=yes",
+            "ProtectHome=yes",
+            "ProtectKernelModules=yes",
+            "ProtectControlGroups=yes",
+            "ProtectKernelLogs=yes",
+            "ProtectSystem=",
+        ):
+            self.assertNotIn(f"\n{forbidden}", data_vol_svc)
+
+        login_script = (deploy_dir / "miro-ego-device-login").read_text(encoding="utf-8")
+        self.assertNotIn("$6$", login_script)
+        self.assertNotIn("chpasswd", login_script)
+        self.assertIn("MIRO_EGO_DEVICE_LOGIN_AUTHORIZED_KEYS_FILE", login_script)
 
         tmpfiles = (deploy_dir / "miro-ego.tmpfiles").read_text(encoding="utf-8")
         self.assertIn("d /data - - - -", tmpfiles)
@@ -1572,6 +1696,350 @@ exit 0
                     check=True,
                 )
                 self.assertFalse(usermod_log.exists())
+
+    def test_device_tls_probe_pins_cert_and_rejects_rogue_server_without_leaking_bearer(
+        self,
+    ) -> None:
+        # REL-08: Verify real TLS cert pinning; rogue local server must never receive Bearer token.
+        import socket
+        import ssl
+        import threading
+
+        from miro_ego_host.tests.fixtures import make_self_signed_tls_pem
+
+        self.assertNotIn("_create_unverified_context", Path(device.__file__).read_text("utf-8"))
+
+        good_cert, good_key = make_self_signed_tls_pem("miro-ego-good.local")
+        rogue_cert, rogue_key = make_self_signed_tls_pem("miro-ego-rogue.local")
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            etc_dir = root / "etc" / "miro-ego"
+            etc_dir.mkdir(parents=True)
+            (etc_dir / "tls.crt").write_bytes(good_cert)
+            (etc_dir / "tls.key").write_bytes(good_key)
+            (etc_dir / "bearer.token").write_text("top-secret-bearer\n", encoding="utf-8")
+            rogue_crt_path = root / "rogue.crt"
+            rogue_key_path = root / "rogue.key"
+            rogue_crt_path.write_bytes(rogue_cert)
+            rogue_key_path.write_bytes(rogue_key)
+
+            def run_one_shot_https_server(
+                cert_file: Path, key_file: Path, body: bytes
+            ) -> tuple[int, list[bytes], threading.Thread]:
+                sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                sctx.load_cert_chain(str(cert_file), str(key_file))
+                srv = socket.socket()
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(1)
+                srv.settimeout(5.0)
+                port = srv.getsockname()[1]
+                received: list[bytes] = []
+
+                def serve() -> None:
+                    try:
+                        conn, _ = srv.accept()
+                        with conn:
+                            conn.settimeout(2.0)
+                            with sctx.wrap_socket(conn, server_side=True) as tls:
+                                data = tls.recv(4096)
+                                received.append(data)
+                                resp = (
+                                    b"HTTP/1.1 200 OK\r\n"
+                                    b"Content-Type: application/json\r\n"
+                                    + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                                    + b"Connection: close\r\n\r\n"
+                                    + body
+                                )
+                                tls.sendall(resp)
+                    except OSError:
+                        pass
+                    finally:
+                        srv.close()
+
+                t = threading.Thread(target=serve, daemon=True)
+                t.start()
+                return port, received, t
+
+            def rooted(*parts: str) -> Path:
+                return root / Path(*parts).relative_to("/")
+
+            # 1. Rogue TLS server is rejected during handshake and NEVER receives the Bearer token.
+            rogue_port, rogue_rx, rogue_thread = run_one_shot_https_server(
+                rogue_crt_path, rogue_key_path, b'{"snapshot":{"device_state":"idle"}}'
+            )
+            cfg_rogue = {
+                "storage": {"mountpoint": str(root / "data")},
+                "listen": {"host": "127.0.0.1", "port": rogue_port},
+                "security": {
+                    "profile": "customer",
+                    "tls_certificate_file": "/etc/miro-ego/tls.crt",
+                    "bearer_token_file": "/etc/miro-ego/bearer.token",
+                },
+            }
+            with patch.object(device, "Path", side_effect=rooted):
+                device._probe_live_capture_idle(cfg_rogue)
+            rogue_thread.join(timeout=3.0)
+            self.assertEqual(b"".join(rogue_rx), b"")
+
+            # 2. Legitimate pinned server succeeds, receives Bearer, and blocks active recording.
+            good_port, good_rx, good_thread = run_one_shot_https_server(
+                etc_dir / "tls.crt",
+                etc_dir / "tls.key",
+                b'{"snapshot":{"device_state":"recording"}}',
+            )
+            cfg_good = {
+                **cfg_rogue,
+                "listen": {"host": "127.0.0.1", "port": good_port},
+            }
+            with (
+                patch.object(device, "Path", side_effect=rooted),
+                self.assertRaisesRegex(RuntimeError, "idle without active capture"),
+            ):
+                device._probe_live_capture_idle(cfg_good)
+            good_thread.join(timeout=3.0)
+            self.assertIn(b"Authorization: Bearer top-secret-bearer", b"".join(good_rx))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file/dir modes required")
+    def test_device_network_conf_and_miro_ego_conf_permissions_are_strict(self) -> None:
+        # REL-14: NM/netplan .conf files must be 0600 inside 0700 dirs; etc/miro-ego/*.conf 0640.
+        profile = factory_profile(
+            board="a" * 64,
+            extra_files={
+                "etc/NetworkManager/system-connections/office.conf": (
+                    b"[wifi-security]\npsk=secret\n"
+                ),
+                "etc/netplan/01-wifi.conf": b"network:\n  version: 2\n",
+                "etc/miro-ego/credentials.conf": b"secret=1\n",
+            },
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+
+            def rooted(*parts: str) -> Path:
+                return root / Path(*parts).relative_to("/")
+
+            with patch.object(device, "Path", side_effect=rooted):
+                device.write_files(device.validate(profile))
+
+            self.assertEqual(
+                (root / "etc/NetworkManager/system-connections").stat().st_mode & 0o777, 0o700
+            )
+            self.assertEqual(
+                (root / "etc/NetworkManager/system-connections/office.conf").stat().st_mode & 0o777,
+                0o600,
+            )
+            self.assertEqual((root / "etc/netplan").stat().st_mode & 0o777, 0o700)
+            self.assertEqual((root / "etc/netplan/01-wifi.conf").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((root / "etc/miro-ego/credentials.conf").stat().st_mode & 0o777, 0o640)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink/mode checks for remote INSTALL")
+    def test_remote_install_script_verifies_helper_sha256_and_rejects_symlinks(self) -> None:
+        # REL-18: recover.INSTALL must reject symlinks and tampered helper scripts via SHA-256.
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            persistent = tmp / "var_lib_miro_ego_factory"
+            stage_ok = tmp / "miro-ego-factory-good"
+            stage_ok.mkdir(mode=0o700)
+            bundle = make_native_bundle(stage_ok / "bundle.tar")
+            helper = stage_ok / "device.py"
+            helper.write_text("# trusted helper\n", encoding="utf-8")
+            hashes = {
+                "bundle.tar": disks.sha256_file(bundle),
+                "device.py": disks.sha256_file(helper),
+            }
+            patched_install = recover.INSTALL.replace(
+                "pathlib.Path('/var/lib/miro-ego-factory')",
+                f"pathlib.Path({str(persistent)!r})",
+            )
+
+            proc_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    patched_install,
+                    str(stage_ok),
+                    hashes["bundle.tar"],
+                    json.dumps(hashes),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            res = json.loads(proc_ok.stdout)
+            target = Path(res["root"])
+            self.assertTrue((target / "device.py").is_file())
+            self.assertEqual((target / "device.py").stat().st_mode & 0o777, 0o600)
+            self.assertFalse(stage_ok.exists())
+
+            # Symlinked helper script must be rejected (O_NOFOLLOW).
+            stage_sym = tmp / "miro-ego-factory-sym"
+            stage_sym.mkdir(mode=0o700)
+            make_native_bundle(stage_sym / "bundle.tar")
+            outside = tmp / "outside.py"
+            outside.write_text("# outside\n", encoding="utf-8")
+            (stage_sym / "device.py").symlink_to(outside)
+            sym_hashes = {
+                "bundle.tar": disks.sha256_file(stage_sym / "bundle.tar"),
+                "device.py": disks.sha256_file(outside),
+            }
+            proc_sym = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    patched_install,
+                    str(stage_sym),
+                    sym_hashes["bundle.tar"],
+                    json.dumps(sym_hashes),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_sym.returncode, 0)
+
+            # Tampered helper script digest must be rejected.
+            stage_bad = tmp / "miro-ego-factory-tampered"
+            stage_bad.mkdir(mode=0o700)
+            make_native_bundle(stage_bad / "bundle.tar")
+            (stage_bad / "device.py").write_text("# tampered\n", encoding="utf-8")
+            bad_hashes = {
+                "bundle.tar": disks.sha256_file(stage_bad / "bundle.tar"),
+                "device.py": "0" * 64,
+            }
+            proc_bad = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    patched_install,
+                    str(stage_bad),
+                    bad_hashes["bundle.tar"],
+                    json.dumps(bad_hashes),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_bad.returncode, 0)
+            self.assertIn("digest mismatch", proc_bad.stderr)
+
+    def test_compose_fuses_base_sha256_into_copy_image_and_skips_redundant_budget_read(
+        self,
+    ) -> None:
+        # REL-22: compose() hashes base image while copying and skips copy_budget when room exists.
+        import types
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            base_img = root / "vendor.img"
+            with base_img.open("wb") as dst:
+                dst.write(vendor_mbr())
+                dst.truncate(532480 * 512)
+            base_sha = disks.sha256_file(base_img)
+            bundle = make_native_bundle(root / "bundle.tar")
+            bundle_sha = disks.sha256_file(bundle)
+            profile = factory_profile(board="a" * 64)
+            exfat_deb = root / partition_layout.EXFATPROGS_PACKAGE
+            logrotate_deb = root / partition_layout.LOGROTATE_PACKAGE
+            exfat_deb.write_bytes(b"exfat")
+            logrotate_deb.write_bytes(b"logrotate")
+
+            class FakePyFatFS:
+                def __init__(self, *_a: object, **_kw: object) -> None:
+                    self._files: dict[str, bytes] = {}
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def readtext(self, path: str) -> str:
+                    if path == "/hobot_config.sh":
+                        return "#!/bin/bash -e\nexit 0\n"
+                    raise FileNotFoundError(path)
+
+                def exists(self, path: str) -> bool:
+                    return path in self._files
+
+                def makedir(self, _path: str) -> None:
+                    return None
+
+                def writebytes(self, path: str, data: bytes) -> None:
+                    self._files[path] = data
+
+                def writetext(self, path: str, text: str) -> None:
+                    self._files[path] = text.encode("utf-8")
+
+                def openbin(self, _path: str, _mode: str = "r") -> io.BytesIO:
+                    return io.BytesIO()
+
+            fake_pyfatfs = types.ModuleType("pyfatfs")
+            fake_pyfatfs_sub = types.ModuleType("pyfatfs.PyFatFS")
+            fake_pyfatfs_sub.PyFatFS = FakePyFatFS  # type: ignore[attr-defined]
+            fake_pyfatfs.PyFatFS = fake_pyfatfs_sub  # type: ignore[attr-defined]
+
+            hashed_paths: list[Path] = []
+            orig_sha256 = disks.sha256_file
+
+            def spy_sha256(p: str | Path, **kw: object) -> str:
+                hashed_paths.append(Path(p))
+                return orig_sha256(p, **kw)  # type: ignore[arg-type]
+
+            output_ok = root / "composed-ok.img"
+            with (
+                patch.dict(
+                    sys.modules,
+                    {"pyfatfs": fake_pyfatfs, "pyfatfs.PyFatFS": fake_pyfatfs_sub},
+                ),
+                patch.object(
+                    partition_layout, "prepare_tools", side_effect=[exfat_deb, logrotate_deb]
+                ),
+                patch.object(
+                    provision,
+                    "copy_budget",
+                    side_effect=AssertionError(
+                        "copy_budget should be skipped when free space suffices"
+                    ),
+                ),
+                patch.object(disks, "sha256_file", side_effect=spy_sha256),
+            ):
+                provision.compose(
+                    base_img,
+                    base_sha,
+                    bundle,
+                    bundle_sha,
+                    profile,
+                    output_ok,
+                    card_bytes=64 * 1024**3,
+                    allow_dev_signing_key=True,
+                )
+            self.assertNotIn(base_img, hashed_paths)
+
+            # Bad base_sha still fails closed and cleans up output file.
+            output_bad = root / "composed-bad.img"
+            with (
+                patch.dict(
+                    sys.modules,
+                    {"pyfatfs": fake_pyfatfs, "pyfatfs.PyFatFS": fake_pyfatfs_sub},
+                ),
+                patch.object(
+                    partition_layout, "prepare_tools", side_effect=[exfat_deb, logrotate_deb]
+                ),
+                self.assertRaisesRegex(RuntimeError, "digest mismatch"),
+            ):
+                provision.compose(
+                    base_img,
+                    "0" * 64,
+                    bundle,
+                    bundle_sha,
+                    profile,
+                    output_bad,
+                    card_bytes=64 * 1024**3,
+                    allow_dev_signing_key=True,
+                )
+            self.assertFalse(output_bad.exists())
 
 
 if __name__ == "__main__":

@@ -15,9 +15,12 @@ use crate::util::{is_canonical_session_relative_dir, now_rfc3339_utc};
 use crate::{StorageError, StorageResult, VolumeManager};
 use miro_ego_core::CoreError;
 use miro_ego_core::ids::{is_valid_sha256, is_valid_uuid_v7};
-use miro_ego_core::sys::fs::{fstat, fsync_directory, open_directory_safe};
+use miro_ego_core::sys::fs::{
+    fstat, fstatat_nofollow, fsync_directory, is_exfat_or_msdos, open_directory_safe,
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -240,15 +243,24 @@ impl CaptureCoordinator {
         // lock, while STILL holding `VolumeHandleLease` and shared `maintenance.lock` so `SafeSwap`
         // and exclusive deploy/maintenance operations cannot race `/data` unlinks.
         if phase_c_volume_lease.is_some() && !self.volume.is_volume_released() {
-            for trash_path in trash_dirs_to_unlink {
-                if self.volume.is_volume_released() {
-                    break;
+            let deleting_root = self.volume.paths().deleting_dir();
+            if let Ok(del_fd) = open_directory_safe(&deleting_root)
+                && let Ok(del_st) = fstat(del_fd.as_raw_fd())
+            {
+                let del_dev = del_st.st_dev;
+                for trash_path in trash_dirs_to_unlink {
+                    if self.volume.is_volume_released() {
+                        break;
+                    }
+                    if let Ok(tmeta) = fs::symlink_metadata(&trash_path)
+                        && !tmeta.file_type().is_symlink()
+                        && tmeta.is_dir()
+                        && tmeta.dev() == del_dev
+                    {
+                        let _ = fs::remove_dir_all(&trash_path);
+                    }
                 }
-                let _ = fs::remove_dir_all(&trash_path);
-            }
-            if !self.volume.is_volume_released() {
-                let deleting_root = self.volume.paths().deleting_dir();
-                if deleting_root.is_dir() {
+                if !self.volume.is_volume_released() {
                     let _ = fsync_directory(&deleting_root);
                 }
             }
@@ -349,11 +361,91 @@ impl CaptureCoordinator {
         });
 
         self.catalog.mark_mount_dirty();
+        let hidden_meta_dir = self.volume.paths().hidden_meta_dir();
         let deleting_root = self.volume.paths().deleting_dir();
-        if self.volume.paths().hidden_meta_dir().is_dir() {
-            let _ = fs::create_dir_all(&deleting_root);
-        }
+        let deleting_dir_fd = match open_directory_safe(&hidden_meta_dir) {
+            Ok(meta_fd) => {
+                let meta_dev = fstat(meta_fd.as_raw_fd())
+                    .map_err(|err| {
+                        StorageError::io("deleting_dir_stat", "fstat hidden meta dir", err)
+                    })?
+                    .st_dev;
+                if meta_dev != root_dev {
+                    return Err(StorageError::integrity(
+                        "cross_device_boundary",
+                        "hidden metadata directory crosses filesystem boundary",
+                    ));
+                }
+                match fs::symlink_metadata(&deleting_root) {
+                    Ok(dmeta) => {
+                        if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
+                            return Err(StorageError::integrity(
+                                "unsafe_path",
+                                "deleting staging directory must not be a symlink or file",
+                            ));
+                        }
+                        if dmeta.dev() != root_dev {
+                            return Err(StorageError::integrity(
+                                "cross_device_boundary",
+                                "deleting staging directory crosses filesystem boundary",
+                            ));
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        fs::create_dir(&deleting_root).map_err(|create_err| {
+                            StorageError::io(
+                                "deleting_dir_create",
+                                "create deleting staging directory",
+                                create_err,
+                            )
+                        })?;
+                    }
+                    Err(err) => {
+                        return Err(StorageError::io(
+                            "deleting_dir_stat",
+                            "stat deleting staging directory",
+                            err,
+                        ));
+                    }
+                }
+                let del_fd = open_directory_safe(&deleting_root).map_err(|err| {
+                    if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                        StorageError::integrity(
+                            "unsafe_path",
+                            format!("deleting staging directory must not be a symlink: {err}"),
+                        )
+                    } else {
+                        StorageError::io(
+                            "deleting_dir_open",
+                            "open deleting staging directory safely",
+                            err,
+                        )
+                    }
+                })?;
+                let del_dev = fstat(del_fd.as_raw_fd())
+                    .map_err(|err| {
+                        StorageError::io("deleting_dir_stat", "fstat deleting staging dir", err)
+                    })?
+                    .st_dev;
+                if del_dev != root_dev {
+                    return Err(StorageError::integrity(
+                        "cross_device_boundary",
+                        "deleting staging directory crosses filesystem boundary",
+                    ));
+                }
+                Some(del_fd)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(StorageError::integrity(
+                    "unsafe_path",
+                    format!("hidden metadata directory invalid: {err}"),
+                ));
+            }
+        };
 
+        // STO-07: Persist `PendingDeleteIntent` durably BEFORE mutating `/data/recordings/`.
+        // Abort Phase A if writing the crash-recovery delete journal fails.
         let writable_now = self.volume.is_mounted_and_writable();
         self.receipts.set_pending_delete_intent(
             Some(PendingDeleteIntent {
@@ -367,7 +459,7 @@ impl CaptureCoordinator {
                 recorded_at: now_rfc3339_utc(),
             }),
             writable_now,
-        );
+        )?;
 
         let mut deleted_session_ids = Vec::with_capacity(ordered.len());
         let mut deleted_relative_dirs = Vec::with_capacity(ordered.len());
@@ -427,10 +519,43 @@ impl CaptureCoordinator {
                         break;
                     }
                     let staged_trash = deleting_root.join(&entry.session_id);
-                    if staged_trash.exists() {
-                        let _ = fs::remove_dir_all(&staged_trash);
+                    let mut trash_clear_ok = true;
+                    if let Some(ref del_fd) = deleting_dir_fd
+                        && let Ok(c_sid) = CString::new(entry.session_id.as_str())
+                    {
+                        match fstatat_nofollow(del_fd.as_raw_fd(), &c_sid) {
+                            Ok(st) => {
+                                let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+                                if !is_dir || st.st_dev != root_dev {
+                                    failed_sessions.push(FailedDeleteSession {
+                                        session_id: entry.session_id.clone(),
+                                        error: "staged trash entry failed symlink or st_dev check"
+                                            .to_owned(),
+                                    });
+                                    trash_clear_ok = false;
+                                } else if let Err(err) = fs::remove_dir_all(&staged_trash)
+                                    && err.kind() != io::ErrorKind::NotFound
+                                {
+                                    failed_sessions.push(FailedDeleteSession {
+                                        session_id: entry.session_id.clone(),
+                                        error: format!("failed to clear staged trash entry: {err}"),
+                                    });
+                                    trash_clear_ok = false;
+                                }
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                            Err(err) => {
+                                failed_sessions.push(FailedDeleteSession {
+                                    session_id: entry.session_id.clone(),
+                                    error: format!("failed to stat staged trash entry: {err}"),
+                                });
+                                trash_clear_ok = false;
+                            }
+                        }
                     }
-                    let moved_ok = if deleting_root.is_dir()
+                    let moved_ok = if !trash_clear_ok {
+                        false
+                    } else if deleting_dir_fd.is_some()
                         && fs::rename(&target_dir, &staged_trash).is_ok()
                     {
                         trash_dirs_to_unlink.push(staged_trash);
@@ -483,13 +608,26 @@ impl CaptureCoordinator {
             deleted_session_ids.push(entry.session_id);
         }
 
+        let on_exfat = is_exfat_or_msdos(root_fd.as_raw_fd()).unwrap_or(false);
+        let mut removed_any_parent = false;
         for parent in &touched_date_parents {
-            let _ = fs::remove_dir(parent);
+            match fs::remove_dir(parent) {
+                Ok(()) => {
+                    removed_any_parent = true;
+                }
+                Err(_) => {
+                    // STO-10: Sync non-empty `<date>/` parent directories on POSIX so child
+                    // session removals inside `<date>/` are durable across crashes.
+                    if !on_exfat {
+                        let _ = fsync_directory(parent);
+                    }
+                }
+            }
         }
-        if !touched_date_parents.is_empty() {
+        if removed_any_parent || (on_exfat && !touched_date_parents.is_empty()) {
             let _ = fsync_directory(&recordings_root);
         }
-        if deleting_root.is_dir() && !trash_dirs_to_unlink.is_empty() {
+        if deleting_dir_fd.is_some() && !trash_dirs_to_unlink.is_empty() {
             let _ = fsync_directory(&deleting_root);
         }
 
@@ -507,13 +645,21 @@ impl CaptureCoordinator {
             failed_sessions,
         };
         let json_val = serde_json::to_value(&result).unwrap_or(Value::Null);
-        self.receipts.commit_delete_sessions_bundle(
-            principal_id,
-            idempotency_key,
-            req_hash,
-            json_val.clone(),
-            self.volume.is_mounted_and_writable(),
-        );
+        if self
+            .receipts
+            .commit_delete_sessions_bundle(
+                principal_id,
+                idempotency_key,
+                req_hash,
+                json_val.clone(),
+                self.volume.is_mounted_and_writable(),
+            )
+            .is_err()
+        {
+            // Keep staged trash dirs intact if persisting the delete receipt failed so
+            // startup recovery can finish cleaning up once storage is writable again (STO-07).
+            trash_dirs_to_unlink.clear();
+        }
         Ok((result, json_val))
     }
 }

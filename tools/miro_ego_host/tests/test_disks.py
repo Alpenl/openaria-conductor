@@ -404,6 +404,91 @@ class HostDisksTests(unittest.TestCase):
             self.assertEqual(ioctl_codes, [disks._LINUX_BLKFLSBUF, disks._LINUX_BLKFLSBUF])
             self.assertEqual(fadvise_calls, [(0, 0, 4), (0, 0, 4)])
 
+    def test_windows_path_check_uses_env_and_encoded_command_against_quote_injection(self) -> None:
+        # Unicode curly single quotes (U+2018..U+201B) are legal in NTFS names and act as
+        # string delimiters in PowerShell; path must NEVER be interpolated into the script.
+        tricky_path = "C:\\Users\\o\u2019connor\u2018;Start-Process calc;\u2019\\image.img"
+        fake_win_path = type(
+            "FakeWinPath",
+            (),
+            {
+                "exists": lambda self: True,
+                "parent": None,
+                "drive": "C:",
+                "__str__": lambda self: tricky_path,
+            },
+        )()
+        captured_calls: list[tuple[str, dict[str, str] | None]] = []
+
+        def fake_ps(script: str, *, env: dict[str, str] | None = None) -> bytes:
+            captured_calls.append((script, env))
+            return b"[0]\r\n"
+
+        with (
+            patch.object(disks.platform, "system", return_value="Windows"),
+            patch.object(disks, "powershell", side_effect=fake_ps),
+        ):
+            disks.check_path_not_on_disk(
+                r"\\.\PhysicalDrive3",
+                fake_win_path,  # type: ignore[arg-type]
+                message="Image is stored on target disk",
+            )
+
+        self.assertEqual(len(captured_calls), 1)
+        script_sent, env_sent = captured_calls[0]
+        self.assertNotIn("Start-Process", script_sent)
+        self.assertNotIn("\u2019", script_sent)
+        self.assertIn("$env:MIRO_EGO_PROBE_PATH", script_sent)
+        self.assertEqual(
+            env_sent,
+            {"MIRO_EGO_PROBE_PATH": tricky_path, "MIRO_EGO_PROBE_DRIVE": "C"},
+        )
+
+        # Verify disks.powershell() invokes -EncodedCommand rather than raw -Command.
+        seen_run: list[tuple[tuple[str, ...], dict[str, str] | None]] = []
+
+        def fake_run(*args: str, env: dict[str, str] | None = None) -> bytes:
+            seen_run.append((args, env))
+            return b"[]"
+
+        with patch.object(disks, "run", side_effect=fake_run):
+            disks.powershell("Get-Disk", env={"K": "V"})
+        self.assertEqual(len(seen_run), 1)
+        self.assertIn("-EncodedCommand", seen_run[0][0])
+        self.assertNotIn("-Command", seen_run[0][0])
+        self.assertEqual(seen_run[0][1], {"K": "V"})
+
+    def test_transfer_fuses_sha256_and_operate_can_skip_redundant_pre_read(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            card = Path(folder) / "card"
+            image = Path(folder) / "system.img"
+            payload = b"factory-img!" * 1024 * 128  # 1.5 MiB (>= 1 MiB minimum)
+            card.write_bytes(bytes(len(payload)))
+            image.write_bytes(payload)
+            expected = disks.sha256_file(image)
+            d = disks.Disk(str(card), len(payload), "ser", "file")
+
+            with (
+                patch.object(disks, "check_source"),
+                patch.object(disks, "unmount"),
+                patch.object(disks, "select", return_value=d),
+                patch.object(
+                    disks,
+                    "sha256_file",
+                    side_effect=AssertionError("redundant pre-write sha256_file"),
+                ),
+                patch("builtins.input", return_value="ERASE " + d.path),
+                patch.object(disks.platform, "system", return_value="Linux"),
+            ):
+                disks.operate(
+                    d,
+                    image,
+                    expected,
+                    quick=True,
+                    verify_source_before_write=False,
+                )
+            self.assertEqual(card.read_bytes(), payload)
+
 
 if __name__ == "__main__":
     unittest.main()

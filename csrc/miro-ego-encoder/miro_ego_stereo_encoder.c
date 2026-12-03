@@ -46,9 +46,9 @@
 
 #define STDIN_FRAME_MAGIC 0x464f474du /* "MGOF" little-endian */
 #define MAX_FRAME_BYTES (32u * 1024u * 1024u)
-#define SHM_POLL_INTERVAL_MS 20
+#define SHM_POLL_INTERVAL_MS 50
 #define CTRL_LINE_MAX_BYTES 65536u
-#define CTRL_POLL_INTERVAL_MS 50
+#define CTRL_HOT_FALLBACK_POLL_INTERVAL 8u
 
 static FILE *event_stream = NULL;
 static volatile sig_atomic_t g_stop_requested = 0;
@@ -253,7 +253,8 @@ static void usage(const char *program)
             "          [--bitrate-kbps 8192] [--fragment-frames 30] [--timescale 48000]\n"
             "          [--audio-tracks 1] [--min-qp 20] [--intra-qp 22]\n"
             "          [--initial-qp 24] [--max-qp 51] [--intra-period 0] [--vbv-ms 3000]\n"
-            "          [--codec h264|hevc] [--rc-mode cbr|vbr|fixqp|avbr] [--no-dir-sync]\n",
+            "          [--codec h264|hevc] [--rc-mode cbr|vbr|fixqp|avbr] [--no-dir-sync]\n"
+            "          [--fdatasync-every-fragments 1]\n",
             program);
 }
 
@@ -265,6 +266,7 @@ typedef struct {
     size_t pos;
     size_t len;
     int eof;
+    int discarding;
 } ctrl_reader_t;
 
 static void ctrl_reader_init(ctrl_reader_t *r, int fd)
@@ -290,88 +292,108 @@ static int ctrl_reader_read_line(ctrl_reader_t *r, char *out, size_t out_cap, in
         return -1;
     }
     for (;;) {
-        for (size_t i = r->pos; i < r->len; i += 1u) {
-            if (r->buf[i] == '\n') {
-                size_t line_len = i - r->pos;
-                if (line_len > 0u && r->buf[r->pos + line_len - 1u] == '\r') {
-                    line_len -= 1u;
-                }
-                int overflow = line_len >= out_cap;
-                if (!overflow) {
-                    memcpy(out, r->buf + r->pos, line_len);
-                    out[line_len] = '\0';
-                }
-                r->pos = i + 1u;
-                if (r->pos == r->len) {
-                    r->pos = 0u;
-                    r->len = 0u;
-                }
-                return overflow ? -2 : 1;
-            }
-        }
-        if (r->eof) {
+        if (r->discarding) {
+            /* Drain an overlong line incrementally through the normal poll/read path so
+             * non-blocking mid-session checks and SIGINT/SIGTERM never stall. */
             if (r->pos < r->len) {
-                size_t line_len = r->len - r->pos;
-                if (line_len > 0u && r->buf[r->pos + line_len - 1u] == '\r') {
-                    line_len -= 1u;
-                }
-                int overflow = line_len >= out_cap;
-                if (!overflow) {
-                    memcpy(out, r->buf + r->pos, line_len);
-                    out[line_len] = '\0';
+                char *nl = memchr(r->buf + r->pos, '\n', r->len - r->pos);
+                if (nl != NULL) {
+                    r->pos = (size_t)(nl - r->buf) + 1u;
+                    if (r->pos == r->len) {
+                        r->pos = 0u;
+                        r->len = 0u;
+                    }
+                    r->discarding = 0;
+                    return -2;
                 }
                 r->pos = 0u;
                 r->len = 0u;
-                return overflow ? -2 : 1;
             }
-            return -1;
-        }
-        if (r->pos > 0u) {
-            size_t rem = r->len - r->pos;
-            if (rem > 0u) {
-                memmove(r->buf, r->buf + r->pos, rem);
+            if (r->eof) {
+                r->discarding = 0;
+                return -2;
             }
-            r->pos = 0u;
-            r->len = rem;
-        }
-        if (r->len >= sizeof(r->buf)) {
-            /* Discard overlong line up to next newline. */
-            r->pos = 0u;
-            r->len = 0u;
-            for (;;) {
-                char discard[256];
-                ssize_t got = read(r->fd, discard, sizeof(discard));
-                if (got < 0) {
-                    if (errno == EINTR) {
-                        continue;
+        } else {
+            for (size_t i = r->pos; i < r->len; i += 1u) {
+                if (r->buf[i] == '\n') {
+                    size_t line_len = i - r->pos;
+                    if (line_len > 0u && r->buf[r->pos + line_len - 1u] == '\r') {
+                        line_len -= 1u;
                     }
-                    r->eof = 1;
-                    break;
-                }
-                if (got == 0) {
-                    r->eof = 1;
-                    break;
-                }
-                char *nl = memchr(discard, '\n', (size_t)got);
-                if (nl != NULL) {
-                    size_t tail_off = (size_t)(nl - discard) + 1u;
-                    size_t tail_len = (size_t)got - tail_off;
-                    if (tail_len > 0u && tail_len <= sizeof(r->buf)) {
-                        memcpy(r->buf, discard + tail_off, tail_len);
-                        r->len = tail_len;
+                    int overflow = line_len >= out_cap;
+                    if (!overflow) {
+                        memcpy(out, r->buf + r->pos, line_len);
+                        out[line_len] = '\0';
                     }
-                    break;
+                    r->pos = i + 1u;
+                    if (r->pos == r->len) {
+                        r->pos = 0u;
+                        r->len = 0u;
+                    }
+                    return overflow ? -2 : 1;
                 }
             }
-            return -2;
+            if (r->eof) {
+                if (r->pos < r->len) {
+                    size_t line_len = r->len - r->pos;
+                    if (line_len > 0u && r->buf[r->pos + line_len - 1u] == '\r') {
+                        line_len -= 1u;
+                    }
+                    int overflow = line_len >= out_cap;
+                    if (!overflow) {
+                        memcpy(out, r->buf + r->pos, line_len);
+                        out[line_len] = '\0';
+                    }
+                    r->pos = 0u;
+                    r->len = 0u;
+                    return overflow ? -2 : 1;
+                }
+                return -1;
+            }
+            if (r->pos > 0u) {
+                size_t rem = r->len - r->pos;
+                if (rem > 0u) {
+                    memmove(r->buf, r->buf + r->pos, rem);
+                }
+                r->pos = 0u;
+                r->len = rem;
+            }
+            if (r->len >= sizeof(r->buf)) {
+                r->pos = 0u;
+                r->len = 0u;
+                r->discarding = 1;
+                continue;
+            }
         }
 
         struct pollfd pfd;
         pfd.fd = r->fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
-        int wait_ms = blocking ? CTRL_POLL_INTERVAL_MS : 0;
-        int prc = poll(&pfd, 1, wait_ms);
+        int prc;
+        if (blocking) {
+            /* Block SIGINT/SIGTERM while checking g_stop_requested, then atomically
+             * unmask during infinite-timeout ppoll() for 0 Hz idle wakeups without races. */
+            sigset_t block_mask, orig_mask;
+            sigemptyset(&block_mask);
+            sigaddset(&block_mask, SIGINT);
+            sigaddset(&block_mask, SIGTERM);
+            const int masked = (pthread_sigmask(SIG_BLOCK, &block_mask, &orig_mask) == 0);
+            if (g_stop_requested) {
+                if (masked) {
+                    (void)pthread_sigmask(SIG_SETMASK, &orig_mask, NULL);
+                }
+                return 0;
+            }
+            prc = ppoll(&pfd, 1, NULL, masked ? &orig_mask : NULL);
+            int saved_errno = errno;
+            if (masked) {
+                (void)pthread_sigmask(SIG_SETMASK, &orig_mask, NULL);
+            }
+            errno = saved_errno;
+        } else {
+            prc = poll(&pfd, 1, 0);
+        }
         if (prc < 0) {
             if (errno == EINTR) {
                 if (g_stop_requested) {
@@ -396,8 +418,11 @@ static int ctrl_reader_read_line(ctrl_reader_t *r, char *out, size_t out_cap, in
             ssize_t got;
             do {
                 got = read(r->fd, r->buf + r->len, sizeof(r->buf) - r->len);
-            } while (got < 0 && errno == EINTR);
+            } while (got < 0 && errno == EINTR && !g_stop_requested);
             if (got < 0) {
+                if (errno == EINTR && g_stop_requested) {
+                    return 0;
+                }
                 if (errno == EAGAIN || errno == EWOULDBLOCK) {
                     if (!blocking) {
                         return 0;
@@ -637,7 +662,7 @@ static int parse_ctrl_command(const char *line, const miro_ego_pipeline_config_t
             has_out_dir = 1;
         } else if (strcmp(key, "output_file") == 0) {
             if (parse_json_string(&p, out->output_file, sizeof(out->output_file)) != 0 ||
-                out->output_file[0] == '\0') {
+                !miro_ego_is_valid_output_filename(out->output_file)) {
                 snprintf(error, error_len, "invalid output_file value");
                 return -1;
             }
@@ -743,6 +768,11 @@ static int parse_ctrl_command(const char *line, const miro_ego_pipeline_config_t
                 return -1;
             }
             out->cfg.skip_dir_sync = sync_dir ? 0 : 1;
+        } else if (strcmp(key, "fdatasync_every_fragments") == 0) {
+            if (parse_json_int(&p, 0, 60, &out->cfg.fdatasync_every_fragments) != 0) {
+                snprintf(error, error_len, "invalid fdatasync_every_fragments value");
+                return -1;
+            }
         } else {
             if (skip_json_value(&p) != 0) {
                 snprintf(error, error_len, "unsupported value for key %s", key);
@@ -775,6 +805,11 @@ static int parse_ctrl_command(const char *line, const miro_ego_pipeline_config_t
     if (strcmp(cmd_str, "start_session") == 0) {
         if (!has_out_dir) {
             snprintf(error, error_len, "start_session missing out_dir");
+            return -1;
+        }
+        const int eff_timescale = out->cfg.timescale > 0 ? out->cfg.timescale : 48000;
+        if (out->cfg.audio_tracks > 0 && eff_timescale != 48000) {
+            snprintf(error, error_len, "audio_tracks requires timescale 48000");
             return -1;
         }
         if (saw_fragment_frames) {
@@ -821,6 +856,7 @@ static void sanitize_codec_cfg(miro_ego_pipeline_config_t *dst,
     dst->path_prefix = NULL;
     dst->output_file = NULL;
     dst->skip_dir_sync = 0;
+    dst->fdatasync_every_fragments = 0;
 }
 
 static int codec_cfg_matches(const miro_ego_pipeline_config_t *a,
@@ -1148,6 +1184,8 @@ static int run_persistent_mode(const miro_ego_pipeline_config_t *base_config,
         int input_errno = 0;
         bool aborted_by_ctrl = false;
         bool shutdown_after_session = false;
+        int wake_stdin = 0;
+        unsigned int hot_frames_since_ctrl_check = 0u;
 
         for (;;) {
             if (g_stop_requested) {
@@ -1159,9 +1197,14 @@ static int run_persistent_mode(const miro_ego_pipeline_config_t *base_config,
                 break;
             }
 
-            /* Non-blocking check for mid-session control commands (abort_session/shutdown). */
-            int ctrl_ready = ctrl_reader_has_buffered(&ctrl);
-            if (!ctrl_ready) {
+            /* Non-blocking check for mid-session control commands (abort_session/shutdown).
+             * In steady-state capture miro_ego_shm_ring_receive_or_fd() already monitors
+             * STDIN_FILENO via wake_stdin, avoiding a redundant per-frame poll(STDIN, 0).
+             * Under continuous SHM backlog, fall back to a non-blocking poll every 8 frames. */
+            int ctrl_ready = wake_stdin || ctrl_reader_has_buffered(&ctrl);
+            wake_stdin = 0;
+            if (!ctrl_ready && hot_frames_since_ctrl_check >= CTRL_HOT_FALLBACK_POLL_INTERVAL) {
+                hot_frames_since_ctrl_check = 0u;
                 struct pollfd spfd;
                 spfd.fd = STDIN_FILENO;
                 spfd.events = POLLIN;
@@ -1171,7 +1214,7 @@ static int run_persistent_mode(const miro_ego_pipeline_config_t *base_config,
                     ctrl_ready = 1;
                 }
             }
-            if (ctrl_ready) {
+            while (ctrl_ready) {
                 int cr = ctrl_reader_read_line(&ctrl, line, CTRL_LINE_MAX_BYTES, 0);
                 if (cr == -1) {
                     aborted_by_ctrl = true;
@@ -1197,14 +1240,21 @@ static int run_persistent_mode(const miro_ego_pipeline_config_t *base_config,
                         }
                     }
                 }
+                if (cr == 0) {
+                    break;
+                }
+                ctrl_ready = ctrl_reader_has_buffered(&ctrl);
+            }
+            if (aborted_by_ctrl) {
+                break;
             }
 
             miro_ego_shm_frame_t frame;
             memset(&frame, 0, sizeof(frame));
-            int wake_stdin = 0;
             miro_ego_shm_status_t status = miro_ego_shm_ring_receive_or_fd(
                 shm_ring, &frame, SHM_POLL_INTERVAL_MS, STDIN_FILENO, &wake_stdin);
             if (status == MIRO_EGO_SHM_TIMEOUT) {
+                hot_frames_since_ctrl_check = 0u;
                 continue;
             }
             if (status == MIRO_EGO_SHM_EOF) {
@@ -1216,6 +1266,7 @@ static int run_persistent_mode(const miro_ego_pipeline_config_t *base_config,
                                                               : "shm_read_failed";
                 break;
             }
+            hot_frames_since_ctrl_check += 1u;
 
             int submit_ret;
             if ((frame.flags & MIRO_EGO_SHM_SLOT_FLAG_SYNC_BUNDLE) != 0u) {
@@ -1355,6 +1406,7 @@ int main(int argc, char **argv)
         .preview = {0},
         .input_stall_timeout_ms = 0,
         .skip_dir_sync = 0,
+        .fdatasync_every_fragments = 0,
     };
 
     int shm_fd = -1;
@@ -1375,6 +1427,7 @@ int main(int argc, char **argv)
         {"--fragment-frames", &config.fragment_frames},
         {"--timescale", &config.timescale},
         {"--audio-tracks", &config.audio_tracks},
+        {"--fdatasync-every-fragments", &config.fdatasync_every_fragments},
         {"--intra-period", &config.intra_period},
         {"--min-qp", &config.min_qp},
         {"--max-qp", &config.max_qp},
@@ -1431,7 +1484,8 @@ int main(int argc, char **argv)
     const int shm_arg_count = (shm_fd >= 0 ? 1 : 0) +
                               (kick_fd >= 0 ? 1 : 0) +
                               (done_fd >= 0 ? 1 : 0);
-    if ((!persistent && config.out_dir == NULL) ||
+    if ((!persistent && (config.out_dir == NULL || config.out_dir[0] == '\0')) ||
+        !miro_ego_is_valid_output_filename(config.output_file) ||
         (persistent && (shm_arg_count != 3 || explicit_stdin)) ||
         (shm_arg_count != 0 && shm_arg_count != 3) ||
         (explicit_stdin && shm_arg_count != 0)) {
