@@ -7,7 +7,9 @@ use crate::downloads::{
     stream_download_body, stream_download_body_with_session_and_guard,
 };
 use crate::error::{ApiError, ApiResult, HEADER_MANIFEST_SHA256};
-use crate::handlers::{DownloadResponseMeta, build_download_response, parse_strict_query};
+use crate::handlers::{
+    DownloadResponseMeta, build_download_response, parse_strict_query, run_with_pinned_permit,
+};
 use crate::middleware::{
     GatewayState, HeaderExtract, RequestCtx, read_strict_json_object_with_timeout, single_header,
 };
@@ -28,14 +30,18 @@ pub async fn list_sessions(
 ) -> Response<Body> {
     let (parts, _) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let principal = match ctx.authorize_read_headers(&state, &parts.headers, "listSessions", None) {
+    let principal = match ctx
+        .authorize_read_headers(&state, &parts.headers, "listSessions", None)
+        .await
+    {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
     let query = match parse_strict_query(&parts.uri) {
         Ok(q) => q,
         Err(err) => {
-            ctx.audit(&state, "listSessions", None, &err.code, Some(&principal));
+            ctx.audit(&state, "listSessions", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
@@ -53,7 +59,8 @@ pub async fn list_sessions(
                         None,
                         "invalid_request",
                         Some(&principal),
-                    );
+                    )
+                    .await;
                     return ctx.error_response(ApiError::bad_request("cursor must not be empty"));
                 }
                 cursor = Some(v);
@@ -67,7 +74,8 @@ pub async fn list_sessions(
                         None,
                         "invalid_request",
                         Some(&principal),
-                    );
+                    )
+                    .await;
                     return ctx.error_response(ApiError::bad_request(
                         "limit must be an integer in 1..=200",
                     ));
@@ -82,7 +90,8 @@ pub async fn list_sessions(
                         None,
                         "invalid_request",
                         Some(&principal),
-                    );
+                    )
+                    .await;
                     return ctx.error_response(ApiError::bad_request("take_id must be a UUIDv7"));
                 }
                 take_id = Some(v);
@@ -94,14 +103,18 @@ pub async fn list_sessions(
                     None,
                     "invalid_request",
                     Some(&principal),
-                );
+                )
+                .await;
                 return ctx.error_response(ApiError::bad_request(
                     "unexpected query parameter on /sessions",
                 ));
             }
         }
     }
-    if let Err(resp) = ctx.record_allowed(&state, "listSessions", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "listSessions", None, &principal)
+        .await
+    {
         return *resp;
     }
 
@@ -119,8 +132,8 @@ pub async fn list_sessions(
         take_id,
         include_recovery,
     };
-    match state.backend.list_sessions(req_query).await {
-        Ok(body) => ctx.json_response(StatusCode::OK, &body, &[]),
+    match state.backend.list_sessions_json(req_query).await {
+        Ok(payload) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
         Err(err) => ctx.error_response(err),
     }
 }
@@ -133,7 +146,10 @@ pub async fn get_session_manifest(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    let principal = match ctx.authenticate_for_operation(&state, &headers, "getSession") {
+    let principal = match ctx
+        .authenticate_for_operation(&state, &headers, "getSession")
+        .await
+    {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -144,7 +160,8 @@ pub async fn get_session_manifest(
             None,
             "invalid_request",
             Some(&principal),
-        );
+        )
+        .await;
         return ctx.error_response(ApiError::not_found("session not found"));
     };
     if !is_valid_uuid_v7(&session_id) {
@@ -154,19 +171,26 @@ pub async fn get_session_manifest(
             None,
             "invalid_request",
             Some(&principal),
-        );
+        )
+        .await;
         return ctx.error_response(ApiError::not_found("session not found"));
     }
-    if let Err(resp) =
-        ctx.authorize_resource_read(&state, &principal, "getSession", Some(&session_id))
+    if let Err(resp) = ctx
+        .authorize_resource_read(&state, &principal, "getSession", Some(&session_id))
+        .await
     {
         return *resp;
     }
     let Ok(permit) = Arc::clone(&state.download_semaphore).try_acquire_owned() else {
         return ctx.error_response(ApiError::download_capacity_exhausted());
     };
-    let manifest = match state.backend.open_session_manifest(&session_id).await {
-        Ok(m) => m,
+    let backend = Arc::clone(&state.backend);
+    let (permit, manifest) = match run_with_pinned_permit(permit, async move {
+        backend.open_session_manifest(&session_id).await
+    })
+    .await
+    {
+        Ok(pair) => pair,
         Err(err) => return ctx.error_response(err),
     };
     let etag = manifest.etag();
@@ -207,11 +231,10 @@ pub async fn get_unsuccessful_outcome(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    let principal = match ctx.authenticate_for_operation(
-        &state,
-        &headers,
-        "getRetainedUnsuccessfulSessionOutcome",
-    ) {
+    let principal = match ctx
+        .authenticate_for_operation(&state, &headers, "getRetainedUnsuccessfulSessionOutcome")
+        .await
+    {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -222,7 +245,8 @@ pub async fn get_unsuccessful_outcome(
             None,
             "invalid_request",
             Some(&principal),
-        );
+        )
+        .await;
         return ctx.error_response(ApiError::not_found("session not found"));
     };
     if !is_valid_uuid_v7(&session_id) {
@@ -232,23 +256,27 @@ pub async fn get_unsuccessful_outcome(
             None,
             "invalid_request",
             Some(&principal),
-        );
+        )
+        .await;
         return ctx.error_response(ApiError::not_found("session not found"));
     }
-    if let Err(resp) = ctx.authorize_resource_read(
-        &state,
-        &principal,
-        "getRetainedUnsuccessfulSessionOutcome",
-        Some(&session_id),
-    ) {
+    if let Err(resp) = ctx
+        .authorize_resource_read(
+            &state,
+            &principal,
+            "getRetainedUnsuccessfulSessionOutcome",
+            Some(&session_id),
+        )
+        .await
+    {
         return *resp;
     }
     match state
         .backend
-        .retained_unsuccessful_outcome(&session_id)
+        .retained_unsuccessful_outcome_json(&session_id)
         .await
     {
-        Ok(Some(body)) => ctx.json_response(StatusCode::OK, &body, &[]),
+        Ok(Some(payload)) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
         Ok(None) => ctx.error_response(ApiError::not_found(
             "no retained unsuccessful terminal outcome for this session",
         )),
@@ -271,19 +299,27 @@ pub async fn session_artifact(
         "getSessionArtifact"
     };
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    let principal = match ctx.authenticate_for_operation(&state, &headers, op_id) {
+    let principal = match ctx
+        .authenticate_for_operation(&state, &headers, op_id)
+        .await
+    {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
     let Ok(Path((session_id, artifact_id))) = path_res else {
-        ctx.audit(&state, op_id, None, "invalid_request", Some(&principal));
+        ctx.audit(&state, op_id, None, "invalid_request", Some(&principal))
+            .await;
         return ctx.error_response(ApiError::not_found("artifact not found"));
     };
     if !is_valid_uuid_v7(&session_id) || !is_valid_sha256(&artifact_id) {
-        ctx.audit(&state, op_id, None, "invalid_request", Some(&principal));
+        ctx.audit(&state, op_id, None, "invalid_request", Some(&principal))
+            .await;
         return ctx.error_response(ApiError::not_found("artifact not found"));
     }
-    if let Err(resp) = ctx.authorize_resource_read(&state, &principal, op_id, Some(&session_id)) {
+    if let Err(resp) = ctx
+        .authorize_resource_read(&state, &principal, op_id, Some(&session_id))
+        .await
+    {
         return *resp;
     }
 
@@ -313,15 +349,19 @@ pub async fn session_artifact(
         return ctx.error_response(ApiError::download_capacity_exhausted());
     };
 
-    // Admission Gate 2: open verified artifact (unverified -> 409 session_not_verified).
-    let representation = match state
-        .backend
-        .open_session_artifact(&session_id, &artifact_id)
+    // Admission Gate 2: open verified artifact while pinning `(permit, session_lease)` across disconnect.
+    let backend = Arc::clone(&state.backend);
+    let ((permit, session_lease), representation) =
+        match run_with_pinned_permit((permit, session_lease), async move {
+            backend
+                .open_session_artifact(&session_id, &artifact_id)
+                .await
+        })
         .await
-    {
-        Ok(repr) => repr,
-        Err(err) => return ctx.error_response(err),
-    };
+        {
+            Ok(pair) => pair,
+            Err(err) => return ctx.error_response(err),
+        };
 
     let (range_header, range_is_single) = match single_header(&headers, header::RANGE) {
         HeaderExtract::Missing => (None, true),
@@ -400,11 +440,13 @@ pub async fn delete_sessions(
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let (principal, key) =
-        match ctx.authorize_resource_command_headers(&state, &parts.headers, "deleteSessions") {
-            Ok(v) => v,
-            Err(resp) => return *resp,
-        };
+    let (principal, key) = match ctx
+        .authorize_resource_command_headers(&state, &parts.headers, "deleteSessions")
+        .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
     let (json, canonical) = match read_strict_json_object_with_timeout(
         &parts.headers,
         body,
@@ -414,14 +456,16 @@ pub async fn delete_sessions(
     {
         Ok(v) => v,
         Err(err) => {
-            ctx.audit(&state, "deleteSessions", None, &err.code, Some(&principal));
+            ctx.audit(&state, "deleteSessions", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
     let target_sids = match validate_delete_sessions_body(&json) {
         Ok(ids) => ids,
         Err(err) => {
-            ctx.audit(&state, "deleteSessions", None, &err.code, Some(&principal));
+            ctx.audit(&state, "deleteSessions", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
@@ -436,7 +480,8 @@ pub async fn delete_sessions(
                     Some(sid.as_str()),
                     "forbidden",
                     Some(&principal),
-                );
+                )
+                .await;
                 return ctx.error_response(ApiError::forbidden(
                     "forbidden",
                     "principal is not authorized for this operation or resource",
@@ -444,7 +489,10 @@ pub async fn delete_sessions(
             }
         }
     }
-    if !ctx.audit(&state, "deleteSessions", None, "allowed", Some(&principal)) {
+    if !ctx
+        .audit(&state, "deleteSessions", None, "allowed", Some(&principal))
+        .await
+    {
         return ctx.error_response(ApiError::audit_unavailable());
     }
 

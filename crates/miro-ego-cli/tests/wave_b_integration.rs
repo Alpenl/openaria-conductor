@@ -1067,13 +1067,11 @@ async fn principal_scoped_coordinator_calls_isolate_idempotency_keys_across_prin
         Principal::all_v1_operations("principal-beta").unwrap(),
     );
     let policy = Arc::new(SecurityPolicy::customer(tokens, HashSet::new(), None).unwrap());
-    let server = GatewayServer::bind(
-        GatewayServerConfig::http("127.0.0.1:0".parse().unwrap()),
-        backend as Arc<dyn GatewayBackend>,
-        policy,
-    )
-    .await
-    .unwrap();
+    let mut server_cfg = GatewayServerConfig::http("127.0.0.1:0".parse().unwrap());
+    server_cfg.allow_insecure_customer_http = true;
+    let server = GatewayServer::bind(server_cfg, backend as Arc<dyn GatewayBackend>, policy)
+        .await
+        .unwrap();
     let addr = server.local_addr();
     let origin = format!("http://{addr}");
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -4220,5 +4218,91 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
     let _ = sd_tx.send(());
     task.await.unwrap().unwrap();
     rpc_server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn api05_offline_firmware_check_filters_older_semver_and_selects_highest_newer_bundle() {
+    use miro_ego_storage::VolumeManager;
+
+    let root = std::env::temp_dir().join(format!("miro-ego-api05-{}", new_uuid_v4()));
+    let data_dir = root.join("data");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let paths = DataVolumePaths::new(data_dir.clone());
+    let vol = ExfatVolumeManager::new(paths.clone(), VolumePolicy::relaxed_for_tests(1024 * 1024));
+    vol.ensure_layout().unwrap();
+    let _ = vol.ensure_metadata().unwrap();
+
+    let updates_dir = paths.updates_dir();
+    let commit_old = "1".repeat(40);
+    let commit_eq = "2".repeat(40);
+    let commit_new_mid = "3".repeat(40);
+    let commit_new_top = "4".repeat(40);
+
+    // Stage ONLY stale/older (0.2.0) and equal (current pkg version 0.3.0) offline bundles first.
+    create_synthetic_release_bundle(&updates_dir.join(&commit_old), "0.2.0", &commit_old);
+    create_synthetic_release_bundle(
+        &updates_dir.join(&commit_eq),
+        env!("CARGO_PKG_VERSION"),
+        &commit_eq,
+    );
+
+    let cfg = make_lab_device_config(&data_dir, &state_dir);
+    let mut options = DaemonServeOptions::from_device_config(cfg, true);
+    options.listen_override = Some("127.0.0.1:0".parse().unwrap());
+    options.network_socket = None;
+    options.deploy_socket = None;
+    options.release_paths = ReleaseManagerPaths::for_system_root(root.join("sys"));
+
+    let bound = bind_daemon(options).await.unwrap();
+    let addr = bound.server.local_addr();
+    let (sd_tx, sd_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        run_bound_daemon_with_shutdown(bound, async {
+            let _ = sd_rx.await;
+        })
+        .await
+    });
+
+    // 1. Stale `0.2.0` and equal `0.3.0` offline bundles MUST be ignored (`has_update: false`).
+    let (code1, _, body1) = http_request(
+        addr,
+        Method::GET,
+        "/api/v1/firmware/check?force=true",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(code1, 200);
+    let doc1: Value = serde_json::from_slice(&body1).unwrap();
+    assert_eq!(
+        doc1["has_update"], false,
+        "older/equal offline bundle must not advertise update: {doc1}"
+    );
+    assert!(doc1["available"].is_null());
+
+    // 2. Stage two newer valid offline bundles (`0.4.0` and `0.5.0`) -> MUST pick highest semver (`0.5.0`)!
+    create_synthetic_release_bundle(&updates_dir.join(&commit_new_mid), "0.4.0", &commit_new_mid);
+    create_synthetic_release_bundle(&updates_dir.join(&commit_new_top), "0.5.0", &commit_new_top);
+
+    let (code2, _, body2) = http_request(
+        addr,
+        Method::GET,
+        "/api/v1/firmware/check?force=true",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(code2, 200);
+    let doc2: Value = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(doc2["has_update"], true);
+    assert_eq!(doc2["available"]["version"], "0.5.0");
+    assert_eq!(doc2["available"]["commit"], commit_new_top);
+
+    let _ = sd_tx.send(());
+    task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(&root);
 }

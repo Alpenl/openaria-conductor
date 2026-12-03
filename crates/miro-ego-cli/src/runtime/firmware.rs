@@ -109,6 +109,10 @@ pub(super) fn format_firmware_status_from_parts(
         av.get("commit")
             .and_then(Value::as_str)
             .is_some_and(|c| c != current_commit)
+            && av
+                .get("version")
+                .and_then(Value::as_str)
+                .is_some_and(|v| miro_ego_deploy::is_newer_version(v, &current_version))
     });
     let has_update = filtered_available.is_some();
 
@@ -265,5 +269,52 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_firmware_status_rejects_older_and_equal_versions() {
+        let cur_commit = "a".repeat(40);
+        let other_commit = "b".repeat(40);
+        let deploy = Some(miro_ego_deploy::DeploymentStatus {
+            schema: "miro-ego.deploy-status.v1".to_owned(),
+            installed: true,
+            current: Some(cur_commit.clone()),
+            current_version: Some("0.3.0".to_owned()),
+            previous: None,
+            previous_version: None,
+            transaction_pending: false,
+            activation_failure: None,
+            recovery_delegated: false,
+        });
+
+        let older = format_firmware_status_from_parts(
+            deploy.clone(),
+            &cur_commit,
+            Some(100),
+            Some(json!({"version": "0.2.9", "commit": other_commit})),
+            None,
+        );
+        assert_eq!(older["has_update"], false);
+        assert!(older["available"].is_null());
+
+        let equal = format_firmware_status_from_parts(
+            deploy.clone(),
+            &cur_commit,
+            Some(100),
+            Some(json!({"version": "0.3.0", "commit": other_commit})),
+            None,
+        );
+        assert_eq!(equal["has_update"], false);
+        assert!(equal["available"].is_null());
+
+        let newer = format_firmware_status_from_parts(
+            deploy,
+            &cur_commit,
+            Some(100),
+            Some(json!({"version": "0.4.0", "commit": other_commit})),
+            None,
+        );
+        assert_eq!(newer["has_update"], true);
+        assert_eq!(newer["available"]["version"], "0.4.0");
     }
 }

@@ -114,6 +114,28 @@ pub struct DownloadResponseMeta<'a> {
     pub content_disposition: Option<&'a str>,
 }
 
+/// Run an async backend operation while pinning `permit` inside a detached Tokio task so a
+/// disconnecting HTTP client cannot release concurrency permits before uncancellable
+/// `spawn_blocking` backend work finishes.
+pub(crate) async fn run_with_pinned_permit<P, T, F>(permit: P, fut: F) -> ApiResult<(P, T)>
+where
+    P: Send + 'static,
+    T: Send + 'static,
+    F: std::future::Future<Output = ApiResult<T>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let res = fut.await;
+        res.map(|val| (permit, val))
+    })
+    .await
+    .map_err(|err| {
+        ApiError::internal(
+            "task_join_failed",
+            format!("pinned permit task failed: {err}"),
+        )
+    })?
+}
+
 /// Build an HTTP streaming download response (used by both artifacts and diagnostic logs).
 pub fn build_download_response(
     ctx: &RequestCtx,

@@ -195,6 +195,7 @@ pub struct DaemonServeOptions {
     pub ota_transport: Option<Arc<dyn OtaTransport>>,
     pub reserve_poll_interval: Duration,
     pub timer_poll_interval: Duration,
+    pub allowed_hosts: Vec<String>,
 }
 
 impl DaemonServeOptions {
@@ -247,8 +248,62 @@ impl DaemonServeOptions {
             ota_transport: None,
             reserve_poll_interval: DEFAULT_RESERVE_POLL_INTERVAL,
             timer_poll_interval: DEFAULT_TIMER_POLL_INTERVAL,
+            allowed_hosts: Vec::new(),
         }
     }
+}
+
+fn is_valid_single_dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn push_mdns_host_variants(raw: &str, out: &mut Vec<String>) {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    let base = trimmed.strip_suffix(".local").unwrap_or(&trimmed);
+    if is_valid_single_dns_label(base) && base != "local" {
+        out.push(base.to_owned());
+        out.push(format!("{base}.local"));
+    }
+}
+
+fn resolve_device_allowed_hosts_with_hostname(
+    system_hostname: Option<&str>,
+    device_config: &DeviceConfig,
+    extra_hosts: &[String],
+) -> Vec<String> {
+    let mut hosts = Vec::new();
+    if let Some(host) = system_hostname {
+        let first_label = host.trim().split('.').next().unwrap_or("");
+        push_mdns_host_variants(first_label, &mut hosts);
+    }
+    push_mdns_host_variants(&device_config.device.device_label, &mut hosts);
+    push_mdns_host_variants(&device_config.device.device_id, &mut hosts);
+    for extra in extra_hosts {
+        let trimmed = extra.trim();
+        if !trimmed.is_empty() {
+            hosts.push(trimmed.to_owned());
+        }
+    }
+    hosts
+}
+
+fn resolve_device_allowed_hosts(
+    device_config: &DeviceConfig,
+    extra_hosts: &[String],
+) -> Vec<String> {
+    let system_hostname = read_bounded_bytes(Path::new("/etc/hostname"), 256)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    resolve_device_allowed_hosts_with_hostname(
+        system_hostname.as_deref(),
+        device_config,
+        extra_hosts,
+    )
 }
 
 /// Assembled live daemon ready to bind and serve HTTP/HTTPS requests.
@@ -467,7 +522,7 @@ pub async fn bind_daemon(options: DaemonServeOptions) -> Result<BoundDaemon, Str
         frame_decimation: options.device_config.camera.frame_decimation,
         segment_frames,
         encoding: options.device_config.recording.clone(),
-        run_dir: resolved_run_dir,
+        run_dir: resolved_run_dir.clone(),
         timer_settings_path: Some(timer_settings_path),
         require_clock_sync: options.require_clock_sync,
         calibration_file,
@@ -509,6 +564,7 @@ pub async fn bind_daemon(options: DaemonServeOptions) -> Result<BoundDaemon, Str
         ProductionBackendConfig::from_device_config(options.device_config.clone());
     backend_cfg.software_commit = resolved_commit;
     backend_cfg.network_socket = options.network_socket;
+    backend_cfg.run_dir = resolved_run_dir;
     backend_cfg.deploy_socket = options.deploy_socket;
     backend_cfg.release_paths = options.release_paths;
     backend_cfg.enable_h264_preview = options.enable_h264_preview;
@@ -538,8 +594,8 @@ pub async fn bind_daemon(options: DaemonServeOptions) -> Result<BoundDaemon, Str
     let backend_for_swap = Arc::downgrade(&backend);
     coordinator.set_safe_swap_release_hook(Arc::new(move || {
         if let Some(backend) = backend_for_swap.upgrade() {
-            backend.flush_all_coalesced_audit();
-            backend.audit().close_active_file();
+            backend.invalidate_cached_volume_id();
+            backend.flush_all_and_close_audit();
         }
     }));
 
@@ -557,10 +613,12 @@ pub async fn bind_daemon(options: DaemonServeOptions) -> Result<BoundDaemon, Str
         }
     };
 
-    let server_cfg = match tls {
+    let mut server_cfg = match tls {
         Some(tls_cfg) => GatewayServerConfig::https(bind_addr, tls_cfg),
         None => GatewayServerConfig::http(bind_addr),
     };
+    server_cfg.allowed_hosts =
+        resolve_device_allowed_hosts(&options.device_config, &options.allowed_hosts);
     let server = GatewayServer::bind(
         server_cfg,
         Arc::clone(&backend) as Arc<dyn GatewayBackend>,
@@ -665,5 +723,61 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn resolve_device_allowed_hosts_includes_device_mdns_and_excludes_bare_local() {
+        let dev_cfg = DeviceConfig {
+            schema: DEVICE_CONFIG_SCHEMA.to_owned(),
+            device: DeviceIdentity {
+                device_id: "rdk-x5-rig07".to_owned(),
+                device_label: "Miro-Ego-Rig07".to_owned(),
+                hardware_fingerprint: "hw-rig07".to_owned(),
+            },
+            listen: ListenConfig {
+                host: "0.0.0.0".to_owned(),
+                port: 8443,
+            },
+            storage: StorageConfig {
+                mountpoint: PathBuf::from("/data"),
+                minimum_available_bytes: 1024 * 1024,
+                minimum_available_inodes: 1,
+            },
+            state_root: PathBuf::from("/var/lib/miro-ego"),
+            camera: CameraConfig {
+                device: PathBuf::from("/dev/video0"),
+                width: 2560,
+                height: 720,
+                fps: 30,
+                frame_decimation: 1,
+                exposure_time_absolute: None,
+                calibration_file: None,
+            },
+            recording: RecordingEncoding::default(),
+            audio: AudioConfig::default(),
+            security: SecurityConfig::Lab {
+                isolated_network: true,
+            },
+            segment_seconds: 60.0,
+        };
+
+        let hosts = resolve_device_allowed_hosts_with_hostname(
+            Some("miro-x5-alpha.local\n"),
+            &dev_cfg,
+            &["custom.internal".to_owned()],
+        );
+        assert!(hosts.contains(&"miro-x5-alpha".to_owned()));
+        assert!(hosts.contains(&"miro-x5-alpha.local".to_owned()));
+        assert!(hosts.contains(&"miro-ego-rig07".to_owned()));
+        assert!(hosts.contains(&"miro-ego-rig07.local".to_owned()));
+        assert!(hosts.contains(&"rdk-x5-rig07.local".to_owned()));
+        assert!(hosts.contains(&"custom.internal".to_owned()));
+        assert!(!hosts.contains(&"local".to_owned()));
+        assert!(!hosts.contains(&"*.local".to_owned()));
+
+        // A hostname of literally `"local"` must never be admitted.
+        let bad = resolve_device_allowed_hosts_with_hostname(Some("local"), &dev_cfg, &[]);
+        assert!(!bad.contains(&"local".to_owned()));
+        assert!(!bad.contains(&"local.local".to_owned()));
     }
 }

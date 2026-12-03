@@ -5,7 +5,7 @@ use crate::backend::GatewayBackend;
 use crate::error::{ApiError, ApiResult};
 use crate::middleware::{DEFAULT_REQUEST_BODY_TIMEOUT, GatewayRuntimeConfig, GatewayState};
 use crate::router::build_router;
-use crate::security::{SecurityPolicy, normalize_allowed_hosts};
+use crate::security::{SecurityPolicy, SecurityProfile, normalize_allowed_hosts};
 use axum::Router;
 use futures_util::task::AtomicWaker;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
@@ -14,21 +14,29 @@ use hyper::service::Service as HyperService;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use rustls::ServerConfig as RustlsServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io::BufReader;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
+
+/// Default reserved loopback (`127.0.0.1` / `::1`) connection slots immune to external exhaustion.
+pub const DEFAULT_LOOPBACK_CONNECTIONS: usize = 16;
+/// Default maximum concurrent connections admitted from any single non-loopback peer IP.
+pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 16;
+/// Strict HTTP/1.1 read buffer ceiling (16 KiB) preventing per-socket ~408 KiB header buffer DoS.
+pub const MAX_HTTP1_BUF_SIZE: usize = 16 * 1024;
 
 /// TLS 1.2+ server configuration using `rustls` with the pure-Rust/C `ring` crypto provider.
 #[derive(Clone)]
@@ -94,12 +102,16 @@ pub struct GatewayServerConfig {
     pub bind_addr: SocketAddr,
     pub allowed_hosts: Vec<String>,
     pub tls: Option<TlsConfig>,
+    /// Explicit opt-in required to bind `SecurityProfile::Customer` without TLS (test-only).
+    pub allow_insecure_customer_http: bool,
     pub tls_handshake_timeout: Duration,
     pub request_header_timeout: Duration,
     pub request_body_timeout: Duration,
     pub keep_alive_idle_timeout: Duration,
     pub write_stall_timeout: Duration,
     pub max_connections: usize,
+    pub max_loopback_connections: usize,
+    pub max_connections_per_ip: usize,
     pub runtime: GatewayRuntimeConfig,
     pub shutdown_drain_timeout: Duration,
 }
@@ -110,12 +122,15 @@ impl GatewayServerConfig {
             bind_addr,
             allowed_hosts: Vec::new(),
             tls: None,
+            allow_insecure_customer_http: false,
             tls_handshake_timeout: Duration::from_secs(10),
             request_header_timeout: Duration::from_secs(30),
             request_body_timeout: DEFAULT_REQUEST_BODY_TIMEOUT,
             keep_alive_idle_timeout: Duration::from_secs(15),
             write_stall_timeout: Duration::from_secs(30),
             max_connections: 64,
+            max_loopback_connections: DEFAULT_LOOPBACK_CONNECTIONS,
+            max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
             runtime: GatewayRuntimeConfig::default(),
             shutdown_drain_timeout: Duration::from_secs(5),
         }
@@ -141,6 +156,8 @@ pub struct GatewayServer {
     keep_alive_idle_timeout: Duration,
     write_stall_timeout: Duration,
     max_connections: usize,
+    max_loopback_connections: usize,
+    max_connections_per_ip: usize,
     shutdown_drain_timeout: Duration,
 }
 
@@ -151,6 +168,15 @@ impl GatewayServer {
         backend: Arc<dyn GatewayBackend>,
         security: Arc<SecurityPolicy>,
     ) -> ApiResult<Self> {
+        if security.profile() == SecurityProfile::Customer
+            && config.tls.is_none()
+            && !config.allow_insecure_customer_http
+        {
+            return Err(ApiError::bad_request(
+                "customer security profile requires TLS unless allow_insecure_customer_http is explicitly enabled",
+            ));
+        }
+
         let listener = TcpListener::bind(config.bind_addr).await.map_err(|err| {
             ApiError::internal("bind_failed", format!("bind {}: {err}", config.bind_addr))
         })?;
@@ -173,6 +199,9 @@ impl GatewayServer {
         let state = GatewayState::new(backend, security, allowed_hosts, runtime);
         let router = build_router(Arc::clone(&state));
         let tls_acceptor = config.tls.as_ref().map(TlsConfig::acceptor);
+        let max_connections = config.max_connections.max(1);
+        let max_loopback_connections = config.max_loopback_connections.min(max_connections).max(1);
+        let max_connections_per_ip = config.max_connections_per_ip.min(max_connections).max(1);
 
         Ok(Self {
             listener,
@@ -188,7 +217,9 @@ impl GatewayServer {
                 .keep_alive_idle_timeout
                 .max(Duration::from_millis(50)),
             write_stall_timeout: config.write_stall_timeout.max(Duration::from_millis(20)),
-            max_connections: config.max_connections.max(1),
+            max_connections,
+            max_loopback_connections,
+            max_connections_per_ip,
             shutdown_drain_timeout: config
                 .shutdown_drain_timeout
                 .max(Duration::from_millis(100)),
@@ -212,7 +243,11 @@ impl GatewayServer {
     where
         F: Future<Output = ()> + Send,
     {
-        let conn_semaphore = Arc::new(Semaphore::new(self.max_connections));
+        let limiter = Arc::new(ConnectionLimiter::new(
+            self.max_connections,
+            self.max_loopback_connections,
+            self.max_connections_per_ip,
+        ));
         let shutdown_rx = self.state.subscribe_shutdown();
         let mut join_set = tokio::task::JoinSet::new();
         let mut shutdown = pin!(shutdown);
@@ -225,7 +260,7 @@ impl GatewayServer {
                     break;
                 }
                 accepted = self.listener.accept() => {
-                    let (stream, _peer_addr) = match accepted {
+                    let (stream, peer_addr) = match accepted {
                         Ok(pair) => pair,
                         Err(_) => {
                             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -235,8 +270,8 @@ impl GatewayServer {
                     let _ = stream.set_nodelay(true);
                     configure_tcp_keepalive(&stream);
 
-                    // Enforce strict bounded max concurrent connections without starving accept loop.
-                    let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                    // Enforce reserved loopback pool + bounded external pool + per-IP connection cap.
+                    let Some(permit) = limiter.try_acquire(peer_addr.ip()) else {
                         drop(stream);
                         continue;
                     };
@@ -301,6 +336,82 @@ impl GatewayServer {
             while join_set.join_next().await.is_some() {}
         }
         Ok(())
+    }
+}
+
+fn canonicalize_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Admission limiter isolating loopback (`127.0.0.1` / `::1`) clients from external connection
+/// floods while enforcing a global external cap and per-non-loopback-IP connection cap.
+pub(crate) struct ConnectionLimiter {
+    loopback_semaphore: Arc<Semaphore>,
+    external_semaphore: Arc<Semaphore>,
+    max_per_ip: usize,
+    per_ip_counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+pub(crate) struct ConnectionPermit {
+    _semaphore_permit: OwnedSemaphorePermit,
+    tracked_external_ip: Option<(Arc<ConnectionLimiter>, IpAddr)>,
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        if let Some((limiter, ip)) = self.tracked_external_ip.take()
+            && let Ok(mut counts) = limiter.per_ip_counts.lock()
+            && let Some(active) = counts.get_mut(&ip)
+        {
+            *active = active.saturating_sub(1);
+            if *active == 0 {
+                counts.remove(&ip);
+            }
+        }
+    }
+}
+
+impl ConnectionLimiter {
+    pub(crate) fn new(max_external: usize, max_loopback: usize, max_per_ip: usize) -> Self {
+        let external = max_external.max(1);
+        Self {
+            loopback_semaphore: Arc::new(Semaphore::new(max_loopback.max(1))),
+            external_semaphore: Arc::new(Semaphore::new(external)),
+            max_per_ip: max_per_ip.min(external).max(1),
+            per_ip_counts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn try_acquire(self: &Arc<Self>, peer_ip: IpAddr) -> Option<ConnectionPermit> {
+        let ip = canonicalize_peer_ip(peer_ip);
+        if ip.is_loopback() {
+            let permit = Arc::clone(&self.loopback_semaphore)
+                .try_acquire_owned()
+                .ok()?;
+            return Some(ConnectionPermit {
+                _semaphore_permit: permit,
+                tracked_external_ip: None,
+            });
+        }
+        let permit = Arc::clone(&self.external_semaphore)
+            .try_acquire_owned()
+            .ok()?;
+        let mut counts = self.per_ip_counts.lock().ok()?;
+        let active = counts.entry(ip).or_insert(0);
+        if *active >= self.max_per_ip {
+            if *active == 0 {
+                counts.remove(&ip);
+            }
+            return None;
+        }
+        *active += 1;
+        Some(ConnectionPermit {
+            _semaphore_permit: permit,
+            tracked_external_ip: Some((Arc::clone(self), ip)),
+        })
     }
 }
 
@@ -665,6 +776,7 @@ async fn serve_http1_stream<IO>(
     builder.timer(TokioTimer::new());
     builder.header_read_timeout(header_timeout);
     builder.keep_alive(true);
+    builder.max_buf_size(MAX_HTTP1_BUF_SIZE);
     let conn = builder.serve_connection(TokioIo::new(tracked_io), service);
     let mut conn = pin!(conn);
 
@@ -778,5 +890,52 @@ mod tests {
         };
         assert_eq!(ka_rc, 0, "getsockopt(SO_KEEPALIVE) failed");
         assert_ne!(keepalive, 0);
+    }
+
+    #[test]
+    fn connection_limiter_reserves_loopback_and_enforces_per_ip_cap() {
+        let limiter = Arc::new(ConnectionLimiter::new(4, 2, 2));
+        let ext_a: std::net::IpAddr = "192.168.10.20".parse().unwrap();
+        let ext_b: std::net::IpAddr = "192.168.10.21".parse().unwrap();
+        let ext_c: std::net::IpAddr = "192.168.10.22".parse().unwrap();
+        let mapped_a: std::net::IpAddr = "::ffff:192.168.10.20".parse().unwrap();
+        let loopback_v4: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let loopback_mapped: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+
+        // Single external IP is capped at 2 (including IPv4-mapped IPv6 canonicalization).
+        let p_a1 = limiter.try_acquire(ext_a).expect("ext_a #1");
+        let p_a2 = limiter.try_acquire(mapped_a).expect("ext_a #2 via mapped");
+        assert!(
+            limiter.try_acquire(ext_a).is_none(),
+            "per-IP cap must reject 3rd connection from same external IP"
+        );
+
+        // Second external IP can still use the remaining global external slots (4 total).
+        let p_b1 = limiter.try_acquire(ext_b).expect("ext_b #1");
+        let p_b2 = limiter.try_acquire(ext_b).expect("ext_b #2");
+        assert!(
+            limiter.try_acquire(ext_c).is_none(),
+            "global external cap must reject 5th external connection"
+        );
+
+        // Loopback slots remain reserved and available even when external pool is 100% full!
+        let p_lo1 = limiter
+            .try_acquire(loopback_v4)
+            .expect("loopback slot #1 must remain available under external exhaustion");
+        let p_lo2 = limiter
+            .try_acquire(loopback_mapped)
+            .expect("loopback slot #2 via IPv4-mapped loopback");
+        assert!(
+            limiter.try_acquire(loopback_v4).is_none(),
+            "loopback pool enforces its own cap"
+        );
+
+        // Releasing permits frees both per-IP and global slots cleanly.
+        drop(p_a1);
+        let p_a3 = limiter
+            .try_acquire(ext_a)
+            .expect("dropping p_a1 frees slot for ext_a");
+        drop((p_a2, p_a3, p_b1, p_b2, p_lo1, p_lo2));
+        assert!(limiter.try_acquire(ext_c).is_some());
     }
 }

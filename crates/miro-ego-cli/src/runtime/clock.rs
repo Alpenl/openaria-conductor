@@ -4,7 +4,9 @@
 
 use super::error_map::map_clock_rpc_error;
 use miro_ego_api::{ApiError, ApiResult};
+use miro_ego_core::CoreError;
 use miro_ego_core::ids::new_uuid_v4;
+use miro_ego_core::locks::{LockMode, acquire_network_operation_lock};
 use miro_ego_core::sys::clock::monotonic_ns;
 use miro_ego_core::sys::fs::{read_bounded_bytes, read_bounded_json, write_bytes_atomic};
 use miro_ego_network::NetworkRpcClient;
@@ -259,6 +261,7 @@ struct NetworkPersistedClockState {
 /// Shared boot-scoped clock service bridging `/api/v1/clock*`, `NetworkRpcClient`,
 /// `<run_dir>/clock-state.json`, and `CaptureCoordinator`'s [`ClockSyncProbe`].
 pub struct ClockStateService {
+    run_dir: Option<PathBuf>,
     state_path: Option<PathBuf>,
     network_state_fallback_path: Option<PathBuf>,
     network_probe_client: Option<NetworkRpcClient>,
@@ -285,6 +288,7 @@ impl ClockStateService {
         };
         let inner = ClockRuntimeInner::load(boot_id, state_path.as_deref());
         Self {
+            run_dir,
             state_path,
             network_state_fallback_path,
             network_probe_client,
@@ -416,17 +420,21 @@ impl ClockStateService {
         // Standalone mode (no network RPC clients configured): purely in-process.
         if self.network_probe_client.is_none() && self.network_mutation_client.is_none() {
             if let Ok(guard) = self.inner.lock() {
-                let source = if guard.synced {
-                    ClockSyncSource::Client
-                } else if kernel_ntp {
+                let source = if kernel_ntp {
                     ClockSyncSource::Ntp
+                } else if guard.synced {
+                    ClockSyncSource::Client
                 } else {
                     ClockSyncSource::Unsynchronized
                 };
                 return ClockSyncSnapshot {
                     boot_id: guard.boot_id.clone(),
                     source,
-                    unix_time_ms: guard.current_unix_ms(),
+                    unix_time_ms: if source == ClockSyncSource::Ntp {
+                        now_unix_ms()
+                    } else {
+                        guard.current_unix_ms()
+                    },
                     monotonic_ns: mono_ns,
                     synchronized_at_ms: guard.synchronized_at_ms,
                 };
@@ -594,14 +602,22 @@ impl ClockStateService {
         }
     }
 
-    fn local_source(&self, guard: &ClockRuntimeInner) -> ClockSyncSource {
-        if guard.synced {
-            ClockSyncSource::Client
-        } else if self.allow_kernel_ntp && is_kernel_ntp_synchronized() {
+    fn local_source_with_ntp_probe(
+        &self,
+        guard: &ClockRuntimeInner,
+        ntp_probe: impl FnOnce() -> bool,
+    ) -> ClockSyncSource {
+        if self.allow_kernel_ntp && ntp_probe() {
             ClockSyncSource::Ntp
+        } else if guard.synced {
+            ClockSyncSource::Client
         } else {
             ClockSyncSource::Unsynchronized
         }
+    }
+
+    fn local_source(&self, guard: &ClockRuntimeInner) -> ClockSyncSource {
+        self.local_source_with_ntp_probe(guard, is_kernel_ntp_synchronized)
     }
 
     pub fn status_blocking(&self, principal_id: &str, inspect: bool) -> ApiResult<Value> {
@@ -757,14 +773,59 @@ impl ClockStateService {
         replace: bool,
         check_capture_busy: impl Fn() -> ApiResult<()>,
     ) -> ApiResult<Value> {
+        self.sync_blocking_with_ntp_probe(
+            principal_id,
+            challenge,
+            unix_time_ms,
+            replace,
+            check_capture_busy,
+            is_kernel_ntp_synchronized,
+        )
+    }
+
+    fn sync_blocking_with_ntp_probe(
+        &self,
+        principal_id: &str,
+        challenge: &str,
+        unix_time_ms: u64,
+        replace: bool,
+        check_capture_busy: impl Fn() -> ApiResult<()>,
+        ntp_probe: impl Fn() -> bool,
+    ) -> ApiResult<Value> {
+        // API-08: Acquire exclusive `network-operation.lock` (`LOCK_EX | LOCK_NB`) so `clock_sync`
+        // cannot race with `NetworkLockCaptureBackend` (`LOCK_SH`) and step `CLOCK_REALTIME`
+        // while capture is starting or active.
+        let _net_lock = match self.run_dir.as_deref() {
+            Some(dir) => match acquire_network_operation_lock(dir, LockMode::Exclusive, true) {
+                Ok(guard) => Some(guard),
+                Err(CoreError::LockBusy { .. }) => {
+                    check_capture_busy()?;
+                    return Err(ApiError::conflict(
+                        "capture_active",
+                        "clock sync is prohibited while capture or a network operation is active",
+                    )
+                    .with_error_code_header());
+                }
+                Err(err) => {
+                    return Err(ApiError::service_unavailable(
+                        "clock_lock_unavailable",
+                        format!("failed to acquire exclusive network-operation.lock: {err}"),
+                    )
+                    .with_header("Retry-After", "1")
+                    .with_error_code_header());
+                }
+            },
+            None => None,
+        };
+
         if let Some(ref rpc) = self.network_mutation_client {
+            check_capture_busy()?;
             {
                 let mut guard = self.inner.lock().map_err(|_| {
                     ApiError::internal("clock_poisoned", "clock state mutex poisoned")
                 })?;
                 guard.take_valid_challenge(challenge, principal_id, replace)?;
             }
-            check_capture_busy()?;
             let snap = rpc
                 .clock_sync(unix_time_ms, replace)
                 .map_err(map_clock_rpc_error)?;
@@ -794,15 +855,19 @@ impl ClockStateService {
             }));
         }
 
+        check_capture_busy()?;
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| ApiError::internal("clock_poisoned", "clock state mutex poisoned"))?;
         guard.take_valid_challenge(challenge, principal_id, replace)?;
-        check_capture_busy()?;
 
-        let current_source = self.local_source(&guard);
-        let applied = if !current_source.is_synchronized() || replace {
+        // API-08: Never overwrite an NTP-disciplined clock with a client timestamp, even when
+        // `replace == true`.
+        let current_source = self.local_source_with_ntp_probe(&guard, &ntp_probe);
+        let applied = if current_source != ClockSyncSource::Ntp
+            && (!current_source.is_synchronized() || replace)
+        {
             let sys_now = now_unix_ms() as i128;
             guard.offset_ms = (i128::from(unix_time_ms) - sys_now)
                 .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
@@ -815,16 +880,21 @@ impl ClockStateService {
         } else {
             false
         };
-        let final_source = self.local_source(&guard);
+        let final_source = self.local_source_with_ntp_probe(&guard, &ntp_probe);
         let age_seconds = if applied {
             Some(0)
         } else {
             guard.age_seconds()
         };
+        let current_unix_ms = if final_source == ClockSyncSource::Ntp {
+            now_unix_ms()
+        } else {
+            guard.current_unix_ms()
+        };
         Ok(json!({
             "schema": "miro-ego.clock-status.v1",
             "source": final_source.as_str(),
-            "unix_time_ms": guard.current_unix_ms(),
+            "unix_time_ms": current_unix_ms,
             "challenge": Value::Null,
             "expires_in_ms": 0,
             "applied": applied,
@@ -1306,6 +1376,73 @@ mod tests {
         let st_fb = svc_no_dir.status_blocking("p1", false).unwrap();
         assert_eq!(st_fb["source"], "client");
         assert_eq!(st_fb["synchronized_at_ms"], 1_766_200_000_000_u64);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clock_sync_enforces_exclusive_network_operation_lock_and_preserves_ntp() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-cli-clock-api08-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let svc = ClockStateService::new(Some(root.clone()), None, None, true);
+        let inspect = svc.status_blocking("op-1", true).unwrap();
+        let challenge = inspect["challenge"].as_str().unwrap().to_owned();
+
+        // 1. Hold shared `network-operation.lock` (`LOCK_SH`, simulating active capture) ->
+        //    `sync_blocking` MUST fail closed with 409 `capture_active` WITHOUT burning challenge!
+        let shared_lock = acquire_network_operation_lock(&root, LockMode::Shared, true).unwrap();
+        let err = svc
+            .sync_blocking_with_ntp_probe(
+                "op-1",
+                &challenge,
+                1_766_500_000_000,
+                true,
+                || Ok(()),
+                || false,
+            )
+            .unwrap_err();
+        assert_eq!(err.status_code, 409);
+        assert_eq!(err.code, "capture_active");
+        drop(shared_lock);
+
+        // 2. With kernel NTP synchronized (`ntp_probe == true`), even `replace = true` MUST NOT
+        //    overwrite `ClockSyncSource::Ntp` with `Client` (`applied == false`, `source == "ntp"`).
+        let ntp_res = svc
+            .sync_blocking_with_ntp_probe(
+                "op-1",
+                &challenge,
+                1_766_500_000_000,
+                true,
+                || Ok(()),
+                || true,
+            )
+            .unwrap();
+        assert_eq!(ntp_res["source"], "ntp");
+        assert_eq!(ntp_res["applied"], false);
+
+        // 3. When kernel NTP is unsynchronized (`ntp_probe == false`), client sync applies cleanly.
+        let inspect2 = svc.status_blocking("op-1", true).unwrap();
+        let ch2 = inspect2["challenge"].as_str().unwrap().to_owned();
+        let cli_res = svc
+            .sync_blocking_with_ntp_probe(
+                "op-1",
+                &ch2,
+                1_766_500_000_000,
+                false,
+                || Ok(()),
+                || false,
+            )
+            .unwrap();
+        assert_eq!(cli_res["source"], "client");
+        assert_eq!(cli_res["applied"], true);
 
         fs::remove_dir_all(root).unwrap();
     }

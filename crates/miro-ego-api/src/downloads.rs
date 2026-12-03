@@ -22,15 +22,18 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedRwLockReadGuard, OwnedSemaphorePermit, watch};
 
 pub const DEFAULT_LOG_ETAG_CACHE_CAPACITY: usize = 256;
+pub const DEFAULT_MAX_IN_FLIGHT_DELETES: usize = 16;
 const PAGE_BYTES: u64 = 4096;
 const DELETE_REPLAY_CACHE_CAPACITY: usize = 512;
 const DELETE_REPLAY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const DOWNLOAD_CHANNEL_DEPTH: usize = 4;
+const DOWNLOAD_BUFFER_POOL_SLOTS: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LogEtagCacheKey {
@@ -141,17 +144,18 @@ fn default_log_etag_cache() -> &'static LogEtagCache {
 
 #[derive(Debug, Clone)]
 struct CompletedDeleteReplay {
-    canonical_body: Vec<u8>,
+    canonical_body: Arc<[u8]>,
     outcome: CommandOutcome,
     expires_at: Instant,
 }
 
 struct InFlightDelete {
-    canonical_body: Vec<u8>,
+    canonical_body: Arc<[u8]>,
     rx: watch::Receiver<Option<ApiResult<CommandOutcome>>>,
 }
 
 struct ArtifactDeleteGateInner {
+    max_in_flight_deletes: usize,
     active_downloads: HashMap<String, usize>,
     deleting_sessions: HashSet<String>,
     completed_replays: HashMap<(String, String), CompletedDeleteReplay>,
@@ -208,7 +212,7 @@ pub(crate) enum DeleteBeginResult {
 pub(crate) struct DeleteExecutionGuard {
     gate: Arc<ArtifactDeleteGate>,
     idem_key: (String, String),
-    canonical_body: Vec<u8>,
+    canonical_body: Arc<[u8]>,
     target_sids: Vec<String>,
     cache_completed: bool,
     tx: Option<watch::Sender<Option<ApiResult<CommandOutcome>>>>,
@@ -268,8 +272,13 @@ impl Drop for DeleteExecutionGuard {
 
 impl ArtifactDeleteGate {
     pub fn new() -> Self {
+        Self::with_max_in_flight(DEFAULT_MAX_IN_FLIGHT_DELETES)
+    }
+
+    pub fn with_max_in_flight(max_in_flight_deletes: usize) -> Self {
         Self {
             inner: Mutex::new(ArtifactDeleteGateInner {
+                max_in_flight_deletes: max_in_flight_deletes.max(1),
                 active_downloads: HashMap::new(),
                 deleting_sessions: HashSet::new(),
                 completed_replays: HashMap::new(),
@@ -327,7 +336,7 @@ impl ArtifactDeleteGate {
         prune_expired_replays(&mut guard);
         let key = (principal_id.to_owned(), idempotency_key.to_owned());
         if consult_completed_cache && let Some(done) = guard.completed_replays.get(&key) {
-            if done.canonical_body == canonical_body {
+            if done.canonical_body.as_ref() == canonical_body {
                 let mut replayed = done.outcome.clone();
                 replayed.replayed = true;
                 return Ok(DeleteReplayLookup::Replay(replayed));
@@ -339,7 +348,7 @@ impl ArtifactDeleteGate {
             .with_error_code_header());
         }
         if let Some(inflight) = guard.in_flight_deletes.get(&key) {
-            if inflight.canonical_body == canonical_body {
+            if inflight.canonical_body.as_ref() == canonical_body {
                 return Ok(DeleteReplayLookup::Coalesce(inflight.rx.clone()));
             }
             return Err(ApiError::conflict(
@@ -365,7 +374,7 @@ impl ArtifactDeleteGate {
         prune_expired_replays(&mut guard);
         let key = (principal_id.to_owned(), idempotency_key.to_owned());
         if cache_completed && let Some(done) = guard.completed_replays.get(&key) {
-            if done.canonical_body == canonical_body {
+            if done.canonical_body.as_ref() == canonical_body.as_slice() {
                 let mut replayed = done.outcome.clone();
                 replayed.replayed = true;
                 return Ok(DeleteBeginResult::Replay(replayed));
@@ -377,13 +386,22 @@ impl ArtifactDeleteGate {
             .with_error_code_header());
         }
         if let Some(inflight) = guard.in_flight_deletes.get(&key) {
-            if inflight.canonical_body == canonical_body {
+            if inflight.canonical_body.as_ref() == canonical_body.as_slice() {
                 return Ok(DeleteBeginResult::Coalesce(inflight.rx.clone()));
             }
             return Err(ApiError::conflict(
                 "idempotency_conflict",
                 "Idempotency-Key reused with different request payload",
             )
+            .with_error_code_header());
+        }
+
+        if guard.in_flight_deletes.len() >= guard.max_in_flight_deletes {
+            return Err(ApiError::service_unavailable(
+                "delete_capacity_exhausted",
+                "too many concurrent session deletions in flight; retry later",
+            )
+            .with_header("Retry-After", "1")
             .with_error_code_header());
         }
 
@@ -411,11 +429,12 @@ impl ArtifactDeleteGate {
         for sid in target_sids {
             guard.deleting_sessions.insert(sid.clone());
         }
+        let shared_body: Arc<[u8]> = Arc::from(canonical_body);
         let (tx, rx) = watch::channel(None);
         guard.in_flight_deletes.insert(
             key.clone(),
             InFlightDelete {
-                canonical_body: canonical_body.clone(),
+                canonical_body: Arc::clone(&shared_body),
                 rx: rx.clone(),
             },
         );
@@ -423,7 +442,7 @@ impl ArtifactDeleteGate {
             DeleteExecutionGuard {
                 gate: Arc::clone(self),
                 idem_key: key,
-                canonical_body,
+                canonical_body: shared_body,
                 target_sids: target_sids.to_vec(),
                 cache_completed,
                 tx: Some(tx),
@@ -764,7 +783,13 @@ fn stream_download_body_inner(
             axum::body::Body::from_stream(DownloadByteStream(rx))
         }
         DownloadSource::File(file) => {
-            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(4);
+            let (tx, rx) =
+                tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(DOWNLOAD_CHANNEL_DEPTH);
+            let pool_slots = length
+                .div_ceil(chunk_size as u64)
+                .min(DOWNLOAD_BUFFER_POOL_SLOTS as u64)
+                .max(1) as usize;
+            let buf_cap = length.min(chunk_size as u64) as usize;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let _delete_lease = delete_lease;
@@ -775,6 +800,8 @@ fn stream_download_body_inner(
                 if let (Ok(off_i64), Ok(len_i64)) = (i64::try_from(offset), i64::try_from(length)) {
                     let _ = fadvise_sequential(file.as_raw_fd(), off_i64, len_i64);
                 }
+                let pool = Arc::new(DownloadBufferPool::new(pool_slots));
+                let mut allocated_buffers: usize = 0;
                 let mut cursor = offset;
                 let mut remaining = length;
                 let mut evicted_until = offset.div_ceil(PAGE_BYTES).saturating_mul(PAGE_BYTES);
@@ -793,7 +820,18 @@ fn stream_download_body_inner(
                             return;
                         }
                     };
-                    let mut buf = vec![0_u8; want];
+                    let Some(mut buf) = acquire_recycled_buffer(
+                        &pool,
+                        &mut allocated_buffers,
+                        pool_slots,
+                        buf_cap,
+                        &tx,
+                    ) else {
+                        return;
+                    };
+                    if buf.len() < want {
+                        buf.resize(want, 0);
+                    }
                     let mut filled = 0;
                     while filled < want {
                         let Some(cur_off) = libc::off_t::try_from(filled)
@@ -822,7 +860,6 @@ fn stream_download_body_inner(
                         )));
                         return;
                     }
-                    buf.truncate(filled);
                     let n = filled as u64;
                     let new_cursor = cursor.saturating_add(n);
                     let next_remaining = remaining.saturating_sub(n);
@@ -835,13 +872,83 @@ fn stream_download_body_inner(
                     }
                     cursor = new_cursor;
                     remaining = next_remaining;
-                    if tx.blocking_send(Ok(Bytes::from(buf))).is_err() {
+                    let chunk = Bytes::from_owner(RecycledDownloadBuf {
+                        buf: Some(buf),
+                        len: filled,
+                        pool: Arc::clone(&pool),
+                    });
+                    if tx.blocking_send(Ok(chunk)).is_err() {
                         return;
                     }
                 }
             });
             axum::body::Body::from_stream(DownloadByteStream(rx))
         }
+    }
+}
+
+struct DownloadBufferPool {
+    free: Mutex<Vec<Vec<u8>>>,
+    available: Condvar,
+}
+
+impl DownloadBufferPool {
+    fn new(capacity: usize) -> Self {
+        Self {
+            free: Mutex::new(Vec::with_capacity(capacity)),
+            available: Condvar::new(),
+        }
+    }
+}
+
+struct RecycledDownloadBuf {
+    buf: Option<Vec<u8>>,
+    len: usize,
+    pool: Arc<DownloadBufferPool>,
+}
+
+impl AsRef<[u8]> for RecycledDownloadBuf {
+    fn as_ref(&self) -> &[u8] {
+        self.buf.as_deref().map_or(&[], |v| &v[..self.len])
+    }
+}
+
+impl Drop for RecycledDownloadBuf {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take()
+            && let Ok(mut guard) = self.pool.free.lock()
+        {
+            guard.push(buf);
+            self.pool.available.notify_one();
+        }
+    }
+}
+
+fn acquire_recycled_buffer(
+    pool: &DownloadBufferPool,
+    allocated: &mut usize,
+    max_slots: usize,
+    buf_cap: usize,
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>,
+) -> Option<Vec<u8>> {
+    loop {
+        if tx.is_closed() {
+            return None;
+        }
+        let mut guard = pool.free.lock().ok()?;
+        if let Some(buf) = guard.pop() {
+            return Some(buf);
+        }
+        if *allocated < max_slots {
+            *allocated += 1;
+            drop(guard);
+            return Some(vec![0_u8; buf_cap]);
+        }
+        let (next_guard, _) = pool
+            .available
+            .wait_timeout(guard, Duration::from_millis(20))
+            .ok()?;
+        drop(next_guard);
     }
 }
 
@@ -1024,6 +1131,7 @@ fn map_log_open_error(err: io::Error, _name: &str) -> ApiError {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::sync::Semaphore;
 
     #[test]
     fn sha256_fd_rejects_mid_read_file_truncation_with_503_storage_unavailable() {
@@ -1170,5 +1278,119 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(cache.misses(), 2, "new inode must miss ETag cache");
         assert_ne!(rep1.etag, rep2.etag);
+    }
+
+    #[test]
+    fn artifact_delete_gate_caps_inflight_deletes_with_503_retry_after() {
+        let gate = Arc::new(ArtifactDeleteGate::with_max_in_flight(1));
+        let first = gate
+            .try_begin_delete(
+                "op-1",
+                "del-key-1",
+                b"body-1".to_vec(),
+                &["sess-a".to_owned()],
+                true,
+            )
+            .unwrap();
+        let DeleteBeginResult::Execute(guard, _rx) = first else {
+            panic!("expected DeleteBeginResult::Execute");
+        };
+
+        let err = gate
+            .try_begin_delete(
+                "op-1",
+                "del-key-2",
+                b"body-2".to_vec(),
+                &["sess-b".to_owned()],
+                true,
+            )
+            .err()
+            .expect("second concurrent delete must fail with 503 when capacity=1");
+        assert_eq!(err.status_code, 503);
+        assert_eq!(err.code, "delete_capacity_exhausted");
+        assert!(
+            err.headers
+                .iter()
+                .flat_map(|v| v.iter())
+                .any(|(k, v)| k.eq_ignore_ascii_case("Retry-After") && v == "1")
+        );
+
+        // Follower of the already in-flight key still coalesces cleanly even while full.
+        let coalesce = gate
+            .try_begin_delete(
+                "op-1",
+                "del-key-1",
+                b"body-1".to_vec(),
+                &["sess-a".to_owned()],
+                true,
+            )
+            .unwrap();
+        assert!(matches!(coalesce, DeleteBeginResult::Coalesce(_)));
+
+        // Completing the first delete frees capacity for the next key.
+        guard.finish(&Ok(CommandOutcome {
+            status_code: 200,
+            body: Some(serde_json::json!({"deleted_session_ids": ["sess-a"]})),
+            replayed: false,
+        }));
+        let second = gate
+            .try_begin_delete(
+                "op-1",
+                "del-key-2",
+                b"body-2".to_vec(),
+                &["sess-b".to_owned()],
+                true,
+            )
+            .unwrap();
+        assert!(matches!(second, DeleteBeginResult::Execute(_, _)));
+    }
+
+    #[tokio::test]
+    async fn stream_download_body_recycles_file_chunk_buffers_and_preserves_bytes() {
+        use futures_util::StreamExt;
+        use std::collections::HashSet;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "miro-ego-dl-pool-{}-{unique}.bin",
+            std::process::id()
+        ));
+        // 10 chunks of 256 KiB = 2.5 MiB (> DOWNLOAD_BUFFER_POOL_SLOTS=6 so buffers must recycle).
+        let chunk_bytes = 256 * 1024;
+        let total_len = chunk_bytes * 10;
+        let expected: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &expected).unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.acquire_owned().await.unwrap();
+        let body = stream_download_body(
+            DownloadSource::File(file),
+            0,
+            total_len as u64,
+            chunk_bytes,
+            permit,
+        );
+        let mut stream = body.into_data_stream();
+        let mut collected = Vec::with_capacity(total_len);
+        let mut unique_ptrs = HashSet::new();
+        let mut chunk_count = 0usize;
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.unwrap();
+            unique_ptrs.insert(bytes.as_ptr() as usize);
+            collected.extend_from_slice(&bytes);
+            chunk_count += 1;
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(collected, expected);
+        assert_eq!(chunk_count, 10);
+        assert!(
+            unique_ptrs.len() <= DOWNLOAD_BUFFER_POOL_SLOTS,
+            "expected recycled buffers <= {DOWNLOAD_BUFFER_POOL_SLOTS}, got {} distinct pointers across {chunk_count} chunks",
+            unique_ptrs.len()
+        );
     }
 }

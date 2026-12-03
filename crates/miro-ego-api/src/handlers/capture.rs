@@ -25,11 +25,14 @@ pub async fn get_capture_status(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    if let Err(resp) = ctx.authorize_read(&state, &headers, "getCaptureStatus", None) {
+    if let Err(resp) = ctx
+        .authorize_read(&state, &headers, "getCaptureStatus", None)
+        .await
+    {
         return *resp;
     }
-    match state.backend.capture_status().await {
-        Ok(body) => ctx.json_response(StatusCode::OK, &body, &[]),
+    match state.backend.capture_status_json().await {
+        Ok(payload) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
         Err(err) => ctx.error_response(err),
     }
 }
@@ -41,11 +44,14 @@ pub async fn get_capture_readiness(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    if let Err(resp) = ctx.authorize_read(&state, &headers, "getCaptureReadiness", None) {
+    if let Err(resp) = ctx
+        .authorize_read(&state, &headers, "getCaptureReadiness", None)
+        .await
+    {
         return *resp;
     }
-    match state.backend.capture_readiness().await {
-        Ok(body) => ctx.json_response(StatusCode::OK, &body, &[]),
+    match state.backend.capture_readiness_json().await {
+        Ok(payload) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
         Err(err) => ctx.error_response(err),
     }
 }
@@ -57,11 +63,14 @@ pub async fn get_safe_swap(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    if let Err(resp) = ctx.authorize_read(&state, &headers, "getCurrentSafeSwapReceipt", None) {
+    if let Err(resp) = ctx
+        .authorize_read(&state, &headers, "getCurrentSafeSwapReceipt", None)
+        .await
+    {
         return *resp;
     }
-    match state.backend.capture_safe_swap().await {
-        Ok(Some(body)) => ctx.json_response(StatusCode::OK, &body, &[]),
+    match state.backend.capture_safe_swap_json().await {
+        Ok(Some(payload)) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
         Ok(None) => ctx.error_response(ApiError::not_found(
             "no current safe-swap handoff receipt exists",
         )),
@@ -76,11 +85,14 @@ pub async fn get_capture_timer(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    if let Err(resp) = ctx.authorize_read(&state, &headers, "getCaptureTimer", None) {
+    if let Err(resp) = ctx
+        .authorize_read(&state, &headers, "getCaptureTimer", None)
+        .await
+    {
         return *resp;
     }
-    match state.backend.capture_timer().await {
-        Ok(body) => ctx.json_response(StatusCode::OK, &body, &[]),
+    match state.backend.capture_timer_json().await {
+        Ok(payload) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
         Err(err) => ctx.error_response(err),
     }
 }
@@ -92,7 +104,10 @@ pub async fn set_capture_timer(
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let principal = match ctx.authorize_write_headers(&state, &parts.headers, "setCaptureTimer") {
+    let principal = match ctx
+        .authorize_write_headers(&state, &parts.headers, "setCaptureTimer")
+        .await
+    {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -105,18 +120,23 @@ pub async fn set_capture_timer(
     {
         Ok(v) => v,
         Err(err) => {
-            ctx.audit(&state, "setCaptureTimer", None, &err.code, Some(&principal));
+            ctx.audit(&state, "setCaptureTimer", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
     let (enabled, duration_seconds) = match validate_timer_set_body(&json) {
         Ok(v) => v,
         Err(err) => {
-            ctx.audit(&state, "setCaptureTimer", None, &err.code, Some(&principal));
+            ctx.audit(&state, "setCaptureTimer", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
-    if let Err(resp) = ctx.record_allowed(&state, "setCaptureTimer", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "setCaptureTimer", None, &principal)
+        .await
+    {
         return *resp;
     }
     match state
@@ -163,11 +183,13 @@ pub async fn start_capture(
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let (principal, key) =
-        match ctx.authorize_command_headers(&state, &parts.headers, "startCapture") {
-            Ok(v) => v,
-            Err(resp) => return *resp,
-        };
+    let (principal, key) = match ctx
+        .authorize_command_headers(&state, &parts.headers, "startCapture")
+        .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
     let (json, canonical) = match read_strict_json_object_with_timeout(
         &parts.headers,
         body,
@@ -177,15 +199,20 @@ pub async fn start_capture(
     {
         Ok(v) => v,
         Err(err) => {
-            ctx.audit(&state, "startCapture", None, &err.code, Some(&principal));
+            ctx.audit(&state, "startCapture", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
     if let Err(err) = validate_capture_start_body(&json) {
-        ctx.audit(&state, "startCapture", None, &err.code, Some(&principal));
+        ctx.audit(&state, "startCapture", None, &err.code, Some(&principal))
+            .await;
         return ctx.error_response(err);
     }
-    if let Err(resp) = ctx.record_allowed(&state, "startCapture", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "startCapture", None, &principal)
+        .await
+    {
         return *resp;
     }
     let principal_id = principal.principal_id().to_owned();
@@ -336,7 +363,10 @@ async fn handle_pause_resume(
     };
     let (parts, body) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let (principal, key) = match ctx.authorize_command_headers(&state, &parts.headers, op_id) {
+    let (principal, key) = match ctx
+        .authorize_command_headers(&state, &parts.headers, op_id)
+        .await
+    {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
@@ -349,7 +379,8 @@ async fn handle_pause_resume(
     {
         Ok(v) => v,
         Err(err) => {
-            ctx.audit(&state, op_id, None, &err.code, Some(&principal));
+            ctx.audit(&state, op_id, None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
@@ -358,10 +389,11 @@ async fn handle_pause_resume(
     });
     if !valid_body {
         let err = ApiError::bad_request(format!("request must have only schema={expected_schema}"));
-        ctx.audit(&state, op_id, None, &err.code, Some(&principal));
+        ctx.audit(&state, op_id, None, &err.code, Some(&principal))
+            .await;
         return ctx.error_response(err);
     }
-    if let Err(resp) = ctx.record_allowed(&state, op_id, None, &principal) {
+    if let Err(resp) = ctx.record_allowed(&state, op_id, None, &principal).await {
         return *resp;
     }
     let principal_id = principal.principal_id().to_owned();
@@ -434,11 +466,13 @@ pub async fn stop_capture(
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let (principal, key) =
-        match ctx.authorize_command_headers(&state, &parts.headers, "stopCapture") {
-            Ok(v) => v,
-            Err(resp) => return *resp,
-        };
+    let (principal, key) = match ctx
+        .authorize_command_headers(&state, &parts.headers, "stopCapture")
+        .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
     let (json, canonical) = match read_strict_json_object_with_timeout(
         &parts.headers,
         body,
@@ -448,15 +482,20 @@ pub async fn stop_capture(
     {
         Ok(v) => v,
         Err(err) => {
-            ctx.audit(&state, "stopCapture", None, &err.code, Some(&principal));
+            ctx.audit(&state, "stopCapture", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
     if let Err(err) = validate_capture_stop_body(&json) {
-        ctx.audit(&state, "stopCapture", None, &err.code, Some(&principal));
+        ctx.audit(&state, "stopCapture", None, &err.code, Some(&principal))
+            .await;
         return ctx.error_response(err);
     }
-    if let Err(resp) = ctx.record_allowed(&state, "stopCapture", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "stopCapture", None, &principal)
+        .await
+    {
         return *resp;
     }
     let principal_id = principal.principal_id().to_owned();
@@ -537,11 +576,14 @@ pub async fn get_camera_focus(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    if let Err(resp) = ctx.authorize_read(&state, &headers, "getCameraFocus", None) {
+    if let Err(resp) = ctx
+        .authorize_read(&state, &headers, "getCameraFocus", None)
+        .await
+    {
         return *resp;
     }
-    match state.backend.camera_focus().await {
-        Ok(Some(body)) => ctx.json_response(StatusCode::OK, &body, &[]),
+    match state.backend.camera_focus_json().await {
+        Ok(Some(payload)) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
         Ok(None) => ctx.error_response(ApiError::camera_focus_unsupported()),
         Err(err) => ctx.error_response(err),
     }
@@ -554,11 +596,13 @@ pub async fn set_camera_focus(
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let (principal, key) =
-        match ctx.authorize_command_headers(&state, &parts.headers, "setCameraFocus") {
-            Ok(v) => v,
-            Err(resp) => return *resp,
-        };
+    let (principal, key) = match ctx
+        .authorize_command_headers(&state, &parts.headers, "setCameraFocus")
+        .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
     let (json, canonical) = match read_strict_json_object_with_timeout(
         &parts.headers,
         body,
@@ -568,15 +612,20 @@ pub async fn set_camera_focus(
     {
         Ok(v) => v,
         Err(err) => {
-            ctx.audit(&state, "setCameraFocus", None, &err.code, Some(&principal));
+            ctx.audit(&state, "setCameraFocus", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
     if let Err(err) = validate_camera_focus_body(&json) {
-        ctx.audit(&state, "setCameraFocus", None, &err.code, Some(&principal));
+        ctx.audit(&state, "setCameraFocus", None, &err.code, Some(&principal))
+            .await;
         return ctx.error_response(err);
     }
-    if let Err(resp) = ctx.record_allowed(&state, "setCameraFocus", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "setCameraFocus", None, &principal)
+        .await
+    {
         return *resp;
     }
     let principal_id = principal.principal_id().to_owned();
@@ -674,11 +723,13 @@ pub async fn stream_capture_events(
 ) -> Response<Body> {
     let (parts, _) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let principal =
-        match ctx.authorize_read_headers(&state, &parts.headers, "streamCaptureEvents", None) {
-            Ok(p) => p,
-            Err(resp) => return *resp,
-        };
+    let principal = match ctx
+        .authorize_read_headers(&state, &parts.headers, "streamCaptureEvents", None)
+        .await
+    {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
     if parts.uri.query().is_some_and(|q| !q.is_empty()) {
         ctx.audit(
             &state,
@@ -686,7 +737,8 @@ pub async fn stream_capture_events(
             None,
             "invalid_request",
             Some(&principal),
-        );
+        )
+        .await;
         return ctx.error_response(ApiError::bad_request(
             "SSE endpoint does not accept query parameters",
         ));
@@ -699,7 +751,8 @@ pub async fn stream_capture_events(
                 None,
                 "invalid_request",
                 Some(&principal),
-            );
+            )
+            .await;
             return ctx.error_response(ApiError::bad_request("Last-Event-ID may appear only once"));
         }
         HeaderExtract::Missing => None,
@@ -712,12 +765,16 @@ pub async fn stream_capture_events(
                     None,
                     &err.code,
                     Some(&principal),
-                );
+                )
+                .await;
                 return ctx.error_response(err);
             }
         },
     };
-    if let Err(resp) = ctx.record_allowed(&state, "streamCaptureEvents", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "streamCaptureEvents", None, &principal)
+        .await
+    {
         return *resp;
     }
     let Ok(permit) = Arc::clone(&state.sse_semaphore).try_acquire_owned() else {
@@ -781,14 +838,18 @@ pub async fn get_preview(
 ) -> Response<Body> {
     let (parts, _) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let principal = match ctx.authorize_read_headers(&state, &parts.headers, "getPreview", None) {
+    let principal = match ctx
+        .authorize_read_headers(&state, &parts.headers, "getPreview", None)
+        .await
+    {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
     let query = match parse_strict_query(&parts.uri) {
         Ok(q) => q,
         Err(err) => {
-            ctx.audit(&state, "getPreview", None, &err.code, Some(&principal));
+            ctx.audit(&state, "getPreview", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
@@ -801,7 +862,8 @@ pub async fn get_preview(
                 None,
                 "invalid_request",
                 Some(&principal),
-            );
+            )
+            .await;
             return ctx.error_response(ApiError::bad_request(
                 "unexpected query parameter on /preview",
             ));
@@ -814,12 +876,16 @@ pub async fn get_preview(
                 None,
                 "invalid_request",
                 Some(&principal),
-            );
+            )
+            .await;
             return ctx.error_response(ApiError::bad_request("fps must be a positive integer"));
         };
         fps = Some(valid_fps);
     }
-    if let Err(resp) = ctx.record_allowed(&state, "getPreview", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "getPreview", None, &principal)
+        .await
+    {
         return *resp;
     }
 
@@ -887,7 +953,9 @@ pub async fn get_preview_h264(
 ) -> Response<Body> {
     let (parts, _) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let principal = match ctx.authorize_read_headers(&state, &parts.headers, "getPreviewH264", None)
+    let principal = match ctx
+        .authorize_read_headers(&state, &parts.headers, "getPreviewH264", None)
+        .await
     {
         Ok(p) => p,
         Err(resp) => return *resp,
@@ -895,7 +963,8 @@ pub async fn get_preview_h264(
     let query = match parse_strict_query(&parts.uri) {
         Ok(q) => q,
         Err(err) => {
-            ctx.audit(&state, "getPreviewH264", None, &err.code, Some(&principal));
+            ctx.audit(&state, "getPreviewH264", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
@@ -911,7 +980,8 @@ pub async fn get_preview_h264(
                         None,
                         "invalid_request",
                         Some(&principal),
-                    );
+                    )
+                    .await;
                     return ctx
                         .error_response(ApiError::bad_request("fps must be an integer in 1..=60"));
                 };
@@ -926,7 +996,8 @@ pub async fn get_preview_h264(
                         None,
                         "invalid_request",
                         Some(&principal),
-                    );
+                    )
+                    .await;
                     return ctx.error_response(ApiError::bad_request(
                         "bitrate_kbps must be an integer in 256..=16000",
                     ));
@@ -940,14 +1011,18 @@ pub async fn get_preview_h264(
                     None,
                     "invalid_request",
                     Some(&principal),
-                );
+                )
+                .await;
                 return ctx.error_response(ApiError::bad_request(
                     "unexpected query parameter on /preview/h264",
                 ));
             }
         }
     }
-    if let Err(resp) = ctx.record_allowed(&state, "getPreviewH264", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "getPreviewH264", None, &principal)
+        .await
+    {
         return *resp;
     }
 

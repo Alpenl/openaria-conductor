@@ -3,7 +3,9 @@
 use crate::backend::ListLogsQuery;
 use crate::downloads::{resolve_range_selection, stream_download_body_with_guard};
 use crate::error::ApiError;
-use crate::handlers::{DownloadResponseMeta, build_download_response, parse_strict_query};
+use crate::handlers::{
+    DownloadResponseMeta, build_download_response, parse_strict_query, run_with_pinned_permit,
+};
 use crate::middleware::{GatewayState, HeaderExtract, RequestCtx, single_header};
 use crate::range::{is_valid_log_name, is_valid_log_prefix};
 use axum::body::Body;
@@ -19,14 +21,18 @@ pub async fn list_logs(
 ) -> Response<Body> {
     let (parts, _) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let principal = match ctx.authorize_read_headers(&state, &parts.headers, "listLogs", None) {
+    let principal = match ctx
+        .authorize_read_headers(&state, &parts.headers, "listLogs", None)
+        .await
+    {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
     let query = match parse_strict_query(&parts.uri) {
         Ok(q) => q,
         Err(err) => {
-            ctx.audit(&state, "listLogs", None, &err.code, Some(&principal));
+            ctx.audit(&state, "listLogs", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
@@ -42,7 +48,8 @@ pub async fn list_logs(
                         None,
                         "invalid_request",
                         Some(&principal),
-                    );
+                    )
+                    .await;
                     return ctx.error_response(ApiError::bad_request(
                         "invalid diagnostic log prefix filter",
                     ));
@@ -58,7 +65,8 @@ pub async fn list_logs(
                         None,
                         "invalid_request",
                         Some(&principal),
-                    );
+                    )
+                    .await;
                     return ctx.error_response(ApiError::bad_request(
                         "limit must be an integer in 1..=500",
                     ));
@@ -72,21 +80,25 @@ pub async fn list_logs(
                     None,
                     "invalid_request",
                     Some(&principal),
-                );
+                )
+                .await;
                 return ctx
                     .error_response(ApiError::bad_request("unexpected query parameter on /logs"));
             }
         }
     }
-    if let Err(resp) = ctx.record_allowed(&state, "listLogs", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "listLogs", None, &principal)
+        .await
+    {
         return *resp;
     }
     match state
         .backend
-        .list_logs(ListLogsQuery { prefix, limit })
+        .list_logs_json(ListLogsQuery { prefix, limit })
         .await
     {
-        Ok(body) => ctx.json_response(StatusCode::OK, &body, &[]),
+        Ok(payload) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
         Err(err) => ctx.error_response(err),
     }
 }
@@ -101,7 +113,10 @@ pub async fn get_log_file(
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
 
     // Authenticate BEFORE inspecting path syntax or UTF-8 decoding so unauthenticated Customer callers fail closed with 401.
-    let principal = match ctx.authenticate_for_operation(&state, &parts.headers, "getLogFile") {
+    let principal = match ctx
+        .authenticate_for_operation(&state, &parts.headers, "getLogFile")
+        .await
+    {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -113,7 +128,8 @@ pub async fn get_log_file(
             None,
             "invalid_request",
             Some(&principal),
-        );
+        )
+        .await;
         return ctx.error_response(ApiError::bad_request(
             "invalid diagnostic log path; traversal, percent-encoding, and hidden files are forbidden",
         ));
@@ -137,14 +153,16 @@ pub async fn get_log_file(
             None,
             "invalid_request",
             Some(&principal),
-        );
+        )
+        .await;
         return ctx.error_response(ApiError::bad_request(
             "invalid diagnostic log path; traversal, percent-encoding, and hidden files are forbidden",
         ));
     };
 
-    if let Err(resp) =
-        ctx.authorize_resource_read(&state, &principal, "getLogFile", Some(&canonical_name))
+    if let Err(resp) = ctx
+        .authorize_resource_read(&state, &principal, "getLogFile", Some(&canonical_name))
+        .await
     {
         return *resp;
     }
@@ -153,8 +171,13 @@ pub async fn get_log_file(
         return ctx.error_response(ApiError::download_capacity_exhausted());
     };
 
-    let representation = match state.backend.open_log_file(&canonical_name).await {
-        Ok(repr) => repr,
+    let backend = Arc::clone(&state.backend);
+    let (permit, representation) = match run_with_pinned_permit(permit, async move {
+        backend.open_log_file(&canonical_name).await
+    })
+    .await
+    {
+        Ok(pair) => pair,
         Err(err) => return ctx.error_response(err),
     };
 

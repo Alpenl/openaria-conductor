@@ -333,7 +333,7 @@ fn attach_options_and_405(
     router
         .options(
             move |State(state): State<Arc<GatewayState>>, headers: HeaderMap| async move {
-                handle_options_preflight(&state, &headers, allow_methods, headers_for_method)
+                handle_options_preflight(&state, &headers, allow_methods, headers_for_method).await
             },
         )
         .fallback(
@@ -715,12 +715,15 @@ async fn static_asset_or_not_found(
             Method::GET | Method::HEAD => {
                 device::serve_web_asset(state, method, headers, asset_name).await
             }
-            Method::OPTIONS => handle_options_preflight(
-                &state,
-                &headers,
-                &["GET", "HEAD", "OPTIONS"],
-                get_only_headers,
-            ),
+            Method::OPTIONS => {
+                handle_options_preflight(
+                    &state,
+                    &headers,
+                    &["GET", "HEAD", "OPTIONS"],
+                    get_only_headers,
+                )
+                .await
+            }
             _ => {
                 let ctx = RequestCtx::new_with_state(&method, &headers, &state);
                 ctx.error_response(ApiError::method_not_allowed("GET, HEAD, OPTIONS"))

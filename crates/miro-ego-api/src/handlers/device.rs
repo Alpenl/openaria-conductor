@@ -2,7 +2,9 @@
 
 use crate::backend::IdempotentCommand;
 use crate::error::ApiError;
-use crate::handlers::{is_lower_hex_exact, parse_strict_query, truncate_untrusted_field};
+use crate::handlers::{
+    is_lower_hex_exact, parse_strict_query, run_with_pinned_permit, truncate_untrusted_field,
+};
 use crate::middleware::{GatewayState, RequestCtx, read_strict_json_object_with_timeout};
 use axum::body::Body;
 use axum::extract::State;
@@ -17,7 +19,29 @@ pub const WEB_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; base-uri 'non
 const CLOCK_MIN_MS: u64 = 1_704_067_200_000;
 const CLOCK_MAX_MS: u64 = 4_102_444_799_999;
 
+/// RFC 9110 §13.1.2 `If-None-Match` weak comparison against a quoted strong `ETag`.
+fn if_none_match_matches(headers: &HeaderMap, asset_etag: &str) -> bool {
+    let target = asset_etag.trim();
+    for raw in headers.get_all(header::IF_NONE_MATCH) {
+        let Ok(text) = raw.to_str() else {
+            continue;
+        };
+        for candidate in text.split(',') {
+            let token = candidate.trim();
+            if token == "*" {
+                return true;
+            }
+            let normalized = token.strip_prefix("W/").unwrap_or(token).trim();
+            if normalized == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Serve an immutable embedded web console asset (`/` -> `index.html`, `/<asset>`).
+/// Supports RFC 9110 `If-None-Match` (`304 Not Modified`) with `Cache-Control: no-cache`.
 pub async fn serve_web_asset(
     state: Arc<GatewayState>,
     method: Method,
@@ -28,12 +52,30 @@ pub async fn serve_web_asset(
     let Some(asset) = state.backend.get_web_asset(asset_name) else {
         return ctx.error_response(ApiError::not_found("resource not found"));
     };
+    if if_none_match_matches(&headers, &asset.etag) {
+        let mut builder = Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, asset.etag.as_str())
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header("Content-Security-Policy", WEB_CONTENT_SECURITY_POLICY)
+            .header("Cross-Origin-Resource-Policy", "same-origin")
+            .header("Referrer-Policy", "no-referrer")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("X-Frame-Options", "DENY");
+        builder = ctx.apply_common_headers(builder, &[]);
+        return builder.body(Body::empty()).unwrap_or_else(|_| {
+            ctx.error_response(ApiError::internal(
+                "response_build_failed",
+                "failed to build web asset 304 response",
+            ))
+        });
+    }
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, asset.content_type.as_str())
         .header(header::CONTENT_LENGTH, asset.bytes.len().to_string())
         .header(header::ETAG, asset.etag.as_str())
-        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CACHE_CONTROL, "no-cache")
         .header("Content-Security-Policy", WEB_CONTENT_SECURITY_POLICY)
         .header("Cross-Origin-Resource-Policy", "same-origin")
         .header("Referrer-Policy", "no-referrer")
@@ -60,11 +102,18 @@ pub async fn get_device(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    if let Err(resp) = ctx.authorize_read(&state, &headers, "getDevice", None) {
+    if let Err(resp) = ctx
+        .authorize_read(&state, &headers, "getDevice", None)
+        .await
+    {
         return *resp;
     }
-    match state.backend.device_info(state.security.profile()).await {
-        Ok(body) => ctx.json_response(StatusCode::OK, &body, &[]),
+    match state
+        .backend
+        .device_info_json(state.security.profile())
+        .await
+    {
+        Ok(payload) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
         Err(err) => ctx.error_response(err),
     }
 }
@@ -76,11 +125,11 @@ pub async fn get_voice(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    if let Err(resp) = ctx.authorize_read(&state, &headers, "getVoice", None) {
+    if let Err(resp) = ctx.authorize_read(&state, &headers, "getVoice", None).await {
         return *resp;
     }
-    match state.backend.voice_status().await {
-        Ok(body) => ctx.json_response(StatusCode::OK, &body, &[]),
+    match state.backend.voice_status_json().await {
+        Ok(payload) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
         Err(err) => ctx.error_response(err),
     }
 }
@@ -92,7 +141,10 @@ pub async fn set_voice_volume(
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let principal = match ctx.authorize_write_headers(&state, &parts.headers, "setVoiceVolume") {
+    let principal = match ctx
+        .authorize_write_headers(&state, &parts.headers, "setVoiceVolume")
+        .await
+    {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -105,18 +157,23 @@ pub async fn set_voice_volume(
     {
         Ok(v) => v,
         Err(err) => {
-            ctx.audit(&state, "setVoiceVolume", None, &err.code, Some(&principal));
+            ctx.audit(&state, "setVoiceVolume", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
     let volume = match validate_voice_set_body(&json) {
         Ok(v) => v,
         Err(err) => {
-            ctx.audit(&state, "setVoiceVolume", None, &err.code, Some(&principal));
+            ctx.audit(&state, "setVoiceVolume", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
-    if let Err(resp) = ctx.record_allowed(&state, "setVoiceVolume", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "setVoiceVolume", None, &principal)
+        .await
+    {
         return *resp;
     }
     match state.backend.set_voice_volume(volume).await {
@@ -155,7 +212,10 @@ pub async fn get_device_clock(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    let principal = match ctx.authorize_read(&state, &headers, "getDeviceClock", None) {
+    let principal = match ctx
+        .authorize_read(&state, &headers, "getDeviceClock", None)
+        .await
+    {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -172,7 +232,10 @@ pub async fn inspect_device_clock(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    let principal = match ctx.authorize_read(&state, &headers, "inspectDeviceClock", None) {
+    let principal = match ctx
+        .authorize_read(&state, &headers, "inspectDeviceClock", None)
+        .await
+    {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -189,7 +252,10 @@ pub async fn sync_device_clock(
 ) -> Response<Body> {
     let (parts, body) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let principal = match ctx.authorize_write_headers(&state, &parts.headers, "syncDeviceClock") {
+    let principal = match ctx
+        .authorize_write_headers(&state, &parts.headers, "syncDeviceClock")
+        .await
+    {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -202,15 +268,20 @@ pub async fn sync_device_clock(
     {
         Ok(v) => v,
         Err(err) => {
-            ctx.audit(&state, "syncDeviceClock", None, &err.code, Some(&principal));
+            ctx.audit(&state, "syncDeviceClock", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
     if let Err(err) = validate_clock_sync_body(&json) {
-        ctx.audit(&state, "syncDeviceClock", None, &err.code, Some(&principal));
+        ctx.audit(&state, "syncDeviceClock", None, &err.code, Some(&principal))
+            .await;
         return ctx.error_response(err);
     }
-    if let Err(resp) = ctx.record_allowed(&state, "syncDeviceClock", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "syncDeviceClock", None, &principal)
+        .await
+    {
         return *resp;
     }
     match state
@@ -276,12 +347,15 @@ pub async fn firmware_status(
     headers: HeaderMap,
 ) -> Response<Body> {
     let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
-    if let Err(resp) = ctx.authorize_read(&state, &headers, "firmwareStatus", None) {
+    if let Err(resp) = ctx
+        .authorize_read(&state, &headers, "firmwareStatus", None)
+        .await
+    {
         return *resp;
     }
-    let Ok(_permit) = tokio::time::timeout(
+    let Ok(Ok(permit)) = tokio::time::timeout(
         Duration::from_millis(100),
-        state.firmware_semaphore.acquire(),
+        Arc::clone(&state.firmware_semaphore).acquire_owned(),
     )
     .await
     else {
@@ -290,8 +364,9 @@ pub async fn firmware_status(
                 .with_header("Retry-After", "1"),
         );
     };
-    match state.backend.firmware_status().await {
-        Ok(body) => ctx.json_response(StatusCode::OK, &body, &[]),
+    let backend = Arc::clone(&state.backend);
+    match run_with_pinned_permit(permit, async move { backend.firmware_status().await }).await {
+        Ok((_permit, body)) => ctx.json_response(StatusCode::OK, &body, &[]),
         Err(err) => ctx.error_response(err),
     }
 }
@@ -303,7 +378,9 @@ pub async fn firmware_check(
 ) -> Response<Body> {
     let (parts, _) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let principal = match ctx.authorize_read_headers(&state, &parts.headers, "checkFirmware", None)
+    let principal = match ctx
+        .authorize_read_headers(&state, &parts.headers, "checkFirmware", None)
+        .await
     {
         Ok(p) => p,
         Err(resp) => return *resp,
@@ -311,7 +388,8 @@ pub async fn firmware_check(
     let query = match parse_strict_query(&parts.uri) {
         Ok(q) => q,
         Err(err) => {
-            ctx.audit(&state, "checkFirmware", None, &err.code, Some(&principal));
+            ctx.audit(&state, "checkFirmware", None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
@@ -324,7 +402,8 @@ pub async fn firmware_check(
                 None,
                 "invalid_request",
                 Some(&principal),
-            );
+            )
+            .await;
             return ctx.error_response(ApiError::bad_request(
                 "unexpected query parameter on /firmware/check",
             ));
@@ -339,19 +418,23 @@ pub async fn firmware_check(
                     None,
                     "invalid_request",
                     Some(&principal),
-                );
+                )
+                .await;
                 return ctx.error_response(ApiError::bad_request(
                     "force query parameter must be true or false",
                 ));
             }
         }
     }
-    if let Err(resp) = ctx.record_allowed(&state, "checkFirmware", None, &principal) {
+    if let Err(resp) = ctx
+        .record_allowed(&state, "checkFirmware", None, &principal)
+        .await
+    {
         return *resp;
     }
-    let Ok(_permit) = tokio::time::timeout(
+    let Ok(Ok(permit)) = tokio::time::timeout(
         Duration::from_millis(100),
-        state.firmware_semaphore.acquire(),
+        Arc::clone(&state.firmware_semaphore).acquire_owned(),
     )
     .await
     else {
@@ -360,8 +443,9 @@ pub async fn firmware_check(
                 .with_header("Retry-After", "1"),
         );
     };
-    match state.backend.firmware_check(force).await {
-        Ok(body) => ctx.json_response(StatusCode::OK, &body, &[]),
+    let backend = Arc::clone(&state.backend);
+    match run_with_pinned_permit(permit, async move { backend.firmware_check(force).await }).await {
+        Ok((_permit, body)) => ctx.json_response(StatusCode::OK, &body, &[]),
         Err(err) => ctx.error_response(err),
     }
 }
@@ -394,7 +478,10 @@ async fn firmware_mutation(
     };
     let (parts, body) = req.into_parts();
     let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
-    let (principal, key) = match ctx.authorize_command_headers(&state, &parts.headers, op_id) {
+    let (principal, key) = match ctx
+        .authorize_command_headers(&state, &parts.headers, op_id)
+        .await
+    {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
@@ -407,15 +494,17 @@ async fn firmware_mutation(
     {
         Ok(v) => v,
         Err(err) => {
-            ctx.audit(&state, op_id, None, &err.code, Some(&principal));
+            ctx.audit(&state, op_id, None, &err.code, Some(&principal))
+                .await;
             return ctx.error_response(err);
         }
     };
     if let Err(err) = validate_firmware_commit_body(&json) {
-        ctx.audit(&state, op_id, None, &err.code, Some(&principal));
+        ctx.audit(&state, op_id, None, &err.code, Some(&principal))
+            .await;
         return ctx.error_response(err);
     }
-    if let Err(resp) = ctx.record_allowed(&state, op_id, None, &principal) {
+    if let Err(resp) = ctx.record_allowed(&state, op_id, None, &principal).await {
         return *resp;
     }
     let principal_id = principal.principal_id().to_owned();
@@ -426,35 +515,37 @@ async fn firmware_mutation(
         canonical_body: canonical.clone(),
     };
     let state_exec = Arc::clone(&state);
-    let res = state
-        .idempotency_coalescer
-        .execute(
-            &principal_id,
-            op_id,
-            op_id,
-            &key,
-            &canonical,
-            || async move {
-                let Ok(_permit) = tokio::time::timeout(
-                    Duration::from_millis(100),
-                    state_exec.firmware_semaphore.acquire(),
-                )
-                .await
-                else {
-                    return Err(ApiError::service_unavailable(
-                        "firmware_busy",
-                        "firmware control channel is busy",
-                    )
-                    .with_header("Retry-After", "1"));
-                };
-                if rollback {
-                    state_exec.backend.firmware_rollback(cmd).await
-                } else {
-                    state_exec.backend.firmware_update(cmd).await
-                }
-            },
+    let owns_completed = state.backend.owns_completed_idempotency();
+    let run_mutation = move || async move {
+        let Ok(Ok(_permit)) = tokio::time::timeout(
+            Duration::from_millis(100),
+            Arc::clone(&state_exec.firmware_semaphore).acquire_owned(),
         )
-        .await;
+        .await
+        else {
+            return Err(ApiError::service_unavailable(
+                "firmware_busy",
+                "firmware control channel is busy",
+            )
+            .with_header("Retry-After", "1"));
+        };
+        if rollback {
+            state_exec.backend.firmware_rollback(cmd).await
+        } else {
+            state_exec.backend.firmware_update(cmd).await
+        }
+    };
+    let res = if owns_completed {
+        state
+            .idempotency_coalescer
+            .execute_inflight_only(&principal_id, op_id, op_id, &key, &canonical, run_mutation)
+            .await
+    } else {
+        state
+            .idempotency_coalescer
+            .execute(&principal_id, op_id, op_id, &key, &canonical, run_mutation)
+            .await
+    };
     match res {
         Ok(outcome) => {
             let headers = if outcome.replayed {

@@ -11,10 +11,51 @@ use miro_ego_storage::{
 };
 use serde_json::{Value, json};
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+struct SupervisorStopSignal {
+    stopped: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl SupervisorStopSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stopped: Mutex::new(false),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn trigger(&self) {
+        if let Ok(mut guard) = self.stopped.lock() {
+            *guard = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.lock().map(|g| *g).unwrap_or(true)
+    }
+
+    fn wait_timeout(&self, dur: Duration) -> bool {
+        let Ok(guard) = self.stopped.lock() else {
+            return true;
+        };
+        if *guard {
+            return true;
+        }
+        match self
+            .cvar
+            .wait_timeout_while(guard, dur, |stopped| !*stopped)
+        {
+            Ok((guard, _)) => *guard,
+            Err(_) => true,
+        }
+    }
+}
 
 const DEFAULT_NETWORK_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_NETWORK_ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -69,9 +110,7 @@ where
     }
 
     let bg_stop = Arc::new(AtomicBool::new(false));
-    let (shutdown_tx, mut reserve_rx) = tokio::sync::watch::channel(false);
-    let mut timer_rx = shutdown_tx.subscribe();
-    let mut net_poll_rx = shutdown_tx.subscribe();
+    let supervisor_stop = SupervisorStopSignal::new();
 
     // Task 1: Capture event bridge -> SSE replay buffer + LED + voice feedback.
     let event_sub = backend.coordinator().subscribe_events();
@@ -97,165 +136,156 @@ where
         })
         .ok();
 
-    // Task 2: 1 Hz storage reserve enforcement, audit RAM fallback flush, & idle camera reconnect.
+    // Task 2: 1 Hz storage reserve enforcement, audit expiry & RAM fallback flush, and idle
+    // camera reconnect — isolated onto a dedicated OS thread so HTTP `spawn_blocking` bursts can
+    // never starve safety-critical reserve enforcement (`API-01`).
     let reserve_coord = Arc::clone(backend.coordinator());
-    let reserve_audit = Arc::clone(backend.audit());
     let reserve_backend = Arc::clone(&backend);
     let reserve_native_cam = backend.native_capture().cloned();
     let reserve_voice = backend.voice_controller().cloned();
-    let reserve_task = tokio::spawn(async move {
-        let mut ticker =
-            tokio::time::interval(reserve_poll_interval.max(Duration::from_millis(50)));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    let c = Arc::clone(&reserve_coord);
-                    let a = Arc::clone(&reserve_audit);
-                    let b = Arc::clone(&reserve_backend);
-                    let cam = reserve_native_cam.clone();
-                    let outcome = tokio::task::spawn_blocking(move || {
-                        b.flush_expired_coalesced_audit();
-                        let _ = a.flush_fallback_to_disk();
-                        if !b.has_announced_device_ready() && b.is_device_clock_ready() {
-                            b.announce_device_ready_once();
-                        }
-                        if let Some(ref native) = cam {
-                            if matches!(c.phase(), Ok(CapturePhase::Idle))
-                                && !native.is_preview_worker_running()
-                            {
-                                let _ = native.try_connect_camera();
-                            }
-                        }
-                        c.enforce_storage_reserve()
-                    })
-                    .await;
-                    if let Ok(Ok(ReserveEnforcementOutcome::StoppedForReserve { .. })) = outcome {
-                        if let Some(ref voice) = reserve_voice {
-                            let v = Arc::clone(voice);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = v.play_cue(VoiceCue::StorageLow);
-                            })
-                            .await;
-                        }
-                    }
+    let reserve_stop = Arc::clone(&supervisor_stop);
+    let reserve_interval = reserve_poll_interval.max(Duration::from_millis(50));
+    let reserve_thread = thread::Builder::new()
+        .name("miro-ego-reserve-supervisor".to_owned())
+        .spawn(move || {
+            while !reserve_stop.is_stopped() {
+                reserve_backend.flush_expired_coalesced_audit();
+                let _ = reserve_backend.flush_fallback_to_disk();
+                if !reserve_backend.has_announced_device_ready()
+                    && reserve_backend.is_device_clock_ready()
+                {
+                    reserve_backend.announce_device_ready_once();
                 }
-                _ = reserve_rx.changed() => {
-                    if *reserve_rx.borrow() {
-                        break;
-                    }
+                if let Some(ref native) = reserve_native_cam
+                    && matches!(reserve_coord.phase(), Ok(CapturePhase::Idle))
+                    && !native.is_preview_worker_running()
+                {
+                    let _ = native.try_connect_camera();
                 }
-            }
-        }
-    });
-
-    // Task 3: Active failure supervisor & capture timer expiration monitor.
-    let timer_coord = Arc::clone(backend.coordinator());
-    let timer_task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(timer_poll_interval.max(Duration::from_millis(50)));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    let c = Arc::clone(&timer_coord);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = c.poll_active_failure();
-                        let _ = c.poll_capture_timer();
-                    })
-                    .await;
+                if let Ok(ReserveEnforcementOutcome::StoppedForReserve { .. }) =
+                    reserve_coord.enforce_storage_reserve()
+                    && let Some(ref voice) = reserve_voice
+                {
+                    let _ = voice.play_cue(VoiceCue::StorageLow);
                 }
-                _ = timer_rx.changed() => {
-                    if *timer_rx.borrow() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-
-    // Task 4: Background network status poller feeding live `/api/v1/network/events` SSE subscribers,
-    // refreshing `ProductionGatewayBackend`'s cached controller health, and refreshing
-    // `NativeCaptureBackend`'s non-blocking network observation cache.
-    let net_native_cam = backend.native_capture().cloned();
-    let net_poll_task = backend.network_probe_client().map(|probe_client| {
-        let net_buf = backend.network_event_buffer();
-        let net_backend = Arc::clone(&backend);
-        let net_coord = Arc::clone(backend.coordinator());
-        let dev_id = backend.config.device_config.device.device_id.clone();
-        let listen_port = backend.config.device_config.listen.port;
-        let mdns_scheme = backend.config.mdns_scheme();
-        tokio::spawn(async move {
-            let mut next_delay = Duration::from_millis(10);
-            let mut had_live_status = false;
-            loop {
-                tokio::select! {
-                    () = tokio::time::sleep(next_delay) => {
-                        let c = probe_client.clone();
-                        let did = dev_id.clone();
-                        let polled = tokio::task::spawn_blocking(move || c.status()).await;
-                        match polled {
-                            Ok(Ok(st)) => {
-                                had_live_status = true;
-                                net_backend.set_network_controller_healthy(true);
-                                if let Some(ref native) = net_native_cam {
-                                    native.refresh_cached_network_status(Some(&st));
-                                }
-                                let tx_active = st.transaction.current.is_some();
-                                let val = controller_status_to_openapi(
-                                    &st,
-                                    &did,
-                                    listen_port,
-                                    mdns_scheme,
-                                );
-                                let _ = net_buf.observe(val);
-                                next_delay =
-                                    network_poll_interval(tx_active, net_coord.phase().ok());
-                            }
-                            _ => {
-                                net_backend.set_network_controller_healthy(false);
-                                if let Some(ref native) = net_native_cam {
-                                    native.refresh_cached_network_status(None);
-                                }
-                                if had_live_status {
-                                    had_live_status = false;
-                                    let val = degraded_network_status_with_scheme(
-                                        &dev_id,
-                                        listen_port,
-                                        mdns_scheme,
-                                        "controller_unavailable",
-                                    );
-                                    let _ = net_buf.observe(val);
-                                }
-                                next_delay = network_poll_interval(false, net_coord.phase().ok());
-                            }
-                        }
-                    }
-                    _ = net_poll_rx.changed() => {
-                        if *net_poll_rx.borrow() {
-                            break;
-                        }
-                    }
+                if reserve_stop.wait_timeout(reserve_interval) {
+                    break;
                 }
             }
         })
+        .ok();
+
+    // Task 3: Active failure supervisor & capture timer expiration monitor — isolated onto a
+    // dedicated OS thread (`API-01`), gated on `Recording | Paused`, and eliminating the duplicate
+    // `poll_active_failure()` call (`API-16`, since `poll_capture_timer()` invokes it first).
+    let timer_coord = Arc::clone(backend.coordinator());
+    let timer_stop = Arc::clone(&supervisor_stop);
+    let timer_interval = timer_poll_interval.max(Duration::from_millis(50));
+    let timer_thread = thread::Builder::new()
+        .name("miro-ego-timer-supervisor".to_owned())
+        .spawn(move || {
+            while !timer_stop.is_stopped() {
+                if matches!(
+                    timer_coord.phase(),
+                    Ok(CapturePhase::Recording | CapturePhase::Paused)
+                ) {
+                    let _ = timer_coord.poll_capture_timer();
+                }
+                if timer_stop.wait_timeout(timer_interval) {
+                    break;
+                }
+            }
+        })
+        .ok();
+
+    // Task 4: Background network status poller feeding live `/api/v1/network/events` SSE
+    // subscribers, warming `ProductionGatewayBackend`'s short-TTL network status cache (`API-13`),
+    // refreshing cached controller health, and refreshing `NativeCaptureBackend`'s non-blocking
+    // network observation cache — isolated onto a dedicated OS thread (`API-01`).
+    let net_native_cam = backend.native_capture().cloned();
+    let net_thread = backend.network_probe_client().and_then(|probe_client| {
+        let net_buf = backend.network_event_buffer();
+        let net_backend = Arc::clone(&backend);
+        let net_coord = Arc::clone(backend.coordinator());
+        let net_stop = Arc::clone(&supervisor_stop);
+        let dev_id = backend.config.device_config.device.device_id.clone();
+        let listen_port = backend.config.device_config.listen.port;
+        let mdns_scheme = backend.config.mdns_scheme();
+        thread::Builder::new()
+            .name("miro-ego-net-supervisor".to_owned())
+            .spawn(move || {
+                let mut next_delay = Duration::from_millis(10);
+                let mut had_live_status = false;
+                loop {
+                    if net_stop.wait_timeout(next_delay) {
+                        break;
+                    }
+                    match probe_client.status() {
+                        Ok(st) => {
+                            had_live_status = true;
+                            net_backend.set_network_controller_healthy(true);
+                            if let Some(ref native) = net_native_cam {
+                                native.refresh_cached_network_status(Some(&st));
+                            }
+                            let tx_active = st.transaction.current.is_some();
+                            let val = controller_status_to_openapi(
+                                &st,
+                                &dev_id,
+                                listen_port,
+                                mdns_scheme,
+                            );
+                            net_backend.update_cached_network_status(val.clone());
+                            let _ = net_buf.observe(val);
+                            next_delay = network_poll_interval(tx_active, net_coord.phase().ok());
+                        }
+                        Err(_) => {
+                            net_backend.set_network_controller_healthy(false);
+                            net_backend.invalidate_cached_network_status();
+                            if let Some(ref native) = net_native_cam {
+                                native.refresh_cached_network_status(None);
+                            }
+                            if had_live_status {
+                                had_live_status = false;
+                                let val = degraded_network_status_with_scheme(
+                                    &dev_id,
+                                    listen_port,
+                                    mdns_scheme,
+                                    "controller_unavailable",
+                                );
+                                net_backend.update_cached_network_status(val.clone());
+                                let _ = net_buf.observe(val);
+                            }
+                            next_delay = network_poll_interval(false, net_coord.phase().ok());
+                        }
+                    }
+                }
+            })
+            .ok()
     });
 
     // Run HTTP/HTTPS gateway until shutdown signal resolves.
     let serve_result = server.serve_with_graceful_shutdown(shutdown).await;
 
     // Graceful shutdown sequence:
-    // 1. Stop periodic polling tasks first so they do not race with final capture stop/seal.
-    let _ = shutdown_tx.send(true);
-    let _ = reserve_task.await;
-    let _ = timer_task.await;
-    if let Some(task) = net_poll_task {
-        let _ = task.await;
-    }
+    // 1. Stop periodic supervisor threads first so they do not race with final capture stop/seal.
+    supervisor_stop.trigger();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(h) = reserve_thread {
+            let _ = h.join();
+        }
+        if let Some(h) = timer_thread {
+            let _ = h.join();
+        }
+        if let Some(h) = net_thread {
+            let _ = h.join();
+        }
+    })
+    .await;
 
     // 2. Cleanly settle `Starting`/`Recording`/`Stopping`, seal any active capture, close coordinator,
-    //    flush coalesced + RAM-fallback audit events, and write `mount.clean` if volume is writable.
+    //    flush coalesced + RAM-fallback audit events on the dedicated audit writer thread, and write
+    //    `mount.clean` if volume is writable.
     let shutdown_coord = Arc::clone(backend.coordinator());
-    let shutdown_audit = Arc::clone(backend.audit());
     let shutdown_catalog = Arc::clone(backend.catalog());
     let shutdown_volume = Arc::clone(backend.volume());
     let shutdown_backend = Arc::clone(&backend);
@@ -283,9 +313,7 @@ where
         if let Some(native) = shutdown_backend.native_capture() {
             native.shutdown();
         }
-        shutdown_backend.flush_all_coalesced_audit();
-        let _ = shutdown_audit.flush_fallback_to_disk();
-        shutdown_audit.close_active_file();
+        shutdown_backend.shutdown_audit_writer();
         if !shutdown_volume.is_volume_released() && shutdown_volume.is_mounted_and_writable() {
             shutdown_catalog.mark_mount_clean();
         }

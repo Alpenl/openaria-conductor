@@ -89,7 +89,7 @@ pub const IDEMPOTENCY_OPERATION_IDS: [&str; 11] = [
     "setCameraFocus",
 ];
 
-const DEFAULT_ALLOWED_HOSTS: [&str; 4] = ["127.0.0.1", "localhost", "::1", "local"];
+const DEFAULT_ALLOWED_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 const WILDCARD_LISTEN_HOSTS: [&str; 4] = ["", "0.0.0.0", "::", "[::]"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,14 +229,31 @@ impl AuditEvent {
 }
 
 /// Immutable startup security policy (`lab` or `customer`).
-#[derive(Debug, Clone)]
+///
+/// Retains only constant-time `[u8; 32]` SHA-256 digests of bearer and CSRF secrets so
+/// `Debug` formatting or memory inspection never exposes raw plaintext credentials.
+#[derive(Clone)]
 pub struct SecurityPolicy {
     profile: SecurityProfile,
-    tokens: Vec<(String, [u8; 32], Principal)>,
+    tokens: Vec<([u8; 32], Principal)>,
     allowed_origins: HashSet<String>,
-    csrf_token: Option<String>,
     csrf_token_digest: Option<[u8; 32]>,
     lab_principal: Option<Principal>,
+}
+
+impl std::fmt::Debug for SecurityPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecurityPolicy")
+            .field("profile", &self.profile)
+            .field("token_count", &self.tokens.len())
+            .field("allowed_origins", &self.allowed_origins)
+            .field("has_csrf_token", &self.csrf_token_digest.is_some())
+            .field(
+                "lab_principal_id",
+                &self.lab_principal.as_ref().map(Principal::principal_id),
+            )
+            .finish()
+    }
 }
 
 impl SecurityPolicy {
@@ -270,14 +287,13 @@ impl SecurityPolicy {
             .into_iter()
             .map(|(tok, principal)| {
                 let digest = sha256_digest_bytes(tok.as_bytes());
-                (tok, digest, principal)
+                (digest, principal)
             })
             .collect();
         Ok(Self {
             profile: SecurityProfile::Customer,
             tokens: token_entries,
             allowed_origins,
-            csrf_token,
             csrf_token_digest,
             lab_principal: None,
         })
@@ -307,7 +323,6 @@ impl SecurityPolicy {
             profile: SecurityProfile::Lab,
             tokens: Vec::new(),
             allowed_origins,
-            csrf_token,
             csrf_token_digest,
             lab_principal: Some(principal),
         })
@@ -323,7 +338,6 @@ impl SecurityPolicy {
             profile: SecurityProfile::Lab,
             tokens: Vec::new(),
             allowed_origins: HashSet::new(),
-            csrf_token: None,
             csrf_token_digest: None,
             lab_principal: Some(Principal {
                 principal_id: "isolated-lab-device".to_owned(),
@@ -341,8 +355,8 @@ impl SecurityPolicy {
         &self.allowed_origins
     }
 
-    pub fn csrf_token(&self) -> Option<&str> {
-        self.csrf_token.as_deref()
+    pub fn has_csrf_token(&self) -> bool {
+        self.csrf_token_digest.is_some()
     }
 
     /// Authenticate a request using length-hiding constant-time SHA-256 digest comparison.
@@ -350,11 +364,12 @@ impl SecurityPolicy {
         self.authenticate_with_token(authorization).map(|(p, _)| p)
     }
 
-    /// Authenticate a request and also return the matched Customer bearer token (if in `customer` profile).
+    /// Authenticate a request and also return the matched Customer bearer SHA-256 digest
+    /// (if in `customer` profile) without retaining or copying plaintext tokens.
     pub fn authenticate_with_token(
         &self,
         authorization: Option<&str>,
-    ) -> Option<(&Principal, Option<&str>)> {
+    ) -> Option<(&Principal, Option<[u8; 32]>)> {
         if self.profile == SecurityProfile::Lab {
             return self.lab_principal.as_ref().map(|p| (p, None));
         }
@@ -364,13 +379,13 @@ impl SecurityPolicy {
             return None;
         }
         let candidate_digest = sha256_digest_bytes(candidate.as_bytes());
-        let mut matched: Option<(&Principal, &str)> = None;
-        for (token, expected_digest, principal) in &self.tokens {
+        let mut matched: Option<(&Principal, [u8; 32])> = None;
+        for (expected_digest, principal) in &self.tokens {
             if bool::from(candidate_digest.ct_eq(expected_digest)) {
-                matched = Some((principal, token.as_str()));
+                matched = Some((principal, *expected_digest));
             }
         }
-        matched.map(|(p, tok)| (p, Some(tok)))
+        matched.map(|(p, digest)| (p, Some(digest)))
     }
 
     pub fn verify_csrf(&self, candidate: Option<&str>) -> bool {
@@ -386,11 +401,11 @@ impl SecurityPolicy {
     }
 
     /// Verify `X-CSRF-Token` in constant time against an explicit configured `csrf_token`, or
-    /// when `csrf_token` is not configured (`None`), against the caller's own authenticated bearer token.
+    /// when `csrf_token` is not configured (`None`), against the caller's authenticated bearer digest.
     pub fn verify_csrf_for_caller(
         &self,
         candidate: Option<&str>,
-        authenticated_bearer: Option<&str>,
+        authenticated_bearer_digest: Option<&[u8; 32]>,
     ) -> bool {
         let Some(actual) = candidate else {
             return false;
@@ -402,10 +417,8 @@ impl SecurityPolicy {
         if let Some(expected_digest) = &self.csrf_token_digest {
             return bool::from(actual_digest.ct_eq(expected_digest));
         }
-        authenticated_bearer.is_some_and(|bearer| {
-            let bearer_digest = sha256_digest_bytes(bearer.as_bytes());
-            bool::from(actual_digest.ct_eq(&bearer_digest))
-        })
+        authenticated_bearer_digest
+            .is_some_and(|bearer_digest| bool::from(actual_digest.ct_eq(bearer_digest)))
     }
 }
 
@@ -567,13 +580,6 @@ fn is_unspecified_ip(hostname: &str) -> bool {
         .is_ok_and(|ip| ip.is_unspecified())
 }
 
-fn is_valid_mdns_token(value: &str) -> bool {
-    (1..=128).contains(&value.len())
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-}
-
 fn is_private_or_local_ip(ip: IpAddr) -> bool {
     if ip.is_unspecified() {
         return false;
@@ -594,7 +600,7 @@ fn is_private_or_local_ip(ip: IpAddr) -> bool {
 }
 
 /// Anti-DNS-rebinding check for HTTP `Host` header.
-/// Rejects `0.0.0.0`, `::`, public domains, and public IP addresses.
+/// Rejects `0.0.0.0`, `::`, bare `"local"`, unconfigured `*.local`, public domains, and public IPs.
 pub fn is_allowed_gateway_host(host_header: &str, allowed_hosts: &HashSet<String>) -> bool {
     let Some(hostname) = extract_host_hostname(host_header) else {
         return false;
@@ -603,12 +609,6 @@ pub fn is_allowed_gateway_host(host_header: &str, allowed_hosts: &HashSet<String
         return false;
     }
     if allowed_hosts.contains(&hostname) {
-        return true;
-    }
-    if hostname.ends_with(".local")
-        && hostname.len() > ".local".len()
-        && is_valid_mdns_token(&hostname)
-    {
         return true;
     }
     if let Ok(ip) = hostname.parse::<IpAddr>() {
@@ -702,18 +702,42 @@ mod tests {
 
     #[test]
     fn host_allowlist_blocks_dns_rebinding_and_wildcards() {
-        let allowed = normalize_allowed_hosts("0.0.0.0", Vec::<String>::new());
-        assert!(is_allowed_gateway_host("localhost:8080", &allowed));
-        assert!(is_allowed_gateway_host("127.0.0.1:8080", &allowed));
-        assert!(is_allowed_gateway_host("[::1]:8080", &allowed));
-        assert!(is_allowed_gateway_host("[fe80::1%wlan0]:8080", &allowed));
-        assert!(is_allowed_gateway_host("[fe80::1%25wlan0]:8080", &allowed));
+        let allowed_default = normalize_allowed_hosts("0.0.0.0", Vec::<String>::new());
+        assert!(is_allowed_gateway_host("localhost:8080", &allowed_default));
+        assert!(is_allowed_gateway_host("127.0.0.1:8080", &allowed_default));
+        assert!(is_allowed_gateway_host("[::1]:8080", &allowed_default));
+        assert!(is_allowed_gateway_host(
+            "[fe80::1%wlan0]:8080",
+            &allowed_default
+        ));
+        assert!(is_allowed_gateway_host(
+            "[fe80::1%25wlan0]:8080",
+            &allowed_default
+        ));
         assert!(is_same_gateway_origin(
             "http://[fe80::1%25wlan0]:8080",
             "[fe80::1%wlan0]:8080",
             "http",
-            &allowed,
+            &allowed_default,
         ));
+        // Bare "local" and unconfigured wildcard "*.local" MUST fail closed (API-04).
+        assert!(!is_allowed_gateway_host("local", &allowed_default));
+        assert!(!is_allowed_gateway_host("local:8080", &allowed_default));
+        assert!(!is_allowed_gateway_host("evil.local", &allowed_default));
+        assert!(!is_allowed_gateway_host("evil..local", &allowed_default));
+        assert!(!is_allowed_gateway_host(
+            "miro-ego.local:8443",
+            &allowed_default
+        ));
+        assert!(!is_same_gateway_origin(
+            "http://evil.local:8080",
+            "evil.local:8080",
+            "http",
+            &allowed_default,
+        ));
+
+        // Explicit configured device mDNS hostname is allowed while other *.local hosts stay blocked.
+        let allowed = normalize_allowed_hosts("0.0.0.0", ["miro-ego.local"]);
         assert!(is_same_gateway_origin(
             "https://miro-ego.local",
             "miro-ego.local:443",
@@ -753,6 +777,9 @@ mod tests {
         assert!(is_allowed_gateway_host("10.42.0.1:443", &allowed));
         assert!(is_allowed_gateway_host("192.168.1.42", &allowed));
         assert!(is_allowed_gateway_host("miro-ego.local:8443", &allowed));
+        assert!(!is_allowed_gateway_host("evil.local:8443", &allowed));
+        assert!(!is_allowed_gateway_host("evil..local", &allowed));
+        assert!(!is_allowed_gateway_host("local", &allowed));
 
         assert!(!is_allowed_gateway_host("[::1%wlan0]:8080", &allowed));
         assert!(!is_allowed_gateway_host("[fe80::1%]:8080", &allowed));
@@ -775,19 +802,23 @@ mod tests {
         // Customer policy with `csrf_token = None` enforces per-caller echoed bearer token as X-CSRF-Token.
         let bearer_csrf_policy =
             SecurityPolicy::customer(tokens.clone(), HashSet::new(), None).unwrap();
+        let (_, digest_1) = bearer_csrf_policy
+            .authenticate_with_token(Some("Bearer super-secret-token-01"))
+            .unwrap();
         assert!(
-            bearer_csrf_policy.verify_csrf_for_caller(
-                Some("super-secret-token-01"),
-                Some("super-secret-token-01"),
-            )
+            bearer_csrf_policy
+                .verify_csrf_for_caller(Some("super-secret-token-01"), digest_1.as_ref(),)
         );
         assert!(
-            !bearer_csrf_policy.verify_csrf_for_caller(
-                Some("super-secret-token-02"),
-                Some("super-secret-token-01"),
-            )
+            !bearer_csrf_policy
+                .verify_csrf_for_caller(Some("super-secret-token-02"), digest_1.as_ref(),)
         );
-        assert!(!bearer_csrf_policy.verify_csrf_for_caller(None, Some("super-secret-token-01")));
+        assert!(!bearer_csrf_policy.verify_csrf_for_caller(None, digest_1.as_ref()));
+
+        // Debug output MUST redact all plaintext bearer/CSRF secrets (API-09).
+        let debug_bearer = format!("{bearer_csrf_policy:?}");
+        assert!(!debug_bearer.contains("super-secret-token-01"));
+        assert!(!debug_bearer.contains("super-secret-token-02"));
 
         // Wildcard origin must fail closed.
         let mut bad_origins = HashSet::new();
@@ -800,6 +831,10 @@ mod tests {
         let policy =
             SecurityPolicy::customer(tokens, HashSet::new(), Some("csrf-token-1".to_owned()))
                 .unwrap();
+        let debug_csrf = format!("{policy:?}");
+        assert!(!debug_csrf.contains("super-secret-token-01"));
+        assert!(!debug_csrf.contains("csrf-token-1"));
+        assert!(policy.has_csrf_token());
         assert_eq!(
             policy
                 .authenticate(Some("Bearer super-secret-token-01"))
@@ -810,12 +845,10 @@ mod tests {
         assert!(policy.authenticate(Some("Basic abc")).is_none());
         assert!(policy.authenticate(None).is_none());
         assert!(policy.verify_csrf(Some("csrf-token-1")));
-        assert!(policy.verify_csrf_for_caller(Some("csrf-token-1"), Some("super-secret-token-02")));
+        let token2_digest = sha256_digest_bytes(b"super-secret-token-02");
+        assert!(policy.verify_csrf_for_caller(Some("csrf-token-1"), Some(&token2_digest)));
         assert!(
-            !policy.verify_csrf_for_caller(
-                Some("super-secret-token-02"),
-                Some("super-secret-token-02"),
-            )
+            !policy.verify_csrf_for_caller(Some("super-secret-token-02"), Some(&token2_digest))
         );
         assert!(!policy.verify_csrf(Some("csrf-token-2")));
         assert!(!policy.verify_csrf(None));
