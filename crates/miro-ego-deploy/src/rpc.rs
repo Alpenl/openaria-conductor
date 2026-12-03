@@ -1320,14 +1320,24 @@ fn peer_uid_authorized(stream: &UnixStream) -> Result<(), String> {
             cred.uid
         ));
     }
-    if cred.uid == 0
-        || crate::manager::lookup_miro_ego_uid_gid()
-            .0
-            .is_some_and(|uid| cred.uid == uid)
-    {
+    if cred.uid == 0 || cached_miro_ego_uid().is_some_and(|uid| cred.uid == uid) {
         return Ok(());
     }
     Err(format!("peer uid {} is not authorized", cred.uid))
+}
+
+fn cached_miro_ego_uid() -> Option<u32> {
+    use std::sync::atomic::AtomicU64;
+    const UNSET: u64 = u64::MAX;
+    static CACHED_UID: AtomicU64 = AtomicU64::new(UNSET);
+
+    let cached = CACHED_UID.load(Ordering::Acquire);
+    if cached != UNSET {
+        return u32::try_from(cached).ok();
+    }
+    let resolved = crate::manager::lookup_miro_ego_uid_gid().0?;
+    CACHED_UID.store(u64::from(resolved), Ordering::Release);
+    Some(resolved)
 }
 
 fn handle_connection(

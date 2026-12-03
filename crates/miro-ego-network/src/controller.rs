@@ -713,6 +713,7 @@ impl AuthoritativeNetworkController {
                                     })
                             };
                             if connected_ok.is_ok() {
+                                self.core.invalidate_observed_cache();
                                 let _ = self
                                     .core
                                     .backend
@@ -797,6 +798,7 @@ impl AuthoritativeNetworkController {
                             })
                     };
                     if connected_ok.is_ok() {
+                        self.core.invalidate_observed_cache();
                         let _ = self
                             .core
                             .backend
@@ -943,11 +945,12 @@ impl AuthoritativeNetworkController {
             None
         };
         let now = Instant::now();
-        let (cached_observed, epoch_before) = if can_use_cache {
+        let (cached_observed, epoch_before, fingerprint_changed) = if can_use_cache {
             self.core
                 .observed_cache
                 .lock()
                 .map(|guard| {
+                    let mut fp_changed = false;
                     let hit = guard
                         .entry
                         .as_ref()
@@ -965,6 +968,7 @@ impl AuthoritativeNetworkController {
                             ) {
                                 (Some(_), Some(live_fp), Some(cached_fp)) => {
                                     if live_fp != cached_fp {
+                                        fp_changed = true;
                                         return false;
                                     }
                                     let ttl = if c.steady {
@@ -982,15 +986,18 @@ impl AuthoritativeNetworkController {
                             }
                         })
                         .map(|c| c.observed.clone());
-                    (hit, guard.epoch)
+                    (hit, guard.epoch, fp_changed)
                 })
-                .unwrap_or((None, 0))
+                .unwrap_or((None, 0, false))
         } else {
-            (None, 0)
+            (None, 0, false)
         };
         let observed = match cached_observed {
             Some(obs) => obs,
             None => {
+                if fingerprint_changed {
+                    self.core.backend.invalidate_ssid_cache();
+                }
                 let hostname = self.core.resolve_mdns_hostname();
                 let fresh = self.core.backend.observed_network_state(
                     rescue_ssid.as_deref(),
@@ -1207,6 +1214,7 @@ impl AuthoritativeNetworkController {
             security: wifi.security,
             psk: None,
         };
+        self.core.invalidate_observed_cache();
         let reconnect_res = self
             .core
             .backend

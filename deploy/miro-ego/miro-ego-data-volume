@@ -126,21 +126,28 @@ done
     exit 1
 }
 
-actual_partuuid="$(blkid -s PARTUUID -o value "$device")"
+actual_partuuid="$(blkid -s PARTUUID -o value "$device" 2>/dev/null || true)"
 [ "${actual_partuuid,,}" = "$partuuid" ] || {
     log "recording partition PARTUUID mismatch: expected $partuuid, got ${actual_partuuid:-empty}"
     exit 1
 }
-actual_uuid="$(blkid -s UUID -o value "$device")"
+actual_uuid="$(blkid -s UUID -o value "$device" 2>/dev/null || true)"
 [ "${actual_uuid^^}" = "$uuid" ] || {
     log "recording filesystem UUID mismatch: expected $uuid, got ${actual_uuid:-empty}"
     exit 1
 }
-actual_type="$(blkid -s TYPE -o value "$device")"
+actual_type="$(blkid -s TYPE -o value "$device" 2>/dev/null || true)"
 [ "$actual_type" = "exfat" ] || {
     log "unexpected recording filesystem type: ${actual_type:-empty}"
     exit 1
 }
+
+# Serialize concurrent mount / fsck.exfat -p / unmount operations when flock is available.
+if command -v flock >/dev/null 2>&1; then
+    LOCK_FILE="${MIRO_EGO_DATA_VOLUME_LOCK:-/run/miro-ego-data-volume.lock}"
+    exec 9>"$LOCK_FILE"
+    flock -x 9
+fi
 
 capture_uid="$(id -u miro-ego)"
 capture_gid="$(id -g miro-ego)"
@@ -159,18 +166,18 @@ if ! mountpoint -q "$MOUNT"; then
     repair_and_mount_exfat
 fi
 
-fs_type="$(findmnt -rn --mountpoint "$MOUNT" -o FSTYPE)"
+fs_type="$(findmnt -rn --mountpoint "$MOUNT" -o FSTYPE 2>/dev/null || true)"
 [ "$fs_type" = "exfat" ] || {
     log "unexpected filesystem type mounted at $MOUNT: ${fs_type:-unknown}"
     exit 1
 }
-source_dev="$(findmnt -rn --mountpoint "$MOUNT" -o SOURCE)"
-[ "$(readlink -f "$source_dev")" = "$(readlink -f "$device")" ] || {
+source_dev="$(findmnt -rn --mountpoint "$MOUNT" -o SOURCE 2>/dev/null || true)"
+[ -n "$source_dev" ] && [ "$(readlink -f "$source_dev")" = "$(readlink -f "$device")" ] || {
     log "unexpected mount source at $MOUNT: ${source_dev:-unknown}"
     exit 1
 }
 
-options="$(findmnt -rn --mountpoint "$MOUNT" -o OPTIONS)"
+options="$(findmnt -rn --mountpoint "$MOUNT" -o OPTIONS 2>/dev/null || true)"
 if [[ ",$options," != *,rw,* ]]; then
     log "$MOUNT is mounted read-only ($options); unmounting cleanly to run fsck.exfat -p before mounting rw"
     if ! umount "$MOUNT"; then
@@ -178,17 +185,17 @@ if [[ ",$options," != *,rw,* ]]; then
         exit 1
     fi
     repair_and_mount_exfat
-    fs_type="$(findmnt -rn --mountpoint "$MOUNT" -o FSTYPE)"
+    fs_type="$(findmnt -rn --mountpoint "$MOUNT" -o FSTYPE 2>/dev/null || true)"
     [ "$fs_type" = "exfat" ] || {
         log "unexpected filesystem type mounted at $MOUNT: ${fs_type:-unknown}"
         exit 1
     }
-    source_dev="$(findmnt -rn --mountpoint "$MOUNT" -o SOURCE)"
-    [ "$(readlink -f "$source_dev")" = "$(readlink -f "$device")" ] || {
+    source_dev="$(findmnt -rn --mountpoint "$MOUNT" -o SOURCE 2>/dev/null || true)"
+    [ -n "$source_dev" ] && [ "$(readlink -f "$source_dev")" = "$(readlink -f "$device")" ] || {
         log "unexpected mount source at $MOUNT: ${source_dev:-unknown}"
         exit 1
     }
-    options="$(findmnt -rn --mountpoint "$MOUNT" -o OPTIONS)"
+    options="$(findmnt -rn --mountpoint "$MOUNT" -o OPTIONS 2>/dev/null || true)"
     [[ ",$options," == *,rw,* ]] || {
         log "$MOUNT is not mounted read-write after repair"
         exit 1

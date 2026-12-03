@@ -37,6 +37,23 @@ log()
     printf '%s: %s\n' "$TAG" "$*"
 }
 
+monotonic_secs()
+{
+    # Offset /proc/uptime by 1_000_000 so idle timers are immune to RTC-less NTP/client
+    # wall-clock jumps while remaining strictly > small fixture epochs on fresh VMs.
+    if [ -r /proc/uptime ]; then
+        up=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || printf '')
+        case "$up" in
+            ''|*[!0-9]*) ;;
+            *)
+                printf '%s\n' $((1000000 + up))
+                return 0
+                ;;
+        esac
+    fi
+    date +%s
+}
+
 require_unsigned_integer()
 {
     name=$1
@@ -120,7 +137,7 @@ maybe_reconnect_idle_rescue_ap()
             ;;
     esac
 
-    now=$(date +%s)
+    now=$(monotonic_secs)
     idle_since=0
     if [ -r "$RESCUE_IDLE_SINCE_FILE" ]; then
         raw_idle=$(cat "$RESCUE_IDLE_SINCE_FILE" 2>/dev/null || printf '0')
@@ -311,10 +328,10 @@ record_diagnostics()
     timestamp=$(date -u +%Y%m%dT%H%M%SZ)
     output=$diag_dir/diagnostic-$timestamp.log
     {
-        date -u
-        uname -a
-        ip -brief address
-        ip route
+        date -u || true
+        uname -a || true
+        ip -brief address || true
+        ip route || true
         iw dev "$INTERFACE" link 2>&1 || true
         iw dev "$INTERFACE" get power_save 2>&1 || true
         timeout "$NMCLI_TIMEOUT" nmcli -f GENERAL,IP4 device show "$INTERFACE" 2>&1 || true
@@ -337,7 +354,9 @@ recovery_is_in_cooldown()
         ''|*[!0-9]*) return 1 ;;
     esac
     now=$(date +%s)
-    [ "$now" -ge "$last" ] || return 1
+    if [ "$now" -lt "$last" ]; then
+        return 0
+    fi
     [ $((now - last)) -lt "$RECOVERY_COOLDOWN" ]
 }
 
@@ -378,7 +397,7 @@ reload_driver()
         nm_state=$(timeout "$NMCLI_TIMEOUT" nmcli --terse --fields DEVICE,STATE device status 2>/dev/null \
             | awk -F: -v dev="$INTERFACE" '$1 == dev {print $2; exit}') || nm_state=""
         case "$nm_state" in
-            unavailable*|unmanaged*)
+            ''|unavailable*|unmanaged*)
                 sleep 2
                 nm_elapsed=$((nm_elapsed + 2))
                 ;;
@@ -490,6 +509,9 @@ force_recovery()
         exit 0
     fi
     if ! acquire_recovery_locks; then
+        # Reset accumulated failure streak when recording/maintenance defers recovery so a single
+        # transient ping miss immediately after recording stops cannot trigger driver reload.
+        write_failure_count 0
         exit 0
     fi
     record_diagnostics
@@ -539,6 +561,9 @@ check_health()
         exit 0
     fi
     if ! acquire_recovery_locks; then
+        # Reset accumulated failure streak when recording/maintenance defers recovery so a single
+        # transient ping miss immediately after recording stops cannot trigger driver reload.
+        write_failure_count 0
         exit 0
     fi
 

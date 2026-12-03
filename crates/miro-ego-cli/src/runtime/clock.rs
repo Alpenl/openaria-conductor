@@ -120,6 +120,7 @@ struct ClockRuntimeInner {
     synchronized_at_ms: Option<u64>,
     synchronized_mono_ns: Option<u64>,
     cached_rpc_sync: Option<CachedBootSync>,
+    rpc_probe_backoff_until: Option<Instant>,
     cached_file_bytes: Option<Vec<u8>>,
     cached_file_state: Option<NetworkPersistedClockState>,
     challenges: HashMap<String, ClockChallenge>,
@@ -139,6 +140,7 @@ impl ClockRuntimeInner {
                         synchronized_at_ms: persisted.synchronized_at_ms,
                         synchronized_mono_ns: persisted.synchronized_mono_ns,
                         cached_rpc_sync: None,
+                        rpc_probe_backoff_until: None,
                         cached_file_bytes: None,
                         cached_file_state: None,
                         challenges: HashMap::new(),
@@ -153,6 +155,7 @@ impl ClockRuntimeInner {
             synchronized_at_ms: None,
             synchronized_mono_ns: None,
             cached_rpc_sync: None,
+            rpc_probe_backoff_until: None,
             cached_file_bytes: None,
             cached_file_state: None,
             challenges: HashMap::new(),
@@ -293,7 +296,7 @@ impl ClockStateService {
 
     fn read_network_clock_state_fallback(&self, expected_boot_id: &str) -> NetworkClockFileRead {
         let Some(path) = self.network_state_fallback_path.as_deref() else {
-            return NetworkClockFileRead::AbsentOrStale;
+            return NetworkClockFileRead::Unreadable;
         };
         let bytes = match read_bounded_bytes(path, 8192) {
             Ok(bytes) => bytes,
@@ -472,19 +475,13 @@ impl ClockStateService {
                 };
             }
 
-            if let Some(ref cached) = guard.cached_rpc_sync {
-                return ClockSyncSnapshot {
-                    boot_id: cached.boot_id.clone(),
-                    source: cached.source,
-                    unix_time_ms: adjusted_unix_ms(cached.offset_ms),
-                    monotonic_ns: mono_ns,
-                    synchronized_at_ms: cached.synchronized_at_ms,
-                };
-            }
-
             if self.network_state_fallback_path.is_some() {
+                // Always consult `<run_dir>/clock-state.json` BEFORE `cached_rpc_sync` so
+                // out-of-band `clock.sync(replace=true)` updates are never shadowed by an
+                // earlier RPC snapshot.
                 match self.read_network_clock_state_cached(&mut guard) {
                     NetworkClockFileRead::Valid(net_st) => {
+                        guard.rpc_probe_backoff_until = None;
                         return ClockSyncSnapshot {
                             boot_id: net_st.boot_id,
                             source: ClockSyncSource::Client,
@@ -494,6 +491,15 @@ impl ClockStateService {
                         };
                     }
                     NetworkClockFileRead::AbsentOrStale => {
+                        if let Some(ref cached) = guard.cached_rpc_sync {
+                            return ClockSyncSnapshot {
+                                boot_id: cached.boot_id.clone(),
+                                source: cached.source,
+                                unix_time_ms: adjusted_unix_ms(cached.offset_ms),
+                                monotonic_ns: mono_ns,
+                                synchronized_at_ms: cached.synchronized_at_ms,
+                            };
+                        }
                         return ClockSyncSnapshot {
                             boot_id: guard.boot_id.clone(),
                             source: ClockSyncSource::Unsynchronized,
@@ -503,16 +509,44 @@ impl ClockStateService {
                         };
                     }
                     NetworkClockFileRead::Unreadable => {
+                        if let Some(ref cached) = guard.cached_rpc_sync {
+                            return ClockSyncSnapshot {
+                                boot_id: cached.boot_id.clone(),
+                                source: cached.source,
+                                unix_time_ms: adjusted_unix_ms(cached.offset_ms),
+                                monotonic_ns: mono_ns,
+                                synchronized_at_ms: cached.synchronized_at_ms,
+                            };
+                        }
                         // `PermissionDenied` or other IO error on `<run_dir>/clock-state.json`:
-                        // fall back to `network_probe_client.clock_status()` instead of falsely
-                        // treating the clock as `Unsynchronized`.
-                        should_try_rpc = true;
+                        // fall back to `network_probe_client.clock_status()`, bounded by a short
+                        // negative-cache backoff so 2s readiness polls cannot loop blocking RPCs.
+                        if guard
+                            .rpc_probe_backoff_until
+                            .is_none_or(|until| Instant::now() >= until)
+                        {
+                            should_try_rpc = true;
+                        }
                         guard.boot_id.clone()
                     }
                 }
             } else {
+                if let Some(ref cached) = guard.cached_rpc_sync {
+                    return ClockSyncSnapshot {
+                        boot_id: cached.boot_id.clone(),
+                        source: cached.source,
+                        unix_time_ms: adjusted_unix_ms(cached.offset_ms),
+                        monotonic_ns: mono_ns,
+                        synchronized_at_ms: cached.synchronized_at_ms,
+                    };
+                }
                 // No `run_dir` was configured and no local sync is cached yet: fall back to RPC.
-                should_try_rpc = true;
+                if guard
+                    .rpc_probe_backoff_until
+                    .is_none_or(|until| Instant::now() >= until)
+                {
+                    should_try_rpc = true;
+                }
                 guard.boot_id.clone()
             }
         } else {
@@ -521,18 +555,32 @@ impl ClockStateService {
 
         if should_try_rpc {
             if let Some(ref rpc) = self.network_probe_client {
-                if let Ok(snap) = rpc.clock_status() {
-                    let source = parse_sync_source(&snap.source);
-                    if let Ok(mut guard) = self.inner.lock() {
-                        self.update_rpc_sync_cache(&mut guard, &snap);
+                match rpc.clock_status() {
+                    Ok(snap) => {
+                        let source = parse_sync_source(&snap.source);
+                        if let Ok(mut guard) = self.inner.lock() {
+                            self.update_rpc_sync_cache(&mut guard, &snap);
+                            guard.rpc_probe_backoff_until =
+                                if source == ClockSyncSource::Unsynchronized {
+                                    Some(Instant::now() + Duration::from_secs(5))
+                                } else {
+                                    None
+                                };
+                        }
+                        return ClockSyncSnapshot {
+                            boot_id: snap.boot_id,
+                            source,
+                            unix_time_ms: snap.unix_time_ms,
+                            monotonic_ns: mono_ns,
+                            synchronized_at_ms: snap.synchronized_at_ms,
+                        };
                     }
-                    return ClockSyncSnapshot {
-                        boot_id: snap.boot_id,
-                        source,
-                        unix_time_ms: snap.unix_time_ms,
-                        monotonic_ns: mono_ns,
-                        synchronized_at_ms: snap.synchronized_at_ms,
-                    };
+                    Err(_) => {
+                        if let Ok(mut guard) = self.inner.lock() {
+                            guard.rpc_probe_backoff_until =
+                                Some(Instant::now() + Duration::from_secs(5));
+                        }
+                    }
                 }
             }
         }
@@ -1165,6 +1213,100 @@ mod tests {
         if !running_as_root {
             let _ = fs::set_permissions(&clock_file, fs::Permissions::from_mode(0o644));
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_prefers_updated_clock_state_file_and_status_falls_back_when_run_dir_is_none() {
+        use miro_ego_network::{
+            AuthoritativeNetworkController, CommandOutput, CommandRunner, ControllerConfig,
+            MockSystemClockBackend, NetworkResult, NetworkRpcServer, NetworkStateStore,
+            NmcliBackend, RpcServerConfig,
+        };
+        use std::sync::Arc;
+
+        struct EmptyRunner;
+        impl CommandRunner for EmptyRunner {
+            fn run(
+                &self,
+                _program: &str,
+                _args: &[&str],
+                _timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-cli-clock-update-{}-{unique}",
+            std::process::id()
+        ));
+        let profiles_dir = root.join("profiles");
+        let run_dir = root.join("run");
+        for dir in [&profiles_dir, &run_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let boot_id = read_linux_boot_id();
+        let sock = root.join("net.sock");
+        let mock_clock = Arc::new(MockSystemClockBackend::new(
+            &boot_id,
+            1_766_000_000_000,
+            10_000_000_000,
+        ));
+        let backend = NmcliBackend::new(Arc::new(EmptyRunner), &profiles_dir, "wlan0", "eth0");
+        let state = NetworkStateStore::open_or_init(root.join("state.json")).unwrap();
+        let ctrl = Arc::new(
+            AuthoritativeNetworkController::new(
+                backend,
+                state,
+                ControllerConfig::new("rdk-x5-clk-upd", &run_dir).with_clock_backend(mock_clock),
+            )
+            .unwrap(),
+        );
+        ctrl.clock_sync(1_766_100_000_000, false).unwrap();
+        let server =
+            NetworkRpcServer::bind(&sock, Arc::clone(&ctrl), RpcServerConfig::default()).unwrap();
+
+        // 1. `run_dir = Some(...)`: initial status_blocking populates `cached_rpc_sync` (t1),
+        //    then an out-of-band `clock_sync(t2, replace=true)` updates `clock-state.json`.
+        //    `snapshot()` MUST observe `t2` instead of returning stale `cached_rpc_sync` (`t1`).
+        let svc_with_dir = ClockStateService::new(
+            Some(run_dir.clone()),
+            Some(NetworkRpcClient::new(&sock).with_timeout(Duration::from_secs(2))),
+            None,
+            false,
+        );
+        let st1 = svc_with_dir.status_blocking("p1", false).unwrap();
+        assert_eq!(st1["synchronized_at_ms"], 1_766_100_000_000_u64);
+
+        ctrl.clock_sync(1_766_200_000_000, true).unwrap();
+        let snap2 = svc_with_dir.snapshot_with_ntp_probe(|| false);
+        assert_eq!(snap2.source, ClockSyncSource::Client);
+        assert_eq!(snap2.synchronized_at_ms, Some(1_766_200_000_000));
+
+        // 2. `run_dir = None`: once RPC caches sync, `status_blocking()` must fall back to
+        //    `cached_rpc_sync` after the RPC server stops instead of returning 503.
+        let svc_no_dir = ClockStateService::new(
+            None,
+            Some(NetworkRpcClient::new(&sock).with_timeout(Duration::from_secs(2))),
+            None,
+            false,
+        );
+        let st_ok = svc_no_dir.status_blocking("p1", false).unwrap();
+        assert_eq!(st_ok["synchronized_at_ms"], 1_766_200_000_000_u64);
+        server.shutdown();
+        let st_fb = svc_no_dir.status_blocking("p1", false).unwrap();
+        assert_eq!(st_fb["source"], "client");
+        assert_eq!(st_fb["synchronized_at_ms"], 1_766_200_000_000_u64);
+
         fs::remove_dir_all(root).unwrap();
     }
 }

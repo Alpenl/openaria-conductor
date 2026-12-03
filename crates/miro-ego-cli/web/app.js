@@ -5327,7 +5327,7 @@ function BottomCommandDeck({ state }) {
                   h(CaptureTimerControl, {
                     connected,
                     idle: deviceState === "idle" && !state.commandPending,
-                    sessionId: isRecordingOrPaused ? activeRec?.session_id ?? null : null,
+                    sessionId: deviceState === "recording" ? activeRec?.session_id ?? null : null,
                   }),
                 ],
               }),
@@ -9703,6 +9703,10 @@ function FirmwarePanel({ state, onClose }) {
   const probeIdle = liveProbe?.idle === true;
   const currentVersion = fwStatus?.current?.version ?? state.device?.build?.package_version;
 
+  const activeControllerRef = useRef(null);
+  const pollFastRef = useRef(false);
+  pollFastRef.current = activeTransition || reconnecting;
+
   async function pollFirmware(check = false, foreground = true) {
     if (mutatingRef.current || (!foreground && foregroundBusyRef.current)) return;
     const mySeq = ++reqSeqRef.current;
@@ -9711,7 +9715,9 @@ function FirmwarePanel({ state, onClose }) {
       setBusy(true);
       setErrMsg(null);
     }
+    activeControllerRef.current?.abort();
     const controller = new AbortController();
+    activeControllerRef.current = controller;
     const timer = window.setTimeout(() => controller.abort(), 8000);
     try {
       const [fwRes, devRes, capRes] = await Promise.allSettled([
@@ -9746,6 +9752,9 @@ function FirmwarePanel({ state, onClose }) {
       }
     } finally {
       window.clearTimeout(timer);
+      if (activeControllerRef.current === controller) {
+        activeControllerRef.current = null;
+      }
       if (foreground) {
         foregroundBusyRef.current = false;
         if (mountedRef.current) setBusy(false);
@@ -9757,24 +9766,39 @@ function FirmwarePanel({ state, onClose }) {
     mountedRef.current = true;
     pollFirmware();
     let inFlight = false;
+    let pollTimer = null;
+    const scheduleNext = () => {
+      if (!mountedRef.current) return;
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
+      const delay = pollFastRef.current ? 2500 : 30000;
+      pollTimer = window.setTimeout(runBackgroundPoll, delay);
+    };
     const runBackgroundPoll = async () => {
-      if (document.hidden || inFlight) return;
+      pollTimer = null;
+      if (!mountedRef.current) return;
+      if (document.hidden || inFlight) {
+        scheduleNext();
+        return;
+      }
       inFlight = true;
       try {
         await pollFirmware(false, false);
       } finally {
         inFlight = false;
+        scheduleNext();
       }
     };
     const onVisibilityChange = () => {
       if (!document.hidden) runBackgroundPoll();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
-    const interval = window.setInterval(runBackgroundPoll, 2500);
+    scheduleNext();
     return () => {
       mountedRef.current = false;
+      activeControllerRef.current?.abort();
+      activeControllerRef.current = null;
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      window.clearInterval(interval);
+      if (pollTimer !== null) window.clearTimeout(pollTimer);
     };
   }, []);
 
@@ -10144,15 +10168,32 @@ function ConsoleApp() {
       }
     }
 
-    Store.loadInitialState().then((ok) => {
-      if (ok && !disposed) {
-        startStreams();
-        startTimers();
+    let bootRetryTimer = null;
+    const clearBootRetryTimer = () => {
+      if (bootRetryTimer !== null) {
+        window.clearTimeout(bootRetryTimer);
+        bootRetryTimer = null;
       }
-    });
+    };
+    const attemptInitialBoot = () => {
+      if (disposed) return;
+      Store.loadInitialState().then((ok) => {
+        if (disposed) return;
+        if (ok) {
+          clearBootRetryTimer();
+          startStreams();
+          startTimers();
+        } else if (!Store.getState().needsCredentials) {
+          clearBootRetryTimer();
+          bootRetryTimer = window.setTimeout(attemptInitialBoot, 3000);
+        }
+      });
+    };
+    attemptInitialBoot();
 
     const stopAll = () => {
       disposed = true;
+      clearBootRetryTimer();
       captureSseRef.current?.abort();
       networkSseRef.current?.abort();
       setPreviewActive(false);

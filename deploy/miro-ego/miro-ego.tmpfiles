@@ -5,6 +5,7 @@ d /var/lib/miro-ego-network 0750 root root -
 d /etc/miro-ego 0750 root miro-ego -
 d /run/miro-ego 2750 root miro-ego -
 z /run/miro-ego 2750 root miro-ego -
+z /run/miro-ego/clock-state.json 0640 root miro-ego -
 f /run/miro-ego/network-operation.lock 0660 root miro-ego -
 f /run/miro-ego/maintenance.lock 0660 root miro-ego -
 r /var/cache/apt/pkgcache.bin - - - -

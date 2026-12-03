@@ -1195,7 +1195,7 @@ impl NmcliBackend {
         self
     }
 
-    fn invalidate_ssid_cache(&self) {
+    pub(crate) fn invalidate_ssid_cache(&self) {
         if let Ok(mut guard) = self.ssid_cache.lock() {
             guard.clear();
         }

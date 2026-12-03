@@ -702,8 +702,7 @@ impl LocalHttpHealthChecker {
         }
     }
 
-    fn probe_once(&self) -> Result<(), String> {
-        let target = self.current_target()?;
+    fn probe_once_with_target(&self, target: &ResolvedProbeTarget) -> Result<(), String> {
         let tcp = TcpStream::connect_timeout(&target.addr, Duration::from_secs(2))
             .map_err(|e| e.to_string())?;
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
@@ -754,8 +753,18 @@ impl HealthChecker for LocalHttpHealthChecker {
     fn check_health(&self) -> DeployResult<()> {
         let deadline = Instant::now() + self.timeout;
         let mut last_err = "service is not active".to_owned();
+        // Resolve `device.json` / `rustls::ClientConfig` once per activation health check instead
+        // of rebuilding TLS configs on every 250 ms poll iteration.
+        let mut cached_target = self.current_target().ok();
         while Instant::now() < deadline {
-            match self.probe_once() {
+            let target_res = match cached_target.as_ref() {
+                Some(t) => Ok(t),
+                None => match self.current_target() {
+                    Ok(t) => Ok(&*cached_target.insert(t)),
+                    Err(e) => Err(e),
+                },
+            };
+            match target_res.and_then(|t| self.probe_once_with_target(t)) {
                 Ok(()) => return Ok(()),
                 Err(err) => last_err = err,
             }
@@ -1816,6 +1825,16 @@ impl ReleaseManager {
             };
             ensure_dir_tree_mode(parent, &self.paths.system_root, dir_mode)?;
         }
+        // Skip rewriting + fsyncing unchanged system assets on live upgrades (saves ~50+ ext4
+        // fsync barriers when unit files, rules, and scripts are byte-and-mode identical).
+        if let Ok(meta) = fs::symlink_metadata(dest_path)
+            && meta.file_type().is_file()
+            && (meta.permissions().mode() & 0o7777) == (mode & 0o7777)
+            && meta.len() == payload.len() as u64
+            && fs::read(dest_path).ok().as_deref() == Some(payload)
+        {
+            return Ok(());
+        }
         write_bytes_atomic(dest_path, payload, mode, true).map_err(|err| DeployError::Failed {
             message: format!("failed installing asset {}: {err}", dest_path.display()),
         })
@@ -2099,6 +2118,15 @@ impl ReleaseManager {
         chown_path(&self.paths.run_dir, 0, gid);
         // On Linux `fchownat` clears the setgid (`0o2000`) bit; re-apply `0o2750` afterwards.
         create_dir_with_mode(&self.paths.run_dir, 0o2750)?;
+        // Repair pre-existing `/run/miro-ego/clock-state.json` from older `0640 root:root`
+        // releases so live upgrades immediately grant group-read access to `User=miro-ego`.
+        let clock_state_path = self.paths.run_dir.join("clock-state.json");
+        if fs::symlink_metadata(&clock_state_path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        {
+            chown_path(&clock_state_path, 0, gid);
+            let _ = fs::set_permissions(&clock_state_path, fs::Permissions::from_mode(0o640));
+        }
         Ok(())
     }
 
