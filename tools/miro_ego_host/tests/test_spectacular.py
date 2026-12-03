@@ -1023,6 +1023,56 @@ class SpectacularTests(unittest.TestCase):
         self.assertEqual(len(model["imu_samples"]), imu_samples)
         self.assertEqual(result["diagnostics"]["imu_time_basis"], "mett_sync_host_monotonic")
 
+    def test_fmp4_parser_rejects_unbounded_trun_oom_and_truncated_tkhd_boxes(self) -> None:
+        import struct
+
+        from miro_ego_host.spectacular.adapter import _parse_fmp4_mett_metadata
+
+        def box(tag: bytes, payload: bytes) -> bytes:
+            return struct.pack(">I", len(payload) + 8) + tag + payload
+
+        ftyp = box(b"ftyp", b"isom\x00\x00\x02\x00isomiso6")
+        valid_traks = b"".join(
+            box(
+                b"trak",
+                box(b"tkhd", struct.pack(">IIII", 3, 0, 0, tid) + b"\x00" * 68)
+                + box(b"mdia", box(b"hdlr", b"\x00" * 8 + handler + b"\x00" * 16)),
+            )
+            for tid, handler in ((1, b"vide"), (2, b"vide"), (3, b"meta"))
+        )
+        valid_moov = box(b"moov", valid_traks)
+
+        # 1. Crafted trun with sample_count = 0xFFFFFFFF and flags = 0x01 (zero per-sample bytes)
+        #    must fail immediately with CaptureValidationError instead of OOMing.
+        oom_trun = box(b"trun", struct.pack(">IIi", 0x01, 0xFFFFFFFF, 0))
+        oom_traf = box(b"traf", box(b"tfhd", struct.pack(">II", 0, 3)) + oom_trun)
+        oom_mp4 = self.root / "oom-trun.mp4"
+        oom_mp4.write_bytes(ftyp + valid_moov + box(b"moof", oom_traf) + box(b"mdat", b"{}"))
+        with self.assertRaisesRegex(CaptureValidationError, "sample_count"):
+            _parse_fmp4_mett_metadata(oom_mp4, expected_meta_track_id=3, frame_decimation=1)
+
+        # 2. Truncated trun missing data_offset must raise CaptureValidationError (not struct.error)
+        trunc_trun = box(b"trun", struct.pack(">II", 0x01, 1))
+        trunc_traf = box(b"traf", box(b"tfhd", struct.pack(">II", 0, 3)) + trunc_trun)
+        trunc_mp4 = self.root / "trunc-trun.mp4"
+        trunc_mp4.write_bytes(ftyp + valid_moov + box(b"moof", trunc_traf) + box(b"mdat", b"{}"))
+        with self.assertRaisesRegex(CaptureValidationError, "truncated trun"):
+            _parse_fmp4_mett_metadata(trunc_mp4, expected_meta_track_id=3, frame_decimation=1)
+
+        # 3. Truncated tkhd version 1 (18 bytes: >= 16 but < 24) must raise CaptureValidationError.
+        bad_tkhd_moov = box(
+            b"moov",
+            box(
+                b"trak",
+                box(b"tkhd", b"\x01" + b"\x00" * 17)
+                + box(b"mdia", box(b"hdlr", b"\x00" * 8 + b"vide" + b"\x00" * 16)),
+            ),
+        )
+        bad_tkhd_mp4 = self.root / "bad-tkhd.mp4"
+        bad_tkhd_mp4.write_bytes(ftyp + bad_tkhd_moov)
+        with self.assertRaisesRegex(CaptureValidationError, "truncated tkhd"):
+            _parse_fmp4_mett_metadata(bad_tkhd_mp4, expected_meta_track_id=3, frame_decimation=1)
+
 
 if __name__ == "__main__":
     unittest.main()

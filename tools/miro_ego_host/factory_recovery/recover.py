@@ -189,53 +189,105 @@ def backup(args: argparse.Namespace) -> None:
 
 
 INSTALL = r"""
-import errno, hashlib, json, os, pathlib, shutil, subprocess, sys, tarfile
-root = pathlib.Path(sys.argv[1])
-if root.is_symlink() or not root.name.startswith('miro-ego-factory-'):
+import hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tarfile
+stage = pathlib.Path(sys.argv[1])
+if not stage.name.startswith('miro-ego-factory-') or '/' in stage.name or '..' in stage.name:
     raise RuntimeError('invalid staging directory')
-os.chown(root, 0, 0)
-root.chmod(0o700)
+stage_stat = os.lstat(stage)
+if not stat.S_ISDIR(stage_stat.st_mode):
+    raise RuntimeError('invalid staging directory')
 persistent = pathlib.Path('/var/lib/miro-ego-factory')
-persistent.mkdir(mode=0o700, exist_ok=True)
-if persistent.is_symlink():
-    raise RuntimeError('invalid persistent directory')
-target = persistent / root.name
-try:
-    root = pathlib.Path(root.rename(target))
-except OSError as exc:
-    if exc.errno != errno.EXDEV:
-        raise
-    shutil.copytree(root, target, symlinks=False)
-    os.chown(target, 0, 0)
-    target.chmod(0o700)
-    for item in target.rglob('*'):
-        os.chown(item, 0, 0)
-        item.chmod(0o700 if item.is_dir() else 0o600)
-        if item.is_file():
-            with item.open('rb') as f:
-                os.fsync(f.fileno())
-    dir_fd = os.open(target, os.O_RDONLY)
+if persistent.exists():
+    if not stat.S_ISDIR(os.lstat(persistent).st_mode):
+        raise RuntimeError('invalid persistent directory')
+else:
+    persistent.mkdir(mode=0o700, exist_ok=True)
+os.chmod(persistent, 0o700)
+target = persistent / stage.name
+target.mkdir(mode=0o700, exist_ok=False)
+if hasattr(os, 'chown') and os.geteuid() == 0:
+    os.chown(target, 0, 0, follow_symlinks=False)
+
+expected_hashes = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {'bundle.tar': sys.argv[2]}
+if not isinstance(expected_hashes, dict) or expected_hashes.get('bundle.tar') != sys.argv[2]:
+    raise RuntimeError('invalid expected file manifest')
+
+copy_flags_in = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+copy_flags_out = (
+    os.O_WRONLY
+    | os.O_CREAT
+    | os.O_EXCL
+    | getattr(os, 'O_NOFOLLOW', 0)
+    | getattr(os, 'O_CLOEXEC', 0)
+)
+for rel_name, expected_sha in sorted(expected_hashes.items()):
+    if (
+        not isinstance(rel_name, str)
+        or '/' in rel_name
+        or '\\' in rel_name
+        or rel_name in ('', '.', '..')
+    ):
+        raise RuntimeError('invalid staged filename')
+    src_path = stage / rel_name
+    dst_path = target / rel_name
+    sfd = os.open(src_path, copy_flags_in)
     try:
-        os.fsync(dir_fd)
+        if not stat.S_ISREG(os.fstat(sfd).st_mode):
+            raise RuntimeError('staged entry is not a regular file: ' + rel_name)
+        dfd = os.open(dst_path, copy_flags_out, 0o600)
+        try:
+            with (
+                os.fdopen(sfd, 'rb', closefd=False) as src_f,
+                os.fdopen(dfd, 'wb', closefd=False) as dst_f,
+            ):
+                h = hashlib.sha256()
+                for chunk in iter(lambda: src_f.read(1024 * 1024), b''):
+                    h.update(chunk)
+                    dst_f.write(chunk)
+                if h.hexdigest() != expected_sha:
+                    raise RuntimeError('staged file digest mismatch: ' + rel_name)
+                if hasattr(os, 'fchown') and os.geteuid() == 0:
+                    os.fchown(dfd, 0, 0)
+                if hasattr(os, 'fchmod'):
+                    os.fchmod(dfd, 0o600)
+                dst_f.flush()
+                os.fsync(dfd)
+        finally:
+            os.close(dfd)
     finally:
-        os.close(dir_fd)
-    shutil.rmtree(root)
-    root = target
+        os.close(sfd)
+
+dir_fd = os.open(target, os.O_RDONLY)
+try:
+    os.fsync(dir_fd)
+finally:
+    os.close(dir_fd)
+
+for entry in list(stage.iterdir()):
+    try:
+        if not stat.S_ISDIR(os.lstat(entry).st_mode):
+            entry.unlink(missing_ok=True)
+    except OSError:
+        pass
+try:
+    stage.rmdir()
+except OSError:
+    pass
+
+root = target
 archive = root / 'bundle.tar'
-h = hashlib.sha256()
-with archive.open('rb') as f:
-    for b in iter(lambda: f.read(1024 * 1024), b''):
-        h.update(b)
-if h.hexdigest() != sys.argv[2]:
-    raise RuntimeError('bundle digest mismatch')
 bundle = root / 'bundle'
 bundle.mkdir(mode=0o700)
-with tarfile.open(archive) as tar:
-    members = tar.getmembers()
-    if len(members) > 10000 or sum(m.size for m in members) > 4 * 1024**3:
-        raise RuntimeError('archive too large')
+with tarfile.open(archive, mode='r:') as tar:
+    members = []
     seen = set()
-    for m in members:
+    total_bytes = 0
+    for m in tar:
+        if m.size < 0:
+            raise RuntimeError('invalid archive member size')
+        total_bytes += m.size
+        if len(members) + 1 > 10000 or total_bytes > 4 * 1024**3:
+            raise RuntimeError('archive too large')
         if m.name in ('.', './') and m.isdir():
             continue
         p = pathlib.PurePosixPath(m.name[2:] if m.name.startswith('./') else m.name)
@@ -244,18 +296,29 @@ with tarfile.open(archive) as tar:
         seen.add(p)
         if not (m.isfile() or m.isdir()):
             raise RuntimeError('invalid archive member')
+        members.append(m)
     for m in members:
-        if m.name in ('.', './') and m.isdir():
-            continue
         rel = pathlib.PurePosixPath(m.name[2:] if m.name.startswith('./') else m.name)
         p = bundle / rel
         if m.isdir():
             p.mkdir(parents=True, exist_ok=True)
         else:
             p.parent.mkdir(parents=True, exist_ok=True)
-            with tar.extractfile(m) as src, p.open('xb') as dst:
-                shutil.copyfileobj(src, dst)
-            p.chmod(0o755 if m.mode & 0o111 else 0o600)
+            mode = 0o755 if m.mode & 0o111 else 0o600
+            fd = os.open(p, copy_flags_out, 0o600)
+            with tar.extractfile(m) as src, os.fdopen(fd, 'wb') as dst:
+                remaining = m.size
+                while remaining > 0:
+                    chunk = src.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        raise RuntimeError('short read extracting archive member')
+                    dst.write(chunk)
+                    remaining -= len(chunk)
+                dst.flush()
+                if hasattr(os, 'fchmod'):
+                    os.fchmod(dst.fileno(), mode)
+            if not hasattr(os, 'fchmod'):
+                p.chmod(mode)
 subprocess.run(['sha256sum', '-c', 'SHA256SUMS'], cwd=bundle, check=True, stdout=subprocess.DEVNULL)
 print(json.dumps({'root': str(root)}))
 """
@@ -293,7 +356,11 @@ def restore(args: argparse.Namespace) -> None:
     """Restore a ``.mer`` encrypted profile and native Miro-Ego bundle over SSH."""
     if not args.bundle.is_file() or disks.sha256_file(args.bundle) != args.bundle_sha256.lower():
         raise RuntimeError("Offline firmware bundle SHA-256 mismatch")
-    provision.require_native_bundle(args.bundle)
+    provision.require_native_bundle(
+        args.bundle,
+        trusted_public_key_hex=getattr(args, "trusted_public_key_hex", None),
+        allow_dev_signing_key=bool(getattr(args, "allow_dev_signing_key", False)),
+    )
     raw = decrypt(args.profile.read_bytes(), getpass.getpass("Backup encryption password: "))
     profile = json.loads(raw)
     device.validate(profile)
@@ -314,15 +381,28 @@ def restore(args: argparse.Namespace) -> None:
     try:
         stage = "/tmp/miro-ego-factory-" + uuid.uuid4().hex
         recovery_dir = Path(__file__).resolve().parent
+        expected_hashes: dict[str, str] = {
+            "bundle.tar": args.bundle_sha256.lower(),
+            exfatprogs_deb.name: disks.sha256_file(exfatprogs_deb),
+            logrotate_deb.name: disks.sha256_file(logrotate_deb),
+        }
         with client.open_sftp() as sftp:
             sftp.mkdir(stage, mode=0o700)
             sftp.put(str(args.bundle), stage + "/bundle.tar")
             sftp.put(str(exfatprogs_deb), stage + "/" + exfatprogs_deb.name)
             sftp.put(str(logrotate_deb), stage + "/" + logrotate_deb.name)
             for helper_name in ("device.py", "partition_layout.py", "storage_firstboot.py"):
-                sftp.put(str(recovery_dir / helper_name), stage + "/" + helper_name)
+                helper_path = recovery_dir / helper_name
+                expected_hashes[helper_name] = disks.sha256_file(helper_path)
+                sftp.put(str(helper_path), stage + "/" + helper_name)
         prepared = json.loads(
-            remote(client, login, args.user, INSTALL, (stage, args.bundle_sha256.lower()))
+            remote(
+                client,
+                login,
+                args.user,
+                INSTALL,
+                (stage, args.bundle_sha256.lower(), json.dumps(expected_hashes, sort_keys=True)),
+            )
         )
         remote(
             client,
@@ -426,7 +506,12 @@ def parser() -> argparse.ArgumentParser:
 
     prep = sub.add_parser("prepare-image", help="download and verify official RDK OS 3.5.0 image")
     prep.add_argument("--directory", type=Path, default=Path(__file__).parent / "images")
-    prep.add_argument("--archive-sha256", help="optional pinned SHA-256 for the .img.xz archive")
+    prep.add_argument("--archive-sha256", help="pinned 64-hex SHA-256 for the .img.xz archive")
+    prep.add_argument(
+        "--allow-legacy-md5-only",
+        action="store_true",
+        help="explicitly opt into unpinned MD5-only archive verification",
+    )
 
     for action in ("compose", "auto-flash"):
         c = sub.add_parser(action, help="prepare offline first-boot MIRO-EGO recovery image")
@@ -434,6 +519,15 @@ def parser() -> argparse.ArgumentParser:
         c.add_argument("--sha256", required=True)
         c.add_argument("--bundle", required=True, type=Path)
         c.add_argument("--bundle-sha256", required=True)
+        c.add_argument(
+            "--trusted-public-key-hex",
+            help="pinned 64-hex Ed25519 public key for bundle signature verification",
+        )
+        c.add_argument(
+            "--allow-dev-signing-key",
+            action="store_true",
+            help="explicitly accept bundles signed with the publicly-known dev key",
+        )
         c.add_argument("--profile", required=True, type=Path)
         c.add_argument("--output", required=True, type=Path)
         c.add_argument("--storage", choices=("exfat",), default="exfat")
@@ -474,6 +568,15 @@ def parser() -> argparse.ArgumentParser:
         if action == "restore":
             c.add_argument("--bundle", type=Path, required=True)
             c.add_argument("--bundle-sha256", required=True)
+            c.add_argument(
+                "--trusted-public-key-hex",
+                help="pinned 64-hex Ed25519 public key for bundle signature verification",
+            )
+            c.add_argument(
+                "--allow-dev-signing-key",
+                action="store_true",
+                help="explicitly accept bundles signed with the publicly-known dev key",
+            )
             c.add_argument(
                 "--tools-directory",
                 type=Path,
@@ -534,7 +637,8 @@ def wizard() -> list[str]:
             ]
         return args
     if choice == "0":
-        return ["prepare-image"]
+        archive_sha = input("官方镜像 .img.xz SHA-256（必填，或留空以环境变量提供）: ").strip()
+        return ["prepare-image", *(["--archive-sha256", archive_sha] if archive_sha else [])]
     if choice in {"1", "4"}:
         action = "backup" if choice == "1" else "restore"
         default_user = "MiroEgo" if choice == "1" else "sunrise"
@@ -595,7 +699,11 @@ def main(argv: list[str] | None = None) -> None:
     if args.action == "disks":
         print(json.dumps([asdict(d) for d in disks.discover()], ensure_ascii=False, indent=2))
     elif args.action == "prepare-image":
-        prepare_image.prepare(args.directory, expected_sha256=args.archive_sha256)
+        prepare_image.prepare(
+            args.directory,
+            expected_sha256=args.archive_sha256,
+            allow_legacy_md5=args.allow_legacy_md5_only,
+        )
     elif args.action == "backup":
         backup(args)
     elif args.action == "restore":
@@ -624,6 +732,8 @@ def main(argv: list[str] | None = None) -> None:
             card_bytes=card_bytes,
             system_gib=args.system_gib,
             tools_directory=args.tools_directory,
+            trusted_public_key_hex=args.trusted_public_key_hex,
+            allow_dev_signing_key=args.allow_dev_signing_key,
         )
         print(json.dumps(receipt))
         if disk is not None:
@@ -633,6 +743,7 @@ def main(argv: list[str] | None = None) -> None:
                 receipt["sha256"],
                 quick=not args.full_erase,
                 fit_checker=partition_layout.check_fit,
+                verify_source_before_write=False,
             )
             print(
                 "Insert the card into the original RDK X5 board. "

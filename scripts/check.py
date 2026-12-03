@@ -423,10 +423,11 @@ def _check_native_bundle_builder() -> None:
             archive=archive_path,
             version=project_version(),
             commit="0" * 40,
+            allow_dev_signing_key=True,
         )
         if sha256sum := shutil.which("sha256sum"):
             _run(sha256sum, "--check", "--strict", "SHA256SUMS", cwd=bundle_dir)
-        require_native_bundle(archive_path)
+        require_native_bundle(archive_path, allow_dev_signing_key=True)
 
 
 def main(argv: list[str] | None = None) -> int:

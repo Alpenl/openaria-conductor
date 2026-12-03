@@ -18,29 +18,39 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      # TODO(pin-sha): pin all GitHub Actions below to immutable 40-char commit SHAs when online.
       - uses: actions/checkout@v7
 
       - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
 
-      - name: Install Rust toolchain, GCC, and shellcheck
+      - name: Install Rust toolchain and missing host build tools
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
-          sudo apt-get update
-          sudo apt-get install -y build-essential shellcheck
+          missing_pkgs=()
+          if ! command -v gcc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
+            missing_pkgs+=(build-essential)
+          fi
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            missing_pkgs+=(shellcheck)
+          fi
+          if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y "${missing_pkgs[@]}"
+          fi
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Sync host tooling and verification environment
         run: uv sync --frozen --extra dev
 
-      - name: Run shellcheck on Miro-Ego deploy scripts
-        run: |
-          mapfile -t deploy_scripts < <(grep -l '^#!' deploy/miro-ego/*)
-          test "${#deploy_scripts[@]}" -gt 0
-          shellcheck "${deploy_scripts[@]}"
-
       - name: Run full hardware-free verification suite
         run: |
-          uv run --extra dev python scripts/release_version.py
+          expected_version="$(uv run --extra dev python scripts/release_version.py)"
+          echo "MIRO_EGO_EXPECTED_VERSION=${expected_version}" >> "$GITHUB_ENV"
           CI=true uv run --extra dev python scripts/check.py --require-shellcheck
 
       - name: Build release miro-ego binary and verify version
@@ -50,11 +60,10 @@ jobs:
           cargo build --locked --release -p miro-ego-cli
           build_info="$(./target/release/miro-ego --version)"
           echo "$build_info"
-          expected_version="$(uv run --extra dev python scripts/release_version.py)"
           case "$build_info" in
-            *"$expected_version"*) ;;
+            *"$MIRO_EGO_EXPECTED_VERSION"*) ;;
             *)
-              echo "Unexpected miro-ego --version output: $build_info (expected $expected_version)" >&2
+              echo "Unexpected miro-ego --version output: $build_info (expected $MIRO_EGO_EXPECTED_VERSION)" >&2
               exit 1
               ;;
           esac

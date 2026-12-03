@@ -47,6 +47,10 @@ MAX_BUNDLE_MEMBERS = 10000
 MAX_BUNDLE_TOTAL_BYTES = 4 * 1024**3
 _VOICE_STEM_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
 _SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)\Z")
+_COPY_BLOCK = 4 * 1024**2
+_ZERO_BLOCK = bytes(_COPY_BLOCK)
+_ZERO_VIEW = memoryview(_ZERO_BLOCK)
+_MEB1_KDF_ITERATIONS = 100_000
 
 
 def default_release_public_key_hex() -> str:
@@ -70,7 +74,11 @@ def sign_bundle_manifest(manifest_bytes: bytes, *, seed: bytes | None = None) ->
     return sig.hex() + "\n"
 
 
-def _resolve_trusted_public_key_bytes(trusted_public_key_hex: str | None) -> bytes:
+def _resolve_trusted_public_key_bytes(
+    trusted_public_key_hex: str | None,
+    *,
+    allow_dev_signing_key: bool = False,
+) -> bytes:
     candidate = trusted_public_key_hex
     if candidate is None:
         env_key = os.environ.get("MIRO_EGO_RELEASE_PUBLIC_KEY_HEX", "").strip()
@@ -81,7 +89,13 @@ def _resolve_trusted_public_key_bytes(trusted_public_key_hex: str | None) -> byt
         if not re.fullmatch(r"[0-9a-fA-F]{64}", cleaned):
             raise RuntimeError("Invalid trusted release public key hex (expected 64 hex chars)")
         return bytes.fromhex(cleaned)
-    return bytes.fromhex(default_release_public_key_hex())
+    if allow_dev_signing_key:
+        return bytes.fromhex(default_release_public_key_hex())
+    raise RuntimeError(
+        "Trusted release public key is required: pass --trusted-public-key-hex or set "
+        "MIRO_EGO_RELEASE_PUBLIC_KEY_HEX (or explicitly opt into --allow-dev-signing-key "
+        "for non-production development bundles)"
+    )
 
 
 def _verify_bundle_signature(
@@ -109,6 +123,7 @@ def _verify_bundle_signature(
 
 HOOK = """#!/bin/bash -e
 # Miro-Ego offline factory recovery; the vendor hobot-rc mounts this CONFIG partition.
+mount -o remount,umask=0077 /boot/config 2>/dev/null || true
 /usr/bin/python3 -B /boot/config/miro-ego/firstboot.py --register
 exit 0
 """
@@ -119,8 +134,25 @@ exit 0
 """
 
 
+def _derive_meb1_key(board: str, nonce: bytes) -> bytes:
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        board.encode("utf-8"),
+        b"miro-ego-board-v1:" + nonce,
+        _MEB1_KDF_ITERATIONS,
+        dklen=32,
+    )
+
+
 def seal_profile(profile: dict[str, Any]) -> bytes:
-    """Encrypt a validated Miro-Ego device profile bound to its physical board ID (``MEB1``)."""
+    """Seal a validated device profile bound to its physical board ID (``MEB1``).
+
+    Security model: ``MEB1`` provides stretched board-binding and tamper authenticity so a
+    recovery SD card cannot accidentally restore secrets onto a different RDK X5 board.
+    Because the board serial number is readable on the target device itself, ``firstboot.py``
+    additionally restricts ``/boot/config`` (``umask=0077``) during recovery and zero-wipes
+    ``profile.bin`` in place before unlinking.
+    """
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     device.validate(profile)
@@ -128,9 +160,9 @@ def seal_profile(profile: dict[str, Any]) -> bytes:
     if not isinstance(board, str) or not re.fullmatch(r"[0-9a-f]{64}", board):
         raise RuntimeError("Invalid board binding")
     nonce = os.urandom(12)
-    key = hashlib.sha256(b"miro-ego-board-v1:" + board.encode("utf-8")).digest()
+    key = _derive_meb1_key(board, nonce)
     raw = json.dumps(profile, sort_keys=True).encode("utf-8")
-    return MAGIC + nonce + AESGCM(key).encrypt(nonce, raw, MAGIC)
+    return MAGIC + nonce + AESGCM(key).encrypt(nonce, raw, MAGIC + nonce)
 
 
 def open_profile(raw: bytes, board: str) -> dict[str, Any]:
@@ -145,8 +177,9 @@ def open_profile(raw: bytes, board: str) -> dict[str, Any]:
         or not re.fullmatch(r"[0-9a-f]{64}", board)
     ):
         raise RuntimeError("Invalid board profile")
-    key = hashlib.sha256(b"miro-ego-board-v1:" + board.encode("utf-8")).digest()
-    profile = json.loads(AESGCM(key).decrypt(raw[4:16], raw[16:], MAGIC))
+    nonce = raw[4:16]
+    key = _derive_meb1_key(board, nonce)
+    profile = json.loads(AESGCM(key).decrypt(nonce, raw[16:], MAGIC + nonce))
     device.validate(profile)
     if profile.get("board") != board:
         raise RuntimeError("Board mismatch")
@@ -317,6 +350,7 @@ def require_native_bundle(
     bundle: str | Path,
     *,
     trusted_public_key_hex: str | None = None,
+    allow_dev_signing_key: bool = False,
 ) -> None:
     """Validate a signed native AArch64 Miro-Ego bundle with exFAT data-volume support.
 
@@ -327,16 +361,21 @@ def require_native_bundle(
     SHA-256 digest verification, and exFAT-only ``deploy/miro-ego/miro-ego-data-volume*``
     assets.
     """
-    trusted_pubkey_bytes = _resolve_trusted_public_key_bytes(trusted_public_key_hex)
-    with tarfile.open(bundle) as archive:
-        members = archive.getmembers()
-        if (
-            len(members) > MAX_BUNDLE_MEMBERS
-            or sum(m.size for m in members) > MAX_BUNDLE_TOTAL_BYTES
-        ):
-            raise RuntimeError("Oversized firmware bundle")
+    trusted_pubkey_bytes = _resolve_trusted_public_key_bytes(
+        trusted_public_key_hex,
+        allow_dev_signing_key=allow_dev_signing_key,
+    )
+    with tarfile.open(bundle, mode="r:") as archive:
         by_path: dict[str, tarfile.TarInfo] = {}
-        for member in members:
+        member_count = 0
+        total_bytes = 0
+        for member in archive:
+            member_count += 1
+            if member.size < 0:
+                raise RuntimeError("Invalid negative member size in firmware bundle")
+            total_bytes += member.size
+            if member_count > MAX_BUNDLE_MEMBERS or total_bytes > MAX_BUNDLE_TOTAL_BYTES:
+                raise RuntimeError("Oversized firmware bundle")
             rel = _normalize_tar_path(member.name)
             if rel is None:
                 if not member.isdir():
@@ -500,28 +539,41 @@ def copy_budget(base: Path) -> int:
     """On POSIX, reserve only non-zero blocks plus headroom for the FAT payload."""
     if os.name != "posix":
         return base.stat().st_size
-    block_size = 4 * 1024**2
-    zeros = bytes(block_size)
     required = 0
     with base.open("rb") as src:
-        for block in iter(lambda: src.read(block_size), b""):
-            if block != zeros[: len(block)]:
-                required += block_size
+        for block in iter(lambda: src.read(_COPY_BLOCK), b""):
+            is_zero = (
+                block == _ZERO_BLOCK
+                if len(block) == _COPY_BLOCK
+                else block == _ZERO_VIEW[: len(block)]
+            )
+            if not is_zero:
+                required += _COPY_BLOCK
     return required
 
 
-def copy_image(src: Any, dst: Any) -> None:
+def copy_image(src: Any, dst: Any, *, hasher: Any | None = None) -> None:
     """Preserve exact raw image bytes while skipping zero-only extents on POSIX."""
+    total = 0
     if os.name != "posix":
-        shutil.copyfileobj(src, dst, 4 * 1024**2)
+        for block in iter(lambda: src.read(_COPY_BLOCK), b""):
+            if hasher is not None:
+                hasher.update(block)
+            dst.write(block)
+            total += len(block)
         return
-    zeros = bytes(4 * 1024**2)
-    for block in iter(lambda: src.read(len(zeros)), b""):
-        if block == zeros[: len(block)]:
+    for block in iter(lambda: src.read(_COPY_BLOCK), b""):
+        if hasher is not None:
+            hasher.update(block)
+        is_zero = (
+            block == _ZERO_BLOCK if len(block) == _COPY_BLOCK else block == _ZERO_VIEW[: len(block)]
+        )
+        if is_zero:
             dst.seek(len(block), os.SEEK_CUR)
         else:
             dst.write(block)
-    dst.truncate(src.tell())
+        total += len(block)
+    dst.truncate(total)
 
 
 def _disks_module_path(source_dir: Path) -> Path:
@@ -545,6 +597,8 @@ def compose(
     card_bytes: int,
     system_gib: int = partition_layout.SYSTEM_GIB,
     tools_directory: str | Path | None = None,
+    trusted_public_key_hex: str | None = None,
+    allow_dev_signing_key: bool = False,
 ) -> dict[str, Any]:
     """Compose an unattended 3-partition MIRO-EGO recovery image on any host OS."""
     from pyfatfs.PyFatFS import PyFatFS
@@ -561,13 +615,19 @@ def compose(
         raise RuntimeError("Image and firmware inputs must be regular files")
 
     sealed = seal_profile(profile)
-    if (
-        disks.sha256_file(base_path) != base_sha.lower()
-        or disks.sha256_file(bundle_path) != bundle_sha.lower()
-    ):
+    if disks.sha256_file(bundle_path) != bundle_sha.lower():
         raise RuntimeError("Input image or bundle digest mismatch")
 
-    require_native_bundle(bundle_path)
+    effective_trusted_key = (
+        trusted_public_key_hex
+        or os.environ.get("MIRO_EGO_RELEASE_PUBLIC_KEY_HEX", "").strip()
+        or None
+    )
+    require_native_bundle(
+        bundle_path,
+        trusted_public_key_hex=effective_trusted_key,
+        allow_dev_signing_key=allow_dev_signing_key,
+    )
     offset = boot_offset(base_path)
     with base_path.open("rb") as src:
         mbr, layout = partition_layout.plan(src.read(512), card_bytes, system_gib)
@@ -593,14 +653,22 @@ def compose(
             raise RuntimeError("Use an unmodified official image with an empty vendor hook")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if shutil.disk_usage(output_path.parent).free < copy_budget(base_path) + 512 * 1024**2:
+    free_space = shutil.disk_usage(output_path.parent).free
+    headroom = 512 * 1024**2
+    if (
+        free_space < base_path.stat().st_size + headroom
+        and free_space < copy_budget(base_path) + headroom
+    ):
         raise RuntimeError("Not enough space for the composed image")
 
     # Exclusive creation: never replace a prior image, block device, or symlink.
     fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
+        base_hasher = hashlib.sha256()
         with os.fdopen(fd, "wb") as dst, base_path.open("rb") as src:
-            copy_image(src, dst)
+            copy_image(src, dst, hasher=base_hasher)
+            if base_hasher.hexdigest() != base_sha.lower():
+                raise RuntimeError("Input image or bundle digest mismatch")
             dst.flush()
             os.fsync(dst.fileno())
 
@@ -633,10 +701,13 @@ def compose(
                 "profile_sha256": hashlib.sha256(sealed).hexdigest(),
                 "storage": layout,
             }
-            trusted_key = os.environ.get("MIRO_EGO_RELEASE_PUBLIC_KEY_HEX", "").strip()
-            if trusted_key:
+            if effective_trusted_key:
                 manifest_payload["bundle"] = {
-                    "trusted_public_key_hex": trusted_key.lower(),
+                    "trusted_public_key_hex": effective_trusted_key.lower(),
+                }
+            elif allow_dev_signing_key:
+                manifest_payload["bundle"] = {
+                    "allow_dev_signing_key": True,
                 }
             fat.writebytes(
                 "/miro-ego/manifest.json",

@@ -389,20 +389,38 @@ class CardExportExfatTests(unittest.TestCase):
     def test_sudo_ownership_restoration_chowns_dirs_files_and_report(self) -> None:
         dest = self.root / "sudo-out"
         dest.mkdir()
-        chowned: list[tuple[Path, int, int]] = []
+        chowned: list[tuple[Path, int, int, bool]] = []
+        observed_root_mode_during_write: list[int] = []
+        orig_replace = os.replace
 
-        def fake_chown(path: Path, uid: int, gid: int) -> None:
-            chowned.append((Path(path), uid, gid))
+        def tracking_replace(src: Path, dst: Path) -> None:
+            for parent in Path(dst).parents:
+                if parent.name.startswith("Miro-Ego-export-"):
+                    observed_root_mode_during_write.append(parent.stat().st_mode & 0o777)
+                    break
+            orig_replace(src, dst)
+
+        def fake_chown(path: Path, uid: int, gid: int, *, follow_symlinks: bool = True) -> None:
+            chowned.append((Path(path), uid, gid, follow_symlinks))
 
         with (
             patch.object(os, "geteuid", return_value=0),
             patch.dict(os.environ, {"SUDO_UID": "1000", "SUDO_GID": "1000"}),
             patch.object(os, "chown", side_effect=fake_chown),
+            patch.object(os, "replace", side_effect=tracking_replace),
             tool.volumes(self.card) as found,
         ):
             output = tool.export_selected(tool.recordings(found)[:1], dest)
 
-        chowned_paths = {p for p, uid, gid in chowned if (uid, gid) == (1000, 1000)}
+        # Export root must remain 0700 while root writes files, preventing user symlink races.
+        self.assertTrue(observed_root_mode_during_write)
+        self.assertTrue(all(mode == 0o700 for mode in observed_root_mode_during_write))
+        # Every chown must pass follow_symlinks=False, and output root must be handed off last.
+        self.assertTrue(all(not follow for _, _, _, follow in chowned))
+        self.assertEqual(chowned[-1][0], output)
+        self.assertEqual(output.stat().st_mode & 0o777, 0o755)
+
+        chowned_paths = {p for p, uid, gid, _ in chowned if (uid, gid) == (1000, 1000)}
         self.assertIn(output, chowned_paths)
         self.assertIn(output / "export-report.json", chowned_paths)
         self.assertIn(
@@ -620,6 +638,48 @@ class CardExportExfatTests(unittest.TestCase):
             (output / "exfat/recordings/2026-11-28/12-00-00/session.mp4").read_bytes(),
             session_mp4,
         )
+
+    def test_exfat_vbr_bounds_and_extent_coalescing_and_single_pass_sha256(self) -> None:
+        import io
+        import struct
+
+        # Crafted VBR claiming cluster_count=0xFFFFFFFF must be rejected immediately (REL-16).
+        base_img = bytearray(build_exfat_image({"recordings": {}}))
+        bad_clusters = bytearray(base_img)
+        struct.pack_into("<I", bad_clusters, 92, 0xFFFFFFFF)
+        with self.assertRaisesRegex(RuntimeError, "exceeds"):
+            tool._ExfatFS(io.BytesIO(bad_clusters))
+
+        # Crafted VBR with fat_length overlapping cluster heap must be rejected (REL-16).
+        bad_fat = bytearray(base_img)
+        struct.pack_into("<I", bad_fat, 84, 0x00100000)
+        with self.assertRaisesRegex(RuntimeError, "overlap|exceeds"):
+            tool._ExfatFS(io.BytesIO(bad_fat))
+
+        # Contiguous cluster runs coalesce into single extents (REL-21) & no_fat_chain is O(1).
+        with tool.volumes(self.card) as found:
+            _label, fs, _dirty, _vol = found[0]
+            wav_node = fs.get("/recordings/2026-11-26/14-30-05/audio/audio_00000.wav")
+            wav_extents = fs._cluster_extents(
+                wav_node._first_cluster, wav_node._valid_size, wav_node._no_fat_chain
+            )
+            self.assertEqual(len(wav_extents), 1)
+            mp4_node = fs.get("/recordings/2026-11-26/14-30-05/video/left_00000.mp4")
+            mp4_extents = fs._cluster_extents(
+                mp4_node._first_cluster, mp4_node._valid_size, mp4_node._no_fat_chain
+            )
+            # Multi-cluster contiguous FAT chain coalesces into 1 extent instead of 3 cluster seeks.
+            self.assertEqual(len(mp4_extents), 1)
+            self.assertGreaterEqual(mp4_extents[0][1], mp4_node.size)
+
+            # Single-pass streaming SHA-256: never re-read temp files via disks.sha256_file.
+            dest = self.root / "single-pass-out"
+            dest.mkdir()
+            with patch.object(
+                disks, "sha256_file", side_effect=AssertionError("redundant sha256_file readback")
+            ):
+                output = tool.export_selected(tool.recordings(found)[:1], dest)
+            self.assertTrue((output / "export-report.json").is_file())
 
 
 if __name__ == "__main__":

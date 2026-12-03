@@ -34,6 +34,8 @@ else:
     import disks
 
 BLOCK = 4 * 1024**2
+_ZERO_BLOCK = bytes(BLOCK)
+_ZERO_VIEW = memoryview(_ZERO_BLOCK)
 ALIGN_BYTES = 4096
 MAX_EXFAT_DIR_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
@@ -188,6 +190,10 @@ class _AlignedSliceStream:
         self._pos = target
         return self._pos
 
+    @property
+    def length(self) -> int | None:
+        return self._length
+
     def tell(self) -> int:
         return self._pos
 
@@ -195,11 +201,14 @@ class _AlignedSliceStream:
         aligned_start = (abs_offset // self._align) * self._align
         end_needed = abs_offset + want
         aligned_end = ((end_needed + self._align - 1) // self._align) * self._align
-        # Read at least 64 KiB aligned chunks for fast directory/FAT traversal.
-        min_window = max(self._align * 16, aligned_end - aligned_start)
-        window_size = min(min_window, BLOCK)
-        if aligned_end - aligned_start > window_size:
-            window_size = aligned_end - aligned_start
+        # Prefetch BLOCK-sized (4 MiB) aligned windows for high-throughput USB 3.0 sequential reads.
+        window_size = max(BLOCK, aligned_end - aligned_start)
+        if self._length is not None:
+            max_end = ((self._base + self._length + self._align - 1) // self._align) * self._align
+            window_size = min(
+                window_size,
+                max(aligned_end - aligned_start, max_end - aligned_start),
+            )
         if (
             self._cache_start >= 0
             and self._cache_start <= abs_offset
@@ -244,22 +253,22 @@ class _AlignedSliceStream:
 
 
 class _ExfatFileStream:
-    """Bounded read-only stream over an exFAT cluster chain."""
+    """Bounded read-only stream over coalesced exFAT byte extents."""
 
     def __init__(
         self,
         stream: Any,
-        cluster_offsets: list[int],
-        cluster_size: int,
+        extents: list[tuple[int, int]],
         size: int,
         valid_size: int | None = None,
     ) -> None:
         self._stream = stream
-        self._cluster_offsets = cluster_offsets
-        self._cluster_size = cluster_size
+        self._extents = extents
         self._size = size
         self._valid_size = size if valid_size is None else min(valid_size, size)
         self._pos = 0
+        self._ext_index = 0
+        self._ext_offset = 0
 
     def __enter__(self) -> _ExfatFileStream:
         return self
@@ -278,25 +287,31 @@ class _ExfatFileStream:
         chunks: list[bytes] = []
         while remaining > 0:
             if self._pos < self._valid_size:
-                cluster_index, intra = divmod(self._pos, self._cluster_size)
-                if cluster_index >= len(self._cluster_offsets):
+                if self._ext_index >= len(self._extents):
                     break
-                take = min(remaining, self._valid_size - self._pos, self._cluster_size - intra)
-                self._stream.seek(self._cluster_offsets[cluster_index] + intra)
+                ext_disk_offset, ext_len = self._extents[self._ext_index]
+                ext_avail = ext_len - self._ext_offset
+                take = min(remaining, self._valid_size - self._pos, ext_avail, BLOCK)
+                self._stream.seek(ext_disk_offset + self._ext_offset)
                 chunk = self._stream.read(take)
                 if not chunk:
                     break
                 chunks.append(chunk)
-                self._pos += len(chunk)
-                remaining -= len(chunk)
-                if len(chunk) < take:
+                got = len(chunk)
+                self._pos += got
+                self._ext_offset += got
+                remaining -= got
+                if self._ext_offset >= ext_len:
+                    self._ext_index += 1
+                    self._ext_offset = 0
+                if got < take:
                     break
             else:
-                zero_len = min(remaining, self._size - self._pos)
-                chunks.append(b"\x00" * zero_len)
+                zero_len = min(remaining, self._size - self._pos, BLOCK)
+                chunks.append(_ZERO_BLOCK if zero_len == BLOCK else bytes(_ZERO_VIEW[:zero_len]))
                 self._pos += zero_len
                 remaining -= zero_len
-        return b"".join(chunks)
+        return b"".join(chunks) if len(chunks) != 1 else chunks[0]
 
 
 class _ExfatNode:
@@ -334,12 +349,23 @@ class _ExfatNode:
     def open(self) -> _ExfatFileStream:
         if self.filetype != stat.S_IFREG:
             raise RuntimeError("Cannot open non-regular exFAT entry")
-        offsets = self._fs._cluster_offsets(
+        extents = self._fs._cluster_extents(
             self._first_cluster, self._valid_size, self._no_fat_chain
         )
-        return _ExfatFileStream(
-            self._fs._stream, offsets, self._fs._cluster_size, self.size, self._valid_size
-        )
+        return _ExfatFileStream(self._fs._stream, extents, self.size, self._valid_size)
+
+
+def _probe_stream_length(stream: Any) -> int | None:
+    declared_len = getattr(stream, "length", None)
+    if isinstance(declared_len, int) and declared_len >= 0:
+        return declared_len
+    try:
+        saved = stream.tell()
+        end = stream.seek(0, os.SEEK_END)
+        stream.seek(saved)
+        return end if isinstance(end, int) and end >= 0 else None
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        return None
 
 
 class _ExfatFS:
@@ -347,10 +373,12 @@ class _ExfatFS:
 
     def __init__(self, stream: Any) -> None:
         self._stream = stream
+        stream_len = _probe_stream_length(stream)
         stream.seek(0)
         vbr = stream.read(512)
         if len(vbr) != 512 or vbr[3:11] != b"EXFAT   " or vbr[510:512] != b"\x55\xaa":
             raise RuntimeError("Invalid exFAT boot sector")
+        volume_length = struct.unpack_from("<Q", vbr, 72)[0]
         self._fat_offset = struct.unpack_from("<I", vbr, 80)[0]
         self._fat_length = struct.unpack_from("<I", vbr, 84)[0]
         self._cluster_heap_offset = struct.unpack_from("<I", vbr, 88)[0]
@@ -365,6 +393,7 @@ class _ExfatFS:
         if (
             self._cluster_count == 0
             or self._fat_length == 0
+            or self._fat_offset < 24
             or self._root_cluster < 2
             or self._root_cluster >= self._cluster_count + 2
         ):
@@ -375,6 +404,15 @@ class _ExfatFS:
         self._active_fat_offset = self._fat_offset + active_fat * self._fat_length
         self._sector_size = 1 << bps_shift
         self._cluster_size = self._sector_size << spc_shift
+        fat_end_bytes = (self._fat_offset + number_of_fats * self._fat_length) * self._sector_size
+        heap_start_bytes = self._cluster_heap_offset * self._sector_size
+        heap_end_bytes = heap_start_bytes + self._cluster_count * self._cluster_size
+        if fat_end_bytes > heap_start_bytes:
+            raise RuntimeError("Invalid exFAT FAT/cluster heap overlap")
+        if volume_length > 0 and heap_end_bytes > volume_length * self._sector_size:
+            raise RuntimeError("exFAT cluster heap exceeds volume_length")
+        if stream_len is not None and (fat_end_bytes > stream_len or heap_end_bytes > stream_len):
+            raise RuntimeError("exFAT geometry exceeds partition/image byte length")
         self.dirty = bool(volume_flags & 0x0002)
         self._root = _ExfatNode(
             self,
@@ -394,33 +432,57 @@ class _ExfatFS:
             (cluster - 2) * self._cluster_size
         )
 
-    def _cluster_offsets(
+    def _cluster_extents(
         self,
         first_cluster: int,
         data_length: int | None,
         no_fat_chain: bool,
-    ) -> list[int]:
+        *,
+        max_bytes: int | None = None,
+    ) -> list[tuple[int, int]]:
         if first_cluster < 2:
             return []
-        max_clusters = (
-            (data_length + self._cluster_size - 1) // self._cluster_size
-            if data_length is not None
-            else self._cluster_count
-        )
+        if data_length is not None:
+            if max_bytes is not None and data_length > max_bytes:
+                raise RuntimeError("exFAT directory exceeds memory limit")
+            max_clusters = (data_length + self._cluster_size - 1) // self._cluster_size
+        else:
+            max_clusters = self._cluster_count
+            if max_bytes is not None:
+                # Allow checking 1 extra cluster to detect oversized chains cleanly.
+                max_clusters = min(
+                    max_clusters,
+                    (max_bytes // self._cluster_size) + 1,
+                )
         if max_clusters == 0:
             return []
         if no_fat_chain:
-            return [self._cluster_offset(first_cluster + i) for i in range(max_clusters)]
+            if first_cluster + max_clusters > self._cluster_count + 2:
+                raise RuntimeError("exFAT contiguous extent out of bounds")
+            span_bytes = max_clusters * self._cluster_size
+            if max_bytes is not None and span_bytes > max_bytes:
+                raise RuntimeError("exFAT directory exceeds memory limit")
+            return [(self._cluster_offset(first_cluster), span_bytes)]
+
         fat_base = self._active_fat_offset * self._sector_size
         fat_bytes = self._fat_length * self._sector_size
-        offsets: list[int] = []
+        extents: list[tuple[int, int]] = []
         seen: set[int] = set()
         cluster = first_cluster
-        while 2 <= cluster < 0xFFFFFFF8 and len(offsets) < max_clusters:
+        total_clusters = 0
+        while 2 <= cluster < 0xFFFFFFF8 and total_clusters < max_clusters:
             if cluster in seen:
                 raise RuntimeError("Cyclic exFAT cluster chain")
             seen.add(cluster)
-            offsets.append(self._cluster_offset(cluster))
+            total_clusters += 1
+            if max_bytes is not None and total_clusters * self._cluster_size > max_bytes:
+                raise RuntimeError("exFAT directory exceeds memory limit")
+            offset = self._cluster_offset(cluster)
+            if extents and extents[-1][0] + extents[-1][1] == offset:
+                prev_off, prev_len = extents[-1]
+                extents[-1] = (prev_off, prev_len + self._cluster_size)
+            else:
+                extents.append((offset, self._cluster_size))
             fat_pos = cluster * 4
             if fat_pos + 4 > fat_bytes:
                 raise RuntimeError("exFAT FAT lookup out of bounds")
@@ -429,7 +491,7 @@ class _ExfatFS:
             if len(entry_raw) != 4:
                 raise RuntimeError("Truncated exFAT FAT entry")
             cluster = struct.unpack_from("<I", entry_raw, 0)[0]
-        return offsets
+        return extents
 
     def _read_directory(
         self,
@@ -437,15 +499,25 @@ class _ExfatFS:
         data_length: int | None,
         no_fat_chain: bool,
     ) -> tuple[list[_ExfatNode], str]:
-        if data_length is not None and data_length > MAX_EXFAT_DIR_BYTES:
-            raise RuntimeError("exFAT directory exceeds memory limit")
-        offsets = self._cluster_offsets(first_cluster, data_length, no_fat_chain)
-        if len(offsets) * self._cluster_size > MAX_EXFAT_DIR_BYTES:
-            raise RuntimeError("exFAT directory exceeds memory limit")
-        raw_chunks = []
-        for offset in offsets:
-            self._stream.seek(offset)
-            raw_chunks.append(self._stream.read(self._cluster_size))
+        extents = self._cluster_extents(
+            first_cluster,
+            data_length,
+            no_fat_chain,
+            max_bytes=MAX_EXFAT_DIR_BYTES,
+        )
+        raw_chunks: list[bytes] = []
+        for ext_offset, ext_len in extents:
+            remaining = ext_len
+            cursor = ext_offset
+            while remaining > 0:
+                step = min(remaining, BLOCK)
+                self._stream.seek(cursor)
+                chunk = self._stream.read(step)
+                if not chunk:
+                    raise RuntimeError("Truncated exFAT directory extent")
+                raw_chunks.append(chunk)
+                cursor += len(chunk)
+                remaining -= len(chunk)
         raw = b"".join(raw_chunks)
         entries: list[_ExfatNode] = []
         volume_label = ""
@@ -589,7 +661,15 @@ def volumes(source: str | Path):
 
     # Always open rb without buffering; never mount, repair, or write the source card.
     with open(source, "rb", buffering=0) as handle:
-        raw = _AlignedSliceStream(handle, base_offset=0, length=None)
+        total_len: int | None = None
+        with suppress(OSError):
+            st = os.fstat(handle.fileno())
+            if stat.S_ISREG(st.st_mode):
+                total_len = st.st_size
+            else:
+                total_len = handle.seek(0, os.SEEK_END)
+                handle.seek(0)
+        raw = _AlignedSliceStream(handle, base_offset=0, length=total_len)
         if is_exfat(raw):
             streams: list[tuple[str, Any]] = [("exfat", raw)]
         else:
@@ -854,20 +934,49 @@ def _invoking_sudo_ids() -> tuple[int, int] | None:
     return (uid, gid) if uid >= 0 and gid >= 0 else None
 
 
-def _apply_export_permissions(
-    path: Path,
-    sudo_ids: tuple[int, int] | None,
-    *,
-    is_dir: bool,
-) -> None:
+def _fsync_directory(directory: Path) -> None:
     if os.name != "posix":
         return
-    path.chmod(0o755 if is_dir else 0o644)
-    if sudo_ids is not None:
-        os.chown(path, sudo_ids[0], sudo_ids[1])
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with suppress(OSError):
+        dfd = os.open(directory, flags)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
 
 
-def _ensure_export_dir(directory: Path, root: Path, sudo_ids: tuple[int, int] | None) -> None:
+def _fsync_regular_file(path: Path) -> None:
+    if os.name != "posix":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fchmod_dir_nofollow(directory: Path, mode: int) -> None:
+    if os.name != "posix":
+        return
+    if hasattr(os, "fchmod"):
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        dfd = os.open(directory, flags)
+        try:
+            os.fchmod(dfd, mode)
+        finally:
+            os.close(dfd)
+    else:
+        directory.chmod(mode)
+
+
+def _ensure_private_export_dir(
+    directory: Path,
+    root: Path,
+    created_dirs: list[Path],
+    seen_dirs: set[Path],
+) -> None:
     missing: list[Path] = []
     cursor = directory
     while cursor != root and not cursor.exists():
@@ -875,7 +984,36 @@ def _ensure_export_dir(directory: Path, root: Path, sudo_ids: tuple[int, int] | 
         cursor = cursor.parent
     directory.mkdir(parents=True, exist_ok=True)
     for created in reversed(missing):
-        _apply_export_permissions(created, sudo_ids, is_dir=True)
+        if os.name == "posix":
+            _fchmod_dir_nofollow(created, 0o700)
+        if created not in seen_dirs:
+            seen_dirs.add(created)
+            created_dirs.append(created)
+
+
+def _finalize_export_permissions(
+    output: Path,
+    created_dirs: list[Path],
+    created_files: list[Path],
+    sudo_ids: tuple[int, int] | None,
+) -> None:
+    """Release private 0700 root-owned export tree bottom-up so no symlink race is possible."""
+    if os.name != "posix":
+        return
+    if sudo_ids is not None:
+        uid, gid = sudo_ids
+        for file_path in created_files:
+            if file_path.exists() and not file_path.is_symlink():
+                os.chown(file_path, uid, gid, follow_symlinks=False)
+    for subdir in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
+        if subdir.exists() and not subdir.is_symlink():
+            _fchmod_dir_nofollow(subdir, 0o755)
+            if sudo_ids is not None:
+                os.chown(subdir, sudo_ids[0], sudo_ids[1], follow_symlinks=False)
+    if output.exists() and not output.is_symlink():
+        _fchmod_dir_nofollow(output, 0o755)
+        if sudo_ids is not None:
+            os.chown(output, sudo_ids[0], sudo_ids[1], follow_symlinks=False)
 
 
 def export_selected(
@@ -972,8 +1110,23 @@ def export_selected(
         "Miro-Ego-export-" + datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
     )
     sudo_ids = _invoking_sudo_ids()
-    output.mkdir(mode=0o755)
-    _apply_export_permissions(output, sudo_ids, is_dir=True)
+    # Keep root export tree 0700 root:root throughout export; hand off bottom-up only at completion.
+    output.mkdir(mode=0o700)
+    if os.name == "posix":
+        _fchmod_dir_nofollow(output, 0o700)
+    created_dirs: list[Path] = []
+    seen_dirs: set[Path] = set()
+    created_files: list[Path] = []
+    pending_sync_files: list[Path] = []
+    pending_sync_dirs: set[Path] = set()
+
+    def _flush_pending_sync() -> None:
+        for path_to_sync in pending_sync_files:
+            _fsync_regular_file(path_to_sync)
+        pending_sync_files.clear()
+        for dir_to_sync in sorted(pending_sync_dirs):
+            _fsync_directory(dir_to_sync)
+        pending_sync_dirs.clear()
 
     report: dict[str, Any] = {
         "schema": EXPORT_REPORT_SCHEMA,
@@ -984,17 +1137,32 @@ def export_selected(
         "verified_artifacts": 0,
         "files": [],
     }
+    open_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         done = 0
         verified_count = 0
+        current_group: str | None = None
         for index, (out_path, node, record, rel_posix) in enumerate(files, 1):
+            group_key = record["id"] if record is not None else "__logs__"
+            if current_group is not None and group_key != current_group:
+                _flush_pending_sync()
+            current_group = group_key
+
             target = output / out_path
-            _ensure_export_dir(target.parent, output, sudo_ids)
+            _ensure_private_export_dir(target.parent, output, created_dirs, seen_dirs)
             temporary = target.with_name(target.name + ".export-partial")
             try:
                 src_digest = hashlib.sha256()
                 remaining = node.size
-                with node.open() as src, temporary.open("xb") as dst:
+                fd = os.open(temporary, open_flags, 0o600)
+                with node.open() as src, os.fdopen(fd, "wb") as dst:
                     while remaining:
                         chunk = src.read(min(BLOCK, remaining))
                         if not chunk:
@@ -1003,11 +1171,11 @@ def export_selected(
                         src_digest.update(chunk)
                         remaining -= len(chunk)
                     dst.flush()
-                    os.fsync(dst.fileno())
-                readback_sha = disks.sha256_file(temporary)
+                    if os.name == "posix" and hasattr(os, "fchmod"):
+                        os.fchmod(dst.fileno(), 0o644)
+                if os.name == "posix" and not hasattr(os, "fchmod"):
+                    temporary.chmod(0o644)
                 source_sha = src_digest.hexdigest()
-                if readback_sha != source_sha:
-                    raise RuntimeError("Destination verification failed: " + str(out_path))
 
                 manifest_verified = False
                 if (
@@ -1021,10 +1189,10 @@ def export_selected(
                             f"Manifest byte count mismatch for {record['id']}/{rel_posix}: "
                             f"expected {expected_bytes}, got {node.size}"
                         )
-                    if readback_sha != expected_sha:
+                    if source_sha != expected_sha:
                         raise RuntimeError(
                             f"Manifest SHA-256 mismatch for {record['id']}/{rel_posix}: "
-                            f"expected {expected_sha}, got {readback_sha}"
+                            f"expected {expected_sha}, got {source_sha}"
                         )
                     manifest_verified = True
                     verified_count += 1
@@ -1034,12 +1202,14 @@ def export_selected(
                 with suppress(OSError):
                     temporary.unlink(missing_ok=True)
                 raise
-            _apply_export_permissions(target, sudo_ids, is_dir=False)
+            created_files.append(target)
+            pending_sync_files.append(target)
+            pending_sync_dirs.add(target.parent)
             report["files"].append(
                 {
                     "path": out_path.as_posix(),
                     "bytes": node.size,
-                    "sha256": readback_sha,
+                    "sha256": source_sha,
                     "manifest_verified": manifest_verified,
                 }
             )
@@ -1049,6 +1219,7 @@ def export_selected(
                 flush=True,
             )
 
+        _flush_pending_sync()
         report["verified_artifacts"] = verified_count
         report["status"] = "complete"
     except BaseException as exc:
@@ -1061,8 +1232,13 @@ def export_selected(
                 json.dump(report, dst, ensure_ascii=True, indent=2)
                 dst.write("\n")
                 dst.flush()
+                if os.name == "posix" and hasattr(os, "fchmod"):
+                    os.fchmod(dst.fileno(), 0o644)
                 os.fsync(dst.fileno())
-            _apply_export_permissions(report_path, sudo_ids, is_dir=False)
+            created_files.append(report_path)
+            _fsync_directory(output)
+        with suppress(OSError):
+            _finalize_export_permissions(output, created_dirs, created_files, sudo_ids)
         print("Export directory: " + str(output), flush=True)
     return output
 

@@ -37,64 +37,149 @@ on:
       - "scripts/release_version.py"
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: miro-ego-rdk-x5-bundle-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Build Pure-Native RDK X5 AArch64 Bundle
+  prepare:
+    name: Resolve Release Identity and Gates
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      commit: ${{ steps.identity.outputs.commit }}
+      publish_release: ${{ steps.identity.outputs.publish_release }}
+      run_full_checks: ${{ steps.identity.outputs.run_full_checks }}
+      tag_name: ${{ steps.identity.outputs.tag_name }}
     steps:
+      # TODO(pin-sha): pin all GitHub Actions in this workflow to immutable 40-char commit SHAs when online.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
 
       - name: Resolve and validate Miro-Ego version identity
+        id: identity
+        env:
+          INPUT_PUBLISH_OSS: ${{ inputs.publish_oss == true }}
         run: |
           uv sync --frozen --extra dev
-          publish_release="0"
-          if [[ "$GITHUB_REF" == refs/tags/v* || "${{ github.event_name == 'workflow_dispatch' && inputs.publish_oss }}" == "true" ]]; then
-            if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+          publish_release="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF}" == refs/tags/v* ]]; then
+            publish_release="true"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${INPUT_PUBLISH_OSS}" == "true" ]]; then
+            if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
               echo "::error::OSS release publishing requires an annotated v0.3.x Git tag ref (got ${GITHUB_REF})." >&2
               exit 1
             fi
-            version="$(uv run --extra dev python scripts/release_version.py --tag "$GITHUB_REF_NAME" --notes-file release-notes.txt)"
-            publish_release="1"
-          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            publish_release="true"
+          fi
+
+          # Deduplicate full check.py against ci.yml on PRs and branch pushes; always run on tags and manual dispatch.
+          run_full_checks="false"
+          if [[ "${GITHUB_REF}" == refs/tags/* || "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            run_full_checks="true"
+          fi
+
+          tag_name=""
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag_name="${GITHUB_REF_NAME}"
             version="$(uv run --extra dev python scripts/release_version.py --tag "$GITHUB_REF_NAME" --notes-file release-notes.txt)"
           else
             version="$(uv run --extra dev python scripts/release_version.py)"
           fi
           commit="$(git rev-parse HEAD)"
           {
-            echo "MIRO_EGO_VERSION=${version}"
-            echo "MIRO_EGO_COMMIT=${commit}"
-            echo "MIRO_EGO_GIT_COMMIT=${commit}"
-            echo "MIRO_EGO_PUBLISH_RELEASE=${publish_release}"
-          } >> "$GITHUB_ENV"
-          echo "Resolved Miro-Ego ${version} (${commit}), publish_release=${publish_release}"
+            echo "version=${version}"
+            echo "commit=${commit}"
+            echo "publish_release=${publish_release}"
+            echo "run_full_checks=${run_full_checks}"
+            echo "tag_name=${tag_name}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved Miro-Ego ${version} (${commit}), publish_release=${publish_release}, run_full_checks=${run_full_checks}"
 
-      - name: Install Rust toolchain (aarch64 target), GCC, and shellcheck
+      - name: Upload verified tag release notes
+        if: steps.identity.outputs.publish_release == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: miro-ego-release-notes-${{ github.sha }}
+          path: release-notes.txt
+          if-no-files-found: error
+          retention-days: 3
+
+  verify:
+    name: Full Hardware-Free Verification Suite
+    needs: prepare
+    if: needs.prepare.outputs.run_full_checks == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install Rust toolchain and missing host build tools
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target aarch64-unknown-linux-gnu
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
-          sudo apt-get update
-          sudo apt-get install -y build-essential shellcheck
+          missing_pkgs=()
+          if ! command -v gcc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
+            missing_pkgs+=(build-essential)
+          fi
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            missing_pkgs+=(shellcheck)
+          fi
+          if [ "${#missing_pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y "${missing_pkgs[@]}"
+          fi
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Run full hardware-free checks
         run: |
+          uv sync --frozen --extra dev
           CI=true uv run --extra dev python scripts/check.py --require-shellcheck
+
+  build-encoder-aarch64:
+    name: Cross-Compile AArch64 C Encoder
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      mock_sdk: ${{ steps.compile_encoder.outputs.mock_sdk }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Cache AArch64 zig cross-compilation toolchain
+        id: cross-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/miro-ego-cross
+          key: ${{ runner.os }}-miro-ego-cross-zig-0.16.0-czb-0.23.4
 
       - name: Install zig and cargo-zigbuild for AArch64 cross-compilation
         run: |
-          uv venv --no-project /tmp/miro-ego-cross
-          uv pip install --python /tmp/miro-ego-cross/bin/python 'ziglang==0.16.0' 'cargo-zigbuild==0.23.4'
+          if [ ! -x /tmp/miro-ego-cross/bin/cargo-zigbuild ]; then
+            uv venv --no-project /tmp/miro-ego-cross
+            # TODO(pin-hashes): lock ziglang/cargo-zigbuild wheel hashes via requirements-cross.txt when online.
+            uv pip install --python /tmp/miro-ego-cross/bin/python 'ziglang==0.16.0' 'cargo-zigbuild==0.23.4'
+          fi
           zig_dir="$(
             /tmp/miro-ego-cross/bin/python - <<'PY'
           from pathlib import Path
@@ -103,41 +188,8 @@ jobs:
           PY
           )"
           test -x "$zig_dir/zig"
-          test -x /tmp/miro-ego-cross/bin/cargo-zigbuild
-          echo "/tmp/miro-ego-cross/bin" >> "$GITHUB_PATH"
           echo "$zig_dir" >> "$GITHUB_PATH"
           "$zig_dir/zig" version
-          /tmp/miro-ego-cross/bin/cargo-zigbuild --version
-
-      - name: Cross-compile pure-Rust miro-ego for aarch64-unknown-linux-gnu
-        env:
-          MIRO_EGO_RELEASE_PUBLIC_KEY_HEX: ${{ secrets.MIRO_EGO_RELEASE_PUBLIC_KEY_HEX || vars.MIRO_EGO_RELEASE_PUBLIC_KEY_HEX || '' }}
-          MIRO_EGO_RELEASE_SIGNING_SEED_HEX: ${{ secrets.MIRO_EGO_RELEASE_SIGNING_SEED_HEX || '' }}
-        run: |
-          if [[ -z "${MIRO_EGO_RELEASE_PUBLIC_KEY_HEX}" && -n "${MIRO_EGO_RELEASE_SIGNING_SEED_HEX}" ]]; then
-            MIRO_EGO_RELEASE_PUBLIC_KEY_HEX="$(
-              uv run --extra dev python - <<'PY'
-          import os
-          from scripts.build_rdk_x5_bundle import resolve_signing_seed, sign_manifest_bytes
-          seed = resolve_signing_seed(os.environ["MIRO_EGO_RELEASE_SIGNING_SEED_HEX"])
-          _, pub_hex = sign_manifest_bytes(b"", seed)
-          print(pub_hex)
-          PY
-            )"
-          fi
-          if [[ -n "${MIRO_EGO_RELEASE_PUBLIC_KEY_HEX}" ]]; then
-            export MIRO_EGO_RELEASE_PUBLIC_KEY_HEX
-            echo "MIRO_EGO_RELEASE_PUBLIC_KEY_HEX=${MIRO_EGO_RELEASE_PUBLIC_KEY_HEX}" >> "$GITHUB_ENV"
-          else
-            if [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-              echo "::error::Refusing to build release tag ${GITHUB_REF:-unknown} without a pinned Ed25519 release key (configure MIRO_EGO_RELEASE_SIGNING_SEED_HEX or MIRO_EGO_RELEASE_PUBLIC_KEY_HEX)." >&2
-              exit 1
-            fi
-            unset MIRO_EGO_RELEASE_PUBLIC_KEY_HEX
-          fi
-          unset MIRO_EGO_RELEASE_SIGNING_SEED_HEX
-          export MIRO_EGO_GIT_COMMIT="${MIRO_EGO_COMMIT}"
-          cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28 -p miro-ego-cli
 
       - name: Prepare Hobot SDK sysroot (if configured)
         env:
@@ -158,7 +210,8 @@ jobs:
             fi
             rm -rf "$sysroot" "$archive"
             mkdir -p "$sysroot"
-            curl -fsSL --retry 3 -o "$archive" "$HOBOT_SDK_SYSROOT_URL"
+            curl --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 \
+              -fsSL --retry 3 -o "$archive" "$HOBOT_SDK_SYSROOT_URL"
             echo "${HOBOT_SDK_SYSROOT_SHA256,,}  ${archive}" | sha256sum --check --strict -
             case "${HOBOT_SDK_SYSROOT_URL%%\?*}" in
               *.zip) unzip -q "$archive" -d "$sysroot" ;;
@@ -194,10 +247,13 @@ jobs:
             echo "HB_SDK_ROOT=${CONFIGURED_HB_SDK_ROOT}" >> "$GITHUB_ENV"
             echo "Using configured HB_SDK_ROOT=${CONFIGURED_HB_SDK_ROOT}"
           else
-            echo "No Hobot SDK sysroot configured; non-tag CI will use mock_hobot_sdk.c."
+            echo "No Hobot SDK sysroot configured; non-release CI will use mock_hobot_sdk.c."
           fi
 
       - name: Cross-compile C miro-ego-encoder for aarch64-unknown-linux-gnu
+        id: compile_encoder
+        env:
+          PUBLISH_RELEASE: ${{ needs.prepare.outputs.publish_release }}
         run: |
           mkdir -p dist-aarch64
           SRCS=(
@@ -230,91 +286,301 @@ jobs:
             if [[ -f "${HOBOT_SDK_LIB}/libhbmem.so" ]]; then
               sdk_libs+=(-lhbmem)
             fi
-            zig cc -target aarch64-linux-gnu.2.28 -O2 -Wall -Wextra -Werror -std=gnu11 \
+            zig cc -target aarch64-linux-gnu.2.28 -O2 -ffunction-sections -fdata-sections \
+              -Wall -Wextra -Werror -std=gnu11 \
               -I"$HOBOT_SDK_INCLUDE" -Icsrc/miro-ego-encoder \
               "${SRCS[@]}" \
               -L"$HOBOT_SDK_LIB" -Wl,-rpath,/usr/hobot/lib -Wl,-rpath-link,"$HOBOT_SDK_LIB" \
+              -Wl,--gc-sections -Wl,-s \
               "${sdk_libs[@]}" \
               -o dist-aarch64/miro-ego-encoder
-            {
-              echo "MIRO_EGO_MOCK_SDK=0"
-              echo "MIRO_EGO_ARCHIVE_NAME=miro-ego-rdk-x5-bundle.tar"
-              echo "MIRO_EGO_ARTIFACT_NAME=miro-ego-rdk-x5-${GITHUB_SHA}"
-            } >> "$GITHUB_ENV"
+            echo "mock_sdk=0" >> "$GITHUB_OUTPUT"
           else
-            if [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-              echo "::error::Refusing to build release tag ${GITHUB_REF:-unknown} against mock_hobot_sdk.c: HB_SDK_ROOT (or HOBOT_SDK_INCLUDE and HOBOT_SDK_LIB/libmultimedia.so) is required for hardware release bundles." >&2
+            if [[ "${PUBLISH_RELEASE}" == "true" ]]; then
+              echo "::error::Refusing to build release tag ${GITHUB_REF:-unknown} against mock_hobot_sdk.c: Hobot SDK sysroot is required." >&2
               exit 1
             fi
             if [[ -n "${HB_SDK_ROOT:-}" || -n "${HOBOT_SDK_INCLUDE:-}" || -n "${HOBOT_SDK_LIB:-}" ]]; then
               echo "::error::Partial or invalid Hobot SDK paths supplied (expected HB_SDK_ROOT or HOBOT_SDK_INCLUDE and HOBOT_SDK_LIB/libmultimedia.so)." >&2
               exit 1
             fi
-            echo "Building non-release CI smoke miro-ego-encoder against mock_hobot_sdk.c (--allow-mock-encoder)"
-            zig cc -target aarch64-linux-gnu.2.28 -O2 -Wall -Wextra -Werror -std=gnu11 \
+            echo "Building non-release CI smoke miro-ego-encoder against mock_hobot_sdk.c"
+            zig cc -target aarch64-linux-gnu.2.28 -O2 -ffunction-sections -fdata-sections \
+              -Wall -Wextra -Werror -std=gnu11 \
               -Icsrc/miro-ego-encoder/tests/stubs -Icsrc/miro-ego-encoder -Icsrc/miro-ego-encoder/tests \
               "${SRCS[@]}" csrc/miro-ego-encoder/tests/mock_hobot_sdk.c \
-              -lpthread \
+              -Wl,--gc-sections -Wl,-s -lpthread \
               -o dist-aarch64/miro-ego-encoder
-            {
-              echo "MIRO_EGO_MOCK_SDK=1"
-              echo "MIRO_EGO_ARCHIVE_NAME=rdk-x5-ci-mock-smoke-bundle.tar"
-              echo "MIRO_EGO_ARTIFACT_NAME=rdk-x5-ci-mock-smoke-bundle"
-            } >> "$GITHUB_ENV"
+            echo "mock_sdk=1" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Verify AArch64 ELF64 binary headers
+      - uses: actions/upload-artifact@v7
+        with:
+          name: miro-ego-encoder-aarch64-${{ github.sha }}
+          path: dist-aarch64/miro-ego-encoder
+          if-no-files-found: error
+          retention-days: 3
+
+  build-smoke:
+    name: Build Dev-Signed CI Smoke Bundle (Non-Release)
+    needs: [prepare, verify, build-encoder-aarch64]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
+      needs.build-encoder-aarch64.result == 'success' &&
+      needs.prepare.outputs.publish_release != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install Rust aarch64 target and missing shellcheck
         run: |
-          uv run --extra dev python - <<'PY'
+          rustup toolchain install stable --profile minimal --target aarch64-unknown-linux-gnu
+          rustup default stable
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-smoke
+
+      - name: Cache AArch64 zig cross-compilation toolchain
+        uses: actions/cache@v4
+        with:
+          path: /tmp/miro-ego-cross
+          key: ${{ runner.os }}-miro-ego-cross-zig-0.16.0-czb-0.23.4
+
+      - name: Prepare AArch64 zig cross-compilation toolchain
+        run: |
+          uv sync --frozen --extra dev
+          if [ ! -x /tmp/miro-ego-cross/bin/cargo-zigbuild ]; then
+            uv venv --no-project /tmp/miro-ego-cross
+            uv pip install --python /tmp/miro-ego-cross/bin/python 'ziglang==0.16.0' 'cargo-zigbuild==0.23.4'
+          fi
+          zig_dir="$(
+            /tmp/miro-ego-cross/bin/python - <<'PY'
           from pathlib import Path
-          from scripts.build_rdk_x5_bundle import sha256_file, validate_aarch64_elf64
-
-          for label, path in (
-              ("bin/miro-ego", Path("target/aarch64-unknown-linux-gnu/release/miro-ego")),
-              ("bin/miro-ego-encoder", Path("dist-aarch64/miro-ego-encoder")),
-          ):
-              size, digest, header = sha256_file(path)
-              validate_aarch64_elf64(header, label)
-              print(f"Verified AArch64 ELF64 {label}: {size} bytes, sha256={digest}")
+          import ziglang
+          print(Path(ziglang.__file__).resolve().parent)
           PY
+          )"
+          echo "/tmp/miro-ego-cross/bin" >> "$GITHUB_PATH"
+          echo "$zig_dir" >> "$GITHUB_PATH"
 
-      - name: Assemble pure-native RDK X5 bundle and archive
+      - name: Download cross-compiled C encoder
+        uses: actions/download-artifact@v5
+        with:
+          name: miro-ego-encoder-aarch64-${{ github.sha }}
+          path: dist-aarch64
+
+      - name: Cross-compile pure-Rust miro-ego for smoke verification (no production signing secret)
         env:
-          MIRO_EGO_RELEASE_SIGNING_SEED_HEX: ${{ secrets.MIRO_EGO_RELEASE_SIGNING_SEED_HEX || '' }}
+          MIRO_EGO_GIT_COMMIT: ${{ needs.prepare.outputs.commit }}
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          CARGO_PROFILE_RELEASE_LTO: thin
+        run: |
+          unset MIRO_EGO_RELEASE_SIGNING_SEED_HEX MIRO_EGO_RELEASE_PUBLIC_KEY_HEX
+          cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28 -p miro-ego-cli
+
+      - name: Assemble and verify dev-signed CI smoke bundle
+        env:
+          MIRO_EGO_VERSION: ${{ needs.prepare.outputs.version }}
+          MIRO_EGO_COMMIT: ${{ needs.prepare.outputs.commit }}
+          MIRO_EGO_MOCK_SDK: ${{ needs.build-encoder-aarch64.outputs.mock_sdk }}
         run: |
           mkdir -p dist-rdk-x5
-          signing_args=()
-          if [[ -n "${MIRO_EGO_RELEASE_SIGNING_SEED_HEX}" ]]; then
-            signing_args+=(--signing-seed-hex "${MIRO_EGO_RELEASE_SIGNING_SEED_HEX}")
-          else
-            if [[ "${GITHUB_REF_TYPE:-}" == "tag" || "${GITHUB_REF:-}" == refs/tags/v* ]]; then
-              echo "::error::Refusing to sign release tag ${GITHUB_REF:-unknown} with the publicly-known default development seed: MIRO_EGO_RELEASE_SIGNING_SEED_HEX is required." >&2
-              exit 1
-            fi
-            unset MIRO_EGO_RELEASE_SIGNING_SEED_HEX
-          fi
-          bundle_args=()
           if [[ "${MIRO_EGO_MOCK_SDK}" == "1" ]]; then
-            bundle_args+=(--allow-mock-encoder)
+            archive_name="rdk-x5-ci-mock-smoke-bundle.tar"
+            artifact_name="rdk-x5-ci-mock-smoke-bundle"
+            extra_args=(--allow-mock-encoder)
+          else
+            archive_name="miro-ego-rdk-x5-smoke-bundle.tar"
+            artifact_name="miro-ego-rdk-x5-smoke-${GITHUB_SHA}"
+            extra_args=()
           fi
+          echo "MIRO_EGO_ARTIFACT_NAME=${artifact_name}" >> "$GITHUB_ENV"
+
           uv run --extra dev python scripts/build_rdk_x5_bundle.py \
             --miro-ego-bin target/aarch64-unknown-linux-gnu/release/miro-ego \
             --encoder-bin dist-aarch64/miro-ego-encoder \
             --output dist-rdk-x5/bundle \
-            --archive "dist-rdk-x5/${MIRO_EGO_ARCHIVE_NAME}" \
+            --archive "dist-rdk-x5/${archive_name}" \
             --version "$MIRO_EGO_VERSION" \
             --commit "$MIRO_EGO_COMMIT" \
-            "${bundle_args[@]}" \
-            "${signing_args[@]}"
+            --allow-dev-signing-key \
+            "${extra_args[@]}"
+
           if [[ "${MIRO_EGO_MOCK_SDK}" == "1" ]]; then
             cat > dist-rdk-x5/MOCK_SDK_WARNING.txt <<'EOF'
-          CI SMOKE ARTIFACT ONLY (-mock-sdk)
-          bin/miro-ego-encoder in this archive was linked against mock_hobot_sdk.c for CI packaging verification.
-          Do NOT deploy this mock-sdk archive onto RDK X5 hardware; hardware release bundles require libmultimedia.so.
+          CI SMOKE ARTIFACT ONLY (-mock-sdk, dev-signed)
+          bin/miro-ego-encoder in this archive was linked against mock_hobot_sdk.c and signed with the public dev key.
+          Do NOT deploy this smoke archive onto RDK X5 hardware.
           EOF
           fi
 
-      - name: Verify SHA256SUMS and host factory-recovery bundle contract
+          (cd dist-rdk-x5/bundle && sha256sum --check --strict SHA256SUMS)
+          PYTHONPATH=tools uv run --extra dev python - "$archive_name" <<'PY'
+          import sys
+          from pathlib import Path
+          from miro_ego_host.factory_recovery.provision import require_native_bundle
+
+          archive = Path("dist-rdk-x5") / sys.argv[1]
+          require_native_bundle(archive, allow_dev_signing_key=True)
+          print(f"Host provision.require_native_bundle({archive}) verification PASSED")
+          PY
+
+          uv run --extra dev python scripts/publish_rdk_x5_oss.py \
+            --bundle-dir dist-rdk-x5/bundle \
+            --output dist-oss-release \
+            --allow-dev-signing-key \
+            "${extra_args[@]}"
+          sh -n dist-oss-release/install.sh
+          shellcheck dist-oss-release/install.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.MIRO_EGO_ARTIFACT_NAME }}
+          path: dist-rdk-x5/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Build, Sign, Verify, and Publish Production Release (Tags Only)
+    needs: [prepare, verify, build-encoder-aarch64]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.verify.result == 'success' &&
+      needs.build-encoder-aarch64.result == 'success' &&
+      needs.prepare.outputs.publish_release == 'true'
+    environment: release
+    concurrency:
+      group: miro-ego-oss-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Enforce release tag and real Hobot SDK gate
+        env:
+          MIRO_EGO_MOCK_SDK: ${{ needs.build-encoder-aarch64.outputs.mock_sdk }}
+        run: |
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            echo "::error::Production signing and publishing is strictly restricted to refs/tags/v*." >&2
+            exit 1
+          fi
+          if [[ "${MIRO_EGO_MOCK_SDK}" != "0" ]]; then
+            echo "::error::Refusing to sign or publish a mock-SDK encoder build." >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install Rust aarch64 target and missing shellcheck
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-unknown-linux-gnu
+          rustup default stable
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-release
+
+      - name: Cache AArch64 zig cross-compilation toolchain
+        uses: actions/cache@v4
+        with:
+          path: /tmp/miro-ego-cross
+          key: ${{ runner.os }}-miro-ego-cross-zig-0.16.0-czb-0.23.4
+
+      - name: Pre-install build and OSS publish dependencies (before credentialed steps)
+        run: |
+          uv sync --frozen --extra dev
+          if [ ! -x /tmp/miro-ego-cross/bin/cargo-zigbuild ]; then
+            uv venv --no-project /tmp/miro-ego-cross
+            uv pip install --python /tmp/miro-ego-cross/bin/python 'ziglang==0.16.0' 'cargo-zigbuild==0.23.4'
+          fi
+          zig_dir="$(
+            /tmp/miro-ego-cross/bin/python - <<'PY'
+          from pathlib import Path
+          import ziglang
+          print(Path(ziglang.__file__).resolve().parent)
+          PY
+          )"
+          echo "/tmp/miro-ego-cross/bin" >> "$GITHUB_PATH"
+          echo "$zig_dir" >> "$GITHUB_PATH"
+
+          # Pre-install oss2 in an isolated venv with NO production credentials in the environment.
+          # TODO(pin-hashes): lock oss2 + transitive hashes via requirements-oss.txt when online.
+          uv venv --no-project /tmp/miro-ego-oss-venv
+          uv pip install --python /tmp/miro-ego-oss-venv/bin/python 'oss2==2.19.1'
+
+      - name: Download cross-compiled C encoder
+        uses: actions/download-artifact@v5
+        with:
+          name: miro-ego-encoder-aarch64-${{ github.sha }}
+          path: dist-aarch64
+
+      - name: Cross-compile pure-Rust miro-ego with pinned production public key
+        env:
+          MIRO_EGO_GIT_COMMIT: ${{ needs.prepare.outputs.commit }}
+          MIRO_EGO_RELEASE_PUBLIC_KEY_HEX: ${{ secrets.MIRO_EGO_RELEASE_PUBLIC_KEY_HEX || vars.MIRO_EGO_RELEASE_PUBLIC_KEY_HEX || '' }}
+          MIRO_EGO_RELEASE_SIGNING_SEED_HEX: ${{ secrets.MIRO_EGO_RELEASE_SIGNING_SEED_HEX || '' }}
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          CARGO_PROFILE_RELEASE_LTO: thin
+        run: |
+          if [[ -z "${MIRO_EGO_RELEASE_SIGNING_SEED_HEX}" ]]; then
+            echo "::error::MIRO_EGO_RELEASE_SIGNING_SEED_HEX is required for production tag releases." >&2
+            exit 1
+          fi
+          if [[ -z "${MIRO_EGO_RELEASE_PUBLIC_KEY_HEX}" ]]; then
+            MIRO_EGO_RELEASE_PUBLIC_KEY_HEX="$(
+              uv run --extra dev python - <<'PY'
+          from scripts.build_rdk_x5_bundle import resolve_signing_seed, sign_manifest_bytes
+          seed = resolve_signing_seed()
+          _, pub_hex = sign_manifest_bytes(b"", seed)
+          print(pub_hex)
+          PY
+            )"
+          fi
+          export MIRO_EGO_RELEASE_PUBLIC_KEY_HEX
+          echo "MIRO_EGO_RELEASE_PUBLIC_KEY_HEX=${MIRO_EGO_RELEASE_PUBLIC_KEY_HEX}" >> "$GITHUB_ENV"
+          unset MIRO_EGO_RELEASE_SIGNING_SEED_HEX
+          cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28 -p miro-ego-cli
+
+      - name: Assemble and sign production RDK X5 bundle (seed via env only)
+        env:
+          MIRO_EGO_VERSION: ${{ needs.prepare.outputs.version }}
+          MIRO_EGO_COMMIT: ${{ needs.prepare.outputs.commit }}
+          MIRO_EGO_RELEASE_SIGNING_SEED_HEX: ${{ secrets.MIRO_EGO_RELEASE_SIGNING_SEED_HEX || '' }}
+        run: |
+          mkdir -p dist-rdk-x5
+          uv run --extra dev python scripts/build_rdk_x5_bundle.py \
+            --miro-ego-bin target/aarch64-unknown-linux-gnu/release/miro-ego \
+            --encoder-bin dist-aarch64/miro-ego-encoder \
+            --output dist-rdk-x5/bundle \
+            --archive dist-rdk-x5/miro-ego-rdk-x5-bundle.tar \
+            --version "$MIRO_EGO_VERSION" \
+            --commit "$MIRO_EGO_COMMIT"
+
+      - name: Verify signed bundle and validate OSS release artifacts before publish
         run: |
           (cd dist-rdk-x5/bundle && sha256sum --check --strict SHA256SUMS)
           PYTHONPATH=tools uv run --extra dev python - <<'PY'
@@ -322,34 +588,20 @@ jobs:
           from pathlib import Path
           from miro_ego_host.factory_recovery.provision import require_native_bundle
 
-          archive = Path("dist-rdk-x5") / os.environ["MIRO_EGO_ARCHIVE_NAME"]
-          pub_key = os.environ.get("MIRO_EGO_RELEASE_PUBLIC_KEY_HEX") or None
+          archive = Path("dist-rdk-x5/miro-ego-rdk-x5-bundle.tar")
+          pub_key = os.environ["MIRO_EGO_RELEASE_PUBLIC_KEY_HEX"]
           require_native_bundle(archive, trusted_public_key_hex=pub_key)
           print(f"Host provision.require_native_bundle({archive}) verification PASSED")
           PY
 
-      - name: Prepare OSS release archive, manifest, and install script (dry run)
-        if: env.MIRO_EGO_PUBLISH_RELEASE != '1'
-        run: |
-          extra_args=()
-          if [[ "${MIRO_EGO_MOCK_SDK}" == "1" ]]; then
-            extra_args+=(--allow-mock-encoder)
-          fi
           uv run --extra dev python scripts/publish_rdk_x5_oss.py \
             --bundle-dir dist-rdk-x5/bundle \
-            --output dist-oss-release \
-            "${extra_args[@]}"
-          sh -n dist-oss-release/install.sh
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ${{ env.MIRO_EGO_ARTIFACT_NAME }}
-          path: dist-rdk-x5/
-          if-no-files-found: error
-          retention-days: 14
+            --output dist-oss-dryrun \
+            --tag "$GITHUB_REF_NAME"
+          sh -n dist-oss-dryrun/install.sh
+          shellcheck dist-oss-dryrun/install.sh
 
       - name: Publish signed release to Alibaba Cloud OSS
-        if: env.MIRO_EGO_PUBLISH_RELEASE == '1'
         env:
           OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
           OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
@@ -359,28 +611,61 @@ jobs:
             echo "::error::OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET are required to publish release tag ${GITHUB_REF_NAME}." >&2
             exit 1
           fi
-          uv run scripts/publish_rdk_x5_oss.py \
+          /tmp/miro-ego-oss-venv/bin/python scripts/publish_rdk_x5_oss.py \
             --bundle-dir dist-rdk-x5/bundle \
             --output dist-oss-release \
             --tag "$GITHUB_REF_NAME" \
             --publish
-          sh -n dist-oss-release/install.sh
 
-      - name: Publish GitHub Release
-        if: env.MIRO_EGO_PUBLISH_RELEASE == '1'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: miro-ego-rdk-x5-${{ github.sha }}
+          path: dist-rdk-x5/
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: miro-ego-oss-release-${{ github.sha }}
+          path: dist-oss-release/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: [prepare, release]
+    if: needs.prepare.outputs.publish_release == 'true'
+    environment: release
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: miro-ego-oss-release-${{ github.sha }}
+          path: dist-oss-release
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: miro-ego-release-notes-${{ github.sha }}
+          path: .
+
+      - name: Upload verified release assets to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" \
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" \
               dist-oss-release/bundle.tar.gz \
               dist-oss-release/latest.json \
               dist-oss-release/install.sh \
               --clobber
           else
-            gh release create "$GITHUB_REF_NAME" \
+            gh release create "$TAG_NAME" --repo "$GITHUB_REPOSITORY" \
               --verify-tag \
-              --title "Miro-Ego $GITHUB_REF_NAME" \
+              --title "Miro-Ego $TAG_NAME" \
               --notes-file release-notes.txt \
               dist-oss-release/bundle.tar.gz \
               dist-oss-release/latest.json \

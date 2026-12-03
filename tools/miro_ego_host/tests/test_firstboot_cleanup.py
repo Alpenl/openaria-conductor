@@ -201,6 +201,7 @@ class FirstbootAndCleanupTests(unittest.TestCase):
                 "schema": provision.AUTOINSTALL_SCHEMA,
                 "profile_sha256": hashlib.sha256(sealed).hexdigest(),
                 "bundle_sha256": disks.sha256_file(archive),
+                "bundle": {"allow_dev_signing_key": True},
                 "storage": layout,
             }
             (boot / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -354,6 +355,7 @@ class FirstbootAndCleanupTests(unittest.TestCase):
                         "schema": provision.AUTOINSTALL_SCHEMA,
                         "profile_sha256": hashlib.sha256(sealed).hexdigest(),
                         "bundle_sha256": disks.sha256_file(archive),
+                        "bundle": {"allow_dev_signing_key": True},
                         "storage": layout,
                     }
                 ),
@@ -751,6 +753,106 @@ class FirstbootAndCleanupTests(unittest.TestCase):
             ):
                 firstboot.execute()
                 self.assertTrue(firstboot.complete())
+
+    def test_firstboot_zero_wipes_profile_bin_before_unlink_and_remounts_config(self) -> None:
+        # REL-09: zero-overwrite profile.bin in place before unlink & remount /boot/config 0077.
+        self.assertIn("ExecStartPre=-/bin/mount -o remount,umask=0077 /boot/config", firstboot.UNIT)
+        self.assertIn("mount -o remount,umask=0077 /boot/config", provision.HOOK)
+        with tempfile.TemporaryDirectory() as folder:
+            boot = Path(folder) / "miro-ego"
+            boot.mkdir()
+            secret_bytes = b"MEB1" + b"\xab" * 256
+            profile_path = boot / "profile.bin"
+            profile_path.write_bytes(secret_bytes)
+
+            observed_before_unlink: list[bytes] = []
+            orig_unlink = Path.unlink
+
+            def spy_unlink(self_path: Path, missing_ok: bool = False) -> None:
+                if self_path == profile_path and self_path.exists():
+                    observed_before_unlink.append(self_path.read_bytes())
+                orig_unlink(self_path, missing_ok=missing_ok)
+
+            with patch.object(Path, "unlink", spy_unlink):
+                firstboot.cleanup_boot_partition(boot)
+
+            self.assertEqual(len(observed_before_unlink), 1)
+            self.assertEqual(observed_before_unlink[0], bytes(len(secret_bytes)))
+            self.assertFalse(profile_path.exists())
+
+    def test_firstboot_env_key_precedence_and_strict_uncompressed_tar(self) -> None:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        # REL-13: unsigned manifest.json must NEVER override MIRO_EGO_RELEASE_PUBLIC_KEY_HEX.
+        env_seed = hashlib.sha256(b"env-prod-seed").digest()
+        env_pub = (
+            Ed25519PrivateKey.from_private_bytes(env_seed)
+            .public_key()
+            .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+            .hex()
+        )
+        rogue_seed = hashlib.sha256(b"rogue-manifest-seed").digest()
+        rogue_pub = (
+            Ed25519PrivateKey.from_private_bytes(rogue_seed)
+            .public_key()
+            .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+            .hex()
+        )
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            state_root = base / "state"
+            boot = base / "boot_config" / "miro-ego"
+            state_root.mkdir()
+            boot.mkdir(parents=True)
+            _, layout = partition_layout.plan(vendor_mbr(), 64 * 1024**3)
+            profile = factory_profile(board="a" * 64)
+            sealed = provision.seal_profile(profile)
+            (boot / "profile.bin").write_bytes(sealed)
+            archive = make_native_bundle(boot / "bundle.tar", signing_seed=rogue_seed)
+            (boot / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema": provision.AUTOINSTALL_SCHEMA,
+                        "profile_sha256": hashlib.sha256(sealed).hexdigest(),
+                        "bundle_sha256": disks.sha256_file(archive),
+                        "bundle": {"trusted_public_key_hex": rogue_pub},
+                        "storage": layout,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with (
+                patch.dict(os.environ, {"MIRO_EGO_RELEASE_PUBLIC_KEY_HEX": env_pub}),
+                patch.object(firstboot, "ROOT", state_root),
+                patch.object(firstboot, "BOOT", boot),
+                patch.object(device, "hardware", return_value="a" * 64),
+                patch.object(device, "require_fresh"),
+                patch.object(device, "write_files"),
+                patch.object(
+                    storage_firstboot,
+                    "prepare",
+                    return_value=(Path("/dev/mmcblk0p3"), "ABCD-1234"),
+                ),
+                patch.object(firstboot.shutil, "which", return_value="/usr/sbin/logrotate"),
+                self.assertRaisesRegex(
+                    RuntimeError, "conflicts with MIRO_EGO_RELEASE_PUBLIC_KEY_HEX"
+                ),
+            ):
+                firstboot.execute()
+
+            # REL-17: extract_bundle refuses compressed .tar.gz archives (explicit mode='r:').
+            gz_archive = base / "compressed.tar.gz"
+            with tarfile.open(gz_archive, "w:gz") as tar:
+                info = tarfile.TarInfo("a.txt")
+                info.size = 2
+                import io
+
+                tar.addfile(info, io.BytesIO(b"hi"))
+            with self.assertRaises(tarfile.ReadError):
+                firstboot.extract_bundle(gz_archive, base / "extracted")
 
 
 if __name__ == "__main__":

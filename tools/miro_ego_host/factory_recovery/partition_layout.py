@@ -16,6 +16,7 @@ import os
 import struct
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -153,11 +154,34 @@ def verify_deb(path: str | Path, expected_sha256: str) -> str:
     return actual
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTPS->HTTP or non-HTTPS redirects when downloading offline .deb packages."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        if not resolved.startswith("https://"):
+            raise urllib.error.URLError(f"Refusing non-HTTPS redirect target: {resolved!r}")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+_HTTPS_OPENER = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+
+
 def _download_package(urls: list[str], *, package_name: str) -> bytes:
     errors: list[str] = []
     for url in urls:
         try:
-            with urllib.request.urlopen(url, timeout=60) as src:
+            if not url.startswith("https://"):
+                raise RuntimeError(f"Package URL must use https://: {url!r}")
+            with _HTTPS_OPENER.open(url, timeout=60) as src:
                 chunks: list[bytes] = []
                 total = 0
                 while True:

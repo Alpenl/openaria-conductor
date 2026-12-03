@@ -33,3 +33,7 @@ miro-ego-api = { path = "crates/miro-ego-api" }
 miro-ego-network = { path = "crates/miro-ego-network" }
 miro-ego-hw = { path = "crates/miro-ego-hw" }
 miro-ego-deploy = { path = "crates/miro-ego-deploy" }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

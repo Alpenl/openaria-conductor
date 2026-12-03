@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import datetime
+import functools
 import hashlib
 import io
 import json
@@ -57,6 +59,41 @@ def aarch64_elf_stub(
     return bytes(header) + payload
 
 
+def make_self_signed_tls_pem(common_name: str = "miro-ego.local") -> tuple[bytes, bytes]:
+    """Generate a real self-signed ECDSA P-256 X.509 certificate and private key PEM pair."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+    now = datetime.datetime.now(datetime.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subj)
+        .issuer_name(subj)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+    key_pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    return cert_pem, key_pem
+
+
+@functools.lru_cache(maxsize=1)
+def _default_customer_tls_pair() -> tuple[bytes, bytes]:
+    return make_self_signed_tls_pem("miro-ego.local")
+
+
 def factory_profile(
     *,
     board: str = "a" * 64,
@@ -69,6 +106,7 @@ def factory_profile(
     security: dict[str, Any]
     default_extra: dict[str, bytes] = {}
     if security_profile == "customer":
+        cert_pem, key_pem = _default_customer_tls_pair()
         security = {
             "profile": "customer",
             "isolated_network": True,
@@ -79,12 +117,8 @@ def factory_profile(
         }
         default_extra = {
             "etc/miro-ego/bearer.token": b"customer-secret-token\n",
-            "etc/miro-ego/tls.crt": (
-                b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
-            ),
-            "etc/miro-ego/tls.key": (
-                b"-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n"
-            ),
+            "etc/miro-ego/tls.crt": cert_pem,
+            "etc/miro-ego/tls.key": key_pem,
         }
     else:
         security = {"profile": security_profile, "isolated_network": True}

@@ -29,6 +29,8 @@ CAPTURE_AUDIT_SCHEMA = "miro-ego.capture-audit.v1"
 
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_NDJSON_LINE_BYTES = 1024 * 1024
+MAX_FMP4_TRUN_SAMPLES = 1_000_000
+MAX_FMP4_TOTAL_SAMPLES = 2_000_000
 READ_CHUNK_BYTES = 1024 * 1024
 ZSTD_BLOCK_BYTES = 1024 * 1024
 ZSTD_MAGIC = (0xFD2FB528).to_bytes(4, "little")
@@ -1195,21 +1197,33 @@ def _parse_fmp4_mett_metadata(
         pos += moov[2]
 
         track_handlers: dict[int, bytes] = {}
-        for ctag, cs, ce in _iter_slice_child_boxes(moov_bytes):
-            if ctag != b"trak":
-                continue
-            tid: int | None = None
-            handler: bytes | None = None
-            for ttag, ts, te in _iter_slice_child_boxes(moov_bytes, cs, ce):
-                if ttag == b"tkhd" and te - ts >= 16:
-                    ver = moov_bytes[ts]
-                    tid = struct.unpack_from(">I", moov_bytes, ts + (20 if ver == 1 else 12))[0]
-                elif ttag == b"mdia":
-                    for mtag, ms, me in _iter_slice_child_boxes(moov_bytes, ts, te):
-                        if mtag == b"hdlr" and me - ms >= 12:
-                            handler = moov_bytes[ms + 8 : ms + 12]
-            if tid is not None and handler is not None:
-                track_handlers[tid] = handler
+        try:
+            for ctag, cs, ce in _iter_slice_child_boxes(moov_bytes):
+                if ctag != b"trak":
+                    continue
+                tid: int | None = None
+                handler: bytes | None = None
+                for ttag, ts, te in _iter_slice_child_boxes(moov_bytes, cs, ce):
+                    if ttag == b"tkhd":
+                        if te - ts < 1:
+                            raise CaptureValidationError("truncated tkhd box in session.mp4")
+                        ver = moov_bytes[ts]
+                        if ver not in (0, 1):
+                            raise CaptureValidationError(
+                                f"unsupported tkhd version {ver} in session.mp4"
+                            )
+                        min_tkhd = 24 if ver == 1 else 16
+                        if te - ts < min_tkhd:
+                            raise CaptureValidationError("truncated tkhd box in session.mp4")
+                        tid = struct.unpack_from(">I", moov_bytes, ts + (20 if ver == 1 else 12))[0]
+                    elif ttag == b"mdia":
+                        for mtag, ms, me in _iter_slice_child_boxes(moov_bytes, ts, te):
+                            if mtag == b"hdlr" and me - ms >= 12:
+                                handler = moov_bytes[ms + 8 : ms + 12]
+                if tid is not None and handler is not None:
+                    track_handlers[tid] = handler
+        except struct.error as exc:
+            raise CaptureValidationError(f"truncated ISO-BMFF moov box: {exc}") from exc
         if (
             track_handlers.get(1) != b"vide"
             or track_handlers.get(2) != b"vide"
@@ -1247,68 +1261,118 @@ def _parse_fmp4_mett_metadata(
             pos = mdat_end
 
             meta_slices: list[tuple[int, int]] | None = None
-            for traf_tag, ts, te in _iter_slice_child_boxes(moof_bytes):
-                if traf_tag != b"traf":
-                    continue
-                tid = None
-                def_dur = 0
-                def_size = 0
-                trun_entry: tuple[int, list[int]] | None = None
-                for btag, bs, be in _iter_slice_child_boxes(moof_bytes, ts, te):
-                    if btag == b"tfhd" and be - bs >= 8:
-                        flags = int.from_bytes(moof_bytes[bs + 1 : bs + 4], "big")
-                        tid = struct.unpack_from(">I", moof_bytes, bs + 4)[0]
-                        off = bs + 8
-                        if flags & 0x01:
-                            off += 8
-                        if flags & 0x02:
-                            off += 4
-                        if flags & 0x08 and off + 4 <= be:
-                            def_dur = struct.unpack_from(">I", moof_bytes, off)[0]
-                            off += 4
-                        if flags & 0x10 and off + 4 <= be:
-                            def_size = struct.unpack_from(">I", moof_bytes, off)[0]
-                    elif btag == b"trun" and be - bs >= 8:
-                        flags = int.from_bytes(moof_bytes[bs + 1 : bs + 4], "big")
-                        sample_count = struct.unpack_from(">I", moof_bytes, bs + 4)[0]
-                        off = bs + 8
-                        data_offset = 0
-                        if flags & 0x01:
-                            data_offset = struct.unpack_from(">i", moof_bytes, off)[0]
-                            off += 4
-                        if flags & 0x04:
-                            off += 4
-                        sizes: list[int] = []
-                        for _ in range(sample_count):
-                            if flags & 0x100:
-                                _ = def_dur
+            mdat_payload_len = mdat_end - mdat_payload_start
+            try:
+                for traf_tag, ts, te in _iter_slice_child_boxes(moof_bytes):
+                    if traf_tag != b"traf":
+                        continue
+                    tid = None
+                    def_dur = 0
+                    def_size = 0
+                    trun_entry: tuple[int, list[int]] | None = None
+                    for btag, bs, be in _iter_slice_child_boxes(moof_bytes, ts, te):
+                        if btag == b"tfhd":
+                            if be - bs < 8:
+                                raise CaptureValidationError("truncated tfhd box in session.mp4")
+                            flags = int.from_bytes(moof_bytes[bs + 1 : bs + 4], "big")
+                            tid = struct.unpack_from(">I", moof_bytes, bs + 4)[0]
+                            off = bs + 8
+                            if flags & 0x01:
+                                if off + 8 > be:
+                                    raise CaptureValidationError("truncated tfhd base_data_offset")
+                                off += 8
+                            if flags & 0x02:
+                                if off + 4 > be:
+                                    raise CaptureValidationError("truncated tfhd sample_desc_idx")
                                 off += 4
-                            if flags & 0x200:
-                                sz = struct.unpack_from(">I", moof_bytes, off)[0]
+                            if flags & 0x08:
+                                if off + 4 > be:
+                                    raise CaptureValidationError("truncated tfhd default_duration")
+                                def_dur = struct.unpack_from(">I", moof_bytes, off)[0]
                                 off += 4
-                            else:
-                                sz = def_size
-                            if flags & 0x400:
+                            if flags & 0x10:
+                                if off + 4 > be:
+                                    raise CaptureValidationError("truncated tfhd default_size")
+                                def_size = struct.unpack_from(">I", moof_bytes, off)[0]
                                 off += 4
-                            if flags & 0x800:
+                        elif btag == b"trun":
+                            if be - bs < 8:
+                                raise CaptureValidationError("truncated trun box in session.mp4")
+                            flags = int.from_bytes(moof_bytes[bs + 1 : bs + 4], "big")
+                            sample_count = struct.unpack_from(">I", moof_bytes, bs + 4)[0]
+                            if sample_count > MAX_FMP4_TRUN_SAMPLES:
+                                raise CaptureValidationError(
+                                    f"session.mp4 trun sample_count {sample_count} exceeds limit"
+                                )
+                            off = bs + 8
+                            data_offset = 0
+                            if flags & 0x01:
+                                if off + 4 > be:
+                                    raise CaptureValidationError("truncated trun data_offset")
+                                data_offset = struct.unpack_from(">i", moof_bytes, off)[0]
                                 off += 4
-                            sizes.append(sz)
-                        trun_entry = (data_offset, sizes)
-                if tid == expected_meta_track_id and trun_entry is not None:
-                    cur = moof_off + trun_entry[0]
-                    meta_slices = []
-                    for sz in trun_entry[1]:
-                        if (
-                            cur < mdat_payload_start
-                            or cur + sz > mdat_end
-                            or sz > MAX_NDJSON_LINE_BYTES
-                        ):
-                            raise CaptureValidationError(
-                                "session.mp4 mett sample offset out of bounds"
+                            if flags & 0x04:
+                                if off + 4 > be:
+                                    raise CaptureValidationError(
+                                        "truncated trun first_sample_flags"
+                                    )
+                                off += 4
+                            entry_stride = (
+                                (4 if flags & 0x100 else 0)
+                                + (4 if flags & 0x200 else 0)
+                                + (4 if flags & 0x400 else 0)
+                                + (4 if flags & 0x800 else 0)
                             )
-                        meta_slices.append((cur, sz))
-                        cur += sz
-                    break
+                            if off + sample_count * entry_stride > be:
+                                raise CaptureValidationError(
+                                    "truncated trun sample table in session.mp4"
+                                )
+                            if (flags & 0x200) == 0 and sample_count > 0:
+                                if def_size == 0 and entry_stride == 0:
+                                    raise CaptureValidationError(
+                                        "session.mp4 trun has unbounded zero-size sample entries"
+                                    )
+                                if def_size > 0 and sample_count * def_size > mdat_payload_len:
+                                    raise CaptureValidationError(
+                                        "session.mp4 trun default sample sizes exceed mdat bounds"
+                                    )
+                            sizes: list[int] = []
+                            for _ in range(sample_count):
+                                if flags & 0x100:
+                                    _ = def_dur
+                                    off += 4
+                                if flags & 0x200:
+                                    sz = struct.unpack_from(">I", moof_bytes, off)[0]
+                                    off += 4
+                                else:
+                                    sz = def_size
+                                if flags & 0x400:
+                                    off += 4
+                                if flags & 0x800:
+                                    off += 4
+                                sizes.append(sz)
+                            trun_entry = (data_offset, sizes)
+                    if tid == expected_meta_track_id and trun_entry is not None:
+                        if len(frames) + len(trun_entry[1]) > MAX_FMP4_TOTAL_SAMPLES:
+                            raise CaptureValidationError(
+                                "session.mp4 cumulative mett sample count exceeds limit"
+                            )
+                        cur = moof_off + trun_entry[0]
+                        meta_slices = []
+                        for sz in trun_entry[1]:
+                            if (
+                                cur < mdat_payload_start
+                                or cur + sz > mdat_end
+                                or sz > MAX_NDJSON_LINE_BYTES
+                            ):
+                                raise CaptureValidationError(
+                                    "session.mp4 mett sample offset out of bounds"
+                                )
+                            meta_slices.append((cur, sz))
+                            cur += sz
+                        break
+            except struct.error as exc:
+                raise CaptureValidationError(f"truncated ISO-BMFF moof box: {exc}") from exc
 
             if not meta_slices:
                 raise CaptureValidationError("session.mp4 fragment missing mett metadata samples")
