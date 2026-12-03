@@ -74,6 +74,10 @@ fn is_coalesceable_poll_operation(operation_id: &str) -> bool {
             | "inspectDeviceClock"
             | "getNetworkStatus"
             | "getVoice"
+            | "listSessions"
+            | "listLogs"
+            | "getCurrentSafeSwapReceipt"
+            | "firmwareStatus"
     )
 }
 
@@ -165,6 +169,7 @@ pub struct ProductionGatewayBackend {
     catalog: Arc<BinarySessionCatalog>,
     audit: Arc<AuditLogger>,
     audit_coalescer: Mutex<AuditPollCoalescer>,
+    audit_write_lock: Mutex<()>,
     logs: Arc<LogStore>,
     network_client: Option<NetworkRpcClient>,
     network_probe_client: Option<NetworkRpcClient>,
@@ -290,6 +295,7 @@ impl ProductionGatewayBackend {
             catalog,
             audit,
             audit_coalescer: Mutex::new(AuditPollCoalescer::default()),
+            audit_write_lock: Mutex::new(()),
             logs,
             network_client,
             network_probe_client,
@@ -405,6 +411,10 @@ impl ProductionGatewayBackend {
     }
 
     fn flush_expired_coalesced_audit_at(&self, now: Instant) -> usize {
+        let _write_guard = self
+            .audit_write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let volume_released = self.volume.is_volume_released();
         let to_flush: Vec<ApiAuditEvent> = {
             let Ok(mut guard) = self.audit_coalescer.lock() else {
@@ -444,8 +454,9 @@ impl ProductionGatewayBackend {
         if count > 0 {
             let mut durable = !volume_released;
             for ev in &to_flush {
-                if let Ok(target) = self.audit.record(ev) {
-                    durable = target == AuditWriteTarget::Disk;
+                match self.audit.record(ev) {
+                    Ok(target) => durable = durable && (target == AuditWriteTarget::Disk),
+                    Err(_) => durable = false,
                 }
             }
             if let Ok(mut guard) = self.audit_coalescer.lock() {
@@ -467,6 +478,10 @@ impl ProductionGatewayBackend {
     /// Flush ALL pending coalesced read-only status poll audit events to `AuditLogger`
     /// (called on SafeSwap volume release and graceful daemon shutdown).
     pub fn flush_all_coalesced_audit(&self) {
+        let _write_guard = self
+            .audit_write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let to_flush: Vec<ApiAuditEvent> = self
             .audit_coalescer
             .lock()
@@ -479,12 +494,16 @@ impl ProductionGatewayBackend {
         if !to_flush.is_empty() {
             let mut durable = !self.volume.is_volume_released();
             for ev in &to_flush {
-                if let Ok(target) = self.audit.record(ev) {
-                    durable = target == AuditWriteTarget::Disk;
+                match self.audit.record(ev) {
+                    Ok(target) => durable = durable && (target == AuditWriteTarget::Disk),
+                    Err(_) => durable = false,
                 }
             }
             if let Ok(mut guard) = self.audit_coalescer.lock() {
                 guard.last_write_durable = durable;
+                if !durable {
+                    guard.seen_initial.clear();
+                }
             }
         }
     }
@@ -506,6 +525,10 @@ impl ProductionGatewayBackend {
             outcome: event.outcome,
         };
 
+        let _write_guard = self
+            .audit_write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let volume_released = self.volume.is_volume_released();
         let candidate_poll = !volume_released
             && is_coalesceable_poll_operation(&storage_event.operation_id)
@@ -604,8 +627,17 @@ impl ProductionGatewayBackend {
         }
 
         let mut durable = !volume_released;
+        let mut first_err: Option<ApiError> = None;
         for ev in &to_write {
-            durable = self.write_storage_audit_event(ev)?;
+            match self.write_storage_audit_event(ev) {
+                Ok(ev_durable) => durable = durable && ev_durable,
+                Err(err) => {
+                    durable = false;
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
 
         if !to_write.is_empty() {
@@ -621,10 +653,21 @@ impl ProductionGatewayBackend {
                 Vec::new()
             };
             for ev in &extra_flush {
-                durable = self.write_storage_audit_event(ev)?;
+                match self.write_storage_audit_event(ev) {
+                    Ok(ev_durable) => durable = durable && ev_durable,
+                    Err(err) => {
+                        durable = false;
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
             }
         }
 
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(durable)
     }
 }
@@ -2101,6 +2144,14 @@ impl GatewayBackend for ProductionGatewayBackend {
         let idem_for_rpc = cmd.idempotency_key.clone();
         let req_hash = hex_encode(Sha256::digest(&cmd.canonical_body).as_slice());
         let (task, rpc_replayed) = run_blocking(move || {
+            // Gate firmware updates against `SafeSwap` BEFORE starting the privileged deploy RPC:
+            // acquire a `VolumeHandleLease` so `SafeSwap` cannot observe `open_handle_count == 0`
+            // during preflight/RPC handoff and a released volume fails closed immediately.
+            let _volume_lease = volume.try_acquire_handle_lease().ok_or_else(|| {
+                ApiError::storage_unavailable(
+                    "recording volume is unavailable or released for safe swap",
+                )
+            })?;
             let bundle_meta = fs::symlink_metadata(&staged_bundle);
             if let Ok(ref meta) = bundle_meta {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -2135,11 +2186,6 @@ impl GatewayBackend for ProductionGatewayBackend {
                 }
                 Err(err) => return Err(map_deploy_error(err)),
             };
-            if !out.replayed && (volume.is_volume_released() || !volume.is_mounted_and_writable()) {
-                return Err(ApiError::storage_unavailable(
-                    "recording volume is unavailable or released for safe swap",
-                ));
-            }
             let val = serde_json::to_value(out.task).map_err(|err| {
                 ApiError::internal("serialize_failed", format!("serialize firmware task: {err}"))
             })?;
@@ -2777,6 +2823,10 @@ mod tests {
             "getVoice",
             "getDeviceClock",
             "inspectDeviceClock",
+            "listSessions",
+            "listLogs",
+            "getCurrentSafeSwapReceipt",
+            "firmwareStatus",
         ];
         let make_poll = |req_id: &str, op: &str| AuditEvent {
             schema: miro_ego_storage::audit::API_AUDIT_EVENT_SCHEMA.to_owned(),

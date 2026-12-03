@@ -224,8 +224,15 @@ fn load_receipts_from_disk(
                 }
             } else if wal_entries == 0 && saw_wrong_volume {
                 wal_bytes = 0;
+                if saw_torn_or_corrupt {
+                    // Force snapshot compaction on next write instead of appending past a torn tail.
+                    wal_entries = MAX_RECEIPT_WAL_ENTRIES;
+                }
             } else {
                 wal_bytes = raw.len();
+                if saw_torn_or_corrupt {
+                    wal_entries = MAX_RECEIPT_WAL_ENTRIES;
+                }
             }
         } else {
             wal_bytes = last_valid_end;
@@ -324,6 +331,13 @@ impl ReceiptStore {
             }
         }
         self.ensure_loaded_from_disk_locked(&mut guard, volume_writable);
+    }
+
+    pub(super) fn matches_bound_volume(&self, volume_id: &str) -> bool {
+        let Ok(guard) = self.state.lock() else {
+            return false;
+        };
+        guard.active_volume_id.as_deref() == Some(volume_id)
     }
 
     /// Reload and merge on-disk `coordinator-receipts.json` + `coordinator-receipts.wal`
@@ -534,14 +548,18 @@ impl ReceiptStore {
             response_json,
         );
         if volume_writable {
-            self.append_wal_locked(&mut guard, record);
+            if guard.has_unpersisted_ram_changes {
+                self.persist_locked(&mut guard, true);
+            } else {
+                self.append_wal_locked(&mut guard, record);
+            }
         } else {
             guard.has_unpersisted_ram_changes = true;
         }
     }
 
-    /// Compact any pending `coordinator-receipts.wal` entries durably into
-    /// `coordinator-receipts.json` (used during graceful coordinator shutdown).
+    /// Compact any pending `coordinator-receipts.wal` entries (or unpersisted RAM changes)
+    /// durably into `coordinator-receipts.json` (used during graceful coordinator shutdown).
     pub(super) fn flush_if_dirty(&self, volume_writable: bool) {
         if !volume_writable {
             return;
@@ -549,7 +567,7 @@ impl ReceiptStore {
         let Ok(mut guard) = self.state.lock() else {
             return;
         };
-        if guard.loaded_from_disk && guard.wal_entries > 0 {
+        if (guard.loaded_from_disk && guard.wal_entries > 0) || guard.has_unpersisted_ram_changes {
             self.persist_locked(&mut guard, true);
         }
     }

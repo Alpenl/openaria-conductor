@@ -379,6 +379,18 @@ pub fn fsync_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Explicitly flush the entire filesystem containing `path` via `syncfs(2)`.
+///
+/// Unlike [`fsync_directory`], this does **not** return early when `fsync(dir_fd)` succeeds:
+/// on Linux 6.1 `exfat`, `exfat_file_fsync(dir_fd)` succeeds (`rc == 0`) while only flushing
+/// `sb->s_bdev` buffer-cache metadata (dentries/FAT) and **skipping** dirty regular-file page
+/// cache and `exfat_write_inode()` updates. Calling `syncfs(2)` directly flushes all dirty
+/// regular-file pages, inodes, and directory entries in a single barrier.
+pub fn syncfs_directory(path: &Path) -> io::Result<()> {
+    let dir = open_directory_safe(path)?;
+    syncfs_fd(dir.as_raw_fd())
+}
+
 /// Read FAT / exFAT file attributes via `FAT_IOCTL_GET_ATTRIBUTES`.
 pub fn get_fat_attributes(fd: RawFd) -> io::Result<u32> {
     if fd < 0 {

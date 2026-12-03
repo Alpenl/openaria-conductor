@@ -581,6 +581,7 @@ impl CaptureCoordinator {
         req_hash: &str,
     ) -> StorageResult<()> {
         let mut busy_guard = SafeSwapBusyGuard::new(&self.state, &self.phase_cv);
+        let _maintenance_lock = self.acquire_shared_maintenance_lock()?;
         if !self.volume.is_raw_mounted_and_writable() {
             if let Some(key) = idempotency_key {
                 self.receipts.store_idempotency(
@@ -597,6 +598,10 @@ impl CaptureCoordinator {
 
         // Look up any latest sealed session on this volume BEFORE gating `/data` reads.
         let candidate_receipt = self.build_latest_session_safe_swap_receipt(adm);
+
+        // Flush coalesced audit entries onto Card A while `volume.is_mounted_and_writable()` is
+        // still `true` so Card A's buffered polls are not diverted to RAM and leaked onto Card B.
+        self.close_all_volume_handles_for_safe_swap();
 
         // Gate new `/data` opens and drain all active handles to 0; keep `released == true`
         // asserted continuously across compaction, receipt persistence, and handle re-verification.
@@ -888,7 +893,7 @@ impl CaptureCoordinator {
         };
 
         let admission_writable = meta.admission.writable;
-        let released_lock = {
+        let mut held_maintenance_lock = {
             let mut guard = self
                 .state
                 .lock()
@@ -898,7 +903,9 @@ impl CaptureCoordinator {
                 .as_mut()
                 .and_then(|ctx| ctx._maintenance_lock.take())
         };
-        drop(released_lock);
+        if stop_reason != StopReason::SafeSwap {
+            drop(held_maintenance_lock.take());
+        }
 
         let released_ctx = {
             let mut guard = self
@@ -911,6 +918,9 @@ impl CaptureCoordinator {
 
         let runtime_json = self.backend.runtime_observation().to_openapi_runtime_json();
         let (wrapped, done_rev, safe_swap_receipt) = if stop_reason == StopReason::SafeSwap {
+            // Flush coalesced audit entries onto Card A while `volume.is_mounted_and_writable()`
+            // is still `true`, then assert `released = true` and close any racing handles.
+            self.close_all_volume_handles_for_safe_swap();
             self.volume.set_volume_released(true);
             self.close_all_volume_handles_for_safe_swap();
             let drain_budget =
@@ -1046,6 +1056,7 @@ impl CaptureCoordinator {
                 let snap = self.build_status_snapshot_locked(&guard, runtime_json);
                 (snap, guard.source_revision)
             };
+            drop(held_maintenance_lock.take());
             (Some(final_snapshot), done_rev, Some(receipt))
         } else {
             let (final_snapshot, done_rev) = {

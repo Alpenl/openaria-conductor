@@ -466,11 +466,6 @@ impl AuditLogger {
             .map_err(|err| StorageError::invalid_input("audit_encode_failed", err.to_string()))?;
         line.push(b'\n');
 
-        if !(self.volume_ready)() {
-            self.close_disk_handle(true);
-            return Ok(self.push_to_fallback(event));
-        }
-
         match self.write_to_disk_and_drain_fallback(&line) {
             Ok(()) => Ok(AuditWriteTarget::Disk),
             Err(_) => Ok(self.push_to_fallback(event)),
@@ -530,14 +525,6 @@ impl AuditLogger {
         if clear_backoff {
             guard.enospc_backoff_until = None;
         }
-    }
-
-    fn close_disk_handle(&self, clear_backoff: bool) {
-        let mut guard = match self.disk.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        Self::close_disk_handle_locked(&mut guard, clear_backoff);
     }
 
     fn reset_disk_state_on_error(guard: &mut AuditDiskState, err: &io::Error, backoff: Duration) {

@@ -478,7 +478,9 @@ impl CaptureCoordinator {
                 if was_released {
                     self.volume.set_volume_released(true);
                 }
-                if was_failed && let Ok(mut guard) = self.state.lock() {
+                if (was_failed || prev.is_none())
+                    && let Ok(mut guard) = self.state.lock()
+                {
                     let streak = guard.recovery_failure_streak.saturating_add(1);
                     guard.recovery_failure_streak = streak;
                     let delay_secs = RECOVERY_BACKOFF_BASE_SECS
@@ -699,21 +701,34 @@ impl CaptureCoordinator {
                 if phase == CapturePhase::Failed || volume_released {
                     match self.volume.probe_raw_volume() {
                         Some(cap) if cap.mounted && cap.writable && !cap.read_only => {
-                            let disk_vid = read_bounded_json::<crate::volume::VolumeMetadata>(
-                                &self.volume.paths().volume_metadata_file(),
-                                8 * 1024,
-                                8,
-                            )
-                            .ok()
-                            .map(|m| m.volume_id);
-                            let mount_changed = match &released_sig {
+                            let mount_id_or_dev_changed = match &released_sig {
                                 None => false,
-                                Some((old_vid, old_dev, old_mnt)) => {
-                                    cap.device_id != *old_dev
-                                        || cap.mount_identity != *old_mnt
-                                        || disk_vid.as_deref().is_some_and(|v| v != old_vid)
+                                Some((_, old_dev, old_mnt)) => {
+                                    cap.device_id != *old_dev || cap.mount_identity != *old_mnt
                                 }
                             };
+                            // Avoid opening `/data/.miro-ego/volume.json` every 1 Hz tick while
+                            // logically released for `SafeSwap` on the unchanged mount generation;
+                            // only inspect `volume.json` once mount identity changes or after unmount.
+                            let disk_vid =
+                                if volume_released && !saw_unmount && !mount_id_or_dev_changed {
+                                    None
+                                } else {
+                                    read_bounded_json::<crate::volume::VolumeMetadata>(
+                                        &self.volume.paths().volume_metadata_file(),
+                                        8 * 1024,
+                                        8,
+                                    )
+                                    .ok()
+                                    .map(|m| m.volume_id)
+                                };
+                            let mount_changed = mount_id_or_dev_changed
+                                || match &released_sig {
+                                    None => false,
+                                    Some((old_vid, _, _)) => {
+                                        disk_vid.as_deref().is_some_and(|v| v != old_vid)
+                                    }
+                                };
                             let backoff_elapsed =
                                 next_retry_at.is_none_or(|deadline| Instant::now() >= deadline);
                             if (phase == CapturePhase::Failed

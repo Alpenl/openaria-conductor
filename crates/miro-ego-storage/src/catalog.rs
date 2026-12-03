@@ -17,7 +17,7 @@ use crate::artifact_io::{
     open_relative_regular_in_dir, unique_downloadable_artifact_bytes,
 };
 use crate::util::{
-    UNKNOWN_DATE_DIR_NAME, base64url_decode, base64url_encode, crc32_ieee, domain_sha256,
+    UNKNOWN_DATE_DIR_NAME, base64url_decode, base64url_encode, crc32_ieee,
     is_canonical_session_relative_dir, is_date_dir_name, now_rfc3339_utc, parse_rfc3339_utc_nanos,
     sha256_hex, sweep_stale_atomic_temps,
 };
@@ -35,6 +35,7 @@ use miro_ego_core::sys::fs::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
@@ -303,16 +304,79 @@ impl CatalogIndex {
 
     fn recompute_revision(&mut self) {
         self.rebuild_sorted_cache();
-        let sorted_items = self.sorted_sessions();
-        let sorted_diags: Vec<&SessionDiscoveryDiagnostic> =
-            self.diagnostics_by_path.values().collect();
-        let canonical = serde_json::json!({
-            "revision_seq": self.revision_seq,
-            "items": sorted_items,
-            "diagnostics": sorted_diags,
-        });
-        let raw = serde_json::to_vec(&canonical).unwrap_or_default();
-        self.catalog_revision = domain_sha256("miro-ego.catalog-revision.v1", &raw);
+        // Stream compact canonical fields directly into SHA-256 without allocating an O(N)
+        // `serde_json::Value` tree + JSON buffer under the catalog write lock.
+        let mut hasher = Sha256::new();
+        hasher.update(b"miro-ego.catalog-revision.v1\0");
+        hasher.update(self.revision_seq.to_le_bytes());
+        hasher.update((self.sorted_ids.len() as u64).to_le_bytes());
+        let feed_str = |h: &mut Sha256, s: &str| {
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        };
+        let feed_opt_str = |h: &mut Sha256, s: Option<&str>| match s {
+            Some(v) => {
+                h.update([1_u8]);
+                feed_str(h, v);
+            }
+            None => h.update([0_u8]),
+        };
+        for sid in &self.sorted_ids {
+            if let Some(entry) = self.by_id.get(sid) {
+                feed_str(&mut hasher, &entry.session_id);
+                feed_str(&mut hasher, &entry.take_id);
+                hasher.update(entry.take_sequence.to_le_bytes());
+                feed_opt_str(&mut hasher, entry.continuation_of.as_deref());
+                feed_str(&mut hasher, &entry.relative_dir);
+                feed_str(&mut hasher, &entry.display_name);
+                feed_str(&mut hasher, &entry.device.device_id);
+                feed_str(&mut hasher, &entry.device.device_label);
+                feed_str(&mut hasher, &entry.started_at);
+                feed_str(&mut hasher, &entry.ended_at);
+                hasher.update(entry.duration_seconds.to_bits().to_le_bytes());
+                hasher.update(entry.total_bytes.to_le_bytes());
+                hasher.update([entry.recovered_prefix as u8]);
+                feed_str(&mut hasher, &entry.manifest_sha256);
+                match &entry.verification {
+                    Some(ver) => {
+                        hasher.update([1_u8]);
+                        feed_str(&mut hasher, &ver.actor);
+                        feed_str(&mut hasher, &ver.verdict);
+                        feed_str(&mut hasher, &ver.verified_at);
+                        feed_str(&mut hasher, &ver.manifest_sha256);
+                        hasher.update((ver.diagnostics.len() as u64).to_le_bytes());
+                        for d in &ver.diagnostics {
+                            feed_str(&mut hasher, &d.code);
+                            feed_str(&mut hasher, &d.summary);
+                        }
+                    }
+                    None => hasher.update([0_u8]),
+                }
+            }
+        }
+        hasher.update((self.diagnostics_by_path.len() as u64).to_le_bytes());
+        for (path, diag) in &self.diagnostics_by_path {
+            feed_str(&mut hasher, path);
+            feed_str(&mut hasher, &diag.quarantine_id);
+            let code_tag: u8 = match diag.code {
+                DiscoveryDiagnosticCode::ManifestUnreadable => 1,
+                DiscoveryDiagnosticCode::UnsupportedSchema => 2,
+                DiscoveryDiagnosticCode::ManifestInvalid => 3,
+                DiscoveryDiagnosticCode::ManifestNotSealed => 4,
+            };
+            hasher.update([code_tag]);
+            feed_str(&mut hasher, &diag.observed_at);
+            feed_str(&mut hasher, &diag.message);
+        }
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(7 + 64);
+        hex.push_str("sha256:");
+        for b in digest {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            hex.push(HEX[(b >> 4) as usize] as char);
+            hex.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        self.catalog_revision = hex;
     }
 
     fn bump_revision(&mut self) {
@@ -1000,6 +1064,10 @@ impl BinarySessionCatalog {
             }
         }
         guard.apply_wal_mutation_in_place(WalMutation::Admit(entry));
+        // Mirror `forget_paths_in_memory()`: in-memory `revision_seq` now leads the on-disk
+        // snapshot without a WAL frame, so saturate `wal_ops` to force full compaction on the
+        // next persistent mutation instead of writing a mismatched-base `MEGOWAL2` header.
+        self.wal_ops.store(WAL_COMPACT_THRESHOLD, Ordering::Release);
         Ok(())
     }
 
@@ -1177,31 +1245,54 @@ impl BinarySessionCatalog {
         };
 
         // Filtered schema-valid item references (newest started_at first, session_id desc tie-break).
-        // Slice BEFORE materializing `SessionSummary` structs so pagination clones only O(limit) items.
-        let matching_items: Vec<&IndexedSession> = guard
-            .sorted_sessions()
-            .into_iter()
-            .filter(|entry| take_id.is_none_or(|tid| entry.take_id == tid))
-            .collect();
-
-        // Diagnostics always remain visible because their take identity is untrusted.
-        let total_items = matching_items.len();
+        // When `take_id` is absent and `sorted_ids` is in sync, slice in O(limit) directly without
+        // allocating an O(N) intermediate vector.
         let total_diags = guard.diagnostics_by_path.len();
-        let total_combined = total_items + total_diags;
-        if offset > total_combined {
-            return Err(StorageError::invalid_input(
-                "invalid_cursor",
-                "cursor offset exceeds catalog length",
-            ));
-        }
+        let (total_items, page_items): (usize, Vec<SessionSummary>) =
+            if take_id.is_none() && guard.sorted_ids.len() == guard.by_id.len() {
+                let total_items = guard.sorted_ids.len();
+                let total_combined = total_items + total_diags;
+                if offset > total_combined {
+                    return Err(StorageError::invalid_input(
+                        "invalid_cursor",
+                        "cursor offset exceeds catalog length",
+                    ));
+                }
+                let end = (offset + effective_limit).min(total_combined);
+                let item_start = offset.min(total_items);
+                let item_end = end.min(total_items);
+                let items = guard.sorted_ids[item_start..item_end]
+                    .iter()
+                    .filter_map(|sid| guard.by_id.get(sid))
+                    .map(|entry| entry.to_summary(include_recovery))
+                    .collect();
+                (total_items, items)
+            } else {
+                let matching_items: Vec<&IndexedSession> = guard
+                    .sorted_sessions()
+                    .into_iter()
+                    .filter(|entry| take_id.is_none_or(|tid| entry.take_id == tid))
+                    .collect();
+                let total_items = matching_items.len();
+                let total_combined = total_items + total_diags;
+                if offset > total_combined {
+                    return Err(StorageError::invalid_input(
+                        "invalid_cursor",
+                        "cursor offset exceeds catalog length",
+                    ));
+                }
+                let end = (offset + effective_limit).min(total_combined);
+                let item_start = offset.min(total_items);
+                let item_end = end.min(total_items);
+                let items = matching_items[item_start..item_end]
+                    .iter()
+                    .map(|entry| entry.to_summary(include_recovery))
+                    .collect();
+                (total_items, items)
+            };
 
+        let total_combined = total_items + total_diags;
         let end = (offset + effective_limit).min(total_combined);
-        let item_start = offset.min(total_items);
-        let item_end = end.min(total_items);
-        let page_items: Vec<SessionSummary> = matching_items[item_start..item_end]
-            .iter()
-            .map(|entry| entry.to_summary(include_recovery))
-            .collect();
 
         let page_diags: Vec<SessionDiscoveryDiagnostic> = if end > total_items {
             let diag_start = offset.saturating_sub(total_items);
@@ -1606,8 +1697,11 @@ fn sync_wal_append_with(
     Ok(())
 }
 
-fn compact_snapshot_sync_dir(on_exfat: bool, wal_exists: bool) -> bool {
-    !(on_exfat && wal_exists)
+fn compact_snapshot_sync_dir(_on_exfat: bool, _wal_exists: bool) -> bool {
+    // Always sync `index_dir` after renaming `.catalog.bin.tmp -> catalog.bin` BEFORE unlinking
+    // `catalog.wal` (matching `receipts.rs`), so power loss on non-journaled exFAT cannot persist
+    // `unlink(catalog.wal)` while dropping `rename(tmp -> catalog.bin)`.
+    true
 }
 
 fn catalog_dir_is_exfat_or_msdos(path: &Path) -> bool {
@@ -4282,8 +4376,9 @@ mod tests {
         .unwrap();
         assert_eq!((all_n, data_n, dir_n), (2, 1, 2));
 
-        // 3. Snapshot compaction skips intermediate snapshot dir-sync ONLY on exFAT when WAL exists.
-        assert!(!compact_snapshot_sync_dir(true, true));
+        // 3. Snapshot compaction ALWAYS syncs `index_dir` before unlinking `catalog.wal` on both
+        //    exFAT and POSIX to preserve snapshot-before-WAL-unlink crash ordering.
+        assert!(compact_snapshot_sync_dir(true, true));
         assert!(compact_snapshot_sync_dir(true, false));
         assert!(compact_snapshot_sync_dir(false, true));
         assert!(compact_snapshot_sync_dir(false, false));
@@ -4325,9 +4420,23 @@ mod tests {
 
         cat.compact().unwrap();
         assert!(!wal_path.exists());
-        let ro2 = BinarySessionCatalog::open_read_only(paths).unwrap();
+        let ro2 = BinarySessionCatalog::open_read_only(paths.clone()).unwrap();
         assert!(ro2.get_indexed_session(&s1.session_id).unwrap().is_some());
         assert!(ro2.get_indexed_session(&s2.session_id).unwrap().is_some());
+
+        // 6. `admit_in_memory()` saturates `wal_ops` so the next persistent mutation writes a
+        //    full snapshot instead of a WAL frame with a mismatched `base_revision_seq`.
+        let s3 = sample_indexed_session("2026-12-02/10-02-00", "2026-12-02T10:02:00Z");
+        let s4 = sample_indexed_session("2026-12-02/10-03-00", "2026-12-02T10:03:00Z");
+        cat.admit_in_memory(s3.clone()).unwrap();
+        cat.admit_indexed_session(s4.clone()).unwrap();
+        assert!(
+            !wal_path.exists(),
+            "mutation after admit_in_memory must compact snapshot rather than writing mismatched WAL"
+        );
+        let ro3 = BinarySessionCatalog::open_read_only(paths).unwrap();
+        assert!(ro3.get_indexed_session(&s3.session_id).unwrap().is_some());
+        assert!(ro3.get_indexed_session(&s4.session_id).unwrap().is_some());
 
         let _ = fs::remove_dir_all(&root);
     }

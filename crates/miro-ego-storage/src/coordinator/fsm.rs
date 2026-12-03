@@ -32,7 +32,7 @@ use miro_ego_core::locks::{FlockGuard, LockMode, acquire_maintenance_lock};
 use miro_ego_core::sys::clock::monotonic_ns;
 use miro_ego_core::sys::fs::{
     fsync_directory, is_exfat_or_msdos, open_create_exclusive, open_directory_safe,
-    read_bounded_bytes, read_bounded_json, write_bytes_atomic,
+    read_bounded_bytes, read_bounded_json, syncfs_directory, write_bytes_atomic,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -523,6 +523,29 @@ impl CaptureCoordinator {
 
     /// Evaluate read-only capture admission readiness (`miro-ego.capture-readiness.v1`).
     pub fn capture_readiness(&self) -> StorageResult<CaptureReadiness> {
+        let volume_released = self.volume.is_volume_released()
+            || self
+                .state
+                .lock()
+                .map(|g| g.volume_released)
+                .unwrap_or(false);
+        if volume_released {
+            // Do NOT open `/data` while logically released for `SafeSwap` so readiness polls
+            // cannot race with `umount /data` (`EBUSY`).
+            let reserve = ReserveStatus {
+                ok: false,
+                code: "volume_released".to_owned(),
+                message: "recording volume has been released for safe swap".to_owned(),
+                recording: None,
+                system: None,
+                available_bytes: 0,
+                required_bytes: self.volume.policy().minimum_available_bytes,
+                available_inodes: 0,
+                required_inodes: self.volume.policy().minimum_available_inodes,
+                writable: false,
+            };
+            return self.capture_readiness_with_reserve(reserve);
+        }
         let reserve = self.volume.check_reserve()?;
         self.capture_readiness_with_reserve(reserve)
     }
@@ -645,6 +668,15 @@ impl CaptureCoordinator {
         let mut inflight_guard = None;
         if let Some(key) = idempotency_key {
             validate_idempotency_key(key)?;
+            // Detect an unannounced SD swap before replaying persisted receipts without adding
+            // an extra `probe_volume()` call in the steady-state same-volume path.
+            if !self.volume.is_volume_released()
+                && let Ok(meta) = self.volume.read_metadata()
+                && !self.receipts.matches_bound_volume(&meta.volume_id)
+            {
+                let writable = self.volume.is_mounted_and_writable();
+                self.receipts.bind_volume(Some(&meta.volume_id), writable);
+            }
             if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                 principal_id,
                 "set_camera_focus",
@@ -879,6 +911,15 @@ impl CaptureCoordinator {
         let mut inflight_guard = None;
         if let Some(key) = idempotency_key {
             validate_idempotency_key(key)?;
+            // Detect an unannounced SD swap before replaying persisted receipts without adding
+            // an extra `probe_volume()` call in the steady-state same-volume path.
+            if !self.volume.is_volume_released()
+                && let Ok(meta) = self.volume.read_metadata()
+                && !self.receipts.matches_bound_volume(&meta.volume_id)
+            {
+                let writable = self.volume.is_mounted_and_writable();
+                self.receipts.bind_volume(Some(&meta.volume_id), writable);
+            }
             if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                 principal_id,
                 "start_capture",
@@ -1386,22 +1427,77 @@ impl CaptureCoordinator {
             .map_err(|err| {
                 StorageError::io("recording_marker_write_failed", "write recording.json", err)
             })?;
-            // Single batched directory sync for all startup staging writes (`logs/*`, `capture.json`,
-            // `recording.json`) before launching the capture backend; on exFAT this single `syncfs`
-            // flushes both file data and directory entries in one barrier, while on POSIX each file
-            // was already `sync_all()`'d above and we sync both `logs/` (if present) and `staging_dir`.
-            if !staging_on_exfat && !staged_extra_logs.is_empty() {
-                fsync_directory(&staging_dir.join("logs")).map_err(|err| {
-                    StorageError::io(
-                        "staging_logs_sync_failed",
-                        "fsync staging logs directory",
+            // Single batched flush barrier for all startup staging writes (`logs/*`,
+            // `capture.json`, `recording.json`) before launching the capture backend:
+            // - On exFAT: explicitly call `syncfs(2)` (`syncfs_directory`), because Linux 6.1
+            //   `exfat_file_fsync(dir_fd)` returns `0` without flushing dirty regular-file page
+            //   cache or `exfat_write_inode()` updates. `syncfs` flushes all regular-file pages,
+            //   inodes, and directory entries in one barrier (falling back to per-file `sync_all`
+            //   only if `syncfs` returns `ENOSYS`/`EOPNOTSUPP`).
+            // - On POSIX: each file was already `sync_all()`'d via `write_bytes_atomic`; sync
+            //   both `logs/` (if present) and `staging_dir`.
+            if staging_on_exfat {
+                match syncfs_directory(&staging_dir) {
+                    Ok(()) => Ok(()),
+                    Err(err)
+                        if matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EOPNOTSUPP)) =>
+                    {
+                        for rel in [
+                            "logs/clock-calibration.json",
+                            "logs/camera-calibration.json",
+                            "capture.json",
+                            "recording.json",
+                        ] {
+                            let path = staging_dir.join(rel);
+                            if path.is_file() {
+                                fs::File::open(&path).and_then(|f| f.sync_all()).map_err(
+                                    |sync_err| {
+                                        StorageError::io(
+                                            "staging_file_sync_failed",
+                                            format!("fsync staging file {rel}"),
+                                            sync_err,
+                                        )
+                                    },
+                                )?;
+                            }
+                        }
+                        if !staged_extra_logs.is_empty() {
+                            fsync_directory(&staging_dir.join("logs")).map_err(|sync_err| {
+                                StorageError::io(
+                                    "staging_logs_sync_failed",
+                                    "fsync staging logs directory",
+                                    sync_err,
+                                )
+                            })?;
+                        }
+                        fsync_directory(&staging_dir).map_err(|sync_err| {
+                            StorageError::io(
+                                "staging_sync_failed",
+                                "fsync staging directory",
+                                sync_err,
+                            )
+                        })
+                    }
+                    Err(err) => Err(StorageError::io(
+                        "staging_sync_failed",
+                        "syncfs staging filesystem",
                         err,
-                    )
-                })?;
+                    )),
+                }
+            } else {
+                if !staged_extra_logs.is_empty() {
+                    fsync_directory(&staging_dir.join("logs")).map_err(|err| {
+                        StorageError::io(
+                            "staging_logs_sync_failed",
+                            "fsync staging logs directory",
+                            err,
+                        )
+                    })?;
+                }
+                fsync_directory(&staging_dir).map_err(|err| {
+                    StorageError::io("staging_sync_failed", "fsync staging directory", err)
+                })
             }
-            fsync_directory(&staging_dir).map_err(|err| {
-                StorageError::io("staging_sync_failed", "fsync staging directory", err)
-            })
         })();
         if let Err(storage_err) = recording_marker_res {
             cleanup_empty_staging_attempt(&staging_dir);
@@ -1633,6 +1729,15 @@ impl CaptureCoordinator {
         let mut inflight_guard = None;
         if let Some(key) = idempotency_key {
             validate_idempotency_key(key)?;
+            // Detect an unannounced SD swap before replaying persisted receipts without adding
+            // an extra `probe_volume()` call in the steady-state same-volume path.
+            if !self.volume.is_volume_released()
+                && let Ok(meta) = self.volume.read_metadata()
+                && !self.receipts.matches_bound_volume(&meta.volume_id)
+            {
+                let writable = self.volume.is_mounted_and_writable();
+                self.receipts.bind_volume(Some(&meta.volume_id), writable);
+            }
             if let Some(cached) = self.receipts.lookup_idempotency_lazy(
                 principal_id,
                 op_name,

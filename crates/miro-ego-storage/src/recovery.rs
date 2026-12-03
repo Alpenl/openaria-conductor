@@ -1007,12 +1007,24 @@ pub fn publish_staging_directory(
                 sync_dir_pair_with(
                     on_exfat,
                     || {
-                        let _ = fsync_directory(&day_path);
+                        fsync_directory(&day_path).map_err(|err| {
+                            StorageError::io(
+                                "publish_dir_sync_failed",
+                                "fsync publish day dir",
+                                err,
+                            )
+                        })
                     },
                     || {
-                        let _ = fsync_directory(&recordings_root);
+                        fsync_directory(&recordings_root).map_err(|err| {
+                            StorageError::io(
+                                "publish_root_sync_failed",
+                                "fsync recordings root dir",
+                                err,
+                            )
+                        })
                     },
-                );
+                )?;
                 return Ok(format!("{day_name}/{target_name}"));
             }
             Err(err) if matches!(err.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY)) => {
@@ -1028,12 +1040,24 @@ pub fn publish_staging_directory(
                 sync_dir_pair_with(
                     on_exfat,
                     || {
-                        let _ = fsync_directory(&day_path);
+                        fsync_directory(&day_path).map_err(|err| {
+                            StorageError::io(
+                                "publish_dir_sync_failed",
+                                "fsync publish day dir",
+                                err,
+                            )
+                        })
                     },
                     || {
-                        let _ = fsync_directory(&recordings_root);
+                        fsync_directory(&recordings_root).map_err(|err| {
+                            StorageError::io(
+                                "publish_root_sync_failed",
+                                "fsync recordings root dir",
+                                err,
+                            )
+                        })
                     },
-                );
+                )?;
                 return Ok(format!("{day_name}/{target_name}"));
             }
             Err(err) => {
@@ -3803,22 +3827,29 @@ where
     write_atomic(&manifest_path, manifest_bytes, 0o640, sync_dir)
 }
 
-fn sync_dir_pair_with(on_exfat: bool, mut sync_first: impl FnMut(), mut sync_second: impl FnMut()) {
-    sync_first();
+fn sync_dir_pair_with<E>(
+    on_exfat: bool,
+    mut sync_first: impl FnMut() -> Result<(), E>,
+    mut sync_second: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    sync_first()?;
     if !on_exfat {
-        sync_second();
+        sync_second()?;
     }
+    Ok(())
 }
 
 fn fsync_dir_pair(first: &Path, second: &Path) {
     let on_exfat = dir_is_exfat_or_msdos(first);
-    sync_dir_pair_with(
+    let _ = sync_dir_pair_with::<()>(
         on_exfat,
         || {
             let _ = fsync_directory(first);
+            Ok(())
         },
         || {
             let _ = fsync_directory(second);
+            Ok(())
         },
     );
 }
@@ -3831,11 +3862,33 @@ mod tests {
     fn sync_dir_pair_with_runs_single_sync_on_exfat_and_both_on_posix() {
         let mut first_calls = 0_usize;
         let mut second_calls = 0_usize;
-        sync_dir_pair_with(true, || first_calls += 1, || second_calls += 1);
+        sync_dir_pair_with::<()>(
+            true,
+            || {
+                first_calls += 1;
+                Ok(())
+            },
+            || {
+                second_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
         assert_eq!(first_calls, 1);
         assert_eq!(second_calls, 0);
 
-        sync_dir_pair_with(false, || first_calls += 1, || second_calls += 1);
+        sync_dir_pair_with::<()>(
+            false,
+            || {
+                first_calls += 1;
+                Ok(())
+            },
+            || {
+                second_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
         assert_eq!(first_calls, 2);
         assert_eq!(second_calls, 1);
     }

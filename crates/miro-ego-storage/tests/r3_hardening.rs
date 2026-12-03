@@ -609,7 +609,8 @@ fn r3_b01_safeswap_lease_barrier_audit_lock_recheck_and_fsm_exclusion() {
     drop(held_lease);
     assert!(swap_thread.join().unwrap().is_ok());
 
-    // 5. AuditLogger re-checks volume_ready() inside disk.lock().
+    // 5. AuditLogger checks volume_ready() atomically inside disk.lock() (single probe, no TOCTOU)
+    //    and closes active_file + diverts to MemoryFallback when volume_ready() flips false.
     let ready_flag = Arc::new(AtomicBool::new(true));
     let ready_calls = Arc::new(AtomicUsize::new(0));
     let logger = AuditLogger::new(
@@ -619,18 +620,21 @@ fn r3_b01_safeswap_lease_barrier_audit_lock_recheck_and_fsm_exclusion() {
             let f = Arc::clone(&ready_flag);
             let c = Arc::clone(&ready_calls);
             move || {
-                // First check (outside lock) returns true; second check (inside lock) flips false!
-                let call = c.fetch_add(1, Ordering::AcqRel);
-                if call >= 1 {
-                    f.store(false, Ordering::Release);
-                }
+                c.fetch_add(1, Ordering::AcqRel);
                 f.load(Ordering::Acquire)
             }
         }),
     );
+    let ev_open = ApiAuditEvent::new("open-audit", None, "getCaptureStatus", None, "allowed");
+    assert_eq!(logger.record(&ev_open).unwrap(), AuditWriteTarget::Disk);
+    assert_eq!(ready_calls.load(Ordering::Acquire), 1);
+    assert!(logger.has_open_file());
+
+    ready_flag.store(false, Ordering::Release);
     let ev = ApiAuditEvent::new("race-audit", None, "getCaptureStatus", None, "allowed");
     let target = logger.record(&ev).unwrap();
     assert_eq!(target, AuditWriteTarget::MemoryFallback);
+    assert_eq!(ready_calls.load(Ordering::Acquire), 2);
     assert!(!logger.has_open_file());
     assert_eq!(logger.fallback_stats().unwrap().entry_count, 1);
 }
