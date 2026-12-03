@@ -844,6 +844,9 @@ static int codec_cfg_matches(const miro_ego_pipeline_config_t *a,
 
 static void *warm_pool_thread_main(void *arg)
 {
+#ifdef __linux__
+    (void)pthread_setname_np(pthread_self(), "enc-warm");
+#endif
     warm_pool_t *pool = (warm_pool_t *)arg;
     for (;;) {
         pthread_mutex_lock(&pool->lock);

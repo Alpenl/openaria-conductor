@@ -32,28 +32,64 @@ static inline uint32_t rotr32(uint32_t value, unsigned shift)
 
 static inline uint32_t load_be32(const uint8_t *p)
 {
+#if defined(__GNUC__) || defined(__clang__)
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return __builtin_bswap32(v);
+#else
+    return v;
+#endif
+#else
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+#endif
 }
 
 static inline void store_be32(uint8_t *p, uint32_t v)
 {
+#if defined(__GNUC__) || defined(__clang__)
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    memcpy(p, &v, sizeof(v));
+#else
     p[0] = (uint8_t)(v >> 24);
     p[1] = (uint8_t)(v >> 16);
     p[2] = (uint8_t)(v >> 8);
     p[3] = (uint8_t)v;
+#endif
 }
+
+/* 8-round unrolled scalar SHA-256 compression with rolling 16-word schedule:
+ * eliminates 512 state-register move instructions per 64B block on in-order
+ * Cortex-A55 cores (which do not implement the ARMv8 sha2 crypto extension). */
+#define SHA256_SIG0(x) (rotr32((x), 7u) ^ rotr32((x), 18u) ^ ((x) >> 3u))
+#define SHA256_SIG1(x) (rotr32((x), 17u) ^ rotr32((x), 19u) ^ ((x) >> 10u))
+#define SHA256_EP0(x)  (rotr32((x), 2u) ^ rotr32((x), 13u) ^ rotr32((x), 22u))
+#define SHA256_EP1(x)  (rotr32((x), 6u) ^ rotr32((x), 11u) ^ rotr32((x), 25u))
+#define SHA256_CH(e, f, g)  ((g) ^ ((e) & ((f) ^ (g))))
+#define SHA256_MAJ(a, b, c) (((a) & (b)) | ((c) & ((a) | (b))))
+
+#define SHA256_ROUND(a, b, c, d, e, f, g, h, k, wval)                                 \
+    do {                                                                              \
+        const uint32_t _t1 = (h) + SHA256_EP1(e) + SHA256_CH((e), (f), (g)) + (k) + (wval); \
+        const uint32_t _t2 = SHA256_EP0(a) + SHA256_MAJ((a), (b), (c));               \
+        (d) += _t1;                                                                   \
+        (h) = _t1 + _t2;                                                              \
+    } while (0)
+
+#define SHA256_W_UPDATE(w, idx)                                                       \
+    ((w)[(idx) & 15u] +=                                                              \
+         SHA256_SIG1((w)[((idx) + 14u) & 15u]) +                                      \
+         (w)[((idx) + 9u) & 15u] +                                                    \
+         SHA256_SIG0((w)[((idx) + 1u) & 15u]))
 
 static void sha256_transform(uint32_t state[8], const uint8_t block[64])
 {
-    uint32_t w[64];
-    for (int i = 0; i < 16; i += 1) {
+    uint32_t w[16];
+    for (unsigned i = 0u; i < 16u; i += 1u) {
         w[i] = load_be32(block + (size_t)i * 4u);
-    }
-    for (int i = 16; i < 64; i += 1) {
-        const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
 
     uint32_t a = state[0];
@@ -65,22 +101,44 @@ static void sha256_transform(uint32_t state[8], const uint8_t block[64])
     uint32_t g = state[6];
     uint32_t h = state[7];
 
-    for (int i = 0; i < 64; i += 1) {
-        const uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-        const uint32_t ch = (e & f) ^ ((~e) & g);
-        const uint32_t temp1 = h + S1 + ch + SHA256_K[i] + w[i];
-        const uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        const uint32_t temp2 = S0 + maj;
+    /* Rounds 0..15 */
+    SHA256_ROUND(a, b, c, d, e, f, g, h, SHA256_K[0], w[0]);
+    SHA256_ROUND(h, a, b, c, d, e, f, g, SHA256_K[1], w[1]);
+    SHA256_ROUND(g, h, a, b, c, d, e, f, SHA256_K[2], w[2]);
+    SHA256_ROUND(f, g, h, a, b, c, d, e, SHA256_K[3], w[3]);
+    SHA256_ROUND(e, f, g, h, a, b, c, d, SHA256_K[4], w[4]);
+    SHA256_ROUND(d, e, f, g, h, a, b, c, SHA256_K[5], w[5]);
+    SHA256_ROUND(c, d, e, f, g, h, a, b, SHA256_K[6], w[6]);
+    SHA256_ROUND(b, c, d, e, f, g, h, a, SHA256_K[7], w[7]);
 
-        h = g;
-        g = f;
-        f = e;
-        e = d + temp1;
-        d = c;
-        c = b;
-        b = a;
-        a = temp1 + temp2;
+    SHA256_ROUND(a, b, c, d, e, f, g, h, SHA256_K[8], w[8]);
+    SHA256_ROUND(h, a, b, c, d, e, f, g, SHA256_K[9], w[9]);
+    SHA256_ROUND(g, h, a, b, c, d, e, f, SHA256_K[10], w[10]);
+    SHA256_ROUND(f, g, h, a, b, c, d, e, SHA256_K[11], w[11]);
+    SHA256_ROUND(e, f, g, h, a, b, c, d, SHA256_K[12], w[12]);
+    SHA256_ROUND(d, e, f, g, h, a, b, c, SHA256_K[13], w[13]);
+    SHA256_ROUND(c, d, e, f, g, h, a, b, SHA256_K[14], w[14]);
+    SHA256_ROUND(b, c, d, e, f, g, h, a, SHA256_K[15], w[15]);
+
+    /* Rounds 16..63 in 3 x 16-round unrolled rolling-schedule blocks */
+    for (unsigned i = 16u; i < 64u; i += 16u) {
+        SHA256_ROUND(a, b, c, d, e, f, g, h, SHA256_K[i + 0u], SHA256_W_UPDATE(w, 0u));
+        SHA256_ROUND(h, a, b, c, d, e, f, g, SHA256_K[i + 1u], SHA256_W_UPDATE(w, 1u));
+        SHA256_ROUND(g, h, a, b, c, d, e, f, SHA256_K[i + 2u], SHA256_W_UPDATE(w, 2u));
+        SHA256_ROUND(f, g, h, a, b, c, d, e, SHA256_K[i + 3u], SHA256_W_UPDATE(w, 3u));
+        SHA256_ROUND(e, f, g, h, a, b, c, d, SHA256_K[i + 4u], SHA256_W_UPDATE(w, 4u));
+        SHA256_ROUND(d, e, f, g, h, a, b, c, SHA256_K[i + 5u], SHA256_W_UPDATE(w, 5u));
+        SHA256_ROUND(c, d, e, f, g, h, a, b, SHA256_K[i + 6u], SHA256_W_UPDATE(w, 6u));
+        SHA256_ROUND(b, c, d, e, f, g, h, a, SHA256_K[i + 7u], SHA256_W_UPDATE(w, 7u));
+
+        SHA256_ROUND(a, b, c, d, e, f, g, h, SHA256_K[i + 8u], SHA256_W_UPDATE(w, 8u));
+        SHA256_ROUND(h, a, b, c, d, e, f, g, SHA256_K[i + 9u], SHA256_W_UPDATE(w, 9u));
+        SHA256_ROUND(g, h, a, b, c, d, e, f, SHA256_K[i + 10u], SHA256_W_UPDATE(w, 10u));
+        SHA256_ROUND(f, g, h, a, b, c, d, e, SHA256_K[i + 11u], SHA256_W_UPDATE(w, 11u));
+        SHA256_ROUND(e, f, g, h, a, b, c, d, SHA256_K[i + 12u], SHA256_W_UPDATE(w, 12u));
+        SHA256_ROUND(d, e, f, g, h, a, b, c, SHA256_K[i + 13u], SHA256_W_UPDATE(w, 13u));
+        SHA256_ROUND(c, d, e, f, g, h, a, b, SHA256_K[i + 14u], SHA256_W_UPDATE(w, 14u));
+        SHA256_ROUND(b, c, d, e, f, g, h, a, SHA256_K[i + 15u], SHA256_W_UPDATE(w, 15u));
     }
 
     state[0] += a;
@@ -92,6 +150,15 @@ static void sha256_transform(uint32_t state[8], const uint8_t block[64])
     state[6] += g;
     state[7] += h;
 }
+
+#undef SHA256_W_UPDATE
+#undef SHA256_ROUND
+#undef SHA256_MAJ
+#undef SHA256_CH
+#undef SHA256_EP1
+#undef SHA256_EP0
+#undef SHA256_SIG1
+#undef SHA256_SIG0
 
 void miro_ego_sha256_init(miro_ego_sha256_ctx_t *ctx)
 {

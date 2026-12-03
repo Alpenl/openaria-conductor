@@ -74,6 +74,11 @@ int miro_ego_split_eye_nv12(const miro_ego_nv12_frame_t *src,
                             int height,
                             int x_offset);
 
+/* Fused single-pass dual-eye NV12 split (reads each SBS row linearly once). */
+int miro_ego_split_stereo_nv12(const miro_ego_nv12_frame_t *src,
+                               miro_ego_nv12_frame_t *left_dst,
+                               miro_ego_nv12_frame_t *right_dst);
+
 /* 2x2 NV12 half-resolution preview downscale helper (CPU reference). */
 int miro_ego_downscale_nv12_half(const miro_ego_nv12_frame_t *src,
                                  miro_ego_nv12_frame_t *dst);

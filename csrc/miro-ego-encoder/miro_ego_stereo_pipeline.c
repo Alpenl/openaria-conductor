@@ -216,6 +216,17 @@ static const char *const EYE_NAMES[MIRO_EGO_EYES] = {"left", "right"};
 static unsigned long long monotonic_time_ns(void);
 static void observe_max(atomic_ullong *counter, unsigned long long elapsed);
 
+static void set_current_thread_name(const char *name)
+{
+#ifdef __linux__
+    if (name != NULL) {
+        (void)pthread_setname_np(pthread_self(), name);
+    }
+#else
+    (void)name;
+#endif
+}
+
 static void fail(miro_ego_pipeline_t *pipeline, const char *format, ...)
     __attribute__((format(printf, 2, 3)));
 
@@ -508,6 +519,40 @@ static int codec_key_equal(const codec_key_t *a, const codec_key_t *b)
            a->vbv_ms == b->vbv_ms;
 }
 
+typedef struct {
+    const miro_ego_pipeline_config_t *config;
+    miro_ego_warm_codecs_t *warm;
+    int ret;
+} jpu_prepare_task_t;
+
+static void *jpu_prepare_thread_main(void *arg)
+{
+    set_current_thread_name("enc-jpu-init");
+    jpu_prepare_task_t *task = (jpu_prepare_task_t *)arg;
+    configure_decoder(&task->warm->decoder, task->config);
+    task->ret = codec_prepare(&task->warm->decoder);
+    if (task->ret == 0) {
+        task->warm->decoder_initialized = 1;
+    }
+    return NULL;
+}
+
+typedef struct {
+    miro_ego_warm_codecs_t *warm;
+} jpu_release_task_t;
+
+static void *jpu_release_thread_main(void *arg)
+{
+    set_current_thread_name("enc-jpu-stop");
+    jpu_release_task_t *task = (jpu_release_task_t *)arg;
+    codec_release_state(&task->warm->decoder, task->warm->decoder_initialized,
+                        task->warm->decoder_started,
+                        atomic_load(&task->warm->decoder_used) != 0);
+    task->warm->decoder_started = 0;
+    task->warm->decoder_initialized = 0;
+    return NULL;
+}
+
 int miro_ego_warm_codecs_create(const miro_ego_pipeline_config_t *config,
                                 miro_ego_warm_codecs_t **out,
                                 char *error, size_t error_len)
@@ -532,35 +577,56 @@ int miro_ego_warm_codecs_create(const miro_ego_pipeline_config_t *config,
 
     /* Keep warm standby codecs in initialized+configured state ONLY; deferring
      * hb_mm_mc_start() until recording begins eliminates Hobot libmultimedia's
-     * continuous idle worker-thread CPU burn during persistent standby. */
-    configure_decoder(&warm->decoder, config);
-    int ret = codec_prepare(&warm->decoder);
-    if (ret != 0) {
-        if (error != NULL && error_len > 0) {
-            snprintf(error, error_len,
-                     "jpu_unavailable: MJPEG decoder init/configure failed (%d)", ret);
-        }
-        miro_ego_warm_codecs_destroy(warm);
-        return -1;
+     * continuous idle worker-thread CPU burn during persistent standby.
+     * Overlap independent JPU (/dev/jpu) and VPU (/dev/vpu) init across 2 threads
+     * while keeping both VPU encoder instances serialized on the caller thread. */
+    jpu_prepare_task_t jpu_task = {
+        .config = config,
+        .warm = warm,
+        .ret = 0,
+    };
+    pthread_t jpu_thread;
+    const int jpu_async = (pthread_create(&jpu_thread, NULL, jpu_prepare_thread_main, &jpu_task) == 0);
+    if (!jpu_async) {
+        jpu_prepare_thread_main(&jpu_task);
     }
-    warm->decoder_initialized = 1;
 
     const int eye_width = config->sbs_width / MIRO_EGO_EYES;
+    int vpu_ret = 0;
+    int vpu_failed_eye = -1;
     for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
-        ret = configure_encoder(&warm->encoders[eye], config, eye_width);
+        int ret = configure_encoder(&warm->encoders[eye], config, eye_width);
         if (ret == 0) {
             ret = codec_prepare(&warm->encoders[eye]);
         }
         if (ret != 0) {
-            if (error != NULL && error_len > 0) {
-                snprintf(error, error_len,
-                         "vpu_unavailable: %s video encoder init/configure failed (%d)",
-                         EYE_NAMES[eye], ret);
-            }
-            miro_ego_warm_codecs_destroy(warm);
-            return -1;
+            vpu_ret = ret;
+            vpu_failed_eye = eye;
+            break;
         }
         warm->encoder_initialized[eye] = 1;
+    }
+
+    if (jpu_async) {
+        (void)pthread_join(jpu_thread, NULL);
+    }
+
+    if (jpu_task.ret != 0) {
+        if (error != NULL && error_len > 0) {
+            snprintf(error, error_len,
+                     "jpu_unavailable: MJPEG decoder init/configure failed (%d)", jpu_task.ret);
+        }
+        miro_ego_warm_codecs_destroy(warm);
+        return -1;
+    }
+    if (vpu_ret != 0) {
+        if (error != NULL && error_len > 0) {
+            snprintf(error, error_len,
+                     "vpu_unavailable: %s video encoder init/configure failed (%d)",
+                     EYE_NAMES[vpu_failed_eye >= 0 ? vpu_failed_eye : 0], vpu_ret);
+        }
+        miro_ego_warm_codecs_destroy(warm);
+        return -1;
     }
 
     *out = warm;
@@ -626,6 +692,14 @@ void miro_ego_warm_codecs_destroy(miro_ego_warm_codecs_t *warm)
     if (warm == NULL) {
         return;
     }
+    const int has_vpu = warm->encoder_initialized[0] || warm->encoder_initialized[1];
+    jpu_release_task_t jpu_task = {.warm = warm};
+    pthread_t jpu_thread;
+    int jpu_async = 0;
+    if (warm->decoder_initialized && has_vpu) {
+        jpu_async = (pthread_create(&jpu_thread, NULL, jpu_release_thread_main, &jpu_task) == 0);
+    }
+
     for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
         if (warm->encoder_initialized[eye]) {
             codec_release_state(&warm->encoders[eye], warm->encoder_initialized[eye],
@@ -635,12 +709,11 @@ void miro_ego_warm_codecs_destroy(miro_ego_warm_codecs_t *warm)
             warm->encoder_initialized[eye] = 0;
         }
     }
-    if (warm->decoder_initialized) {
-        codec_release_state(&warm->decoder, warm->decoder_initialized,
-                            warm->decoder_started,
-                            atomic_load(&warm->decoder_used) != 0);
-        warm->decoder_started = 0;
-        warm->decoder_initialized = 0;
+
+    if (jpu_async) {
+        (void)pthread_join(jpu_thread, NULL);
+    } else if (warm->decoder_initialized) {
+        jpu_release_thread_main(&jpu_task);
     }
     free(warm);
 }
@@ -806,6 +879,7 @@ static int writer_enqueue(miro_ego_pipeline_t *pipeline, frag_job_t *job)
 
 static void *writer_thread_main(void *argument)
 {
+    set_current_thread_name("enc-writer");
     miro_ego_pipeline_t *pipeline = (miro_ego_pipeline_t *)argument;
     for (;;) {
         pthread_mutex_lock(&pipeline->writer_lock);
@@ -895,6 +969,7 @@ static int resolve_output_paths(const miro_ego_pipeline_t *pipeline,
 
 static void *mux_combiner_thread_main(void *argument)
 {
+    set_current_thread_name("enc-mux");
     miro_ego_pipeline_t *pipeline = (miro_ego_pipeline_t *)argument;
     miro_ego_fmp4_t mx;
     memset(&mx, 0, sizeof(mx));
@@ -1463,6 +1538,7 @@ static void ion_flush_nv12_frame(const media_codec_buffer_t *frame)
 static void *encoder_output_thread(void *argument)
 {
     eye_t *eye = (eye_t *)argument;
+    set_current_thread_name(eye->eye == 0 ? "enc-out-l" : "enc-out-r");
     miro_ego_pipeline_t *pipeline = eye->pipeline;
     int draining = 0;
     unsigned long long drain_started_ns = 0ULL;
@@ -1553,6 +1629,32 @@ static void *encoder_output_thread(void *argument)
     return NULL;
 }
 
+static uint32_t finalize_nv12_target_size(const miro_ego_nv12_frame_t *dst_frame,
+                                          int eye_width, int height,
+                                          uint32_t target_capacity)
+{
+    uint64_t dst_bytes = dst_frame->size;
+    const int dst_stride = dst_frame->stride > 0 ? dst_frame->stride : eye_width;
+    if (dst_frame->y != NULL && dst_frame->uv != NULL && dst_stride > 0 && height > 0) {
+        const uintptr_t y_addr = (uintptr_t)dst_frame->y;
+        const uintptr_t uv_addr = (uintptr_t)dst_frame->uv;
+        const uint64_t uv_bytes = (uint64_t)dst_stride * (uint64_t)(height / 2);
+        if (uv_addr >= y_addr && (uint64_t)(uv_addr - y_addr) <= (uint64_t)target_capacity) {
+            const uint64_t span = (uint64_t)(uv_addr - y_addr) + uv_bytes;
+            if (span <= (uint64_t)target_capacity && span > dst_bytes) {
+                dst_bytes = span;
+            }
+        } else {
+            const uint64_t packed =
+                (uint64_t)dst_stride * ((uint64_t)height + (uint64_t)(height / 2));
+            if (dst_bytes == 0u && packed <= (uint64_t)target_capacity) {
+                dst_bytes = packed;
+            }
+        }
+    }
+    return dst_bytes <= UINT32_MAX ? (uint32_t)dst_bytes : target_capacity;
+}
+
 static void split_eye_buffer(const miro_ego_pipeline_t *pipeline,
                              const media_codec_buffer_t *source,
                              media_codec_buffer_t *target,
@@ -1584,31 +1686,63 @@ static void split_eye_buffer(const miro_ego_pipeline_t *pipeline,
     };
     if (pipeline->split_ops->split_eye(pipeline->split_ctx, &src_frame, &dst_frame,
                                        eye_width, height, x_offset) == 0) {
-        uint64_t dst_bytes = dst_frame.size;
-        const int dst_stride = dst_frame.stride > 0 ? dst_frame.stride : eye_width;
-        if (dst_frame.y != NULL && dst_frame.uv != NULL && dst_stride > 0 && height > 0) {
-            const uintptr_t y_addr = (uintptr_t)dst_frame.y;
-            const uintptr_t uv_addr = (uintptr_t)dst_frame.uv;
-            const uint64_t uv_bytes = (uint64_t)dst_stride * (uint64_t)(height / 2);
-            if (uv_addr >= y_addr && (uint64_t)(uv_addr - y_addr) <= (uint64_t)target_capacity) {
-                const uint64_t span = (uint64_t)(uv_addr - y_addr) + uv_bytes;
-                if (span <= (uint64_t)target_capacity && span > dst_bytes) {
-                    dst_bytes = span;
-                }
-            } else {
-                const uint64_t packed =
-                    (uint64_t)dst_stride * ((uint64_t)height + (uint64_t)(height / 2));
-                if (dst_bytes == 0u && packed <= (uint64_t)target_capacity) {
-                    dst_bytes = packed;
-                }
-            }
-        }
-        target->vframe_buf.size = dst_bytes <= UINT32_MAX ? (uint32_t)dst_bytes : target_capacity;
+        target->vframe_buf.size =
+            finalize_nv12_target_size(&dst_frame, eye_width, height, target_capacity);
+    }
+}
+
+static void split_stereo_buffers(const miro_ego_pipeline_t *pipeline,
+                                 const media_codec_buffer_t *source,
+                                 media_codec_buffer_t *left_target,
+                                 media_codec_buffer_t *right_target,
+                                 int eye_width, int height)
+{
+    if (left_target == NULL || right_target == NULL) {
+        return;
+    }
+    const uint32_t left_capacity = left_target->vframe_buf.size;
+    const uint32_t right_capacity = right_target->vframe_buf.size;
+    left_target->vframe_buf.size = 0u;
+    right_target->vframe_buf.size = 0u;
+    if (source == NULL || source->vframe_buf.pix_fmt != MC_PIXEL_FORMAT_NV12) {
+        return;
+    }
+    miro_ego_nv12_frame_t src_frame = {
+        .y = source->vframe_buf.vir_ptr[0],
+        .uv = source->vframe_buf.vir_ptr[1],
+        .width = source->vframe_buf.width,
+        .height = source->vframe_buf.height,
+        .stride = source->vframe_buf.stride,
+        .size = source->vframe_buf.size,
+    };
+    miro_ego_nv12_frame_t left_frame = {
+        .y = left_target->vframe_buf.vir_ptr[0],
+        .uv = left_target->vframe_buf.vir_ptr[1],
+        .width = eye_width,
+        .height = height,
+        .stride = left_target->vframe_buf.stride,
+        .size = left_capacity,
+    };
+    miro_ego_nv12_frame_t right_frame = {
+        .y = right_target->vframe_buf.vir_ptr[0],
+        .uv = right_target->vframe_buf.vir_ptr[1],
+        .width = eye_width,
+        .height = height,
+        .stride = right_target->vframe_buf.stride,
+        .size = right_capacity,
+    };
+    if (pipeline->split_ops->split_stereo(pipeline->split_ctx, &src_frame,
+                                          &left_frame, &right_frame, NULL) == 0) {
+        left_target->vframe_buf.size =
+            finalize_nv12_target_size(&left_frame, eye_width, height, left_capacity);
+        right_target->vframe_buf.size =
+            finalize_nv12_target_size(&right_frame, eye_width, height, right_capacity);
     }
 }
 
 static void *split_thread_main(void *argument)
 {
+    set_current_thread_name("enc-split");
     miro_ego_pipeline_t *pipeline = (miro_ego_pipeline_t *)argument;
     const int eye_width = pipeline->eye_width;
     const int height = pipeline->config.height;
@@ -1680,43 +1814,107 @@ static void *split_thread_main(void *argument)
         ion_invalidate_nv12_frame(&frame);
         atomic_fetch_add(&pipeline->decoded, 1ULL);
 
-        for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
-            media_codec_buffer_t input;
-            ret = dequeue_input_with_retry(pipeline, pipeline->eyes[eye].codec, &input,
-                                           ENCODER_INPUT_TIMEOUT_MS, 0);
-            if (ret != 0) {
-                atomic_fetch_add(&pipeline->drop_encoder_input, 1ULL);
-                fail(pipeline, "encoder_input_dequeue_failed: eye=%s ret=%d timeout_ms=%d",
-                     EYE_NAMES[eye], ret, ENCODER_INPUT_TIMEOUT_MS);
-                break;
+        if (pipeline->split_ops->split_stereo != NULL) {
+            media_codec_buffer_t inputs[MIRO_EGO_EYES];
+            int dequeued = 0;
+            int stereo_failed = 0;
+            for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
+                ret = dequeue_input_with_retry(pipeline, pipeline->eyes[eye].codec, &inputs[eye],
+                                               ENCODER_INPUT_TIMEOUT_MS, 0);
+                if (ret != 0) {
+                    atomic_fetch_add(&pipeline->drop_encoder_input, 1ULL);
+                    fail(pipeline, "encoder_input_dequeue_failed: eye=%s ret=%d timeout_ms=%d",
+                         EYE_NAMES[eye], ret, ENCODER_INPUT_TIMEOUT_MS);
+                    stereo_failed = 1;
+                    break;
+                }
+                inputs[eye].type = MC_VIDEO_FRAME_BUFFER;
+                inputs[eye].vframe_buf.width = eye_width;
+                inputs[eye].vframe_buf.height = height;
+                inputs[eye].vframe_buf.pix_fmt = MC_PIXEL_FORMAT_NV12;
+                dequeued += 1;
             }
-            input.type = MC_VIDEO_FRAME_BUFFER;
-            input.vframe_buf.width = eye_width;
-            input.vframe_buf.height = height;
-            input.vframe_buf.pix_fmt = MC_PIXEL_FORMAT_NV12;
-            split_eye_buffer(pipeline, &frame, &input, eye_width, height, eye * eye_width);
-            if (input.vframe_buf.size == 0) {
-                atomic_fetch_add(&pipeline->drop_encoder_input, 1ULL);
-                fail(pipeline, "encoder_split_failed: eye=%s pix_fmt=%d",
-                     EYE_NAMES[eye], frame.vframe_buf.pix_fmt);
-                input.vframe_buf.size = 0;
-                hb_mm_mc_queue_input_buffer(pipeline->eyes[eye].codec, &input,
-                                            ENCODER_INPUT_TIMEOUT_MS);
-                break;
+            if (stereo_failed) {
+                for (int prev = 0; prev < dequeued; prev += 1) {
+                    inputs[prev].vframe_buf.size = 0u;
+                    (void)hb_mm_mc_queue_input_buffer(pipeline->eyes[prev].codec, &inputs[prev],
+                                                      ENCODER_INPUT_TIMEOUT_MS);
+                }
+            } else {
+                split_stereo_buffers(pipeline, &frame, &inputs[0], &inputs[1], eye_width, height);
+                if (inputs[0].vframe_buf.size == 0u || inputs[1].vframe_buf.size == 0u) {
+                    const int bad_eye = inputs[0].vframe_buf.size == 0u ? 0 : 1;
+                    atomic_fetch_add(&pipeline->drop_encoder_input, 1ULL);
+                    fail(pipeline, "encoder_split_failed: eye=%s pix_fmt=%d",
+                         EYE_NAMES[bad_eye], frame.vframe_buf.pix_fmt);
+                    for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
+                        inputs[eye].vframe_buf.size = 0u;
+                        (void)hb_mm_mc_queue_input_buffer(pipeline->eyes[eye].codec, &inputs[eye],
+                                                          ENCODER_INPUT_TIMEOUT_MS);
+                    }
+                } else {
+                    for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
+                        ion_flush_nv12_frame(&inputs[eye]);
+                        ret = hb_mm_mc_queue_input_buffer(pipeline->eyes[eye].codec, &inputs[eye],
+                                                          ENCODER_INPUT_TIMEOUT_MS);
+                        if (ret != 0) {
+                            atomic_fetch_add(&pipeline->drop_encoder_input, 1ULL);
+                            fail(pipeline, "encoder_input_queue_failed: eye=%s ret=%d",
+                                 EYE_NAMES[eye], ret);
+                            for (int rem = eye + 1; rem < MIRO_EGO_EYES; rem += 1) {
+                                inputs[rem].vframe_buf.size = 0u;
+                                (void)hb_mm_mc_queue_input_buffer(pipeline->eyes[rem].codec,
+                                                                  &inputs[rem],
+                                                                  ENCODER_INPUT_TIMEOUT_MS);
+                            }
+                            break;
+                        }
+                        if (pipeline->codecs != NULL) {
+                            atomic_store(&pipeline->codecs->encoder_used[eye], 1);
+                        }
+                        atomic_fetch_add(&pipeline->fed[eye], 1ULL);
+                    }
+                }
             }
-            ion_flush_nv12_frame(&input);
-            ret = hb_mm_mc_queue_input_buffer(pipeline->eyes[eye].codec, &input,
-                                              ENCODER_INPUT_TIMEOUT_MS);
-            if (ret != 0) {
-                atomic_fetch_add(&pipeline->drop_encoder_input, 1ULL);
-                fail(pipeline, "encoder_input_queue_failed: eye=%s ret=%d",
-                     EYE_NAMES[eye], ret);
-                break;
+        } else {
+            for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
+                media_codec_buffer_t input;
+                ret = dequeue_input_with_retry(pipeline, pipeline->eyes[eye].codec, &input,
+                                               ENCODER_INPUT_TIMEOUT_MS, 0);
+                if (ret != 0) {
+                    atomic_fetch_add(&pipeline->drop_encoder_input, 1ULL);
+                    fail(pipeline, "encoder_input_dequeue_failed: eye=%s ret=%d timeout_ms=%d",
+                         EYE_NAMES[eye], ret, ENCODER_INPUT_TIMEOUT_MS);
+                    break;
+                }
+                input.type = MC_VIDEO_FRAME_BUFFER;
+                input.vframe_buf.width = eye_width;
+                input.vframe_buf.height = height;
+                input.vframe_buf.pix_fmt = MC_PIXEL_FORMAT_NV12;
+                split_eye_buffer(pipeline, &frame, &input, eye_width, height, eye * eye_width);
+                if (input.vframe_buf.size == 0) {
+                    atomic_fetch_add(&pipeline->drop_encoder_input, 1ULL);
+                    fail(pipeline, "encoder_split_failed: eye=%s pix_fmt=%d",
+                         EYE_NAMES[eye], frame.vframe_buf.pix_fmt);
+                    input.vframe_buf.size = 0;
+                    hb_mm_mc_queue_input_buffer(pipeline->eyes[eye].codec, &input,
+                                                ENCODER_INPUT_TIMEOUT_MS);
+                    break;
+                }
+                ion_flush_nv12_frame(&input);
+                ret = hb_mm_mc_queue_input_buffer(pipeline->eyes[eye].codec, &input,
+                                                  ENCODER_INPUT_TIMEOUT_MS);
+                if (ret != 0) {
+                    atomic_fetch_add(&pipeline->drop_encoder_input, 1ULL);
+                    fail(pipeline, "encoder_input_queue_failed: eye=%s ret=%d",
+                         EYE_NAMES[eye], ret);
+                    break;
+                }
+                if (pipeline->codecs != NULL) {
+                    atomic_store(&pipeline->codecs->encoder_used[eye], 1);
+                }
+                atomic_fetch_add(&pipeline->fed[eye], 1ULL);
             }
-            if (pipeline->codecs != NULL) {
-                atomic_store(&pipeline->codecs->encoder_used[eye], 1);
-            }
-            atomic_fetch_add(&pipeline->fed[eye], 1ULL);
         }
         hb_mm_mc_queue_output_buffer(pipeline->decoder, &frame, 0);
         if (atomic_load(&pipeline->failed) != 0) {

@@ -17,7 +17,53 @@ static inline void prefetch_read(const void *addr)
 
 static inline void copy_row_fast(uint8_t *dst, const uint8_t *src, size_t width)
 {
-#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#if defined(__aarch64__)
+    size_t offset = 0;
+    if ((((uintptr_t)dst) & 15u) == 0u) {
+        while (width - offset >= 64u) {
+            if (offset + 384u < width) {
+                prefetch_read(src + offset + 384u);
+            }
+            uint8x16_t v0 = vld1q_u8(src + offset);
+            uint8x16_t v1 = vld1q_u8(src + offset + 16u);
+            uint8x16_t v2 = vld1q_u8(src + offset + 32u);
+            uint8x16_t v3 = vld1q_u8(src + offset + 48u);
+            uint8_t *out = dst + offset;
+            /* Non-temporal paired stores bypass L1/L2 write-allocate RFO traffic on
+             * write-only 6.22 MiB/frame ION VPU input buffers. */
+            __asm__ volatile(
+                "stnp %q0, %q1, [%4]\n\t"
+                "stnp %q2, %q3, [%4, #32]"
+                :
+                : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(out)
+                : "memory");
+            offset += 64u;
+        }
+    } else {
+        while (width - offset >= 64u) {
+            if (offset + 256u < width) {
+                prefetch_read(src + offset + 256u);
+            }
+            uint8x16_t v0 = vld1q_u8(src + offset);
+            uint8x16_t v1 = vld1q_u8(src + offset + 16u);
+            uint8x16_t v2 = vld1q_u8(src + offset + 32u);
+            uint8x16_t v3 = vld1q_u8(src + offset + 48u);
+            vst1q_u8(dst + offset, v0);
+            vst1q_u8(dst + offset + 16u, v1);
+            vst1q_u8(dst + offset + 32u, v2);
+            vst1q_u8(dst + offset + 48u, v3);
+            offset += 64u;
+        }
+    }
+    while (width - offset >= 16u) {
+        uint8x16_t v = vld1q_u8(src + offset);
+        vst1q_u8(dst + offset, v);
+        offset += 16u;
+    }
+    if (offset < width) {
+        memcpy(dst + offset, src + offset, width - offset);
+    }
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
     size_t offset = 0;
     while (width - offset >= 64u) {
         if (offset + 256u < width) {
@@ -43,6 +89,13 @@ static inline void copy_row_fast(uint8_t *dst, const uint8_t *src, size_t width)
     }
 #else
     memcpy(dst, src, width);
+#endif
+}
+
+static inline void streaming_store_fence(void)
+{
+#if defined(__aarch64__)
+    __asm__ volatile("dmb ishst" : : : "memory");
 #endif
 }
 
@@ -141,9 +194,99 @@ int miro_ego_split_eye_nv12(const miro_ego_nv12_frame_t *src,
         copy_row_fast(dst_uv + (size_t)row * d_stride, src_row, copy_len);
     }
 
+    streaming_store_fence();
+
     dst->width = eye_width;
     dst->height = height;
     dst->size = (uint32_t)dst_bytes;
+    return 0;
+}
+
+int miro_ego_split_stereo_nv12(const miro_ego_nv12_frame_t *src,
+                               miro_ego_nv12_frame_t *left_dst,
+                               miro_ego_nv12_frame_t *right_dst)
+{
+    uint32_t left_capacity = 0u;
+    uint32_t right_capacity = 0u;
+    if (left_dst != NULL) {
+        left_capacity = left_dst->size;
+        left_dst->size = 0u;
+    }
+    if (right_dst != NULL) {
+        right_capacity = right_dst->size;
+        right_dst->size = 0u;
+    }
+    if (src == NULL || left_dst == NULL || right_dst == NULL ||
+        src->width <= 0 || (src->width % 4) != 0 ||
+        src->height <= 0 || (src->height % 2) != 0 ||
+        src->y == NULL || src->uv == NULL ||
+        left_dst->y == NULL || left_dst->uv == NULL ||
+        right_dst->y == NULL || right_dst->uv == NULL) {
+        return -1;
+    }
+
+    const int eye_width = src->width / 2;
+    const int height = src->height;
+    const int src_stride = src->stride > 0 ? src->stride : src->width;
+    const int left_stride = left_dst->stride > 0 ? left_dst->stride : eye_width;
+    const int right_stride = right_dst->stride > 0 ? right_dst->stride : eye_width;
+    if (src_stride < src->width || left_stride < eye_width || right_stride < eye_width) {
+        return -1;
+    }
+
+    const uint64_t total_rows = (uint64_t)height + (uint64_t)height / 2ULL;
+    if ((uint64_t)src_stride > UINT64_MAX / total_rows) {
+        return -1;
+    }
+    const uint64_t src_bytes = (uint64_t)src_stride * total_rows;
+    uint64_t left_bytes = 0ULL;
+    uint64_t right_bytes = 0ULL;
+    if (src_bytes > (uint64_t)src->size ||
+        compute_nv12_dst_bytes(left_dst, left_stride, height, left_capacity, &left_bytes) != 0 ||
+        compute_nv12_dst_bytes(right_dst, right_stride, height, right_capacity, &right_bytes) != 0) {
+        return -1;
+    }
+
+    const size_t copy_len = (size_t)eye_width;
+    const size_t s_stride = (size_t)src_stride;
+    const size_t l_stride = (size_t)left_stride;
+    const size_t r_stride = (size_t)right_stride;
+    const uint8_t *src_y = src->y;
+    const uint8_t *src_uv = src->uv;
+    uint8_t *l_y = left_dst->y;
+    uint8_t *r_y = right_dst->y;
+    uint8_t *l_uv = left_dst->uv;
+    uint8_t *r_uv = right_dst->uv;
+
+    /* Single linear pass over Y plane: reads each full 3840B SBS row once sequentially. */
+    for (int row = 0; row < height; row += 1) {
+        const uint8_t *s_row = src_y + (size_t)row * s_stride;
+        if (row + 1 < height) {
+            prefetch_read(s_row + s_stride);
+        }
+        copy_row_fast(l_y + (size_t)row * l_stride, s_row, copy_len);
+        copy_row_fast(r_y + (size_t)row * r_stride, s_row + copy_len, copy_len);
+    }
+
+    /* Single linear pass over UV plane. */
+    const int chroma_rows = height / 2;
+    for (int row = 0; row < chroma_rows; row += 1) {
+        const uint8_t *s_row = src_uv + (size_t)row * s_stride;
+        if (row + 1 < chroma_rows) {
+            prefetch_read(s_row + s_stride);
+        }
+        copy_row_fast(l_uv + (size_t)row * l_stride, s_row, copy_len);
+        copy_row_fast(r_uv + (size_t)row * r_stride, s_row + copy_len, copy_len);
+    }
+
+    streaming_store_fence();
+
+    left_dst->width = eye_width;
+    left_dst->height = height;
+    left_dst->size = (uint32_t)left_bytes;
+    right_dst->width = eye_width;
+    right_dst->height = height;
+    right_dst->size = (uint32_t)right_bytes;
     return 0;
 }
 
@@ -237,15 +380,7 @@ static int cpu_split_stereo(void *ctx,
                             miro_ego_nv12_frame_t *preview_dst)
 {
     (void)ctx;
-    if (src == NULL || left_dst == NULL || right_dst == NULL ||
-        src->width <= 0 || (src->width % 4) != 0 || src->height <= 0 || (src->height % 2) != 0) {
-        return -1;
-    }
-    const int eye_width = src->width / 2;
-    if (miro_ego_split_eye_nv12(src, left_dst, eye_width, src->height, 0) != 0) {
-        return -1;
-    }
-    if (miro_ego_split_eye_nv12(src, right_dst, eye_width, src->height, eye_width) != 0) {
+    if (miro_ego_split_stereo_nv12(src, left_dst, right_dst) != 0) {
         return -1;
     }
     if (preview_dst != NULL) {

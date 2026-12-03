@@ -106,6 +106,32 @@ static void verify_nv12_split_case(int sbs_width, int height, int src_stride, in
         }
     }
 
+    /* Fused single-pass dual-eye split produces byte-identical Y and UV planes. */
+    memset(left_buf, 0xaa, dst_y_bytes + dst_uv_bytes);
+    memset(right_buf, 0x55, dst_y_bytes + dst_uv_bytes);
+    left.size = (uint32_t)(dst_y_bytes + dst_uv_bytes);
+    right.size = (uint32_t)(dst_y_bytes + dst_uv_bytes);
+    assert(miro_ego_split_stereo_nv12(&src, &left, &right) == 0);
+    assert(left.size == (uint32_t)(dst_y_bytes + dst_uv_bytes));
+    assert(right.size == (uint32_t)(dst_y_bytes + dst_uv_bytes));
+
+    for (int y = 0; y < height; y += 1) {
+        for (int x = 0; x < eye_width; x += 1) {
+            const size_t d = (size_t)y * (size_t)dst_stride + (size_t)x;
+            assert(left.y[d] == (uint8_t)((0 * 113 + x * 3 + y * 7) & 0xff));
+            assert(right.y[d] == (uint8_t)((1 * 113 + x * 3 + y * 7) & 0xff));
+        }
+    }
+    for (int y = 0; y < height / 2; y += 1) {
+        for (int x = 0; x < eye_width; x += 2) {
+            const size_t d = (size_t)y * (size_t)dst_stride + (size_t)x;
+            assert(left.uv[d] == (uint8_t)((0 * 71 + x + y * 11) & 0xff));
+            assert(left.uv[d + 1] == (uint8_t)((0 * 97 + x * 5 + y * 13) & 0xff));
+            assert(right.uv[d] == (uint8_t)((1 * 71 + x + y * 11) & 0xff));
+            assert(right.uv[d + 1] == (uint8_t)((1 * 97 + x * 5 + y * 13) & 0xff));
+        }
+    }
+
     free(src_buf);
     free(left_buf);
     free(right_buf);
