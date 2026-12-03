@@ -1598,6 +1598,9 @@ impl SyncedAudioBridge {
     }
 
     fn observe_anchor(&mut self, raw_ns: u64, hw_sample_pos: u64) {
+        if raw_ns == 0 || hw_sample_pos == 0 {
+            return;
+        }
         if let Some(&(prev_t, prev_s)) = self.clock_points.back() {
             if raw_ns <= prev_t || hw_sample_pos <= prev_s {
                 return;
@@ -2071,22 +2074,25 @@ impl SyncedAudioCapture {
             .ok()
             .and_then(|mut slot| slot.worker.take());
         if let Some(worker) = worker_opt {
-            if worker.start_timed_out {
-                let finished = worker.handle.is_finished()
-                    || matches!(
-                        worker.done_rx.recv_timeout(START_TIMEOUT_JOIN_WAIT),
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected)
-                    )
-                    || worker.handle.is_finished();
-                if !finished {
-                    if let Ok(mut slot) = self.worker.lock() {
-                        slot.worker = Some(worker);
-                    }
-                    return Err(AudioError::new(
-                        "audio_stop_timeout",
-                        "synced audio worker did not exit in time",
-                    ));
+            let join_wait = if worker.start_timed_out {
+                START_TIMEOUT_JOIN_WAIT
+            } else {
+                Duration::from_secs(2)
+            };
+            let finished = worker.handle.is_finished()
+                || matches!(
+                    worker.done_rx.recv_timeout(join_wait),
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected)
+                )
+                || worker.handle.is_finished();
+            if !finished {
+                if let Ok(mut slot) = self.worker.lock() {
+                    slot.worker = Some(worker);
                 }
+                return Err(AudioError::new(
+                    "audio_stop_timeout",
+                    "synced audio worker did not exit in time",
+                ));
             }
             let res = worker
                 .handle
@@ -2146,5 +2152,33 @@ impl Drop for SyncedAudioCapture {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod synced_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn synced_audio_bridge_ignores_zero_raw_timestamp_anchor() {
+        let mut bridge = SyncedAudioBridge::new(48_000, 2);
+        // Zero raw_ns or sample_pos must be ignored instead of poisoning the 64-point OLS window.
+        bridge.observe_anchor(0, 512);
+        bridge.observe_anchor(1_000_000_000, 0);
+        assert!(!bridge.has_anchor);
+
+        let base_ns = 100_000_000_000_u64;
+        for step in 1..=6_u64 {
+            let t = base_ns + step * 10_000_000;
+            let s = step * 480;
+            bridge.observe_anchor(t, s);
+        }
+        let mapped = bridge
+            .map_raw_ns_to_sample(base_ns + 70_000_000)
+            .expect("valid anchor");
+        assert!(
+            (mapped as i64 - 3360).abs() <= 4,
+            "unexpected mapped sample: {mapped}"
+        );
     }
 }

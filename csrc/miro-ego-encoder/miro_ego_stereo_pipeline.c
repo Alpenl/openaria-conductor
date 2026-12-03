@@ -37,9 +37,9 @@ extern int32_t hb_mem_flush_buf_with_vaddr(uint64_t virt_addr, uint64_t size)
 #endif
 
 #define DECODER_INPUT_TIMEOUT_MS 200
-#define DECODER_OUTPUT_TIMEOUT_MS 15
+#define DECODER_OUTPUT_TIMEOUT_MS 5
 #define ENCODER_INPUT_TIMEOUT_MS 200
-#define ENCODER_OUTPUT_TIMEOUT_MS 15
+#define ENCODER_OUTPUT_TIMEOUT_MS 5
 #define DRAIN_TIMEOUT_NS 5000000000ULL /* 5s ceiling on a stuck JPU/VPU drain */
 #define DEFAULT_INPUT_STALL_TIMEOUT_MS 5000 /* 5s continuous input backpressure ceiling */
 #define INPUT_RETRY_MIN_BACKOFF_NS 2000000ULL /* 2ms sleep floor when SDK returns immediately */
@@ -54,12 +54,13 @@ extern int32_t hb_mem_flush_buf_with_vaddr(uint64_t virt_addr, uint64_t size)
 
 /* Conservative 4 KiB-aligned Hobot ION/CMA bitstream buffer bounds:
  * - JPU MJPEG input @ 3840x1080 -> 2 MiB (4x-8x typical 260-600 KiB frames)
- * - VPU HEVC/H.264 output @ 1920x1080 -> 1 MiB (4x largest IDR, ~24x avg frame) */
+ * - VPU HEVC/H.264 output @ 1920x1080 CBR 12 Mbps -> 1 MiB, scaling up to 8 MiB
+ *   for 4K, FixQP, VBR, or high-bitrate / low-fps IDR bursts. */
 #define BITSTREAM_BUF_ALIGN 4096ULL
 #define JPU_BITSTREAM_MIN_BYTES (2u * 1024u * 1024u)
 #define JPU_BITSTREAM_MAX_BYTES (4u * 1024u * 1024u)
 #define VPU_BITSTREAM_MIN_BYTES (1u * 1024u * 1024u)
-#define VPU_BITSTREAM_MAX_BYTES (2u * 1024u * 1024u)
+#define VPU_BITSTREAM_MAX_BYTES (8u * 1024u * 1024u)
 
 typedef struct sync_item {
     struct sync_item *next;
@@ -325,7 +326,22 @@ static int configure_encoder(media_codec_context_t *context,
     params->width = eye_width;
     params->height = config->height;
     params->pix_fmt = MC_PIXEL_FORMAT_NV12;
-    const uint64_t raw_bs = ((uint64_t)eye_width * (uint64_t)config->height) / 2ULL;
+    const uint64_t res_bs = ((uint64_t)eye_width * (uint64_t)config->height) / 2ULL;
+    const uint64_t fps = (uint64_t)(config->fps > 0 ? config->fps : 30);
+    const uint64_t bytes_per_sec = (uint64_t)config->bitrate_kbps * 125ULL;
+    uint64_t rc_bs = 0ULL;
+    if (config->rate_control == 2 || config->rate_control == 1) {
+        /* FixQP / VBR have no hard bitrate cap; reserve extra headroom for textured IDRs. */
+        const uint64_t base_bs = res_bs > VPU_BITSTREAM_MIN_BYTES ? res_bs : VPU_BITSTREAM_MIN_BYTES;
+        rc_bs = (config->rate_control == 2 && config->intra_qp < 24) ? (base_bs * 2ULL) : res_bs;
+    } else {
+        /* CBR / AVBR: cover ~6x average frame size (or 0.5s bitrate) for worst-case IDR bursts. */
+        const uint64_t avg_frame_bs = (bytes_per_sec + fps - 1ULL) / fps;
+        const uint64_t burst_bs = avg_frame_bs * 6ULL;
+        const uint64_t half_sec_bs = bytes_per_sec / 2ULL;
+        rc_bs = burst_bs > half_sec_bs ? burst_bs : half_sec_bs;
+    }
+    const uint64_t raw_bs = res_bs > rc_bs ? res_bs : rc_bs;
     params->bitstream_buf_size =
         clamp_align4k(raw_bs, VPU_BITSTREAM_MIN_BYTES, VPU_BITSTREAM_MAX_BYTES);
     params->frame_buf_count = 8;
@@ -641,10 +657,10 @@ static int sync_push_locked(miro_ego_pipeline_t *pipeline, sync_item_t *item)
     return 0;
 }
 
-static void sync_remove_tail_locked(miro_ego_pipeline_t *pipeline, sync_item_t *target)
+static int sync_remove_tail_locked(miro_ego_pipeline_t *pipeline, sync_item_t *target)
 {
     if (pipeline->sync_tail != target) {
-        return;
+        return 0;
     }
     sync_item_t *prev = NULL;
     sync_item_t *cur = pipeline->sync_head;
@@ -660,7 +676,9 @@ static void sync_remove_tail_locked(miro_ego_pipeline_t *pipeline, sync_item_t *
         }
         pipeline->sync_tail = prev;
         pipeline->sync_count -= 1u;
+        return 1;
     }
+    return 0;
 }
 
 static sync_item_t *sync_pop(miro_ego_pipeline_t *pipeline)
@@ -1136,6 +1154,16 @@ static void *mux_combiner_thread_main(void *argument)
             fail(pipeline, "segment_seal_failed: finalize %s: %s",
                  rel_path, strerror(errno));
         } else {
+            /* Kick off asynchronous block-device DMA writeback of tail+mfra immediately so
+             * scalar SHA-256 on A55 overlaps with SD card write I/O before durable_sync_fd. */
+#ifdef __linux__
+            (void)sync_file_range(out_fd, 0, 0, SYNC_FILE_RANGE_WRITE);
+#endif
+            if (has_tail_frag && pipeline->stream_sha_init && tail_frag_buf.len > 0u) {
+                miro_ego_sha256_update(&pipeline->stream_sha, tail_frag_buf.data,
+                                       tail_frag_buf.len);
+                pipeline->stream_sha_bytes += (uint64_t)tail_frag_buf.len;
+            }
             unsigned long long fs0 = monotonic_time_ns();
             if (durable_sync_fd(out_fd) != 0) {
                 fail(pipeline, "segment_seal_failed: finalize %s: %s",
@@ -1146,11 +1174,6 @@ static void *mux_combiner_thread_main(void *argument)
                 atomic_fetch_add(&pipeline->sum_fdatasync_ns, fs_dt);
                 observe_max(&pipeline->max_fdatasync_ns, fs_dt);
                 if (has_tail_frag) {
-                    if (pipeline->stream_sha_init && tail_frag_buf.len > 0u) {
-                        miro_ego_sha256_update(&pipeline->stream_sha, tail_frag_buf.data,
-                                               tail_frag_buf.len);
-                        pipeline->stream_sha_bytes += (uint64_t)tail_frag_buf.len;
-                    }
                     observe_max(&pipeline->eyes[0].max_write_ns,
                                 monotonic_time_ns() - seal_started);
                     atomic_fetch_add(&pipeline->fragments_written, 1ULL);
@@ -2020,12 +2043,18 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
         return -1;
     }
 
+    /* Increment `submitted` BEFORE queueing into JPU so a concurrent SIGTERM setting
+     * `stopping = 1` cannot let `split_thread` exit before decoding this queued frame. */
+    atomic_fetch_add(&pipeline->submitted, 1ULL);
     ret = hb_mm_mc_queue_input_buffer(pipeline->decoder, &input, DECODER_INPUT_TIMEOUT_MS);
     if (ret != 0) {
+        atomic_fetch_sub(&pipeline->submitted, 1ULL);
         pthread_mutex_lock(&pipeline->sync_lock);
-        sync_remove_tail_locked(pipeline, item);
+        const int removed = sync_remove_tail_locked(pipeline, item);
         pthread_mutex_unlock(&pipeline->sync_lock);
-        sync_item_free(item);
+        if (removed) {
+            sync_item_free(item);
+        }
         atomic_fetch_add(&pipeline->drop_decoder_input, 1ULL);
         fail(pipeline, "decoder_input_queue_failed: ret=%d bytes=%zu", ret, length);
         return -1;
@@ -2033,7 +2062,6 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
     if (pipeline->codecs != NULL) {
         atomic_store(&pipeline->codecs->decoder_used, 1);
     }
-    atomic_fetch_add(&pipeline->submitted, 1ULL);
     return 0;
 }
 

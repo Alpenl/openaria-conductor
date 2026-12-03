@@ -511,19 +511,9 @@ impl IoState {
                 return Err(ImuError::new("invalid_state", "IMU source is closed"));
             }
             let host_read_start_ns = monotonic_ns()?;
-            let payload = self.query(UVC_GET_CUR, PACKET_BYTES, "disconnected")?;
-            let host_read_end_ns = monotonic_ns()?;
-            if payload.len() != PACKET_BYTES {
-                return Err(ImuError::new(
-                    "invalid_packet_length",
-                    format!(
-                        "UVC GET_CUR returned {} bytes instead of {PACKET_BYTES}",
-                        payload.len()
-                    ),
-                ));
-            }
             let mut packet = [0_u8; PACKET_BYTES];
-            packet.copy_from_slice(&payload);
+            self.query_into(UVC_GET_CUR, &mut packet, "disconnected")?;
+            let host_read_end_ns = monotonic_ns()?;
             if self.accept_payload(packet) {
                 return Ok(PacketRead {
                     payload: packet,
@@ -560,6 +550,18 @@ impl IoState {
         size: usize,
         error_code: &'static str,
     ) -> Result<Vec<u8>, ImuError> {
+        let mut buffer = vec![0_u8; size];
+        self.query_into(request, &mut buffer, error_code)?;
+        Ok(buffer)
+    }
+
+    fn query_into(
+        &mut self,
+        request: u8,
+        buffer: &mut [u8],
+        error_code: &'static str,
+    ) -> Result<(), ImuError> {
+        let size = buffer.len();
         if size == 0 || size > u16::MAX as usize {
             return Err(ImuError::new(
                 "invalid_argument",
@@ -570,7 +572,6 @@ impl IoState {
         let fd = self
             .fd
             .ok_or_else(|| ImuError::new("invalid_state", "IMU source is closed"))?;
-        let mut buffer = vec![0_u8; size];
         let mut query = UvcXuControlQuery {
             unit: self.unit,
             selector: self.selector,
@@ -593,7 +594,7 @@ impl IoState {
             break Err(Err(error));
         };
         match status {
-            Ok(()) => Ok(buffer),
+            Ok(()) => Ok(()),
             Err(Ok(result)) => {
                 let message = format!("UVC XU query returned non-zero status {result}");
                 if error_code == "disconnected" {

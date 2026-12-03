@@ -565,10 +565,15 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutIo<IO> {
                 if n > 0 {
                     this.write_stall_sleep = None;
                     let ep = this.tracker.idle_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-                    this.observed_epoch = ep;
-                    this.sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + this.idle_timeout);
+                    // Avoid resetting Tokio's timer wheel on every TLS record while a response
+                    // body (`active_count > 0`, e.g. MJPEG / range download) is actively streaming;
+                    // `poll_read` will refresh `sleep` from `idle_epoch` once keep-alive idles.
+                    if this.tracker.active_count.load(Ordering::Relaxed) == 0 {
+                        this.observed_epoch = ep;
+                        this.sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + this.idle_timeout);
+                    }
                 }
                 Poll::Ready(Ok(n))
             }
@@ -581,6 +586,41 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutIo<IO> {
                 _ => Poll::Pending,
             },
         }
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = &mut *self;
+        match Pin::new(&mut this.io).poll_write_vectored(cx, bufs) {
+            Poll::Ready(Ok(n)) => {
+                if n > 0 {
+                    this.write_stall_sleep = None;
+                    let ep = this.tracker.idle_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                    if this.tracker.active_count.load(Ordering::Relaxed) == 0 {
+                        this.observed_epoch = ep;
+                        this.sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + this.idle_timeout);
+                    }
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(err)) => {
+                this.write_stall_sleep = None;
+                Poll::Ready(Err(err))
+            }
+            Poll::Pending => match this.poll_write_stall(cx, "HTTP response write stalled") {
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                _ => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {

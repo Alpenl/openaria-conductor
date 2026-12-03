@@ -1155,14 +1155,42 @@ impl Capture {
             return Err(error);
         }
         self.last_buffer_flags = flags;
-        let (dequeue_mono, dequeue_raw) = match (self.io.monotonic_ns(), self.io.monotonic_raw_ns())
-        {
-            (Ok(mono), Ok(raw)) => (mono, raw),
-            (Err(error), _) | (_, Err(error)) => {
-                let mut queue = queue_payload(index as u32);
-                let _ = self.call(QUEUE_BUFFER, &mut queue, "VIDIOC_QBUF");
-                self.close();
-                return Err(CaptureError::io("clock_failed", "clock_gettime", error));
+        // Bracket `CLOCK_MONOTONIC` around `CLOCK_MONOTONIC_RAW` so a CFS preemption between the
+        // two syscalls cannot inject multi-millisecond offset error into `host_monotonic_raw_ns`.
+        let (dequeue_mono, dequeue_raw) = {
+            let mut best: Option<(u64, u64, u64)> = None;
+            let mut clock_err: Option<io::Error> = None;
+            for _ in 0..3 {
+                match (
+                    self.io.monotonic_ns(),
+                    self.io.monotonic_raw_ns(),
+                    self.io.monotonic_ns(),
+                ) {
+                    (Ok(m1), Ok(raw), Ok(m2)) => {
+                        let span = m2.saturating_sub(m1);
+                        let mid = m1.saturating_add(span / 2);
+                        if best.is_none_or(|(best_span, _, _)| span < best_span) {
+                            best = Some((span, mid, raw));
+                        }
+                        if span <= 200_000 {
+                            break;
+                        }
+                    }
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        clock_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            match (best, clock_err) {
+                (Some((_, mono, raw)), None) => (mono, raw),
+                (_, Some(error)) => {
+                    let mut queue = queue_payload(index as u32);
+                    let _ = self.call(QUEUE_BUFFER, &mut queue, "VIDIOC_QBUF");
+                    self.close();
+                    return Err(CaptureError::io("clock_failed", "clock_gettime", error));
+                }
+                (None, None) => unreachable!(),
             }
         };
         self.last_dequeue_monotonic_ns = dequeue_mono;

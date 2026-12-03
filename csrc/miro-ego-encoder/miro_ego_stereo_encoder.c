@@ -1235,6 +1235,9 @@ static int run_persistent_mode(const miro_ego_pipeline_config_t *base_config,
             const miro_ego_shm_status_t release_ret = miro_ego_shm_ring_release(shm_ring);
 
             if (submit_ret != 0) {
+                if (g_stop_requested) {
+                    break;
+                }
                 failure_code = "frame_rejected";
                 break;
             }
@@ -1538,6 +1541,9 @@ int main(int argc, char **argv)
             const miro_ego_shm_status_t release_ret = miro_ego_shm_ring_release(&shm_ring);
 
             if (submit_ret != 0) {
+                if (g_stop_requested) {
+                    break;
+                }
                 failure_code = "frame_rejected";
                 break;
             }

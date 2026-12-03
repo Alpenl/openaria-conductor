@@ -148,8 +148,9 @@ pub fn mjpeg_stream_body(
         .unwrap_or_else(|| hub.max_fps());
     let min_period = Duration::from_secs_f64(1.0 / f64::from(effective_fps));
     let mut rx = hub.subscribe();
-    // 12 slots holds 4 frames x 3 zero-copy chunks (`header`, `jpeg`, `"\r\n"`).
-    let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(12);
+    // 3 slots holds 1 live frame x 3 zero-copy chunks (`header`, `jpeg`, `"\r\n"`), preventing
+    // stale frame accumulation and multi-frame lag over slow Wi-Fi while watch drops older frames.
+    let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(3);
 
     tokio::spawn(async move {
         let _permit = permit;

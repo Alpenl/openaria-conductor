@@ -1849,7 +1849,7 @@ static void test_bitstream_buffer_right_sizing_and_oversized_frame_guard(void)
         {64, 32, 2u * 1024u * 1024u, 1u * 1024u * 1024u},
         {3840, 1080, 2u * 1024u * 1024u, 1u * 1024u * 1024u},
         {5120, 1440, 3686400u, 1843200u},
-        {7680, 2160, 4u * 1024u * 1024u, 2u * 1024u * 1024u},
+        {7680, 2160, 4u * 1024u * 1024u, 4149248u},
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i += 1) {
@@ -1897,6 +1897,54 @@ static void test_bitstream_buffer_right_sizing_and_oversized_frame_guard(void)
         miro_ego_warm_codecs_destroy(warm);
         assert(mock_hobot_codec_unstarted_release_count() == 3ULL);
         assert(mock_hobot_invalid_transition_count() == 0ULL);
+    }
+
+    /* High-bitrate / low-fps CBR and low-QP FixQP scale VPU bitstream buffer above 1 MiB. */
+    {
+        mock_hobot_config_t mock_hi = {
+            .sbs_width = 3840,
+            .height = 1080,
+            .intra_period = 10,
+            .emit_stdout_noise = 0,
+            .max_active_codecs = 3,
+        };
+        mock_hobot_reset(&mock_hi);
+        miro_ego_pipeline_config_t cfg_hi = {
+            .sbs_width = 3840,
+            .height = 1080,
+            .fps = 10,
+            .bitrate_kbps = 100000,
+            .hevc = 1,
+            .rate_control = 0,
+            .intra_period = 10,
+            .min_qp = 16,
+            .max_qp = 51,
+            .intra_qp = 20,
+            .initial_qp = 22,
+            .vbv_ms = 3000,
+            .out_dir = NULL,
+        };
+        miro_ego_warm_codecs_t *warm_hi = NULL;
+        char err_hi[256] = {0};
+        assert(miro_ego_warm_codecs_create(&cfg_hi, &warm_hi, err_hi, sizeof(err_hi)) == 0);
+        mc_video_codec_enc_params_t enc_hi;
+        mock_hobot_last_enc_params(0, &enc_hi);
+        assert(enc_hi.bitstream_buf_size >= 7u * 1024u * 1024u);
+        assert(enc_hi.bitstream_buf_size <= 8u * 1024u * 1024u);
+        miro_ego_warm_codecs_destroy(warm_hi);
+
+        mock_hobot_reset(&mock_hi);
+        miro_ego_pipeline_config_t cfg_fixqp = cfg_hi;
+        cfg_fixqp.fps = 30;
+        cfg_fixqp.bitrate_kbps = 8192;
+        cfg_fixqp.rate_control = 2;
+        cfg_fixqp.intra_qp = 18;
+        miro_ego_warm_codecs_t *warm_fixqp = NULL;
+        assert(miro_ego_warm_codecs_create(&cfg_fixqp, &warm_fixqp, err_hi, sizeof(err_hi)) == 0);
+        mc_video_codec_enc_params_t enc_fixqp;
+        mock_hobot_last_enc_params(0, &enc_fixqp);
+        assert(enc_fixqp.bitstream_buf_size >= 2u * 1024u * 1024u);
+        miro_ego_warm_codecs_destroy(warm_fixqp);
     }
 
     /* Oversized MJPEG frame (> configured 2 MiB JPU bitstream buffer) fails cleanly without overflow. */

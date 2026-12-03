@@ -1803,11 +1803,18 @@ impl EncoderProcess {
                 break;
             }
         }
-        if state.saw_done && !state.closed {
+        if state.saw_done {
+            let closed = state.closed;
             let failure = state.failure.clone();
             drop(state);
             self.session_active = false;
             self.eof_signaled = false;
+            if closed {
+                // Worker exited cleanly right after emitting `sealed` + `done` (e.g. on SIGTERM):
+                // reap the exited child so the next session respawns cleanly without discarding
+                // this already-sealed recording.
+                self.shutdown_hard();
+            }
             if let Some(err) = failure {
                 return Err(err);
             }

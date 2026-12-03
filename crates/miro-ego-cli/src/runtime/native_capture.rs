@@ -118,7 +118,7 @@ fn start_idle_imu_preview_worker(
         device: dev_str.to_owned(),
         unit: None,
         selector: 1,
-        stale_poll_interval: Duration::from_millis(500),
+        stale_poll_interval: Duration::from_millis(1),
         timeout: Duration::from_millis(50),
     });
 }
@@ -589,6 +589,7 @@ impl NativeCaptureBackend {
 
         self.start_preview_forwarder();
         self.focus_cache.invalidate();
+        self.imu_xu_unavailable.store(false, Ordering::Release);
         invalidate_imu_xu_cache(self.imu_device.as_deref().and_then(Path::to_str));
         {
             let mut stream_guard = self.stream.lock().map_err(|_| {
@@ -844,14 +845,16 @@ impl NativeActiveHandle {
             audio.request_stop();
         }
         self.encoder_abort.abort();
-        let _ = self.runtime.stop_recording(Duration::from_secs(2));
+        let stop_ok = self.runtime.stop_recording(Duration::from_secs(2)).is_ok();
         if let Some(audio) = self.synced_audio.take() {
             let _ = audio.stop();
         }
         if let Ok(mut enc) = self.encoder.lock() {
             enc.abort();
         }
-        self.release_active_imu_and_resume_preview();
+        if stop_ok {
+            self.release_active_imu_and_resume_preview();
+        }
     }
 
     fn finish_with_stop_timeout(
@@ -862,7 +865,8 @@ impl NativeActiveHandle {
         // Guarantee at least one recorded frame on immediate `Start -> Stop` or `Start -> 0-frame
         // Pause -> Stop` (matching `ShmActiveHandle`'s `min_frames = 1` contract) so the stereo
         // encoder always opens and seals a valid `session.mp4`.
-        // Read frame count directly from the atomic counter (zero exFAT stat syscalls).
+        // When `frames_written > 0`, preserve `paused` across `stop_recording()` so paused camera
+        // frames are never leaked into the tail of `session.mp4`.
         if self.frames_written.load(Ordering::Acquire) == 0 && !self.failure_log.has_error() {
             let _ = self.runtime.set_recording_paused(false);
             let min_frame_deadline = Instant::now() + Duration::from_millis(350);
@@ -873,7 +877,6 @@ impl NativeActiveHandle {
                 thread::sleep(Duration::from_millis(2));
             }
         }
-        let _ = self.runtime.set_recording_paused(false);
         // Stop video runtime FIRST so the 1-frame lookahead tail receives its live audio PCM slice
         // before SyncedAudioCapture shuts down.
         let stop_res = self.runtime.stop_recording(stop_timeout);
@@ -884,9 +887,11 @@ impl NativeActiveHandle {
                 audio.request_stop();
             }
             self.encoder_abort.abort();
-            if stop_res.is_err() {
-                let _ = self.runtime.stop_recording(Duration::from_secs(2));
-            }
+            let stop_ok = if stop_res.is_err() {
+                self.runtime.stop_recording(Duration::from_secs(2)).is_ok()
+            } else {
+                true
+            };
             if let Some(audio) = self.synced_audio.take() {
                 let _ = audio.stop();
             }
@@ -894,7 +899,9 @@ impl NativeActiveHandle {
                 enc.abort();
             }
             self.completed = true;
-            self.release_active_imu_and_resume_preview();
+            if stop_ok {
+                self.release_active_imu_and_resume_preview();
+            }
             return Err(StorageError::service_unavailable(
                 "capture_failed",
                 format!("{code}: {msg}"),
@@ -909,7 +916,7 @@ impl NativeActiveHandle {
                 audio.request_stop();
             }
             self.encoder_abort.abort();
-            let _ = self.runtime.stop_recording(Duration::from_secs(2));
+            let stop_ok = self.runtime.stop_recording(Duration::from_secs(2)).is_ok();
             if let Some(audio) = self.synced_audio.take() {
                 let _ = audio.stop();
             }
@@ -917,7 +924,9 @@ impl NativeActiveHandle {
                 enc.abort();
             }
             self.completed = true;
-            self.release_active_imu_and_resume_preview();
+            if stop_ok {
+                self.release_active_imu_and_resume_preview();
+            }
             return Err(StorageError::service_unavailable(
                 "capture_stop_failed",
                 format!("{}: {}", stop_err.code, stop_err.message),
@@ -1343,7 +1352,10 @@ impl CaptureBackend for NativeCaptureBackend {
                 self.imu_preview.stop();
                 match imu_device_str {
                     Some((dev_path, dev_str)) => match ImuCollector::open(dev_str, None, 1, None) {
-                        Ok(collector) => Ok(Some(Arc::new(collector))),
+                        Ok(collector) => {
+                            self.imu_xu_unavailable.store(false, Ordering::Release);
+                            Ok(Some(Arc::new(collector)))
+                        }
                         Err(err) if err.is_xu_not_found() || err.is_xu_unavailable() => {
                             self.imu_xu_unavailable.store(true, Ordering::Release);
                             eprintln!(

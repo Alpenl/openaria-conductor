@@ -1634,7 +1634,7 @@ fn flush_pending_synced_frame(
     synced: &SyncedCaptureConfig,
     prev: PendingSyncedFrame,
     last_synced_dur: Option<u32>,
-    drain_all_imu: bool,
+    imu_cutoff_ns: Option<u64>,
     observed_fragments: &mut usize,
     observed_fragment_bytes: &mut u64,
 ) -> Result<WriteFrameOutcome, RuntimeError> {
@@ -1647,13 +1647,17 @@ fn flush_pending_synced_frame(
         return Ok(WriteFrameOutcome::Stopped);
     }
     let default_dur = (synced.timescale / synced.fps.max(1)).clamp(16, 65_535);
-    let dur = last_synced_dur.unwrap_or(default_dur).clamp(16, 65_535);
-    let imu_samples = if drain_all_imu {
-        synced.imu_queue.drain_all()
-    } else {
-        synced
-            .imu_queue
-            .drain_up_to(prev.item.frame.host_monotonic_ns)
+    // Clamp tail duration to a normal frame window (`<= 1.5x` nominal frame) so a prior
+    // recovered gap or corrupt MJPEG drop never asks ALSA for audio > 120 ms in the future.
+    let max_tail_dur = default_dur
+        .saturating_add(default_dur / 2)
+        .clamp(16, 65_535);
+    let dur = last_synced_dur
+        .unwrap_or(default_dur)
+        .clamp(16, max_tail_dur);
+    let imu_samples = match imu_cutoff_ns {
+        None => synced.imu_queue.drain_all(),
+        Some(cutoff_ns) => synced.imu_queue.drain_up_to(cutoff_ns),
     };
     submit_synced_frame_pair(
         recording,
@@ -1685,15 +1689,33 @@ fn run_record_loop(
         if recording.paused.load(Ordering::Acquire) {
             if let (Some(synced), Some(prev)) = (&recording.synced, synced_pending.take()) {
                 let default_dur = (synced.timescale / synced.fps.max(1)).clamp(16, 65_535);
-                let planned_dur = last_synced_dur.unwrap_or(default_dur).clamp(16, 65_535);
+                let max_tail_dur = default_dur
+                    .saturating_add(default_dur / 2)
+                    .clamp(16, 65_535);
+                let planned_dur = last_synced_dur
+                    .unwrap_or(default_dur)
+                    .clamp(16, max_tail_dur);
                 let planned_next_tick = prev.hw_sample_start.saturating_add(u64::from(planned_dur));
+                let planned_dur_ns = (u64::from(planned_dur).saturating_mul(1_000_000_000))
+                    / u64::from(synced.timescale.max(1));
+                let prev_end_ns = prev
+                    .item
+                    .frame
+                    .host_monotonic_ns
+                    .saturating_add(planned_dur_ns);
+                let pause_imu_cutoff = match &work {
+                    RecordWork::Frame(item) => item.frame.host_monotonic_ns.min(prev_end_ns),
+                    RecordWork::RecoveredDrops {
+                        host_monotonic_ns, ..
+                    } => (*host_monotonic_ns).min(prev_end_ns),
+                };
                 match flush_pending_synced_frame(
                     &recording,
                     &shared,
                     synced,
                     prev,
                     last_synced_dur,
-                    false,
+                    Some(pause_imu_cutoff),
                     &mut observed_fragments,
                     &mut observed_fragment_bytes,
                 ) {
@@ -1783,7 +1805,10 @@ fn run_record_loop(
                             item.frame.host_monotonic_raw_ns,
                             prev.hw_sample_start,
                         );
-                        last_synced_dur = Some(dur);
+                        let default_dur = (synced.timescale / synced.fps.max(1)).clamp(16, 65_535);
+                        if dur <= default_dur.saturating_add(default_dur / 2) {
+                            last_synced_dur = Some(dur);
+                        }
                         let imu_samples =
                             synced.imu_queue.drain_up_to(item.frame.host_monotonic_ns);
                         let res = submit_synced_frame_pair(
@@ -1888,7 +1913,7 @@ fn run_record_loop(
             synced,
             prev,
             last_synced_dur,
-            true,
+            None,
             &mut observed_fragments,
             &mut observed_fragment_bytes,
         ) {
