@@ -52,6 +52,7 @@ typedef struct {
     miro_ego_preview_config_t preview;     /* optional preview hook for VSE backend */
     int input_stall_timeout_ms;            /* 0 selects default 5000ms backpressure ceiling */
     int skip_dir_sync;                     /* 0 = fsync/syncfs out_dir on seal (default), 1 = skip dir sync (keeps file fdatasync) */
+    int fdatasync_every_fragments;         /* 0 or 1 = fdatasync every fragment (default); 2..=60 = sync every N fragments (async writeback per fragment, mandatory fdatasync on seal) */
 } miro_ego_pipeline_config_t;
 
 typedef struct {
@@ -89,8 +90,8 @@ typedef struct {
 } miro_ego_pipeline_stats_t;
 
 /*
- * Invoked once a standalone [moof][mdat] fragment has been written and
- * fdatasynced to disk cleanly on the async writer thread.
+ * Invoked once a standalone [moof][mdat] fragment has been written (and synced
+ * per `fdatasync_every_fragments`, default 1) on the async writer thread.
  */
 typedef void (*miro_ego_fragment_fn)(void *user, int index,
                                      unsigned long long start_frame,

@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -233,6 +234,8 @@ static void test_pipeline_multi_fragment(int hevc, int has_audio, const miro_ego
 
     assert(miro_ego_pipeline_finish(pipeline) == 0);
     assert(!miro_ego_pipeline_failed(pipeline));
+    /* CAP-02: Decoder output buffer return uses positive timeout (not 0). */
+    assert(mock_hobot_last_decoder_output_queue_timeout_ms() > 0);
     /* Overlapped codec teardown: JPU + Left/Right VPU are already released inside finish(),
      * before pipeline_close() is called, and pipeline_close() never double-stops them. */
     assert(mock_hobot_codec_init_count() == 3ULL);
@@ -2307,6 +2310,352 @@ static void test_sync_dir_option_pipeline_and_cli(void)
     cleanup_dir(root);
 }
 
+static void test_audit_regressions_cap02_cap03_cap05_cap09_cap13_cap16(void)
+{
+    char root[] = "/tmp/miro_ego_audit_cap_XXXXXX";
+    assert(mkdtemp(root) != NULL);
+
+    /* CAP-02: decoder hb_mm_mc_queue_output_buffer failure fails pipeline closed */
+    {
+        mock_hobot_config_t mock = {
+            .sbs_width = 64,
+            .height = 32,
+            .intra_period = 3,
+            .emit_stdout_noise = 0,
+            .force_decoder_output_queue_error = -EAGAIN,
+        };
+        mock_hobot_reset(&mock);
+        miro_ego_pipeline_config_t cfg = {
+            .sbs_width = 64,
+            .height = 32,
+            .fps = 30,
+            .bitrate_kbps = 4096,
+            .intra_period = 3,
+            .min_qp = 18,
+            .max_qp = 40,
+            .intra_qp = 22,
+            .initial_qp = 24,
+            .vbv_ms = 2000,
+            .fragment_frames = 3,
+            .out_dir = root,
+            .output_file = "cap02.mp4",
+        };
+        miro_ego_pipeline_t *p = NULL;
+        char err[256] = {0};
+        assert(miro_ego_pipeline_open(&cfg, NULL, NULL, NULL, &p, err, sizeof(err)) == 0);
+        uint8_t fake_jpeg[32] = {0xff, 0xd8, 0xff, 0xd9};
+        assert(miro_ego_pipeline_submit(p, fake_jpeg, sizeof(fake_jpeg), 200) == 0);
+        assert(miro_ego_pipeline_finish(p) == -1);
+        assert(miro_ego_pipeline_failed(p));
+        assert(strstr(miro_ego_pipeline_error(p), "decoder_output_queue_failed") != NULL);
+        assert(mock_hobot_last_decoder_output_queue_timeout_ms() > 0);
+        miro_ego_pipeline_close(p);
+    }
+
+    /* CAP-03 & CAP-05: pipeline open rejects empty out_dir, path traversal output_file,
+     * and audio_tracks=1 with timescale != 48000 */
+    {
+        miro_ego_pipeline_config_t base = {
+            .sbs_width = 64,
+            .height = 32,
+            .fps = 30,
+            .bitrate_kbps = 4096,
+            .intra_period = 3,
+            .min_qp = 18,
+            .max_qp = 40,
+            .intra_qp = 22,
+            .initial_qp = 24,
+            .vbv_ms = 2000,
+            .fragment_frames = 3,
+            .timescale = 48000,
+            .audio_tracks = 0,
+            .out_dir = root,
+            .output_file = "session.mp4",
+        };
+        miro_ego_pipeline_t *p = NULL;
+        char err[256] = {0};
+
+        miro_ego_pipeline_config_t bad = base;
+        bad.out_dir = "";
+        assert(miro_ego_pipeline_open(&bad, NULL, NULL, NULL, &p, err, sizeof(err)) == -1);
+
+        bad = base;
+        bad.output_file = "/tmp/escape.mp4";
+        assert(miro_ego_pipeline_open(&bad, NULL, NULL, NULL, &p, err, sizeof(err)) == -1);
+
+        bad = base;
+        bad.output_file = "../escape.mp4";
+        assert(miro_ego_pipeline_open(&bad, NULL, NULL, NULL, &p, err, sizeof(err)) == -1);
+
+        bad = base;
+        bad.output_file = "sub/escape.mp4";
+        assert(miro_ego_pipeline_open(&bad, NULL, NULL, NULL, &p, err, sizeof(err)) == -1);
+
+        bad = base;
+        bad.audio_tracks = 1;
+        bad.timescale = 90000;
+        assert(miro_ego_pipeline_open(&bad, NULL, NULL, NULL, &p, err, sizeof(err)) == -1);
+
+        bad = base;
+        bad.fdatasync_every_fragments = 61;
+        assert(miro_ego_pipeline_open(&bad, NULL, NULL, NULL, &p, err, sizeof(err)) == -1);
+    }
+
+    /* CAP-03: One-shot CLI rejects empty --out-dir "" and traversal --output-file with exit 2 */
+    for (int tc = 0; tc < 2; tc += 1) {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
+            if (tc == 0) {
+                execl("./tests/build/miro-ego-encoder-mock", "miro-ego-encoder-mock",
+                      "--out-dir", "", "--stdin", (char *)NULL);
+            } else {
+                execl("./tests/build/miro-ego-encoder-mock", "miro-ego-encoder-mock",
+                      "--out-dir", root, "--output-file", "../escape.mp4", "--stdin",
+                      (char *)NULL);
+            }
+            _exit(127);
+        }
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 2);
+    }
+
+    /* CAP-16: Configurable fdatasync_every_fragments=3 across 14 frames (4 full frags + 1 tail)
+     * syncs at frag index 2 + mandatory seal sync = 2 fdatasyncs total, with valid SHA-256! */
+    {
+        char cap16_dir[512];
+        snprintf(cap16_dir, sizeof(cap16_dir), "%s/cap16", root);
+        assert(mkdir(cap16_dir, 0750) == 0);
+        mock_hobot_config_t mock = {
+            .sbs_width = 64,
+            .height = 32,
+            .intra_period = 3,
+            .emit_stdout_noise = 0,
+        };
+        mock_hobot_reset(&mock);
+        miro_ego_pipeline_config_t cfg = {
+            .sbs_width = 64,
+            .height = 32,
+            .fps = 30,
+            .bitrate_kbps = 4096,
+            .intra_period = 3,
+            .min_qp = 18,
+            .max_qp = 40,
+            .intra_qp = 22,
+            .initial_qp = 24,
+            .vbv_ms = 2000,
+            .fragment_frames = 3,
+            .timescale = 48000,
+            .audio_tracks = 0,
+            .out_dir = cap16_dir,
+            .output_file = "cadence.mp4",
+            .fdatasync_every_fragments = 3,
+        };
+        frag_collector_t col = {0};
+        miro_ego_pipeline_t *p = NULL;
+        char err[256] = {0};
+        assert(miro_ego_pipeline_open(&cfg, collect_fragment, collect_sealed, &col,
+                                      &p, err, sizeof(err)) == 0);
+        uint8_t fake_jpeg[64];
+        memset(fake_jpeg, 0xd8, sizeof(fake_jpeg));
+        for (int i = 0; i < 14; i += 1) {
+            fake_jpeg[0] = (uint8_t)i;
+            assert(miro_ego_pipeline_submit(p, fake_jpeg, sizeof(fake_jpeg), 500) == 0);
+        }
+        assert(miro_ego_pipeline_finish(p) == 0);
+        miro_ego_pipeline_stats_t st;
+        miro_ego_pipeline_stats(p, &st);
+        assert(st.muxed_frames == 14ULL && st.fragments_written == 5ULL);
+        assert(st.fdatasync_count == 2ULL);
+        miro_ego_pipeline_close(p);
+        assert(col.frag_count == 5 && col.sealed_count == 1);
+        char mp4_path[600];
+        snprintf(mp4_path, sizeof(mp4_path), "%s/cadence.mp4", cap16_dir);
+        verify_file_sha256(mp4_path, col.sealed_bytes, col.sealed_sha256);
+        verify_file_boxes(mp4_path, 0, 0);
+    }
+
+    /* CAP-03, CAP-05, CAP-09, CAP-13, CAP-16 persistent CLI E2E:
+     * - Rejects traversal output_file, non-48kHz audio_tracks, and out-of-range fdatasync cadence.
+     * - Unterminated >64 KiB control line mid-session does NOT block frame consumption or EOF!
+     * - Idle ppoll wakes promptly on SIGTERM and exits 0 cleanly! */
+    {
+        char persist_dir[512];
+        snprintf(persist_dir, sizeof(persist_dir), "%s/persist_cap", root);
+        assert(mkdir(persist_dir, 0750) == 0);
+
+        int shm_fd = memfd_create("miro-ego-cap09-shm", 0);
+        int kick_fd = eventfd(0, EFD_NONBLOCK);
+        int done_fd = eventfd(0, EFD_NONBLOCK);
+        assert(shm_fd >= 0 && kick_fd >= 0 && done_fd >= 0);
+
+        miro_ego_shm_ring_t producer;
+        char shm_err[128] = {0};
+        assert(miro_ego_shm_ring_init_fd(&producer, shm_fd, kick_fd, done_fd,
+                                         8u, 16384u, shm_err, sizeof(shm_err)) == 0);
+
+        int in_pipe[2], out_pipe[2];
+        assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            close(in_pipe[1]);
+            close(out_pipe[0]);
+            dup2(in_pipe[0], STDIN_FILENO);
+            dup2(out_pipe[1], STDOUT_FILENO);
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) {
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
+            close(in_pipe[0]);
+            close(out_pipe[1]);
+            char shm_s[16], kick_s[16], done_s[16];
+            snprintf(shm_s, sizeof(shm_s), "%d", shm_fd);
+            snprintf(kick_s, sizeof(kick_s), "%d", kick_fd);
+            snprintf(done_s, sizeof(done_s), "%d", done_fd);
+            execl("./tests/build/miro-ego-encoder-mock", "miro-ego-encoder-mock",
+                  "--persistent",
+                  "--width", "64",
+                  "--height", "32",
+                  "--fps", "30",
+                  "--bitrate-kbps", "4096",
+                  "--intra-period", "3",
+                  "--fragment-frames", "3",
+                  "--shm-fd", shm_s,
+                  "--kick-fd", kick_s,
+                  "--done-fd", done_s,
+                  (char *)NULL);
+            _exit(127);
+        }
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+        FILE *out_fp = fdopen(out_pipe[0], "r");
+        assert(out_fp != NULL);
+        char line[2048];
+        char cmd[1024];
+        assert(fgets(line, sizeof(line), out_fp) != NULL);
+        assert(strstr(line, "\"event\":\"ready\"") != NULL);
+
+        /* Reject traversal output_file */
+        snprintf(cmd, sizeof(cmd),
+                 "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"../evil.mp4\"}\n",
+                 persist_dir);
+        write_ctrl_line(in_pipe[1], cmd);
+        assert(fgets(line, sizeof(line), out_fp) != NULL);
+        assert(strstr(line, "\"invalid_configuration\"") != NULL);
+        assert(strstr(line, "invalid output_file value") != NULL);
+
+        /* Reject audio_tracks=1 with non-48kHz timescale */
+        snprintf(cmd, sizeof(cmd),
+                 "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"audio_tracks\":1,\"timescale\":90000}\n",
+                 persist_dir);
+        write_ctrl_line(in_pipe[1], cmd);
+        assert(fgets(line, sizeof(line), out_fp) != NULL);
+        assert(strstr(line, "\"invalid_configuration\"") != NULL);
+        assert(strstr(line, "audio_tracks requires timescale 48000") != NULL);
+
+        /* Reject out-of-range fdatasync_every_fragments */
+        snprintf(cmd, sizeof(cmd),
+                 "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"fdatasync_every_fragments\":61}\n",
+                 persist_dir);
+        write_ctrl_line(in_pipe[1], cmd);
+        assert(fgets(line, sizeof(line), out_fp) != NULL);
+        assert(strstr(line, "\"invalid_configuration\"") != NULL);
+        assert(strstr(line, "invalid fdatasync_every_fragments value") != NULL);
+
+        /* Start valid session with fdatasync_every_fragments=2 */
+        snprintf(cmd, sizeof(cmd),
+                 "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"cap09.mp4\","
+                 "\"fragment_frames\":3,\"fdatasync_every_fragments\":2}\n",
+                 persist_dir);
+        write_ctrl_line(in_pipe[1], cmd);
+        assert(fgets(line, sizeof(line), out_fp) != NULL);
+        assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+
+        /* CAP-09: Flood >64 KiB (70 KiB) on stdin WITHOUT a newline mid-session; encoder must
+         * NOT block in ctrl_reader_read_line and must still consume frames and seal cleanly! */
+        size_t flood_len = 70u * 1024u;
+        char *flood = malloc(flood_len);
+        assert(flood != NULL);
+        memset(flood, 'A', flood_len);
+        /* Set pipe write end non-blocking so we can fill pipe buffer without deadlocking
+         * if OS pipe capacity is 64 KiB, pushing frames concurrently. */
+        int fl = fcntl(in_pipe[1], F_GETFL, 0);
+        assert(fl >= 0 && fcntl(in_pipe[1], F_SETFL, fl | O_NONBLOCK) == 0);
+        size_t flood_off = 0u;
+        uint8_t fake_jpeg[64];
+        memset(fake_jpeg, 0xd8, sizeof(fake_jpeg));
+        for (uint64_t seq = 0; seq < 6u; seq += 1u) {
+            while (flood_off < flood_len) {
+                ssize_t wn = write(in_pipe[1], flood + flood_off, flood_len - flood_off);
+                if (wn > 0) {
+                    flood_off += (size_t)wn;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else {
+                    assert(0);
+                }
+            }
+            fake_jpeg[0] = (uint8_t)seq;
+            assert(miro_ego_shm_ring_push(&producer, fake_jpeg, sizeof(fake_jpeg),
+                                          seq, seq * 33333000ULL, 0u, 5000) == MIRO_EGO_SHM_OK);
+        }
+        assert(miro_ego_shm_ring_set_eof(&producer) == MIRO_EGO_SHM_OK);
+
+        int saw_sealed = 0, saw_done = 0;
+        while (fgets(line, sizeof(line), out_fp) != NULL) {
+            if (strstr(line, "\"event\":\"sealed\"") != NULL) {
+                saw_sealed += 1;
+            } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+                assert(extract_json_u64(line, "muxed_frames") == 6ULL);
+                /* 2 full frags with cadence=2 -> 1 writer fdatasync + 1 seal fdatasync = 2 */
+                assert(extract_json_u64(line, "fdatasync_count") == 2ULL);
+                saw_done += 1;
+                break;
+            }
+        }
+        assert(saw_sealed == 1 && saw_done == 1);
+        /* Finish flushing any remainder of the overlong line + newline while idle, verifying
+         * the encoder reports invalid_configuration and stays alive for SIGTERM test! */
+        assert(fcntl(in_pipe[1], F_SETFL, fl) == 0);
+        while (flood_off < flood_len) {
+            ssize_t wn = write(in_pipe[1], flood + flood_off, flood_len - flood_off);
+            assert(wn > 0);
+            flood_off += (size_t)wn;
+        }
+        free(flood);
+        write_ctrl_line(in_pipe[1], "\n");
+        assert(fgets(line, sizeof(line), out_fp) != NULL);
+        assert(strstr(line, "control command line too long") != NULL);
+
+        /* CAP-13: Send SIGTERM while parked in infinite-timeout idle ppoll; must exit 0 promptly. */
+        unsigned long long t0 = test_monotonic_ms();
+        assert(kill(pid, SIGTERM) == 0);
+        int status = 0;
+        assert(waitpid(pid, &status, 0) == pid);
+        unsigned long long term_ms = test_monotonic_ms() - t0;
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        assert(term_ms < 500ULL);
+
+        close(in_pipe[1]);
+        fclose(out_fp);
+        miro_ego_shm_ring_detach(&producer);
+        close(shm_fd);
+        close(kick_fd);
+        close(done_fd);
+    }
+
+    cleanup_dir(root);
+}
+
 int main(void)
 {
     test_pipeline_multi_fragment(0, 0, NULL);
@@ -2334,6 +2683,7 @@ int main(void)
     test_cli_stdin_fallback();
     test_cli_persistent_multisession_param_change_and_abort();
     test_cli_persistent_deferred_teardown_zero_frame_and_1x_peak();
-    printf("test_pipeline_e2e: PASS (fMP4 H.264/HEVC 3/4-track + tail+mfra merge + deferred codec teardown + 0-frame safety + 1x peak + CLI SHM/stdin/persistent E2E)\n");
+    test_audit_regressions_cap02_cap03_cap05_cap09_cap13_cap16();
+    printf("test_pipeline_e2e: PASS (fMP4 H.264/HEVC 3/4-track + tail+mfra merge + deferred codec teardown + 0-frame safety + 1x peak + CLI SHM/stdin/persistent E2E + CAP regressions)\n");
     return 0;
 }

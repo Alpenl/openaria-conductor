@@ -78,7 +78,17 @@ typedef struct {
 
 /*
  * Parses an Annex-B bitstream packet, extracts any VPS/SPS/PPS parameter sets
- * into `*ps`, and converts remaining slice NALs into 4-byte length-prefixed AVCC/HVCC.
+ * into `*ps`, and appends remaining slice NALs as 4-byte length-prefixed AVCC/HVCC
+ * directly onto `*avcc_out` (preserving existing bytes in `*avcc_out`).
+ * Sets `*out_written_len` (when non-NULL) to the number of bytes appended.
+ * Returns 0 on success, -1 on error (restoring `avcc_out->len` on error).
+ */
+int miro_ego_annexb_append_avcc(int hevc, const uint8_t *in, size_t in_len,
+                                miro_ego_video_ps_t *ps, miro_ego_bbuf_t *avcc_out,
+                                int *out_is_idr, size_t *out_written_len);
+
+/*
+ * Same as `miro_ego_annexb_append_avcc`, resetting `avcc_out->len = 0` first.
  * Returns 0 on success, -1 on error.
  */
 int miro_ego_annexb_to_avcc(int hevc, const uint8_t *in, size_t in_len,
@@ -106,6 +116,20 @@ int miro_ego_fmp4_write_header(miro_ego_fmp4_t *mx, const miro_ego_video_ps_t ps
 /* Appends one sample payload + duration + flags to track index `track_idx`. */
 int miro_ego_fmp4_push_sample(miro_ego_fmp4_t *mx, int track_idx, uint32_t duration,
                               const uint8_t *data, uint32_t size, uint32_t flags);
+
+/* Records sample metadata for bytes already appended directly into `mx->tracks[track_idx].payload`. */
+int miro_ego_fmp4_record_sample(miro_ego_fmp4_t *mx, int track_idx, uint32_t duration,
+                                uint32_t size, uint32_t flags);
+
+/*
+ * Serializes `[moof][8-byte mdat header]` into `*out_hdr` (leaving track payloads
+ * untouched in `mx->tracks[t].payload` for zero-copy `writev` / buffer swap),
+ * updating `file_pos`, `base_dts`, `moof_seq`, `mfra`, and clearing `n_samples`.
+ * Returns 0 on success (`out_hdr->len == 0` if nothing queued), -1 on error.
+ */
+int miro_ego_fmp4_build_fragment_header(miro_ego_fmp4_t *mx, miro_ego_bbuf_t *out_hdr,
+                                        uint64_t *out_frag_off, uint64_t *out_frag_dur_ticks,
+                                        size_t *out_total_bytes);
 
 /*
  * Serializes accumulated samples into a standalone `[moof][mdat]` byte buffer

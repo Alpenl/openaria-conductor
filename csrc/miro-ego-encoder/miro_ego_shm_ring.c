@@ -113,7 +113,67 @@ static int drain_eventfd_nonblock(int fd)
     }
 }
 
-static int wait_eventfd_or_fd(int fd, int timeout_ms, int wake_fd, int *wake_fd_ready)
+static int compute_deadline(int timeout_ms, struct timespec *deadline)
+{
+    if (clock_gettime(CLOCK_MONOTONIC, deadline) != 0) {
+        return -1;
+    }
+    deadline->tv_sec += timeout_ms / 1000;
+    deadline->tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (deadline->tv_nsec >= 1000000000L) {
+        deadline->tv_sec += 1;
+        deadline->tv_nsec -= 1000000000L;
+    }
+    return 0;
+}
+
+static int remaining_ms_until(const struct timespec *deadline, int *out_ms)
+{
+    struct timespec now = {0};
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return -1;
+    }
+    long long rem_ns =
+        ((long long)deadline->tv_sec - (long long)now.tv_sec) * 1000000000LL +
+        ((long long)deadline->tv_nsec - (long long)now.tv_nsec);
+    if (rem_ns <= 0) {
+        *out_ms = 0;
+        return 0;
+    }
+    long long rem_ms = (rem_ns + 999999LL) / 1000000LL;
+    *out_ms = rem_ms > (long long)INT32_MAX ? INT32_MAX : (int)rem_ms;
+    return 0;
+}
+
+static int poll_wake_fd_nonblock(int wake_fd, int *wake_fd_ready)
+{
+    if (wake_fd < 0) {
+        return 0;
+    }
+    struct pollfd pfd;
+    pfd.fd = wake_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    for (;;) {
+        int rc = poll(&pfd, 1, 0);
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (rc > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0) {
+            if (wake_fd_ready != NULL) {
+                *wake_fd_ready = 1;
+            }
+            return 1;
+        }
+        return 0;
+    }
+}
+
+static int wait_eventfd_or_fd_until(int fd, const struct timespec *deadline,
+                                    int wake_fd, int *wake_fd_ready)
 {
     if (wake_fd_ready != NULL) {
         *wake_fd_ready = 0;
@@ -130,36 +190,17 @@ static int wait_eventfd_or_fd(int fd, int timeout_ms, int wake_fd, int *wake_fd_
         nfds = 2;
     }
 
-    struct timespec deadline = {0};
-    if (timeout_ms > 0) {
-        if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
-            return -1;
-        }
-        deadline.tv_sec += timeout_ms / 1000;
-        deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-        if (deadline.tv_nsec >= 1000000000L) {
-            deadline.tv_sec += 1;
-            deadline.tv_nsec -= 1000000000L;
-        }
-    }
-
     int ret;
     for (;;) {
-        int wait_ms = timeout_ms;
-        if (timeout_ms > 0) {
-            struct timespec now = {0};
-            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        int wait_ms = -1;
+        if (deadline != NULL) {
+            if (remaining_ms_until(deadline, &wait_ms) != 0) {
                 return -1;
             }
-            long long rem_ns =
-                ((long long)deadline.tv_sec - (long long)now.tv_sec) * 1000000000LL +
-                ((long long)deadline.tv_nsec - (long long)now.tv_nsec);
-            if (rem_ns <= 0) {
+            if (wait_ms <= 0) {
                 ret = 0;
                 break;
             }
-            long long rem_ms = (rem_ns + 999999LL) / 1000000LL;
-            wait_ms = rem_ms > (long long)INT32_MAX ? INT32_MAX : (int)rem_ms;
         }
         pfds[0].revents = 0;
         if (nfds == 2) {
@@ -209,9 +250,9 @@ static int wait_eventfd_or_fd(int fd, int timeout_ms, int wake_fd, int *wake_fd_
     }
 }
 
-static int wait_eventfd(int fd, int timeout_ms)
+static int wait_eventfd_until(int fd, const struct timespec *deadline)
 {
-    return wait_eventfd_or_fd(fd, timeout_ms, -1, NULL);
+    return wait_eventfd_or_fd_until(fd, deadline, -1, NULL);
 }
 
 int miro_ego_shm_ring_attach(miro_ego_shm_ring_t *ring, int shm_fd, int kick_fd,
@@ -336,6 +377,12 @@ miro_ego_shm_status_t miro_ego_shm_ring_receive_or_fd(miro_ego_shm_ring_t *ring,
         return MIRO_EGO_SHM_INVALID_ARG;
     }
 
+    struct timespec deadline = {0};
+    const int has_deadline = (timeout_ms > 0);
+    if (has_deadline && compute_deadline(timeout_ms, &deadline) != 0) {
+        return MIRO_EGO_SHM_IO_ERROR;
+    }
+
     for (;;) {
         const uint64_t read_idx =
             atomic_load_explicit(&ring->header->read_idx, memory_order_relaxed);
@@ -420,7 +467,38 @@ miro_ego_shm_status_t miro_ego_shm_ring_receive_or_fd(miro_ego_shm_ring_t *ring,
             return MIRO_EGO_SHM_EOF;
         }
 
-        int wait_ret = wait_eventfd_or_fd(ring->kick_fd, timeout_ms, wake_fd, wake_fd_ready);
+        if (timeout_ms == 0) {
+            if (poll_wake_fd_nonblock(wake_fd, wake_fd_ready) < 0) {
+                return MIRO_EGO_SHM_IO_ERROR;
+            }
+            return MIRO_EGO_SHM_TIMEOUT;
+        }
+        if (has_deadline) {
+            int rem_ms = 0;
+            if (remaining_ms_until(&deadline, &rem_ms) != 0) {
+                return MIRO_EGO_SHM_IO_ERROR;
+            }
+            if (rem_ms <= 0) {
+                return MIRO_EGO_SHM_TIMEOUT;
+            }
+        }
+
+        /* Publish consumer_waiting with SeqCst before re-checking write_idx/flags so
+         * a concurrent producer cannot skip kick_fd signaling (Dekker pair). */
+        atomic_store_explicit(&ring->header->consumer_waiting, 1u, memory_order_seq_cst);
+        const uint64_t recheck_write =
+            atomic_load_explicit(&ring->header->write_idx, memory_order_seq_cst);
+        const uint32_t recheck_flags =
+            atomic_load_explicit(&ring->header->flags, memory_order_seq_cst);
+        if (recheck_write != read_idx || (recheck_flags & MIRO_EGO_SHM_FLAG_EOF) != 0u) {
+            atomic_store_explicit(&ring->header->consumer_waiting, 0u, memory_order_relaxed);
+            continue;
+        }
+
+        int wait_ret = wait_eventfd_or_fd_until(ring->kick_fd,
+                                                has_deadline ? &deadline : NULL,
+                                                wake_fd, wake_fd_ready);
+        atomic_store_explicit(&ring->header->consumer_waiting, 0u, memory_order_relaxed);
         if (wait_ret < 0) {
             return MIRO_EGO_SHM_IO_ERROR;
         }
@@ -455,11 +533,13 @@ miro_ego_shm_status_t miro_ego_shm_ring_release(miro_ego_shm_ring_t *ring)
     }
     const uint64_t read_idx =
         atomic_load_explicit(&ring->header->read_idx, memory_order_relaxed);
-    atomic_store_explicit(&ring->header->read_idx, read_idx + 1ULL, memory_order_release);
+    atomic_store_explicit(&ring->header->read_idx, read_idx + 1ULL, memory_order_seq_cst);
     ring->in_flight = 0;
 
-    if (signal_eventfd(ring->done_fd) != 0) {
-        return MIRO_EGO_SHM_IO_ERROR;
+    if (atomic_load_explicit(&ring->header->producer_waiting, memory_order_seq_cst) != 0u) {
+        if (signal_eventfd(ring->done_fd) != 0) {
+            return MIRO_EGO_SHM_IO_ERROR;
+        }
     }
     return MIRO_EGO_SHM_OK;
 }
@@ -482,6 +562,8 @@ miro_ego_shm_status_t miro_ego_shm_ring_reset(miro_ego_shm_ring_t *ring)
     atomic_store_explicit(&ring->header->write_idx, 0ULL, memory_order_release);
     atomic_store_explicit(&ring->header->read_idx, 0ULL, memory_order_release);
     atomic_store_explicit(&ring->header->dropped_frames, 0ULL, memory_order_release);
+    atomic_store_explicit(&ring->header->consumer_waiting, 0u, memory_order_release);
+    atomic_store_explicit(&ring->header->producer_waiting, 0u, memory_order_release);
     atomic_store_explicit(&ring->header->flags, 0u, memory_order_release);
     return MIRO_EGO_SHM_OK;
 }
@@ -529,6 +611,8 @@ int miro_ego_shm_ring_init_fd(miro_ego_shm_ring_t *ring, int shm_fd, int kick_fd
     atomic_init(&hdr->write_idx, 0ULL);
     atomic_init(&hdr->read_idx, 0ULL);
     atomic_init(&hdr->dropped_frames, 0ULL);
+    atomic_init(&hdr->consumer_waiting, 0u);
+    atomic_init(&hdr->producer_waiting, 0u);
 
     const uint64_t data_offset = miro_ego_shm_data_offset(slot_count);
     miro_ego_shm_slot_t *slots =
@@ -566,6 +650,12 @@ static miro_ego_shm_status_t push_slot_internal(miro_ego_shm_ring_t *ring,
     const uint64_t total_len = meta_off + (uint64_t)meta_len;
     if (total_len > (uint64_t)ring->slot_capacity) {
         return MIRO_EGO_SHM_INVALID_ARG;
+    }
+
+    struct timespec deadline = {0};
+    const int has_deadline = (timeout_ms > 0);
+    if (has_deadline && compute_deadline(timeout_ms, &deadline) != 0) {
+        return MIRO_EGO_SHM_IO_ERROR;
     }
 
     for (;;) {
@@ -609,9 +699,11 @@ static miro_ego_shm_status_t push_slot_internal(miro_ego_shm_ring_t *ring,
             slot->reserved = 0u;
 
             atomic_store_explicit(&ring->header->write_idx, write_idx + 1ULL,
-                                  memory_order_release);
-            if (signal_eventfd(ring->kick_fd) != 0) {
-                return MIRO_EGO_SHM_IO_ERROR;
+                                  memory_order_seq_cst);
+            if (atomic_load_explicit(&ring->header->consumer_waiting, memory_order_seq_cst) != 0u) {
+                if (signal_eventfd(ring->kick_fd) != 0) {
+                    return MIRO_EGO_SHM_IO_ERROR;
+                }
             }
             return MIRO_EGO_SHM_OK;
         }
@@ -621,15 +713,40 @@ static miro_ego_shm_status_t push_slot_internal(miro_ego_shm_ring_t *ring,
                                       memory_order_relaxed);
             return MIRO_EGO_SHM_FULL;
         }
+        if (has_deadline) {
+            int rem_ms = 0;
+            if (remaining_ms_until(&deadline, &rem_ms) != 0) {
+                return MIRO_EGO_SHM_IO_ERROR;
+            }
+            if (rem_ms <= 0) {
+                atomic_fetch_add_explicit(&ring->header->dropped_frames, 1ULL,
+                                          memory_order_relaxed);
+                return MIRO_EGO_SHM_TIMEOUT;
+            }
+        }
 
-        int wait_ret = wait_eventfd(ring->done_fd, timeout_ms);
+        atomic_store_explicit(&ring->header->producer_waiting, 1u, memory_order_seq_cst);
+        const uint32_t recheck_flags =
+            atomic_load_explicit(&ring->header->flags, memory_order_seq_cst);
+        const uint64_t recheck_read =
+            atomic_load_explicit(&ring->header->read_idx, memory_order_seq_cst);
+        if ((recheck_flags & MIRO_EGO_SHM_FLAG_EOF) != 0u ||
+            write_idx < recheck_read ||
+            (write_idx - recheck_read) < (uint64_t)ring->slot_count) {
+            atomic_store_explicit(&ring->header->producer_waiting, 0u, memory_order_relaxed);
+            continue;
+        }
+
+        int wait_ret = wait_eventfd_until(ring->done_fd, has_deadline ? &deadline : NULL);
+        atomic_store_explicit(&ring->header->producer_waiting, 0u, memory_order_relaxed);
         if (wait_ret < 0) {
             return MIRO_EGO_SHM_IO_ERROR;
         }
         if (wait_ret == 0) {
             const uint64_t check_read =
                 atomic_load_explicit(&ring->header->read_idx, memory_order_acquire);
-            if ((write_idx - check_read) < (uint64_t)ring->slot_count) {
+            if (write_idx >= check_read &&
+                (write_idx - check_read) < (uint64_t)ring->slot_count) {
                 continue;
             }
             atomic_fetch_add_explicit(&ring->header->dropped_frames, 1ULL,
@@ -675,7 +792,7 @@ miro_ego_shm_status_t miro_ego_shm_ring_set_eof(miro_ego_shm_ring_t *ring)
         return MIRO_EGO_SHM_INVALID_ARG;
     }
     atomic_fetch_or_explicit(&ring->header->flags, MIRO_EGO_SHM_FLAG_EOF,
-                             memory_order_release);
+                             memory_order_seq_cst);
     if (signal_eventfd(ring->kick_fd) != 0) {
         return MIRO_EGO_SHM_IO_ERROR;
     }

@@ -99,6 +99,33 @@ static inline void streaming_store_fence(void)
 #endif
 }
 
+static int validate_nv12_src_bounds(const miro_ego_nv12_frame_t *src,
+                                    int src_stride,
+                                    int height)
+{
+    const uint64_t total_rows = (uint64_t)height + (uint64_t)height / 2ULL;
+    if ((uint64_t)src_stride > UINT64_MAX / total_rows) {
+        return -1;
+    }
+    const uint64_t src_y_bytes = (uint64_t)src_stride * (uint64_t)height;
+    const uint64_t src_uv_bytes = (uint64_t)src_stride * ((uint64_t)height / 2ULL);
+    uint64_t required_bytes = (uint64_t)src_stride * total_rows;
+
+    const uintptr_t y_addr = (uintptr_t)src->y;
+    const uintptr_t uv_addr = (uintptr_t)src->uv;
+    if (uv_addr >= y_addr && (uint64_t)(uv_addr - y_addr) <= (uint64_t)src->size) {
+        const uint64_t uv_offset = (uint64_t)(uv_addr - y_addr);
+        if (uv_offset < src_y_bytes || uv_offset > UINT64_MAX - src_uv_bytes) {
+            return -1;
+        }
+        required_bytes = uv_offset + src_uv_bytes;
+    }
+    if (required_bytes > (uint64_t)src->size) {
+        return -1;
+    }
+    return 0;
+}
+
 static int compute_nv12_dst_bytes(const miro_ego_nv12_frame_t *dst,
                                   int dst_stride,
                                   int height,
@@ -157,14 +184,8 @@ int miro_ego_split_eye_nv12(const miro_ego_nv12_frame_t *src,
         return -1;
     }
 
-    const uint64_t total_rows = (uint64_t)height + (uint64_t)height / 2ULL;
-    if ((uint64_t)src_stride > UINT64_MAX / total_rows) {
-        return -1;
-    }
-
-    const uint64_t src_bytes = (uint64_t)src_stride * total_rows;
     uint64_t dst_bytes = 0;
-    if (src_bytes > (uint64_t)src->size ||
+    if (validate_nv12_src_bounds(src, src_stride, height) != 0 ||
         compute_nv12_dst_bytes(dst, dst_stride, height, target_capacity, &dst_bytes) != 0) {
         return -1;
     }
@@ -234,14 +255,9 @@ int miro_ego_split_stereo_nv12(const miro_ego_nv12_frame_t *src,
         return -1;
     }
 
-    const uint64_t total_rows = (uint64_t)height + (uint64_t)height / 2ULL;
-    if ((uint64_t)src_stride > UINT64_MAX / total_rows) {
-        return -1;
-    }
-    const uint64_t src_bytes = (uint64_t)src_stride * total_rows;
     uint64_t left_bytes = 0ULL;
     uint64_t right_bytes = 0ULL;
-    if (src_bytes > (uint64_t)src->size ||
+    if (validate_nv12_src_bounds(src, src_stride, height) != 0 ||
         compute_nv12_dst_bytes(left_dst, left_stride, height, left_capacity, &left_bytes) != 0 ||
         compute_nv12_dst_bytes(right_dst, right_stride, height, right_capacity, &right_bytes) != 0) {
         return -1;
@@ -315,13 +331,8 @@ int miro_ego_downscale_nv12_half(const miro_ego_nv12_frame_t *src,
         return -1;
     }
 
-    const uint64_t src_rows = (uint64_t)src->height + (uint64_t)src->height / 2ULL;
-    if ((uint64_t)src_stride > UINT64_MAX / src_rows) {
-        return -1;
-    }
-    const uint64_t src_bytes = (uint64_t)src_stride * src_rows;
     uint64_t dst_bytes = 0;
-    if (src_bytes > (uint64_t)src->size ||
+    if (validate_nv12_src_bounds(src, src_stride, src->height) != 0 ||
         compute_nv12_dst_bytes(dst, dst_stride, dst_h, target_capacity, &dst_bytes) != 0) {
         return -1;
     }

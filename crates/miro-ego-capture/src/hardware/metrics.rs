@@ -156,21 +156,14 @@ impl Metrics {
         let mut state = self.state.lock().map_err(|_| {
             MetricsError::new("metrics_poisoned", "performance metrics mutex is poisoned")
         })?;
+        if let Some(stats) = state.stages.get_mut(name) {
+            return update_stage_stats(stats, bucket, elapsed_ns);
+        }
         let stats = state
             .stages
             .entry(name.to_owned())
             .or_insert_with(StageStats::new);
-        stats.histogram[bucket] = stats.histogram[bucket]
-            .checked_add(1)
-            .ok_or_else(|| MetricsError::new("metrics_overflow", "stage histogram overflowed"))?;
-        stats.total_ns = stats
-            .total_ns
-            .checked_add(elapsed_ns)
-            .ok_or_else(|| MetricsError::new("metrics_overflow", "stage total overflowed"))?;
-        stats.samples = stats.samples.checked_add(1).ok_or_else(|| {
-            MetricsError::new("metrics_overflow", "stage sample count overflowed")
-        })?;
-        Ok(())
+        update_stage_stats(stats, bucket, elapsed_ns)
     }
 
     pub fn record_copy(&self, name: &str, size: u64, count: u64) -> Result<(), MetricsError> {
@@ -180,19 +173,14 @@ impl Metrics {
         let mut state = self.state.lock().map_err(|_| {
             MetricsError::new("metrics_poisoned", "performance metrics mutex is poisoned")
         })?;
+        if let Some(copied) = state.copies.get_mut(name) {
+            return update_copy_stats(copied, size, count);
+        }
         let copied = state.copies.entry(name.to_owned()).or_insert(CopyStats {
             count: 0,
             bytes_total: 0,
         });
-        copied.count = copied
-            .count
-            .checked_add(count)
-            .ok_or_else(|| MetricsError::new("metrics_overflow", "copy count overflowed"))?;
-        copied.bytes_total = copied
-            .bytes_total
-            .checked_add(size)
-            .ok_or_else(|| MetricsError::new("metrics_overflow", "copy byte count overflowed"))?;
-        Ok(())
+        update_copy_stats(copied, size, count)
     }
 
     pub fn change_payload(
@@ -204,6 +192,9 @@ impl Metrics {
         let mut state = self.state.lock().map_err(|_| {
             MetricsError::new("metrics_poisoned", "performance metrics mutex is poisoned")
         })?;
+        if let Some(payload) = state.payloads.get_mut(name) {
+            return update_payload_stats(payload, name, count_delta, bytes_delta);
+        }
         let payload = state
             .payloads
             .entry(name.to_owned())
@@ -214,31 +205,7 @@ impl Metrics {
                 peak_live: 0,
                 peak_bytes: 0,
             });
-        let live = payload.live.checked_add(count_delta).ok_or_else(|| {
-            MetricsError::new("metrics_overflow", "payload live count overflowed")
-        })?;
-        let live_bytes = payload.live_bytes.checked_add(bytes_delta).ok_or_else(|| {
-            MetricsError::new("metrics_overflow", "payload live byte count overflowed")
-        })?;
-        if live < 0 || live_bytes < 0 {
-            return Err(MetricsError::new(
-                "payload_underflow",
-                format!("payload lifetime underflow: {name}"),
-            ));
-        }
-        payload.live = live;
-        payload.live_bytes = live_bytes;
-        if count_delta > 0 {
-            payload.acquired = payload
-                .acquired
-                .checked_add(count_delta as u64)
-                .ok_or_else(|| {
-                    MetricsError::new("metrics_overflow", "payload acquired count overflowed")
-                })?;
-        }
-        payload.peak_live = payload.peak_live.max(live as u64);
-        payload.peak_bytes = payload.peak_bytes.max(live_bytes as u64);
-        Ok(())
+        update_payload_stats(payload, name, count_delta, bytes_delta)
     }
 
     pub fn observe_queue(
@@ -342,6 +309,71 @@ impl Metrics {
             },
         })
     }
+}
+
+fn update_stage_stats(
+    stats: &mut StageStats,
+    bucket: usize,
+    elapsed_ns: u64,
+) -> Result<(), MetricsError> {
+    stats.histogram[bucket] = stats.histogram[bucket]
+        .checked_add(1)
+        .ok_or_else(|| MetricsError::new("metrics_overflow", "stage histogram overflowed"))?;
+    stats.total_ns = stats
+        .total_ns
+        .checked_add(elapsed_ns)
+        .ok_or_else(|| MetricsError::new("metrics_overflow", "stage total overflowed"))?;
+    stats.samples = stats
+        .samples
+        .checked_add(1)
+        .ok_or_else(|| MetricsError::new("metrics_overflow", "stage sample count overflowed"))?;
+    Ok(())
+}
+
+fn update_copy_stats(copied: &mut CopyStats, size: u64, count: u64) -> Result<(), MetricsError> {
+    copied.count = copied
+        .count
+        .checked_add(count)
+        .ok_or_else(|| MetricsError::new("metrics_overflow", "copy count overflowed"))?;
+    copied.bytes_total = copied
+        .bytes_total
+        .checked_add(size)
+        .ok_or_else(|| MetricsError::new("metrics_overflow", "copy byte count overflowed"))?;
+    Ok(())
+}
+
+fn update_payload_stats(
+    payload: &mut PayloadStats,
+    name: &str,
+    count_delta: i64,
+    bytes_delta: i64,
+) -> Result<(), MetricsError> {
+    let live = payload
+        .live
+        .checked_add(count_delta)
+        .ok_or_else(|| MetricsError::new("metrics_overflow", "payload live count overflowed"))?;
+    let live_bytes = payload.live_bytes.checked_add(bytes_delta).ok_or_else(|| {
+        MetricsError::new("metrics_overflow", "payload live byte count overflowed")
+    })?;
+    if live < 0 || live_bytes < 0 {
+        return Err(MetricsError::new(
+            "payload_underflow",
+            format!("payload lifetime underflow: {name}"),
+        ));
+    }
+    payload.live = live;
+    payload.live_bytes = live_bytes;
+    if count_delta > 0 {
+        payload.acquired = payload
+            .acquired
+            .checked_add(count_delta as u64)
+            .ok_or_else(|| {
+                MetricsError::new("metrics_overflow", "payload acquired count overflowed")
+            })?;
+    }
+    payload.peak_live = payload.peak_live.max(live as u64);
+    payload.peak_bytes = payload.peak_bytes.max(live_bytes as u64);
+    Ok(())
 }
 
 fn stage_bucket(elapsed_ns: u64) -> usize {

@@ -542,6 +542,7 @@ fn validate_non_negative_finite(value: f64, name: &str) -> Result<(), RecordingE
 
 pub struct RecordingSink {
     session_id: String,
+    session_id_json: String,
     frames: ArtifactWriter,
     imu: ArtifactWriter,
     bytes_written: u64,
@@ -562,6 +563,7 @@ impl RecordingSink {
         let imu = ArtifactWriter::create(session_root, "imu.samples", "imu.ndjson")?;
         Ok(Self {
             session_id: session_id.to_owned(),
+            session_id_json: json_string(session_id),
             frames,
             imu,
             bytes_written: 0,
@@ -617,8 +619,8 @@ impl RecordingSink {
                 encoded.push(b'\n');
                 encoded
             }
-            None => split_frame_index_record(
-                &self.session_id,
+            None => split_frame_index_record_escaped(
+                &self.session_id_json,
                 frame,
                 source_sequence,
                 host_monotonic_ns,
@@ -626,7 +628,7 @@ impl RecordingSink {
                 segment_frame,
             ),
         };
-        let written = self.frames.write(&record)?;
+        let written = self.frames.write(record)?;
         self.bytes_written = self
             .bytes_written
             .checked_add(written)
@@ -643,8 +645,8 @@ impl RecordingSink {
         input: &ImuSampleRecord<'_>,
     ) -> Result<u64, RecordingError> {
         self.ensure_open()?;
-        let record = imu_sample_record(&self.session_id, input);
-        let written = self.imu.write(&record)?;
+        let record = imu_sample_record_escaped(&self.session_id_json, input);
+        let written = self.imu.write(record)?;
         self.bytes_written = self
             .bytes_written
             .checked_add(written)
@@ -764,9 +766,8 @@ struct ArtifactWriter {
     role: &'static str,
     relative_path: &'static str,
     sender: Option<mpsc::SyncSender<Vec<u8>>>,
-    worker: Option<JoinHandle<Result<File, RecordingError>>>,
+    worker: Option<JoinHandle<Result<(File, Sha256), RecordingError>>>,
     progress: Arc<IndexProgress>,
-    hasher: Sha256,
     bytes: u64,
 }
 
@@ -813,7 +814,9 @@ impl ArtifactWriter {
             .name(format!("index-{role}"))
             .spawn(move || {
                 let mut buffered = AlignedBufWriter::new(file);
+                let mut hasher = Sha256::new();
                 for payload in receiver {
+                    hasher.update(&payload);
                     let started = Instant::now();
                     let result = buffered.write_all(&payload);
                     state.max_write_ns.fetch_max(
@@ -834,7 +837,7 @@ impl ArtifactWriter {
                     }
                     state.records.fetch_add(1, Ordering::Release);
                 }
-                buffered.into_inner().map_err(|error| {
+                let file = buffered.into_inner().map_err(|error| {
                     let error = RecordingError::new(
                         "write_failed",
                         format!("flush {relative_path} failed: {error}"),
@@ -844,7 +847,8 @@ impl ArtifactWriter {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.clone());
                     error
-                })
+                })?;
+                Ok((file, hasher))
             })
             .map_err(|error| {
                 RecordingError::new("write_failed", format!("start index writer: {error}"))
@@ -855,7 +859,6 @@ impl ArtifactWriter {
             sender: Some(sender),
             worker: Some(worker),
             progress,
-            hasher: Sha256::new(),
             bytes: 0,
         })
     }
@@ -873,7 +876,9 @@ impl ArtifactWriter {
         let worker = thread::Builder::new()
             .name(format!("index-{role}"))
             .spawn(move || {
+                let mut hasher = Sha256::new();
                 for payload in receiver {
+                    hasher.update(&payload);
                     let started = Instant::now();
                     let result = write(&mut file, &payload);
                     state.max_write_ns.fetch_max(
@@ -894,7 +899,7 @@ impl ArtifactWriter {
                     }
                     state.records.fetch_add(1, Ordering::Release);
                 }
-                Ok(file)
+                Ok((file, hasher))
             })
             .map_err(|error| {
                 RecordingError::new("write_failed", format!("start index writer: {error}"))
@@ -905,7 +910,6 @@ impl ArtifactWriter {
             sender: Some(sender),
             worker: Some(worker),
             progress,
-            hasher: Sha256::new(),
             bytes: 0,
         })
     }
@@ -923,8 +927,9 @@ impl ArtifactWriter {
         }
     }
 
-    fn write(&mut self, payload: &[u8]) -> Result<u64, RecordingError> {
-        let written = u64::try_from(payload.len())
+    fn write(&mut self, payload: Vec<u8>) -> Result<u64, RecordingError> {
+        let payload_len = payload.len();
+        let written = u64::try_from(payload_len)
             .map_err(|_| RecordingError::new("write_failed", "payload too large"))?;
         self.check()?;
         let sender = self
@@ -933,7 +938,7 @@ impl ArtifactWriter {
             .ok_or_else(|| RecordingError::new("invalid_state", "artifact writer is closed"))?;
         let previous = miro_ego_core::sys::try_reserve_bounded(
             &self.progress.pending,
-            payload.len(),
+            payload_len,
             INDEX_PENDING_BYTES,
         )
         .ok_or_else(|| {
@@ -941,18 +946,17 @@ impl ArtifactWriter {
         })?;
         self.progress
             .peak
-            .fetch_max(previous + payload.len(), Ordering::Relaxed);
-        if sender.try_send(payload.to_vec()).is_err() {
+            .fetch_max(previous + payload_len, Ordering::Relaxed);
+        if sender.try_send(payload).is_err() {
             self.progress
                 .pending
-                .fetch_sub(payload.len(), Ordering::AcqRel);
+                .fetch_sub(payload_len, Ordering::AcqRel);
             self.check()?;
             return Err(RecordingError::new(
                 "write_failed",
                 "index writer queue full or disconnected",
             ));
         }
-        self.hasher.update(payload);
         self.bytes = self
             .bytes
             .checked_add(written)
@@ -966,7 +970,7 @@ impl ArtifactWriter {
             .worker
             .take()
             .ok_or_else(|| RecordingError::new("invalid_state", "artifact writer is closed"))?;
-        let mut file = worker
+        let (mut file, hasher) = worker
             .join()
             .map_err(|_| RecordingError::new("write_failed", "index writer panicked"))??;
         file.flush().map_err(|error| {
@@ -1009,7 +1013,7 @@ impl ArtifactWriter {
             role: self.role,
             relative_path: self.relative_path,
             bytes: self.bytes,
-            sha256: format!("{:x}", self.hasher.clone().finalize()),
+            sha256: format!("{:x}", hasher.finalize()),
             identity: ArtifactIdentity {
                 device: metadata.dev(),
                 inode: metadata.ino(),
@@ -1146,30 +1150,53 @@ pub fn split_frame_index_record(
     segment_index: u64,
     segment_frame: u64,
 ) -> Vec<u8> {
-    let session_id = json_string(session_id);
-    format!(
+    let mut out = Vec::with_capacity(160 + session_id.len());
+    let session_id = JsonEscaped(session_id);
+    let _ = writeln!(
+        out,
         "{{\"frame\":{frame},\"host_monotonic_ns\":{host_monotonic_ns},\
          \"schema\":\"miro-ego.frame-index.v1\",\"segment_frame\":{segment_frame},\
          \"segment_index\":{segment_index},\"session_id\":{session_id},\
-         \"source_sequence\":{source_sequence}}}\n"
-    )
-    .into_bytes()
+         \"source_sequence\":{source_sequence}}}"
+    );
+    out
+}
+
+fn split_frame_index_record_escaped(
+    session_id_json: &str,
+    frame: u64,
+    source_sequence: u64,
+    host_monotonic_ns: u64,
+    segment_index: u64,
+    segment_frame: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(160 + session_id_json.len());
+    let _ = writeln!(
+        out,
+        "{{\"frame\":{frame},\"host_monotonic_ns\":{host_monotonic_ns},\
+         \"schema\":\"miro-ego.frame-index.v1\",\"segment_frame\":{segment_frame},\
+         \"segment_index\":{segment_index},\"session_id\":{session_id_json},\
+         \"source_sequence\":{source_sequence}}}"
+    );
+    out
 }
 
 pub fn imu_sample_record(session_id: &str, input: &ImuSampleRecord<'_>) -> Vec<u8> {
-    let session_id = json_string(session_id);
-    let sync_quality = json_string(input.sync_quality);
-    let sync_offset = optional_i64(input.sync_offset_ns);
-    let sync_residual = optional_u64(input.sync_residual_ns);
+    let mut out = Vec::with_capacity(320 + session_id.len() + input.sync_quality.len());
+    let session_id = JsonEscaped(session_id);
+    let sync_quality = JsonEscaped(input.sync_quality);
+    let sync_offset = OptI64(input.sync_offset_ns);
+    let sync_residual = OptU64(input.sync_residual_ns);
     let (ax, ay, az) = input.accelerometer;
     let (gx, gy, gz) = input.gyroscope;
-    format!(
+    let _ = writeln!(
+        out,
         "{{\"device_ticks\":{},\"device_timestamp_raw\":{},\"format\":\"miro-ego.imu.v1\",\
          \"host_monotonic_ns\":{},\"host_read_end_ns\":{},\"host_read_start_ns\":{},\
          \"packet_sequence\":{},\"raw\":{{\"accelerometer\":[{ax},{ay},{az}],\
          \"gyroscope\":[{gx},{gy},{gz}]}},\"sequence\":{},\"session_id\":{session_id},\
          \"sample_index\":{},\"sync\":{{\"offset_ns\":{sync_offset},\"quality\":{sync_quality},\
-         \"residual_ns\":{sync_residual}}}}}\n",
+         \"residual_ns\":{sync_residual}}}}}",
         input.device_ticks,
         input.device_timestamp_raw,
         input.host_monotonic_ns,
@@ -1178,38 +1205,85 @@ pub fn imu_sample_record(session_id: &str, input: &ImuSampleRecord<'_>) -> Vec<u
         input.packet_sequence,
         input.sequence,
         input.sample_index,
-    )
-    .into_bytes()
+    );
+    out
 }
 
-fn optional_i64(value: Option<i64>) -> String {
-    value.map_or_else(|| "null".to_owned(), |number| number.to_string())
+fn imu_sample_record_escaped(session_id_json: &str, input: &ImuSampleRecord<'_>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(320 + session_id_json.len() + input.sync_quality.len());
+    let sync_quality = JsonEscaped(input.sync_quality);
+    let sync_offset = OptI64(input.sync_offset_ns);
+    let sync_residual = OptU64(input.sync_residual_ns);
+    let (ax, ay, az) = input.accelerometer;
+    let (gx, gy, gz) = input.gyroscope;
+    let _ = writeln!(
+        out,
+        "{{\"device_ticks\":{},\"device_timestamp_raw\":{},\"format\":\"miro-ego.imu.v1\",\
+         \"host_monotonic_ns\":{},\"host_read_end_ns\":{},\"host_read_start_ns\":{},\
+         \"packet_sequence\":{},\"raw\":{{\"accelerometer\":[{ax},{ay},{az}],\
+         \"gyroscope\":[{gx},{gy},{gz}]}},\"sequence\":{},\"session_id\":{session_id_json},\
+         \"sample_index\":{},\"sync\":{{\"offset_ns\":{sync_offset},\"quality\":{sync_quality},\
+         \"residual_ns\":{sync_residual}}}}}",
+        input.device_ticks,
+        input.device_timestamp_raw,
+        input.host_monotonic_ns,
+        input.host_read_end_ns,
+        input.host_read_start_ns,
+        input.packet_sequence,
+        input.sequence,
+        input.sample_index,
+    );
+    out
 }
 
-fn optional_u64(value: Option<u64>) -> String {
-    value.map_or_else(|| "null".to_owned(), |number| number.to_string())
+struct OptI64(Option<i64>);
+
+impl std::fmt::Display for OptI64 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(v) => write!(f, "{v}"),
+            None => f.write_str("null"),
+        }
+    }
+}
+
+struct OptU64(Option<u64>);
+
+impl std::fmt::Display for OptU64 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(v) => write!(f, "{v}"),
+            None => f.write_str("null"),
+        }
+    }
+}
+
+struct JsonEscaped<'a>(&'a str);
+
+impl std::fmt::Display for JsonEscaped<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"")?;
+        for character in self.0.chars() {
+            match character {
+                '"' => f.write_str("\\\"")?,
+                '\\' => f.write_str("\\\\")?,
+                '\u{08}' => f.write_str("\\b")?,
+                '\u{0c}' => f.write_str("\\f")?,
+                '\n' => f.write_str("\\n")?,
+                '\r' => f.write_str("\\r")?,
+                '\t' => f.write_str("\\t")?,
+                character if character < '\u{20}' => {
+                    write!(f, "\\u{:04x}", character as u32)?;
+                }
+                character => write!(f, "{character}")?,
+            }
+        }
+        f.write_str("\"")
+    }
 }
 
 fn json_string(value: &str) -> String {
-    let mut result = String::with_capacity(value.len() + 2);
-    result.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => result.push_str("\\\""),
-            '\\' => result.push_str("\\\\"),
-            '\u{08}' => result.push_str("\\b"),
-            '\u{0c}' => result.push_str("\\f"),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
-            character if character < '\u{20}' => {
-                result.push_str(&format!("\\u{:04x}", character as u32));
-            }
-            character => result.push(character),
-        }
-    }
-    result.push('"');
-    result
+    format!("{}", JsonEscaped(value))
 }
 
 #[cfg(test)]
@@ -1725,7 +1799,7 @@ mod tests {
             },
         )
         .unwrap();
-        sink.imu.write(b"imu\n").unwrap();
+        sink.imu.write(b"imu\n".to_vec()).unwrap();
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         sink.write_split_frame_index(0, 0, 123, 0, 0).unwrap();
         let pending = sink.snapshot();
@@ -1751,7 +1825,7 @@ mod tests {
             |_, _| Err(std::io::Error::other("injected disk error")),
         )
         .unwrap();
-        writer.write(b"frame\n").unwrap();
+        writer.write(b"frame\n".to_vec()).unwrap();
         let error = writer.flush_and_close().unwrap_err();
         assert!(error.message.contains("injected disk error"));
         assert_eq!(
@@ -1786,10 +1860,10 @@ mod tests {
         )
         .unwrap();
         writer
-            .write(&vec![b'x'; super::INDEX_PENDING_BYTES])
+            .write(vec![b'x'; super::INDEX_PENDING_BYTES])
             .unwrap();
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let rejected = writer.write(b"extra");
+        let rejected = writer.write(b"extra".to_vec());
         release_tx.send(()).unwrap();
         assert!(rejected.unwrap_err().message.contains("backlog exhausted"));
         writer.close();
@@ -1813,6 +1887,7 @@ mod tests {
         let imu = super::ArtifactWriter::create(&root, "imu.samples", "imu.ndjson").unwrap();
         let mut sink = RecordingSink {
             session_id: "session".to_owned(),
+            session_id_json: super::json_string("session"),
             frames,
             imu,
             bytes_written: 0,
@@ -1820,8 +1895,8 @@ mod tests {
             imu_samples_written: 0,
             closed: false,
         };
-        sink.frames.write(b"frame\n").unwrap();
-        sink.imu.write(b"imu\n").unwrap();
+        sink.frames.write(b"frame\n".to_vec()).unwrap();
+        sink.imu.write(b"imu\n".to_vec()).unwrap();
         let err = sink.flush_and_close().unwrap_err();
         assert!(err.message.contains("frames failed"));
         assert!(sink.closed);
@@ -1859,5 +1934,46 @@ mod tests {
         let prefixed = [0x00, 0x11, 0xff, 0xd8, 0xaa, 0xbb, 0xff, 0xd9, 0x00];
         assert_eq!(super::jpeg_payload_bounds(&prefixed).unwrap(), (2, 8));
         assert_eq!(jpeg_payload(&prefixed).unwrap(), &prefixed[2..8]);
+    }
+
+    #[test]
+    fn escaped_ndjson_records_match_direct_format_and_compute_exact_sha256() {
+        use sha2::{Digest, Sha256};
+
+        let root = temp_root("escaped-sha");
+        let special_id = "sess\"1\\line\n\t\x01";
+        let mut sink = RecordingSink::create(&root, special_id).unwrap();
+        sink.write_split_frame_index(1, 2, 3000, 0, 1).unwrap();
+        let sample = ImuSampleRecord {
+            sequence: 7,
+            packet_sequence: 8,
+            sample_index: 0,
+            device_timestamp_raw: 10,
+            device_ticks: 20,
+            host_read_start_ns: 30,
+            host_read_end_ns: 40,
+            host_monotonic_ns: 35,
+            accelerometer: (-1, 2, -3),
+            gyroscope: (4, -5, 6),
+            sync_offset_ns: Some(-42),
+            sync_residual_ns: None,
+            sync_quality: "ok\"\\tag",
+        };
+        sink.write_imu_sample_record(&sample).unwrap();
+        let snapshot = sink.flush_and_close().unwrap();
+
+        let frames_disk = fs::read(root.join("frames.ndjson")).unwrap();
+        let imu_disk = fs::read(root.join("imu.ndjson")).unwrap();
+        assert_eq!(
+            frames_disk,
+            split_frame_index_record(special_id, 1, 2, 3000, 0, 1)
+        );
+        assert_eq!(imu_disk, imu_sample_record(special_id, &sample));
+
+        let expected_frames_sha = format!("{:x}", Sha256::digest(&frames_disk));
+        let expected_imu_sha = format!("{:x}", Sha256::digest(&imu_disk));
+        assert_eq!(snapshot.artifacts[0].sha256, expected_frames_sha);
+        assert_eq!(snapshot.artifacts[1].sha256, expected_imu_sha);
+        fs::remove_dir_all(root).unwrap();
     }
 }

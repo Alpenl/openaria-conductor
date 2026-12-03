@@ -12,6 +12,20 @@
 #include <string.h>
 #include <unistd.h>
 
+static int bbuf_reserve_exact(miro_ego_bbuf_t *b, size_t need)
+{
+    if (need <= b->cap) {
+        return 0;
+    }
+    uint8_t *p = realloc(b->data, need);
+    if (p == NULL) {
+        return -1;
+    }
+    b->data = p;
+    b->cap = need;
+    return 0;
+}
+
 static int bbuf_reserve(miro_ego_bbuf_t *b, size_t extra)
 {
     if (extra > SIZE_MAX - b->len) {
@@ -280,6 +294,9 @@ int miro_ego_h265_has_idr(const unsigned char *data, size_t length)
 
 static int save_ps(uint8_t **dst, size_t *dst_len, const uint8_t *src, size_t len)
 {
+    if (len > UINT16_MAX) {
+        return -1;
+    }
     if (*dst != NULL || len == 0u) {
         return 0;
     }
@@ -293,22 +310,30 @@ static int save_ps(uint8_t **dst, size_t *dst_len, const uint8_t *src, size_t le
     return 0;
 }
 
-int miro_ego_annexb_to_avcc(int hevc, const uint8_t *in, size_t in_len,
-                            miro_ego_video_ps_t *ps, miro_ego_bbuf_t *avcc_out,
-                            int *out_is_idr)
+int miro_ego_annexb_append_avcc(int hevc, const uint8_t *in, size_t in_len,
+                                miro_ego_video_ps_t *ps, miro_ego_bbuf_t *avcc_out,
+                                int *out_is_idr, size_t *out_written_len)
 {
     if (in == NULL || avcc_out == NULL) {
         return -1;
     }
-    avcc_out->len = 0u;
+    const size_t start_len = avcc_out->len;
     if (out_is_idr != NULL) {
         *out_is_idr = 0;
+    }
+    if (out_written_len != NULL) {
+        *out_written_len = 0u;
     }
 
     size_t pos = 0u;
     size_t sc = 0u;
     if (!find_annexb_start_code(in, in_len, 0u, &pos, &sc)) {
         return 0;
+    }
+    /* Pre-reserve once for the typical AVCC size (<= in_len + small start-code delta)
+     * to avoid repeated reallocs across multi-NAL packets. */
+    if (in_len <= SIZE_MAX - 16u && bbuf_reserve(avcc_out, in_len + 16u) != 0) {
+        return -1;
     }
     for (;;) {
         size_t hdr = pos + sc;
@@ -326,10 +351,12 @@ int miro_ego_annexb_to_avcc(int hevc, const uint8_t *in, size_t in_len,
                 uint8_t nt = (uint8_t)(in[hdr] & 0x1fu);
                 if (nt == 7u && ps != NULL) {
                     if (save_ps(&ps->sps, &ps->sps_len, in + hdr, nal_len) != 0) {
+                        avcc_out->len = start_len;
                         return -1;
                     }
                 } else if (nt == 8u && ps != NULL) {
                     if (save_ps(&ps->pps, &ps->pps_len, in + hdr, nal_len) != 0) {
+                        avcc_out->len = start_len;
                         return -1;
                     }
                 } else if (nt != 7u && nt != 8u) {
@@ -339,6 +366,7 @@ int miro_ego_annexb_to_avcc(int hevc, const uint8_t *in, size_t in_len,
                     if (nal_len > UINT32_MAX ||
                         bbuf_u32(avcc_out, (uint32_t)nal_len) != 0 ||
                         bbuf_bytes(avcc_out, in + hdr, nal_len) != 0) {
+                        avcc_out->len = start_len;
                         return -1;
                     }
                 }
@@ -346,14 +374,17 @@ int miro_ego_annexb_to_avcc(int hevc, const uint8_t *in, size_t in_len,
                 uint8_t nt = (uint8_t)((in[hdr] >> 1) & 0x3fu);
                 if (nt == 32u && ps != NULL) {
                     if (save_ps(&ps->vps, &ps->vps_len, in + hdr, nal_len) != 0) {
+                        avcc_out->len = start_len;
                         return -1;
                     }
                 } else if (nt == 33u && ps != NULL) {
                     if (save_ps(&ps->sps, &ps->sps_len, in + hdr, nal_len) != 0) {
+                        avcc_out->len = start_len;
                         return -1;
                     }
                 } else if (nt == 34u && ps != NULL) {
                     if (save_ps(&ps->pps, &ps->pps_len, in + hdr, nal_len) != 0) {
+                        avcc_out->len = start_len;
                         return -1;
                     }
                 } else if (nt != 32u && nt != 33u && nt != 34u) {
@@ -364,6 +395,7 @@ int miro_ego_annexb_to_avcc(int hevc, const uint8_t *in, size_t in_len,
                     if (nal_len > UINT32_MAX ||
                         bbuf_u32(avcc_out, (uint32_t)nal_len) != 0 ||
                         bbuf_bytes(avcc_out, in + hdr, nal_len) != 0) {
+                        avcc_out->len = start_len;
                         return -1;
                     }
                 }
@@ -375,7 +407,21 @@ int miro_ego_annexb_to_avcc(int hevc, const uint8_t *in, size_t in_len,
         pos = next_pos;
         sc = next_sc;
     }
+    if (out_written_len != NULL) {
+        *out_written_len = avcc_out->len - start_len;
+    }
     return 0;
+}
+
+int miro_ego_annexb_to_avcc(int hevc, const uint8_t *in, size_t in_len,
+                            miro_ego_video_ps_t *ps, miro_ego_bbuf_t *avcc_out,
+                            int *out_is_idr)
+{
+    if (avcc_out == NULL) {
+        return -1;
+    }
+    avcc_out->len = 0u;
+    return miro_ego_annexb_append_avcc(hevc, in, in_len, ps, avcc_out, out_is_idr, NULL);
 }
 
 static size_t rbsp_strip_emulation(const uint8_t *in, size_t in_len,
@@ -418,6 +464,10 @@ static void write_avc1_sample_entry(miro_ego_bbuf_t *b, int vw, int vh,
     size_t sps_len = (ps->sps != NULL && ps->sps_len >= 4u) ? ps->sps_len : sizeof(fallback_sps);
     const uint8_t *pps = (ps->pps != NULL && ps->pps_len >= 1u) ? ps->pps : fallback_pps;
     size_t pps_len = (ps->pps != NULL && ps->pps_len >= 1u) ? ps->pps_len : sizeof(fallback_pps);
+    if (sps_len > UINT16_MAX || pps_len > UINT16_MAX) {
+        *err = 1;
+        return;
+    }
 
     size_t avc1 = box_begin(b, "avc1", err);
     if (bbuf_zeros(b, 6u) != 0 || bbuf_u16(b, 1u) != 0 || bbuf_zeros(b, 16u) != 0 ||
@@ -513,6 +563,10 @@ static void write_hvc1_sample_entry(miro_ego_bbuf_t *b, int vw, int vh,
         if (arrays[a].data == NULL || arrays[a].len == 0u) {
             continue;
         }
+        if (arrays[a].len > UINT16_MAX) {
+            *err = 1;
+            return;
+        }
         if (bbuf_u8(b, (uint8_t)(0x80u | arrays[a].nal_type)) != 0 ||
             bbuf_u16(b, 1u) != 0 ||
             bbuf_u16(b, (uint16_t)arrays[a].len) != 0 ||
@@ -529,7 +583,11 @@ static void write_hvc1_sample_entry(miro_ego_bbuf_t *b, int vw, int vh,
 int miro_ego_fmp4_init(miro_ego_fmp4_t *mx, int fd, int hevc, int has_audio,
                        int eye_width, int height, uint32_t timescale)
 {
-    if (mx == NULL || fd < 0 || eye_width <= 0 || height <= 0 || timescale == 0u) {
+    if (mx == NULL || fd < 0 ||
+        eye_width <= 0 || eye_width > UINT16_MAX ||
+        height <= 0 || height > UINT16_MAX ||
+        timescale == 0u ||
+        (has_audio && timescale != 48000u)) {
         return -1;
     }
     memset(mx, 0, sizeof(*mx));
@@ -549,7 +607,8 @@ int miro_ego_fmp4_init(miro_ego_fmp4_t *mx, int fd, int hevc, int has_audio,
 int miro_ego_fmp4_build_header(miro_ego_fmp4_t *mx, const miro_ego_video_ps_t ps[2],
                                miro_ego_bbuf_t *out_hdr, int include_mehd)
 {
-    if (mx == NULL || mx->fd < 0 || ps == NULL || out_hdr == NULL) {
+    if (mx == NULL || mx->fd < 0 || ps == NULL || out_hdr == NULL ||
+        (mx->has_audio && mx->timescale != 48000u)) {
         return -1;
     }
     miro_ego_bbuf_t b = {0};
@@ -759,6 +818,33 @@ int miro_ego_fmp4_write_header(miro_ego_fmp4_t *mx, const miro_ego_video_ps_t ps
     return rc;
 }
 
+int miro_ego_fmp4_record_sample(miro_ego_fmp4_t *mx, int track_idx, uint32_t duration,
+                                uint32_t size, uint32_t flags)
+{
+    if (mx == NULL || track_idx < 0 || track_idx >= mx->num_tracks) {
+        return -1;
+    }
+    miro_ego_fmp4_track_t *tr = &mx->tracks[track_idx];
+    if (tr->n_samples == tr->cap_samples) {
+        size_t ncap = tr->cap_samples ? tr->cap_samples * 2u : 256u;
+        if (ncap > SIZE_MAX / sizeof(*tr->samples)) {
+            return -1;
+        }
+        miro_ego_fmp4_sample_t *p = realloc(tr->samples, ncap * sizeof(*p));
+        if (p == NULL) {
+            return -1;
+        }
+        tr->samples = p;
+        tr->cap_samples = ncap;
+    }
+    tr->samples[tr->n_samples++] = (miro_ego_fmp4_sample_t){
+        .duration = duration,
+        .size = size,
+        .flags = flags,
+    };
+    return 0;
+}
+
 int miro_ego_fmp4_push_sample(miro_ego_fmp4_t *mx, int track_idx, uint32_t duration,
                               const uint8_t *data, uint32_t size, uint32_t flags)
 {
@@ -767,23 +853,184 @@ int miro_ego_fmp4_push_sample(miro_ego_fmp4_t *mx, int track_idx, uint32_t durat
         return -1;
     }
     miro_ego_fmp4_track_t *tr = &mx->tracks[track_idx];
-    if (tr->n_samples == tr->cap_samples) {
-        size_t ncap = tr->cap_samples ? tr->cap_samples * 2u : 256u;
-        miro_ego_fmp4_sample_t *p = realloc(tr->samples, ncap * sizeof(*p));
-        if (p == NULL) {
-            return -1;
-        }
-        tr->samples = p;
-        tr->cap_samples = ncap;
-    }
+    const size_t prev_len = tr->payload.len;
     if (bbuf_bytes(&tr->payload, data, size) != 0) {
         return -1;
     }
-    tr->samples[tr->n_samples++] = (miro_ego_fmp4_sample_t){
-        .duration = duration,
-        .size = size,
-        .flags = flags,
-    };
+    if (miro_ego_fmp4_record_sample(mx, track_idx, duration, size, flags) != 0) {
+        tr->payload.len = prev_len;
+        return -1;
+    }
+    return 0;
+}
+
+static int compute_fragment_layout(const miro_ego_fmp4_t *mx,
+                                   size_t *out_moof_sz,
+                                   uint64_t *out_mdat_sz_64)
+{
+    uint64_t moof_sz_64 = 8ULL + 16ULL;
+    uint64_t mdat_sz_64 = 8ULL;
+    for (int t = 0; t < mx->num_tracks; t += 1) {
+        const size_t s_cnt = mx->tracks[t].n_samples;
+        if ((uint64_t)s_cnt > (uint64_t)INT32_MAX / 12ULL) {
+            return -1;
+        }
+        const uint64_t track_moof_bytes = 64ULL + 12ULL * (uint64_t)s_cnt;
+        if (track_moof_bytes > (uint64_t)INT32_MAX - moof_sz_64) {
+            return -1;
+        }
+        moof_sz_64 += track_moof_bytes;
+        const uint64_t payload_len = (uint64_t)mx->tracks[t].payload.len;
+        if (payload_len > (uint64_t)INT32_MAX - mdat_sz_64) {
+            return -1;
+        }
+        mdat_sz_64 += payload_len;
+    }
+    /* ISO/IEC 14496-12 §8.8.8.2 defines trun.data_offset as signed int32_t, and
+     * moof + mdat must fit within INT32_MAX and SIZE_MAX without wrapping. */
+    if (moof_sz_64 > (uint64_t)INT32_MAX - mdat_sz_64 ||
+        moof_sz_64 + mdat_sz_64 > (uint64_t)SIZE_MAX) {
+        return -1;
+    }
+    *out_moof_sz = (size_t)moof_sz_64;
+    *out_mdat_sz_64 = mdat_sz_64;
+    return 0;
+}
+
+int miro_ego_fmp4_build_fragment_header(miro_ego_fmp4_t *mx, miro_ego_bbuf_t *out_hdr,
+                                        uint64_t *out_frag_off, uint64_t *out_frag_dur_ticks,
+                                        size_t *out_total_bytes)
+{
+    if (mx == NULL || out_hdr == NULL) {
+        return -1;
+    }
+    out_hdr->len = 0u;
+    if (out_frag_off != NULL) {
+        *out_frag_off = mx->file_pos;
+    }
+    if (out_frag_dur_ticks != NULL) {
+        *out_frag_dur_ticks = 0u;
+    }
+    if (out_total_bytes != NULL) {
+        *out_total_bytes = 0u;
+    }
+    if (mx->tracks[0].n_samples == 0u) {
+        return 0;
+    }
+
+    size_t moof_sz = 0u;
+    uint64_t mdat_sz_64 = 0ULL;
+    if (compute_fragment_layout(mx, &moof_sz, &mdat_sz_64) != 0) {
+        return -1;
+    }
+    const size_t hdr_bytes = moof_sz + 8u;
+    if (bbuf_reserve_exact(out_hdr, hdr_bytes) != 0) {
+        return -1;
+    }
+
+    /* Pre-grow mfra index tables before mutating moof_seq / base_dts so OOM fails atomically. */
+    for (int t = 0; t < 2 && t < mx->num_tracks; t += 1) {
+        miro_ego_fmp4_track_t *tr = &mx->tracks[t];
+        if (tr->n_mfra == tr->cap_mfra) {
+            size_t ncap = tr->cap_mfra ? tr->cap_mfra * 2u : 128u;
+            if (ncap > SIZE_MAX / sizeof(uint64_t)) {
+                return -1;
+            }
+            uint64_t *pt = realloc(tr->mfra_time, ncap * sizeof(uint64_t));
+            if (pt != NULL) {
+                tr->mfra_time = pt;
+            }
+            uint64_t *po = realloc(tr->mfra_moof_off, ncap * sizeof(uint64_t));
+            if (po != NULL) {
+                tr->mfra_moof_off = po;
+            }
+            if (pt == NULL || po == NULL) {
+                return -1;
+            }
+            tr->cap_mfra = ncap;
+        }
+    }
+
+    mx->moof_seq += 1u;
+    uint64_t moof_off = mx->file_pos;
+
+    int err = 0;
+    size_t moof_box = box_begin(out_hdr, "moof", &err);
+    size_t mfhd = box_begin(out_hdr, "mfhd", &err);
+    if (bbuf_u32(out_hdr, 0u) != 0 || bbuf_u32(out_hdr, mx->moof_seq) != 0) {
+        err = 1;
+    }
+    box_end(out_hdr, mfhd, &err);
+
+    size_t mdat_cur = 8u;
+    uint64_t track0_dur = 0u;
+    for (int t = 0; t < mx->num_tracks; t += 1) {
+        miro_ego_fmp4_track_t *tr = &mx->tracks[t];
+        if (t < 2) {
+            tr->mfra_time[tr->n_mfra] = tr->base_dts;
+            tr->mfra_moof_off[tr->n_mfra] = moof_off;
+            tr->n_mfra += 1u;
+        }
+
+        size_t traf = box_begin(out_hdr, "traf", &err);
+        size_t tfhd = box_begin(out_hdr, "tfhd", &err);
+        if (bbuf_u32(out_hdr, 0x020000u) != 0 || bbuf_u32(out_hdr, tr->track_id) != 0) {
+            err = 1;
+        }
+        box_end(out_hdr, tfhd, &err);
+
+        size_t tfdt = box_begin(out_hdr, "tfdt", &err);
+        if (bbuf_u32(out_hdr, 0x01000000u) != 0 || bbuf_u64(out_hdr, tr->base_dts) != 0) {
+            err = 1;
+        }
+        box_end(out_hdr, tfdt, &err);
+
+        size_t trun = box_begin(out_hdr, "trun", &err);
+        if (bbuf_u32(out_hdr, 0x000701u) != 0 ||
+            bbuf_u32(out_hdr, (uint32_t)tr->n_samples) != 0 ||
+            bbuf_u32(out_hdr, (uint32_t)(moof_sz + mdat_cur)) != 0) {
+            err = 1;
+        }
+        uint64_t dur = 0u;
+        for (size_t s = 0u; s < tr->n_samples; s += 1u) {
+            if (bbuf_u32(out_hdr, tr->samples[s].duration) != 0 ||
+                bbuf_u32(out_hdr, tr->samples[s].size) != 0 ||
+                bbuf_u32(out_hdr, tr->samples[s].flags) != 0) {
+                err = 1;
+            }
+            dur += (uint64_t)tr->samples[s].duration;
+        }
+        box_end(out_hdr, trun, &err);
+        box_end(out_hdr, traf, &err);
+
+        if (t == 0) {
+            track0_dur = dur;
+        }
+        tr->base_dts += dur;
+        mdat_cur += tr->payload.len;
+        tr->n_samples = 0u;
+    }
+    box_end(out_hdr, moof_box, &err);
+    if (err != 0 || out_hdr->len != moof_sz) {
+        return -1;
+    }
+
+    if (bbuf_u32(out_hdr, (uint32_t)mdat_sz_64) != 0 ||
+        bbuf_fourcc(out_hdr, "mdat") != 0) {
+        return -1;
+    }
+
+    const size_t total_frag_bytes = moof_sz + (size_t)mdat_sz_64;
+    mx->file_pos += (uint64_t)total_frag_bytes;
+    if (out_frag_off != NULL) {
+        *out_frag_off = moof_off;
+    }
+    if (out_frag_dur_ticks != NULL) {
+        *out_frag_dur_ticks = track0_dur;
+    }
+    if (out_total_bytes != NULL) {
+        *out_total_bytes = total_frag_bytes;
+    }
     return 0;
 }
 
@@ -804,99 +1051,19 @@ int miro_ego_fmp4_build_fragment(miro_ego_fmp4_t *mx, miro_ego_bbuf_t *out_frag,
         return 0;
     }
 
-    mx->moof_seq += 1u;
-    uint64_t moof_off = mx->file_pos;
-    size_t moof_sz = 8u + 16u;
-    uint64_t mdat_sz_64 = 8u;
-    for (int t = 0; t < mx->num_tracks; t += 1) {
-        size_t s_cnt = mx->tracks[t].n_samples;
-        if (s_cnt > (SIZE_MAX - moof_sz) / 12u) {
-            return -1;
-        }
-        moof_sz += 8u + 16u + 20u + 20u + 12u * s_cnt;
-        mdat_sz_64 += (uint64_t)mx->tracks[t].payload.len;
+    size_t moof_sz = 0u;
+    uint64_t mdat_sz_64 = 0ULL;
+    if (compute_fragment_layout(mx, &moof_sz, &mdat_sz_64) != 0) {
+        return -1;
     }
-    if (moof_sz > UINT32_MAX || mdat_sz_64 > UINT32_MAX) {
+    const size_t total_frag_bytes = moof_sz + (size_t)mdat_sz_64;
+    if (bbuf_reserve_exact(out_frag, total_frag_bytes) != 0) {
         return -1;
     }
 
-    int err = 0;
-    size_t moof_box = box_begin(out_frag, "moof", &err);
-    size_t mfhd = box_begin(out_frag, "mfhd", &err);
-    if (bbuf_u32(out_frag, 0u) != 0 || bbuf_u32(out_frag, mx->moof_seq) != 0) {
-        err = 1;
-    }
-    box_end(out_frag, mfhd, &err);
-
-    size_t mdat_cur = 8u;
-    uint64_t track0_dur = 0u;
-    for (int t = 0; t < mx->num_tracks; t += 1) {
-        miro_ego_fmp4_track_t *tr = &mx->tracks[t];
-        if (t < 2) {
-            if (tr->n_mfra == tr->cap_mfra) {
-                size_t ncap = tr->cap_mfra ? tr->cap_mfra * 2u : 128u;
-                uint64_t *pt = realloc(tr->mfra_time, ncap * sizeof(uint64_t));
-                if (pt != NULL) {
-                    tr->mfra_time = pt;
-                }
-                uint64_t *po = realloc(tr->mfra_moof_off, ncap * sizeof(uint64_t));
-                if (po != NULL) {
-                    tr->mfra_moof_off = po;
-                }
-                if (pt == NULL || po == NULL) {
-                    return -1;
-                }
-                tr->cap_mfra = ncap;
-            }
-            tr->mfra_time[tr->n_mfra] = tr->base_dts;
-            tr->mfra_moof_off[tr->n_mfra] = moof_off;
-            tr->n_mfra += 1u;
-        }
-
-        size_t traf = box_begin(out_frag, "traf", &err);
-        size_t tfhd = box_begin(out_frag, "tfhd", &err);
-        if (bbuf_u32(out_frag, 0x020000u) != 0 || bbuf_u32(out_frag, tr->track_id) != 0) {
-            err = 1;
-        }
-        box_end(out_frag, tfhd, &err);
-
-        size_t tfdt = box_begin(out_frag, "tfdt", &err);
-        if (bbuf_u32(out_frag, 0x01000000u) != 0 || bbuf_u64(out_frag, tr->base_dts) != 0) {
-            err = 1;
-        }
-        box_end(out_frag, tfdt, &err);
-
-        size_t trun = box_begin(out_frag, "trun", &err);
-        if (bbuf_u32(out_frag, 0x000701u) != 0 ||
-            bbuf_u32(out_frag, (uint32_t)tr->n_samples) != 0 ||
-            bbuf_u32(out_frag, (uint32_t)(moof_sz + mdat_cur)) != 0) {
-            err = 1;
-        }
-        uint64_t dur = 0u;
-        for (size_t s = 0u; s < tr->n_samples; s += 1u) {
-            if (bbuf_u32(out_frag, tr->samples[s].duration) != 0 ||
-                bbuf_u32(out_frag, tr->samples[s].size) != 0 ||
-                bbuf_u32(out_frag, tr->samples[s].flags) != 0) {
-                err = 1;
-            }
-            dur += (uint64_t)tr->samples[s].duration;
-        }
-        box_end(out_frag, trun, &err);
-        box_end(out_frag, traf, &err);
-
-        if (t == 0) {
-            track0_dur = dur;
-        }
-        tr->base_dts += dur;
-        mdat_cur += tr->payload.len;
-    }
-    box_end(out_frag, moof_box, &err);
-    if (err != 0 || out_frag->len != moof_sz) {
-        return -1;
-    }
-
-    if (bbuf_u32(out_frag, (uint32_t)mdat_sz_64) != 0 ||
-        bbuf_fourcc(out_frag, "mdat") != 0) {
+    size_t built_total = 0u;
+    if (miro_ego_fmp4_build_fragment_header(mx, out_frag, out_frag_off,
+                                            out_frag_dur_ticks, &built_total) != 0) {
         return -1;
     }
     for (int t = 0; t < mx->num_tracks; t += 1) {
@@ -904,18 +1071,9 @@ int miro_ego_fmp4_build_fragment(miro_ego_fmp4_t *mx, miro_ego_bbuf_t *out_frag,
                        mx->tracks[t].payload.len) != 0) {
             return -1;
         }
-        mx->tracks[t].n_samples = 0u;
         mx->tracks[t].payload.len = 0u;
     }
-
-    mx->file_pos += (uint64_t)out_frag->len;
-    if (out_frag_off != NULL) {
-        *out_frag_off = moof_off;
-    }
-    if (out_frag_dur_ticks != NULL) {
-        *out_frag_dur_ticks = track0_dur;
-    }
-    return 0;
+    return (out_frag->len == built_total) ? 0 : -1;
 }
 
 int miro_ego_fmp4_build_mfra(const miro_ego_fmp4_t *mx, miro_ego_bbuf_t *out_mfra)

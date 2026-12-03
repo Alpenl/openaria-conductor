@@ -3,6 +3,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -49,6 +50,8 @@ static void test_binary_layout_offsets(void)
     assert(offsetof(miro_ego_shm_header_t, write_idx) == 64u);
     assert(offsetof(miro_ego_shm_header_t, read_idx) == 128u);
     assert(offsetof(miro_ego_shm_header_t, dropped_frames) == 192u);
+    assert(offsetof(miro_ego_shm_header_t, consumer_waiting) == 256u);
+    assert(offsetof(miro_ego_shm_header_t, producer_waiting) == 320u);
 
     assert(sizeof(miro_ego_shm_slot_t) == 64u);
     assert(offsetof(miro_ego_shm_slot_t, frame_seq) == 0u);
@@ -495,6 +498,95 @@ static void test_reset_for_next_session_and_wake_fd(void)
     close_fds(shm_fd, kick_fd, done_fd);
 }
 
+typedef struct {
+    int fd;
+    atomic_int stop;
+} spurious_kick_args_t;
+
+static void *spurious_kicker_thread(void *arg)
+{
+    spurious_kick_args_t *a = (spurious_kick_args_t *)arg;
+    const uint64_t one = 1ULL;
+    struct timespec req = {.tv_sec = 0, .tv_nsec = 4000000L};
+    while (atomic_load(&a->stop) == 0) {
+        ssize_t n = write(a->fd, &one, sizeof(one));
+        (void)n;
+        nanosleep(&req, NULL);
+    }
+    return NULL;
+}
+
+static int eventfd_is_readable(int fd)
+{
+    struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
+    return poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0;
+}
+
+static void test_monotonic_deadline_and_waiting_flags(void)
+{
+    int shm_fd, kick_fd, done_fd;
+    make_fds(&shm_fd, &kick_fd, &done_fd, EFD_NONBLOCK);
+
+    miro_ego_shm_ring_t prod, cons;
+    char err[128] = {0};
+    assert(miro_ego_shm_ring_init_fd(&prod, shm_fd, kick_fd, done_fd,
+                                     4u, 256u, err, sizeof(err)) == 0);
+    assert(miro_ego_shm_ring_attach(&cons, shm_fd, kick_fd, done_fd, err, sizeof(err)) == 0);
+
+    /* CAP-14: Pushing when consumer is not parked does NOT signal kick_fd;
+     * releasing when producer is not parked does NOT signal done_fd. */
+    uint8_t msg[32] = {0x77};
+    for (uint64_t i = 0; i < 4u; i += 1u) {
+        assert(miro_ego_shm_ring_push(&prod, msg, sizeof(msg), i, i, 0u, 100) == MIRO_EGO_SHM_OK);
+    }
+    assert(!eventfd_is_readable(kick_fd));
+
+    miro_ego_shm_frame_t frame;
+    for (uint64_t i = 0; i < 4u; i += 1u) {
+        assert(miro_ego_shm_ring_receive(&cons, &frame, 100) == MIRO_EGO_SHM_OK);
+        assert(miro_ego_shm_ring_release(&cons) == MIRO_EGO_SHM_OK);
+    }
+    assert(!eventfd_is_readable(done_fd));
+
+    /* CAP-06: Spurious continuous kick_fd wakeups while ring is empty must NOT extend
+     * receive timeout past its monotonic deadline. */
+    spurious_kick_args_t kargs = {.fd = kick_fd, .stop = 0};
+    pthread_t kt;
+    assert(pthread_create(&kt, NULL, spurious_kicker_thread, &kargs) == 0);
+    uint64_t t0 = now_ns();
+    assert(miro_ego_shm_ring_receive(&cons, &frame, 40) == MIRO_EGO_SHM_TIMEOUT);
+    uint64_t elapsed_ms = (now_ns() - t0) / 1000000ULL;
+    atomic_store(&kargs.stop, 1);
+    pthread_join(kt, NULL);
+    assert(elapsed_ms >= 30ULL && elapsed_ms < 250ULL);
+
+    /* CAP-06: Same for push when ring is full under continuous spurious done_fd wakeups. */
+    for (uint64_t i = 0; i < 4u; i += 1u) {
+        assert(miro_ego_shm_ring_push(&prod, msg, sizeof(msg), i, i, 0u, 0) == MIRO_EGO_SHM_OK);
+    }
+    spurious_kick_args_t dargs = {.fd = done_fd, .stop = 0};
+    pthread_t dt;
+    assert(pthread_create(&dt, NULL, spurious_kicker_thread, &dargs) == 0);
+    t0 = now_ns();
+    assert(miro_ego_shm_ring_push(&prod, msg, sizeof(msg), 99u, 99u, 0u, 40) ==
+           MIRO_EGO_SHM_TIMEOUT);
+    elapsed_ms = (now_ns() - t0) / 1000000ULL;
+    atomic_store(&dargs.stop, 1);
+    pthread_join(dt, NULL);
+    assert(elapsed_ms >= 30ULL && elapsed_ms < 250ULL);
+    assert(miro_ego_shm_ring_dropped(&cons) == 1u);
+
+    /* Non-blocking receive (timeout_ms == 0) returns TIMEOUT immediately even with stale kick_fd. */
+    const uint64_t one = 1ULL;
+    assert(miro_ego_shm_ring_reset(&cons) == MIRO_EGO_SHM_OK);
+    assert(write(kick_fd, &one, sizeof(one)) == (ssize_t)sizeof(one));
+    assert(miro_ego_shm_ring_receive(&cons, &frame, 0) == MIRO_EGO_SHM_TIMEOUT);
+
+    miro_ego_shm_ring_detach(&cons);
+    miro_ego_shm_ring_detach(&prod);
+    close_fds(shm_fd, kick_fd, done_fd);
+}
+
 int main(void)
 {
     test_binary_layout_offsets();
@@ -504,7 +596,8 @@ int main(void)
     test_bounds_and_corruption_rejection();
     test_sync_bundle_roundtrip_and_bounds();
     test_reset_for_next_session_and_wake_fd();
+    test_monotonic_deadline_and_waiting_flags();
     test_throughput_benchmark();
-    printf("test_shm_ring: PASS (layout + wraparound + backpressure + EOF drain + bounds + reset + bench)\n");
+    printf("test_shm_ring: PASS (layout + wraparound + backpressure + EOF drain + bounds + reset + deadline/waiting + bench)\n");
     return 0;
 }
