@@ -163,24 +163,23 @@ fn write_storage_events_direct(
     }
     let mut durable = !volume.is_volume_released();
     let mut first_err: Option<ApiError> = None;
-    for ev in events {
-        match audit.record(ev) {
-            Ok(AuditWriteTarget::Disk) => {}
-            Ok(AuditWriteTarget::MemoryFallback) => {
-                durable = false;
-            }
-            Ok(AuditWriteTarget::Unavailable) => {
-                durable = false;
-                if first_err.is_none() {
-                    first_err = Some(ApiError::audit_unavailable());
-                }
-            }
-            Err(err) => {
-                durable = false;
-                if first_err.is_none() {
-                    first_err = Some(map_storage_error(err));
-                }
-            }
+    let write_res = if events.len() == 1 {
+        audit.record(&events[0])
+    } else {
+        audit.record_batch(events)
+    };
+    match write_res {
+        Ok(AuditWriteTarget::Disk) => {}
+        Ok(AuditWriteTarget::MemoryFallback) => {
+            durable = false;
+        }
+        Ok(AuditWriteTarget::Unavailable) => {
+            durable = false;
+            first_err = Some(ApiError::audit_unavailable());
+        }
+        Err(err) => {
+            durable = false;
+            first_err = Some(map_storage_error(err));
         }
     }
     last_write_durable.store(durable, Ordering::Release);
@@ -2251,7 +2250,7 @@ impl GatewayBackend for ProductionGatewayBackend {
                     };
                     return Err(ApiError::session_not_verified(reason));
                 }
-                let mut verified = open_verified_artifact_checked_with_volume(
+                let verified = open_verified_artifact_checked_with_volume(
                     &recordings_root,
                     &indexed.relative_dir,
                     &aid,
@@ -2267,16 +2266,11 @@ impl GatewayBackend for ProductionGatewayBackend {
                     } => ApiError::session_not_verified("stale"),
                     other => map_storage_error(other),
                 })?;
-                let lease = verified.take_lease();
-                let cloned_file = verified.file().try_clone().map_err(|err| {
-                    ApiError::provider_failure(format!("clone verified artifact descriptor: {err}"))
-                })?;
-                let mut repr = OpenRepresentation::from_file(
-                    verified.descriptor.media_type.clone(),
-                    verified.descriptor.etag(),
-                    cloned_file,
-                    verified.descriptor.bytes,
-                );
+                let media_type = verified.descriptor.media_type.clone();
+                let etag = verified.descriptor.etag();
+                let bytes = verified.descriptor.bytes;
+                let (file, lease) = verified.into_file();
+                let mut repr = OpenRepresentation::from_file(media_type, etag, file, bytes);
                 if let Some(l) = lease {
                     repr = repr.with_lease_guard(l);
                 }

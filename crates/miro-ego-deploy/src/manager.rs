@@ -10,7 +10,7 @@ use crate::bundle::{
     copy_and_verify_into_staging_direct, validate_commit_sha, verify_bundle_dir,
     verify_bundle_manifest,
 };
-use crate::ota::sweep_stale_ota_staging_dirs;
+use crate::ota::sweep_stale_ota_staging_dirs_except;
 use crate::{
     DeployError, DeployResult, FIRMWARE_STATUS_SCHEMA, FirmwareManager, ReleaseInfo, UpdateStage,
 };
@@ -1262,7 +1262,7 @@ impl ReleaseManager {
         locks: &mut HeldDeployLocks,
     ) -> DeployResult<DeploymentStatus> {
         self.ensure_layout()?;
-        let _ = self.recover_locked()?;
+        let _ = self.recover_locked_preserving(Some(&verified.root))?;
 
         if self.enforce_pinned_key_in_customer_profile
             && crate::bundle::is_using_default_dev_signing_key()
@@ -1626,6 +1626,13 @@ impl ReleaseManager {
     }
 
     fn recover_locked(&self) -> DeployResult<DeploymentStatus> {
+        self.recover_locked_preserving(None)
+    }
+
+    fn recover_locked_preserving(
+        &self,
+        preserve_ota_path: Option<&Path>,
+    ) -> DeployResult<DeploymentStatus> {
         self.ensure_service_ownership_if_root()?;
         let mut assets_restored = false;
         if let Some(tx) = self.read_transaction()? {
@@ -1778,13 +1785,14 @@ impl ReleaseManager {
             }
         }
 
-        // Sweep any stale `.ota-*` directories left by killed/crashed OTA workers (`DEP-09`).
-        sweep_stale_ota_staging_dirs(&self.paths.deploy_state_root);
+        // Sweep any stale `.ota-*` directories left by killed/crashed OTA workers (`DEP-09`),
+        // preserving the active OTA bundle directory when called during `install_verified_with_locks`.
+        sweep_stale_ota_staging_dirs_except(&self.paths.deploy_state_root, preserve_ota_path);
         let data_updates = self.paths.system_root.join("data/updates");
         if self.paths.system_root != Path::new("/")
             || crate::ota::verify_updates_root_mounted(&data_updates).is_ok()
         {
-            sweep_stale_ota_staging_dirs(&data_updates);
+            sweep_stale_ota_staging_dirs_except(&data_updates, preserve_ota_path);
         }
 
         self.sync_public_firmware_status(None);

@@ -384,11 +384,14 @@ pub async fn bind_daemon(options: DaemonServeOptions) -> Result<BoundDaemon, Str
     );
 
     let vol_for_audit = Arc::clone(&volume);
-    let audit = Arc::new(AuditLogger::new(
-        volume_paths.clone(),
-        AuditConfig::default(),
-        Arc::new(move || vol_for_audit.is_mounted_and_writable()),
-    ));
+    let audit = Arc::new(
+        AuditLogger::new(
+            volume_paths.clone(),
+            AuditConfig::default(),
+            Arc::new(move || vol_for_audit.is_mounted_and_writable()),
+        )
+        .with_volume(&volume),
+    );
 
     let mjpeg_hub = Arc::new(MjpegPreviewHub::new(
         options.device_config.camera.fps.clamp(1, 30),

@@ -990,6 +990,13 @@ impl Drop for StagingCleanupGuard {
 /// Remove any stale `.ota-*` temporary staging directories left under `root` by an interrupted or
 /// killed OTA worker. Safe to call only while holding `deployment.lock` exclusively.
 pub fn sweep_stale_ota_staging_dirs(root: &Path) {
+    sweep_stale_ota_staging_dirs_except(root, None);
+}
+
+/// Remove stale `.ota-*` temporary staging directories under `root`, preserving any directory
+/// that equals or contains `preserve_path` (such as an active in-flight OTA bundle being
+/// installed under `deployment.lock`).
+pub(crate) fn sweep_stale_ota_staging_dirs_except(root: &Path, preserve_path: Option<&Path>) {
     let Ok(meta) = fs::symlink_metadata(root) else {
         return;
     };
@@ -999,18 +1006,32 @@ pub fn sweep_stale_ota_staging_dirs(root: &Path) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
+    let canonical_preserve = preserve_path.and_then(|p| fs::canonicalize(p).ok());
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name();
         if !name.as_bytes().starts_with(b".ota-") {
             continue;
         }
         let path = entry.path();
-        if fs::symlink_metadata(&path)
+        if !fs::symlink_metadata(&path)
             .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
             .unwrap_or(false)
         {
-            let _ = fs::remove_dir_all(&path);
+            continue;
         }
+        if let Some(preserve) = preserve_path {
+            if preserve == path || preserve.starts_with(&path) {
+                continue;
+            }
+        }
+        if let (Some(canon_preserve), Ok(canon_path)) =
+            (canonical_preserve.as_ref(), fs::canonicalize(&path))
+        {
+            if canon_preserve == &canon_path || canon_preserve.starts_with(&canon_path) {
+                continue;
+            }
+        }
+        let _ = fs::remove_dir_all(&path);
     }
 }
 
@@ -2802,12 +2823,19 @@ mod tests {
         let big_path = write_tar("big.tar", &big_tar);
         assert!(extract_bundle_archive_safe(&big_path, &root.join("out-big")).is_err());
 
-        // 6. Stale `.ota-*` sweep removes `.ota-*` dirs while preserving regular release bundles.
+        // 6. Stale `.ota-*` sweep removes `.ota-*` dirs while preserving regular release bundles
+        // and any active `.ota-*` extraction tree passed via `preserve_path`.
         let updates = root.join("sweep");
         fs::create_dir_all(updates.join(".ota-stale-123")).unwrap();
+        let active_bundle = updates.join(".ota-active-456").join("bundle");
+        fs::create_dir_all(&active_bundle).unwrap();
         fs::create_dir_all(updates.join("release-v1")).unwrap();
-        sweep_stale_ota_staging_dirs(&updates);
+        sweep_stale_ota_staging_dirs_except(&updates, Some(&active_bundle));
         assert!(!updates.join(".ota-stale-123").exists());
+        assert!(active_bundle.is_dir());
+        assert!(updates.join("release-v1").is_dir());
+        sweep_stale_ota_staging_dirs(&updates);
+        assert!(!updates.join(".ota-active-456").exists());
         assert!(updates.join("release-v1").is_dir());
 
         // 7. Same-device mount check fails closed (`DEP-09`).

@@ -1885,6 +1885,10 @@ async fn network_observed_mapping_avahi_config_and_active_capture_lock_blocks_sc
     )
     .expect("build_network_controller_config from customer device.json");
     assert_eq!(ctrl_cfg.device_id, cust_cfg.device.device_id);
+    assert_eq!(
+        ctrl_cfg.device_label.as_deref(),
+        Some(cust_cfg.device.device_label.as_str())
+    );
     assert_eq!(ctrl_cfg.mdns_port, 8443);
     assert_eq!(ctrl_cfg.mdns_scheme, MdnsScheme::Https);
     assert_eq!(

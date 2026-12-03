@@ -1051,12 +1051,25 @@ class FactoryRecoveryTests(unittest.TestCase):
         )
 
         recover_svc = (deploy_dir / "miro-ego-recover.service").read_text(encoding="utf-8")
-        self.assertNotIn("ProtectSystem=strict", recover_svc)
-        self.assertNotIn("ProtectHome=yes", recover_svc)
-        self.assertNotIn("NoNewPrivileges=yes", recover_svc)
-        self.assertNotIn("CapabilityBoundingSet=", recover_svc)
-        self.assertIn("AF_NETLINK", recover_svc)
-        self.assertIn("ExecStart=/usr/local/sbin/miro-ego-recover", recover_svc)
+        for line in (
+            "NoNewPrivileges=yes",
+            "PrivateDevices=yes",
+            "PrivateTmp=yes",
+            "ProtectHome=yes",
+            "ProtectSystem=strict",
+            "ReadWritePaths=/opt/miro-ego",
+            "ReadWritePaths=/var/lib/miro-ego",
+            "ReadWritePaths=/var/lib/miro-ego-deploy",
+            "ReadWritePaths=-/data/updates",
+            "RestrictSUIDSGID=yes",
+            (
+                "CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER "
+                "CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FSETID"
+            ),
+            "AF_NETLINK",
+            "ExecStart=/usr/local/sbin/miro-ego-recover",
+        ):
+            self.assertIn(line, recover_svc)
 
         recover_script = deploy_dir / "miro-ego-recover"
         self.assertTrue(recover_script.is_file())
@@ -1569,19 +1582,55 @@ exit 0
         deploy_dir = repo_root / "deploy" / "miro-ego"
 
         deploy_svc = (deploy_dir / "miro-ego-deploy.service").read_text(encoding="utf-8")
-        self.assertNotIn("ProtectSystem=strict", deploy_svc)
-        self.assertNotIn("ProtectHome=yes", deploy_svc)
-        self.assertNotIn("ReadWritePaths=-", deploy_svc)
         for line in (
+            (
+                "After=local-fs.target systemd-tmpfiles-setup.service "
+                "miro-ego-recover.service miro-ego-data-volume.service miro-ego-deploy.socket"
+            ),
+            "NoNewPrivileges=yes",
+            "PrivateDevices=yes",
             "PrivateTmp=yes",
+            "ProtectHome=yes",
+            "ProtectSystem=strict",
+            "ReadWritePaths=/opt/miro-ego",
+            "ReadWritePaths=/var/lib/miro-ego",
+            "ReadWritePaths=/var/lib/miro-ego-deploy",
+            "ReadWritePaths=-/data/updates",
             "ProtectKernelTunables=yes",
             "ProtectKernelModules=yes",
             "ProtectControlGroups=yes",
             "ProtectClock=yes",
+            "RestrictSUIDSGID=yes",
             "LockPersonality=yes",
             "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
+            (
+                "CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER "
+                "CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FSETID"
+            ),
         ):
             self.assertIn(line, deploy_svc)
+
+        btn_svc = (deploy_dir / "miro-ego-button.service").read_text(encoding="utf-8")
+        self.assertIn("ProtectSystem=strict", btn_svc)
+        self.assertIn("ReadWritePaths=-/sys/class/leds", btn_svc)
+
+        data_vol_svc = (deploy_dir / "miro-ego-data-volume.service").read_text(encoding="utf-8")
+        for line in (
+            "LimitCORE=0",
+            "NoNewPrivileges=yes",
+            "PrivateTmp=yes",
+            "ProtectHome=yes",
+            "ProtectKernelModules=yes",
+            "ProtectControlGroups=yes",
+            "LockPersonality=yes",
+            "RestrictAddressFamilies=AF_UNIX AF_NETLINK",
+        ):
+            self.assertIn(line, data_vol_svc)
+
+        login_script = (deploy_dir / "miro-ego-device-login").read_text(encoding="utf-8")
+        self.assertNotIn("$6$", login_script)
+        self.assertNotIn("chpasswd", login_script)
+        self.assertIn("MIRO_EGO_DEVICE_LOGIN_AUTHORIZED_KEYS_FILE", login_script)
 
         tmpfiles = (deploy_dir / "miro-ego.tmpfiles").read_text(encoding="utf-8")
         self.assertIn("d /data - - - -", tmpfiles)

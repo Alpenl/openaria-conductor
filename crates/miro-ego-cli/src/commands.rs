@@ -1402,6 +1402,9 @@ pub fn build_network_controller_config(
             SecurityConfig::Customer { .. } => MdnsScheme::Https,
             SecurityConfig::Lab { .. } => MdnsScheme::Http,
         };
+        if !cfg.device.device_label.trim().is_empty() {
+            ctrl_cfg = ctrl_cfg.with_device_label(cfg.device.device_label.clone());
+        }
     }
     ctrl_cfg.avahi_dir = match avahi_dir_override {
         Some(dir) => Some(dir),
