@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 pub(super) struct CaptureFailureLog {
@@ -422,8 +422,7 @@ pub struct NativeCaptureBackend {
     stream: Mutex<Option<Arc<NativeCameraStream>>>,
     runtime: Mutex<Option<Arc<Runtime>>>,
     preview_buf: Arc<LatestBuffer>,
-    preview_stop: Arc<AtomicBool>,
-    preview_thread: Mutex<Option<JoinHandle<()>>>,
+    recording_demand: Arc<AtomicBool>,
     mjpeg_hub: Arc<MjpegPreviewHub>,
 }
 
@@ -448,7 +447,11 @@ impl NativeCaptureBackend {
         let preview_buf = Arc::new(LatestBuffer::new(preview_fps).map_err(|err| {
             StorageError::service_unavailable("preview_init_failed", err.message)
         })?);
-        let preview_stop = Arc::new(AtomicBool::new(false));
+        let preview_hub = Arc::clone(&mjpeg_hub);
+        preview_buf.set_on_publish(Some(Arc::new(move |jpeg: &Arc<[u8]>| {
+            let _ = preview_hub.publish(shared_jpeg_to_bytes(Arc::clone(jpeg)));
+        })));
+        let recording_demand = Arc::new(AtomicBool::new(false));
         let initial_net = project_network_observation(
             network_client
                 .as_ref()
@@ -491,8 +494,7 @@ impl NativeCaptureBackend {
             stream: Mutex::new(None),
             runtime: Mutex::new(None),
             preview_buf,
-            preview_stop,
-            preview_thread: Mutex::new(None),
+            recording_demand,
             mjpeg_hub,
         };
         // Best-effort camera open at startup so daemon still boots even if camera is unplugged.
@@ -531,7 +533,6 @@ impl NativeCaptureBackend {
                 }
                 if rt.start_preview().is_ok() {
                     self.focus_cache.invalidate();
-                    self.start_preview_forwarder();
                     if self.active_imu.lock().ok().is_some_and(|g| g.is_none()) {
                         start_idle_imu_preview_worker(
                             &self.imu_preview,
@@ -571,12 +572,17 @@ impl NativeCaptureBackend {
         )
         .map_err(|err| StorageError::camera_not_connected(err.message))?;
         let stream = Arc::new(stream);
+        let demand_flag = Arc::clone(&self.recording_demand);
+        let demand_hub = Arc::clone(&self.mjpeg_hub);
+        stream.set_full_rate_predicate(Some(Arc::new(move || {
+            demand_flag.load(Ordering::Acquire) || demand_hub.needs_full_rate()
+        })));
         let runtime = Arc::new(
             Runtime::new(
                 Arc::clone(&stream),
                 Arc::clone(&self.preview_buf),
                 u64::from(self.config.camera.frame_decimation),
-                Duration::from_millis(500),
+                Duration::from_millis(1000),
                 None,
             )
             .map_err(|err| {
@@ -587,7 +593,6 @@ impl NativeCaptureBackend {
             .start_preview()
             .map_err(|err| StorageError::camera_not_connected(err.message))?;
 
-        self.start_preview_forwarder();
         self.focus_cache.invalidate();
         self.imu_xu_unavailable.store(false, Ordering::Release);
         invalidate_imu_xu_cache(self.imu_device.as_deref().and_then(Path::to_str));
@@ -620,35 +625,6 @@ impl NativeCaptureBackend {
             .ok()
             .and_then(|g| g.clone())
             .is_some_and(|rt| rt.snapshot().is_ok_and(|snap| snap.running))
-    }
-
-    fn start_preview_forwarder(&self) {
-        let Ok(mut thread_guard) = self.preview_thread.lock() else {
-            return;
-        };
-        if thread_guard.is_some() {
-            return;
-        }
-        self.preview_stop.store(false, Ordering::Release);
-        let mut subscriber = self.preview_buf.subscribe();
-        let stop = Arc::clone(&self.preview_stop);
-        let hub = Arc::clone(&self.mjpeg_hub);
-        if let Ok(handle) = thread::Builder::new()
-            .name("miro-ego-preview-fanout".to_owned())
-            .spawn(move || {
-                while !stop.load(Ordering::Acquire) {
-                    match subscriber.recv_latest(&stop, Duration::from_millis(200)) {
-                        Ok(Some(snapshot)) => {
-                            let _ = hub.publish(shared_jpeg_to_bytes(snapshot.jpeg));
-                        }
-                        Ok(None) => {}
-                        Err(_) => thread::sleep(Duration::from_millis(50)),
-                    }
-                }
-            })
-        {
-            *thread_guard = Some(handle);
-        }
     }
 
     /// Acquire an encoder process for a single capture session: uses the persistent
@@ -773,12 +749,8 @@ impl NativeCaptureBackend {
         if let Ok(mut guard) = self.active_imu.lock() {
             *guard = None;
         }
-        self.preview_stop.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.preview_thread.lock() {
-            if let Some(handle) = guard.take() {
-                let _ = handle.join();
-            }
-        }
+        self.recording_demand.store(false, Ordering::Release);
+        self.preview_buf.set_on_publish(None);
         if let Ok(mut guard) = self.runtime.lock() {
             if let Some(rt) = guard.take() {
                 let _ = rt.close(Duration::from_secs(3));
@@ -819,6 +791,7 @@ struct NativeActiveHandle {
     imu_device: Option<PathBuf>,
     imu_xu_unavailable: Arc<AtomicBool>,
     active_imu: ActiveImuSlot,
+    recording_demand: Arc<AtomicBool>,
     started_monotonic_ns: u64,
     effective_fps: f64,
     completed: bool,
@@ -841,6 +814,7 @@ impl NativeActiveHandle {
             return;
         }
         self.completed = true;
+        self.recording_demand.store(false, Ordering::Release);
         if let Some(ref audio) = self.synced_audio {
             audio.request_stop();
         }
@@ -880,6 +854,7 @@ impl NativeActiveHandle {
         // Stop video runtime FIRST so the 1-frame lookahead tail receives its live audio PCM slice
         // before SyncedAudioCapture shuts down.
         let stop_res = self.runtime.stop_recording(stop_timeout);
+        self.recording_demand.store(false, Ordering::Release);
         let stopped_monotonic_ns = monotonic_ns().unwrap_or(self.started_monotonic_ns);
 
         if let Some((code, msg)) = self.failure_log.take() {
@@ -1296,11 +1271,13 @@ impl CaptureBackend for NativeCaptureBackend {
             imu_device: Option<&'a Path>,
             imu_xu_unavailable: &'a AtomicBool,
             active_imu: &'a ActiveImuSlot,
+            recording_demand: &'a AtomicBool,
             armed: bool,
         }
         impl Drop for ImuPreviewRestoreGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
+                    self.recording_demand.store(false, Ordering::Release);
                     if let Ok(mut guard) = self.active_imu.lock() {
                         *guard = None;
                     }
@@ -1312,6 +1289,9 @@ impl CaptureBackend for NativeCaptureBackend {
                 }
             }
         }
+        // Switch camera producer to full 30 fps before encoder/IMU/audio setup so full-cadence
+        // frames are already flowing when `runtime.start_recording()` activates.
+        self.recording_demand.store(true, Ordering::Release);
         // Arm before `thread::scope` so all scoped setup threads always join BEFORE
         // `ImuPreviewRestoreGuard::drop` can restart idle preview on any error path.
         let mut imu_restore_guard = ImuPreviewRestoreGuard {
@@ -1319,6 +1299,7 @@ impl CaptureBackend for NativeCaptureBackend {
             imu_device: self.imu_device.as_deref(),
             imu_xu_unavailable: &self.imu_xu_unavailable,
             active_imu: &self.active_imu,
+            recording_demand: &self.recording_demand,
             armed: true,
         };
 
@@ -1546,6 +1527,7 @@ impl CaptureBackend for NativeCaptureBackend {
             imu_device: self.imu_device.clone(),
             imu_xu_unavailable: Arc::clone(&self.imu_xu_unavailable),
             active_imu: Arc::clone(&self.active_imu),
+            recording_demand: Arc::clone(&self.recording_demand),
             started_monotonic_ns: req.started_monotonic_ns,
             effective_fps,
             completed: false,
@@ -2024,6 +2006,7 @@ done
         let runtime = Arc::new(
             Runtime::new(stream, preview_buf, 1, Duration::from_millis(100), None).unwrap(),
         );
+        let recording_demand = Arc::new(AtomicBool::new(true));
         let mut handle = Box::new(NativeActiveHandle {
             runtime,
             active_take: Arc::new(Mutex::new(ActiveTakeWriter::new("test-stop-err").unwrap())),
@@ -2042,6 +2025,7 @@ done
             imu_device: None,
             imu_xu_unavailable: Arc::new(AtomicBool::new(false)),
             active_imu: Arc::new(Mutex::new(None)),
+            recording_demand: Arc::clone(&recording_demand),
             started_monotonic_ns: monotonic_ns().unwrap_or(1),
             effective_fps: 30.0,
             completed: false,
@@ -2052,6 +2036,10 @@ done
             .finish_with_stop_timeout(StopReason::User, Duration::ZERO)
             .unwrap_err();
         assert_eq!(err.code(), "capture_stop_failed");
+        assert!(
+            !recording_demand.load(Ordering::Acquire),
+            "recording_demand must clear even when stop_recording fails"
+        );
         assert!(
             abort_marker.is_file(),
             "encoder must be aborted cleanly when stop_recording fails"

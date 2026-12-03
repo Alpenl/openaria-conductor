@@ -264,6 +264,17 @@ impl ButtonConfig {
 pub trait GpioPin: Send + Sync {
     /// Read current electrical logic level (`true` = high / `1`, `false` = low / `0`).
     fn read_level(&self) -> HwResult<bool>;
+
+    /// Returns `true` when this pin supports kernel edge-event waiting via [`Self::wait_edge`].
+    fn supports_edge_events(&self) -> bool {
+        false
+    }
+
+    /// Block up to `timeout` waiting for an electrical transition edge event.
+    /// Returns `Ok(true)` if an edge event was observed, or `Ok(false)` on timeout / unsupported.
+    fn wait_edge(&self, _timeout: Duration) -> HwResult<bool> {
+        Ok(false)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +287,8 @@ const GPIO_V2_LINE_NUM_ATTRS_MAX: usize = 10;
 const GPIOHANDLES_MAX: usize = 64;
 
 const GPIO_V2_LINE_FLAG_INPUT: u64 = 1 << 2;
+const GPIO_V2_LINE_FLAG_EDGE_RISING: u64 = 1 << 3;
+const GPIO_V2_LINE_FLAG_EDGE_FALLING: u64 = 1 << 4;
 const GPIOHANDLE_REQUEST_INPUT: u32 = 1 << 0;
 
 /// `_IOR(0xB4, 0x01, struct gpiochip_info)` (`sizeof == 68`).
@@ -341,6 +354,17 @@ struct GpioV2LineValuesRaw {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GpioV2LineEventRaw {
+    timestamp_ns: u64,
+    id: u32,
+    offset: u32,
+    seqno: u32,
+    line_seqno: u32,
+    padding: [u32; 6],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct GpioHandleRequestRaw {
     lineoffsets: [u32; GPIOHANDLES_MAX],
@@ -364,6 +388,7 @@ const _: () = {
     assert!(std::mem::size_of::<GpioV2LineConfigRaw>() == 272);
     assert!(std::mem::size_of::<GpioV2LineRequestRaw>() == 592);
     assert!(std::mem::size_of::<GpioV2LineValuesRaw>() == 16);
+    assert!(std::mem::size_of::<GpioV2LineEventRaw>() == 48);
     assert!(std::mem::size_of::<GpioHandleRequestRaw>() == 364);
     assert!(std::mem::size_of::<GpioHandleDataRaw>() == 64);
 };
@@ -377,6 +402,16 @@ enum GpioAbiVersion {
 trait GpioIoctlOps: Send + Sync {
     fn query_chip_info(&self, chip_fd: RawFd) -> std::io::Result<(String, String, u32)>;
     fn request_line_v2(&self, chip_fd: RawFd, line_offset: u32) -> std::io::Result<OwnedFd>;
+    /// Request a GPIO v2 line with both rising and falling edge event detection enabled so
+    /// `poll(2)` can wake immediately on transitions. Returning `Ok(None)` indicates edge events
+    /// are not supported by this ops implementation and callers should use plain [`Self::request_line_v2`].
+    fn request_line_v2_with_edges(
+        &self,
+        _chip_fd: RawFd,
+        _line_offset: u32,
+    ) -> std::io::Result<Option<OwnedFd>> {
+        Ok(None)
+    }
     fn request_line_v1(&self, chip_fd: RawFd, line_offset: u32) -> std::io::Result<OwnedFd>;
     fn read_value_v2(&self, line_fd: RawFd) -> std::io::Result<bool>;
     fn read_value_v1(&self, line_fd: RawFd) -> std::io::Result<bool>;
@@ -430,6 +465,43 @@ impl GpioIoctlOps for RealGpioIoctlOps {
         let _ = unsafe { libc::fcntl(req_data.fd, libc::F_SETFD, libc::FD_CLOEXEC) };
         // SAFETY: Kernel returned a fresh owned file descriptor in `req_data.fd`.
         Ok(unsafe { OwnedFd::from_raw_fd(req_data.fd) })
+    }
+
+    fn request_line_v2_with_edges(
+        &self,
+        chip_fd: RawFd,
+        line_offset: u32,
+    ) -> std::io::Result<Option<OwnedFd>> {
+        // SAFETY: `GpioV2LineRequestRaw` is POD and zero-initialized before setting request fields.
+        let mut req_data: GpioV2LineRequestRaw = unsafe { std::mem::zeroed() };
+        req_data.offsets[0] = line_offset;
+        req_data.num_lines = 1;
+        req_data.event_buffer_size = 16;
+        req_data.config.flags = GPIO_V2_LINE_FLAG_INPUT
+            | GPIO_V2_LINE_FLAG_EDGE_RISING
+            | GPIO_V2_LINE_FLAG_EDGE_FALLING;
+        fill_consumer_label(&mut req_data.consumer, b"miro-ego-button");
+
+        #[allow(clippy::unnecessary_cast)]
+        let ioctl_code = GPIO_V2_GET_LINE_IOCTL as libc::Ioctl;
+        if unsafe { libc::ioctl(chip_fd, ioctl_code, &mut req_data) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if req_data.fd < 0 {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let _ = unsafe { libc::fcntl(req_data.fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        // SAFETY: Kernel returned a fresh owned file descriptor in `req_data.fd`.
+        let owned = unsafe { OwnedFd::from_raw_fd(req_data.fd) };
+        let flags = unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) }
+                != 0
+        {
+            // Never enable non-blocking event draining unless `O_NONBLOCK` actually took effect.
+            return Ok(None);
+        }
+        Ok(Some(owned))
     }
 
     fn request_line_v1(&self, chip_fd: RawFd, line_offset: u32) -> std::io::Result<OwnedFd> {
@@ -491,6 +563,7 @@ pub struct CharDevGpioPin {
     chip_path: PathBuf,
     line_offset: u32,
     abi: GpioAbiVersion,
+    edge_events_enabled: bool,
     line_fd: OwnedFd,
     ops: Arc<dyn GpioIoctlOps>,
 }
@@ -501,6 +574,7 @@ impl std::fmt::Debug for CharDevGpioPin {
             .field("chip_path", &self.chip_path)
             .field("line_offset", &self.line_offset)
             .field("abi", &self.abi)
+            .field("edge_events_enabled", &self.edge_events_enabled)
             .finish()
     }
 }
@@ -538,11 +612,35 @@ impl CharDevGpioPin {
         line_offset: u32,
         ops: Arc<dyn GpioIoctlOps>,
     ) -> HwResult<Self> {
+        match ops.request_line_v2_with_edges(chip_fd, line_offset) {
+            Ok(Some(line_fd)) => {
+                return Ok(Self {
+                    chip_path: chip_path.to_path_buf(),
+                    line_offset,
+                    abi: GpioAbiVersion::V2,
+                    edge_events_enabled: true,
+                    line_fd,
+                    ops,
+                });
+            }
+            Ok(None) => {}
+            Err(edge_err) if is_v2_edge_fallback_errno(&edge_err) => {}
+            Err(err) => {
+                return Err(HwError::Io {
+                    message: format!(
+                        "failed requesting GPIO v2 edge line {} on {}: {err}",
+                        line_offset,
+                        chip_path.display()
+                    ),
+                });
+            }
+        }
         match ops.request_line_v2(chip_fd, line_offset) {
             Ok(line_fd) => Ok(Self {
                 chip_path: chip_path.to_path_buf(),
                 line_offset,
                 abi: GpioAbiVersion::V2,
+                edge_events_enabled: false,
                 line_fd,
                 ops,
             }),
@@ -560,6 +658,7 @@ impl CharDevGpioPin {
                     chip_path: chip_path.to_path_buf(),
                     line_offset,
                     abi: GpioAbiVersion::V1,
+                    edge_events_enabled: false,
                     line_fd,
                     ops,
                 })
@@ -629,6 +728,80 @@ impl GpioPin for CharDevGpioPin {
             ),
         })
     }
+
+    fn supports_edge_events(&self) -> bool {
+        self.edge_events_enabled
+    }
+
+    fn wait_edge(&self, timeout: Duration) -> HwResult<bool> {
+        if !self.edge_events_enabled || timeout.is_zero() {
+            return Ok(false);
+        }
+        let fd = self.line_fd.as_raw_fd();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Ok(false);
+            }
+            let wait_ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if rc == 0 {
+                return Ok(false);
+            }
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(HwError::Io {
+                    message: format!(
+                        "poll(2) failed on GPIO line {} ({}): {err}",
+                        self.line_offset,
+                        self.chip_path.display()
+                    ),
+                });
+            }
+            if (pfd.revents & libc::POLLIN) != 0 {
+                // Drain queued `gpio_v2_line_event` records non-blockingly so level-triggered
+                // `POLLIN` clears before the next quiescent sleep.
+                let mut batch = [GpioV2LineEventRaw::default(); 16];
+                let batch_bytes = std::mem::size_of_val(&batch);
+                for _ in 0..4 {
+                    let n = unsafe { libc::read(fd, batch.as_mut_ptr().cast(), batch_bytes) };
+                    if n <= 0 {
+                        break;
+                    }
+                    if (n as usize) < batch_bytes {
+                        break;
+                    }
+                }
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+    }
+}
+
+fn is_v2_edge_fallback_errno(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ENOTTY
+                | libc::EINVAL
+                | libc::EOPNOTSUPP
+                | libc::ENOSYS
+                | libc::ENXIO
+                | libc::EBUSY
+                | libc::EPERM
+                | libc::EACCES
+        )
+    )
 }
 
 fn is_v2_unsupported_errno(err: &std::io::Error) -> bool {
@@ -764,6 +937,20 @@ impl GpioPin for PlatformGpioPin {
         match self {
             Self::CharDev(c) => c.read_level(),
             Self::Sysfs(s) => s.read_level(),
+        }
+    }
+
+    fn supports_edge_events(&self) -> bool {
+        match self {
+            Self::CharDev(c) => c.supports_edge_events(),
+            Self::Sysfs(_) => false,
+        }
+    }
+
+    fn wait_edge(&self, timeout: Duration) -> HwResult<bool> {
+        match self {
+            Self::CharDev(c) => c.wait_edge(timeout),
+            Self::Sysfs(_) => Ok(false),
         }
     }
 }
@@ -971,6 +1158,17 @@ impl ButtonClassifier {
         self.second_press_in_window = false;
     }
 
+    /// Returns `true` when the button is stably released, armed, past debounce, and has no pending
+    /// double-press deadline — so no state transition can happen until an electrical edge arrives.
+    pub fn is_quiescent(&self, now_ms: u64) -> bool {
+        self.armed
+            && !self.stable_pressed
+            && self.candidate_pressed == Some(false)
+            && now_ms.saturating_sub(self.candidate_since_ms) >= self.debounce_ms
+            && self.pending_short_deadline_ms.is_none()
+            && !self.second_press_in_window
+    }
+
     /// Feed a sampled logical `pressed` state at monotonic timestamp `now_ms`.
     pub fn update(&mut self, pressed: bool, now_ms: u64) -> Option<ButtonEvent> {
         // Track raw debounce candidate first so a second press starting inside the window
@@ -1128,11 +1326,13 @@ impl<G: GpioPin> ButtonInput for GpioButtonInput<G> {
             let pressed = level != self.config.active_low;
             let now_ms = self.epoch.elapsed().as_millis() as u64;
 
-            let event = {
+            let (event, quiescent) = {
                 let mut guard = self.classifier.lock().map_err(|_| HwError::Io {
                     message: "button classifier mutex poisoned".to_owned(),
                 })?;
-                guard.update(pressed, now_ms)
+                let event = guard.update(pressed, now_ms);
+                let quiescent = guard.is_quiescent(now_ms);
+                (event, quiescent)
             };
             if event.is_some() {
                 return Ok(event);
@@ -1141,7 +1341,12 @@ impl<G: GpioPin> ButtonInput for GpioButtonInput<G> {
             if now >= deadline {
                 return Ok(None);
             }
-            std::thread::sleep(poll_interval.min(deadline.saturating_duration_since(now)));
+            let remaining = deadline.saturating_duration_since(now);
+            if quiescent && self.pin.supports_edge_events() {
+                let _ = self.pin.wait_edge(remaining)?;
+            } else {
+                std::thread::sleep(poll_interval.min(remaining));
+            }
         }
     }
 
@@ -2320,5 +2525,155 @@ mod tests {
         monitor.run_until(&stop, 10).unwrap();
         assert_eq!(monitor.input.disarms.load(Ordering::SeqCst), 2);
         assert_eq!(monitor.client.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn chardev_edge_events_wake_on_poll_and_fallback_cleanly_on_einval() {
+        // 1. Real pipe fd simulates kernel GPIO v2 edge event kfifo.
+        let mut fds = [-1_i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let fl = unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_GETFL) };
+        assert!(fl >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(read_fd.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK) },
+            0
+        );
+
+        struct EdgeMockOps {
+            edge_fd: Mutex<Option<OwnedFd>>,
+            edge_errno: Option<i32>,
+            v2_plain_calls: AtomicUsize,
+            level: AtomicBool,
+        }
+        impl GpioIoctlOps for EdgeMockOps {
+            fn query_chip_info(&self, _chip_fd: RawFd) -> std::io::Result<(String, String, u32)> {
+                Ok(("gpiochip0".to_owned(), "32140000.gpio".to_owned(), 32))
+            }
+            fn request_line_v2_with_edges(
+                &self,
+                _chip_fd: RawFd,
+                _line_offset: u32,
+            ) -> std::io::Result<Option<OwnedFd>> {
+                if let Some(errno) = self.edge_errno {
+                    return Err(std::io::Error::from_raw_os_error(errno));
+                }
+                Ok(self.edge_fd.lock().unwrap().take())
+            }
+            fn request_line_v2(
+                &self,
+                _chip_fd: RawFd,
+                _line_offset: u32,
+            ) -> std::io::Result<OwnedFd> {
+                self.v2_plain_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(OwnedFd::from(File::open("/dev/null")?))
+            }
+            fn request_line_v1(
+                &self,
+                _chip_fd: RawFd,
+                _line_offset: u32,
+            ) -> std::io::Result<OwnedFd> {
+                Ok(OwnedFd::from(File::open("/dev/null")?))
+            }
+            fn read_value_v2(&self, _line_fd: RawFd) -> std::io::Result<bool> {
+                Ok(self.level.load(Ordering::SeqCst))
+            }
+            fn read_value_v1(&self, _line_fd: RawFd) -> std::io::Result<bool> {
+                Ok(self.level.load(Ordering::SeqCst))
+            }
+        }
+
+        let dir = temp_dir("chardev-edge");
+        let fake_chip = dir.join("gpiochip0");
+        fs::write(&fake_chip, b"").unwrap();
+
+        let ops = Arc::new(EdgeMockOps {
+            edge_fd: Mutex::new(Some(read_fd)),
+            edge_errno: None,
+            v2_plain_calls: AtomicUsize::new(0),
+            level: AtomicBool::new(true),
+        });
+        let pin = CharDevGpioPin::open_line_with_ops(&fake_chip, 0, 22, ops.clone()).unwrap();
+        assert!(pin.supports_edge_events());
+        assert_eq!(ops.v2_plain_calls.load(Ordering::SeqCst), 0);
+
+        // Write a 48-byte `GpioV2LineEventRaw` from another thread after 15ms and assert early wake.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let ev = GpioV2LineEventRaw {
+                timestamp_ns: 1234,
+                id: 2,
+                offset: 22,
+                seqno: 1,
+                line_seqno: 1,
+                padding: [0; 6],
+            };
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&raw const ev).cast::<u8>(),
+                    std::mem::size_of::<GpioV2LineEventRaw>(),
+                )
+            };
+            let n =
+                unsafe { libc::write(write_fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+            assert_eq!(n as usize, std::mem::size_of::<GpioV2LineEventRaw>());
+            // Keep write end open until reader finishes draining so POLLHUP doesn't trigger early.
+            std::thread::sleep(Duration::from_millis(80));
+        });
+
+        let started = Instant::now();
+        assert!(pin.wait_edge(Duration::from_millis(500)).unwrap());
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "wait_edge failed to wake promptly: {:?}",
+            started.elapsed()
+        );
+        // Event buffer was drained, so an immediate short wait times out cleanly.
+        assert!(!pin.wait_edge(Duration::from_millis(20)).unwrap());
+        writer.join().unwrap();
+
+        // 2. Kernel returning EINVAL for edge flags falls back cleanly to plain v2 input.
+        let fallback_ops = Arc::new(EdgeMockOps {
+            edge_fd: Mutex::new(None),
+            edge_errno: Some(libc::EINVAL),
+            v2_plain_calls: AtomicUsize::new(0),
+            level: AtomicBool::new(true),
+        });
+        let plain_pin =
+            CharDevGpioPin::open_line_with_ops(&fake_chip, 0, 22, fallback_ops.clone()).unwrap();
+        assert!(!plain_pin.supports_edge_events());
+        assert_eq!(fallback_ops.v2_plain_calls.load(Ordering::SeqCst), 1);
+        assert!(!plain_pin.wait_edge(Duration::from_millis(20)).unwrap());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn classifier_quiescent_tracks_armed_idle_vs_active_timers() {
+        let mut clf = ButtonClassifier::new(80, 500, 350, 1200);
+        assert!(!clf.is_quiescent(0));
+        assert_eq!(clf.update(false, 0), None);
+        assert!(!clf.is_quiescent(40));
+        assert_eq!(clf.update(false, 80), None);
+        assert!(clf.is_quiescent(80));
+
+        // Pressing immediately leaves quiescent state so debounce polling runs at full cadence.
+        assert_eq!(clf.update(true, 200), None);
+        assert!(!clf.is_quiescent(200));
+        assert_eq!(clf.update(true, 290), None);
+        assert!(!clf.is_quiescent(290));
+
+        // Release enters pending short-press double-click window -> still NOT quiescent!
+        assert_eq!(clf.update(false, 350), None);
+        assert!(!clf.is_quiescent(350));
+        assert_eq!(clf.update(false, 440), None);
+        assert!(!clf.is_quiescent(440));
+        assert_eq!(clf.update(false, 800), Some(ButtonEvent::ShortPress));
+        assert!(clf.is_quiescent(800));
+
+        // Disarming leaves quiescent until stable release re-arms.
+        clf.disarm();
+        assert!(!clf.is_quiescent(810));
     }
 }

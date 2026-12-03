@@ -7,9 +7,9 @@ use futures_util::Stream;
 use std::fmt::Write as _;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, broadcast, watch};
 
 pub const MJPEG_BOUNDARY: &str = "miro-ego-preview";
@@ -22,6 +22,8 @@ pub struct PreviewFrame {
     pub jpeg: Arc<Bytes>,
 }
 
+const PREVIEW_DEMAND_HOLD: Duration = Duration::from_secs(5);
+
 /// Latest-only MJPEG fanout hub backed by `tokio::sync::watch`.
 ///
 /// Publishing never blocks or backpressures capture: slow viewers automatically skip
@@ -29,7 +31,27 @@ pub struct PreviewFrame {
 pub struct MjpegPreviewHub {
     max_fps: u32,
     seq: AtomicU64,
+    epoch: Instant,
+    active_viewers: AtomicUsize,
+    last_demand_ms: AtomicU64,
     tx: watch::Sender<Option<PreviewFrame>>,
+}
+
+struct MjpegViewerGuard {
+    hub: Arc<MjpegPreviewHub>,
+}
+
+impl MjpegViewerGuard {
+    fn new(hub: Arc<MjpegPreviewHub>) -> Self {
+        hub.active_viewers.fetch_add(1, Ordering::AcqRel);
+        Self { hub }
+    }
+}
+
+impl Drop for MjpegViewerGuard {
+    fn drop(&mut self) {
+        self.hub.active_viewers.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl MjpegPreviewHub {
@@ -38,12 +60,51 @@ impl MjpegPreviewHub {
         Self {
             max_fps: max_fps.max(1),
             seq: AtomicU64::new(0),
+            epoch: Instant::now(),
+            active_viewers: AtomicUsize::new(0),
+            last_demand_ms: AtomicU64::new(0),
             tx,
         }
     }
 
     pub fn max_fps(&self) -> u32 {
         self.max_fps
+    }
+
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis())
+            .unwrap_or(u64::MAX - 1)
+            .saturating_add(1)
+    }
+
+    /// Record recent preview demand (e.g., snapshot or MJPEG stream request) so the upstream
+    /// camera producer can immediately switch from idle keepalive cadence to full frame rate.
+    pub fn note_demand(&self) {
+        self.last_demand_ms.store(self.now_ms(), Ordering::Release);
+    }
+
+    /// Current number of connected multipart MJPEG stream viewers.
+    pub fn active_stream_viewers(&self) -> usize {
+        self.active_viewers.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` while any MJPEG stream viewer is connected or within 5 seconds of a
+    /// recent preview demand signal.
+    pub fn needs_full_rate(&self) -> bool {
+        self.needs_full_rate_within(PREVIEW_DEMAND_HOLD)
+    }
+
+    /// Testable variant of [`Self::needs_full_rate`] with an explicit recent-demand window.
+    pub fn needs_full_rate_within(&self, hold: Duration) -> bool {
+        if self.active_viewers.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        let last = self.last_demand_ms.load(Ordering::Acquire);
+        if last == 0 {
+            return false;
+        }
+        let hold_ms = u64::try_from(hold.as_millis()).unwrap_or(u64::MAX);
+        self.now_ms().saturating_sub(last) < hold_ms
     }
 
     /// Publish a new JPEG frame (shared across all subscribers via `Arc<Bytes>`).
@@ -148,12 +209,14 @@ pub fn mjpeg_stream_body(
         .unwrap_or_else(|| hub.max_fps());
     let min_period = Duration::from_secs_f64(1.0 / f64::from(effective_fps));
     let mut rx = hub.subscribe();
+    let viewer_guard = MjpegViewerGuard::new(Arc::clone(&hub));
     // 3 slots holds 1 live frame x 3 zero-copy chunks (`header`, `jpeg`, `"\r\n"`), preventing
     // stale frame accumulation and multi-frame lag over slow Wi-Fi while watch drops older frames.
     let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(3);
 
     tokio::spawn(async move {
         let _permit = permit;
+        let _viewer_guard = viewer_guard;
         let mut last_seq = initial_frame.sequence;
         let mut next_allowed = tokio::time::Instant::now() + min_period;
         if !send_mjpeg_frame_chunks(&tx, &mut shutdown_rx, initial_frame.jpeg.as_ref()).await {
@@ -637,5 +700,40 @@ mod tests {
         // Long pause/lag: next deadline clamps to `now` instead of accumulating backlog.
         let lagged = prev + Duration::from_millis(500);
         assert_eq!(advance_mjpeg_pace_deadline(prev, period, lagged), lagged);
+    }
+
+    #[tokio::test]
+    async fn mjpeg_preview_hub_tracks_demand_and_active_stream_viewers() {
+        let hub = Arc::new(MjpegPreviewHub::new(30));
+        assert_eq!(hub.active_stream_viewers(), 0);
+        assert!(!hub.needs_full_rate());
+
+        // Snapshot demand warms full-rate window temporarily and expires cleanly.
+        hub.note_demand();
+        assert!(hub.needs_full_rate());
+        assert!(!hub.needs_full_rate_within(Duration::ZERO));
+
+        // Connected MJPEG viewer keeps full-rate active until shutdown/disconnect drops guard.
+        hub.publish(Bytes::from_static(b"\xff\xd8\xff\xd9"))
+            .unwrap();
+        let initial = hub.latest().unwrap();
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = sem.acquire_owned().await.unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let body = mjpeg_stream_body(Arc::clone(&hub), Some(15), initial, permit, shutdown_rx);
+        assert_eq!(hub.active_stream_viewers(), 1);
+        assert!(hub.needs_full_rate_within(Duration::ZERO));
+
+        drop(body);
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while hub.active_stream_viewers() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("viewer guard must release after stream disconnect");
+        assert_eq!(hub.active_stream_viewers(), 0);
+        assert!(!hub.needs_full_rate_within(Duration::ZERO));
     }
 }

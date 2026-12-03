@@ -1255,6 +1255,88 @@ impl Capture {
         result
     }
 
+    /// Dequeue, verify sequence/timestamp continuity, and immediately requeue a ready V4L2 buffer
+    /// without copying its payload bytes or bracketing `CLOCK_MONOTONIC_RAW`.
+    ///
+    /// Used while idle with no active recorder or preview viewer so the UVC ring stays drained at
+    /// sensor cadence without 300 KiB/frame copies.
+    pub fn skip_ready_frame(&mut self) -> Result<u64, CaptureError> {
+        if !self.streaming {
+            return Err(CaptureError::new(
+                "invalid_state",
+                "V4L2 capture is not started",
+            ));
+        }
+        let mut dequeue = queue_payload(0);
+        if let Err(error) = self.io.ioctl(self.fd()?, DEQUEUE_BUFFER, &mut dequeue) {
+            if error.raw_os_error() == Some(libc::EAGAIN) {
+                return Err(CaptureError::new(
+                    "frame_timeout",
+                    "V4L2 frame was no longer ready",
+                ));
+            }
+            let error = CaptureError::io("v4l2_ioctl_failed", "VIDIOC_DQBUF", error);
+            self.close();
+            return Err(error);
+        }
+        let index = read_u32(&dequeue, 0) as usize;
+        let bytes_used = read_u32(&dequeue, 8) as usize;
+        let flags = read_u32(&dequeue, 12);
+        let raw_sequence = read_u32(&dequeue, 56);
+        if index >= self.buffers.len() {
+            let error = CaptureError::new("bad_frame", "invalid V4L2 buffer index");
+            self.close();
+            return Err(error);
+        }
+        self.last_buffer_flags = flags;
+        if flags & BUF_FLAG_ERROR != 0 || bytes_used == 0 || bytes_used > self.buffers[index].len()
+        {
+            if let Ok(mono) = self.io.monotonic_ns() {
+                self.last_dequeue_monotonic_ns = mono;
+            }
+            let reason = if flags & BUF_FLAG_ERROR != 0 {
+                "V4L2 marked the buffer damaged"
+            } else {
+                "invalid V4L2 payload length"
+            };
+            let mut queue = queue_payload(index as u32);
+            if let Err(error) = self.call(QUEUE_BUFFER, &mut queue, "VIDIOC_QBUF") {
+                self.close();
+                return Err(error);
+            }
+            self.corrupt_frames_dropped = self.corrupt_frames_dropped.saturating_add(1);
+            self.consecutive_bad_frames = self.consecutive_bad_frames.saturating_add(1);
+            if self.consecutive_bad_frames >= MAX_CONSECUTIVE_BAD_FRAMES {
+                self.close();
+                return Err(CaptureError::new(
+                    "bad_frame",
+                    format!(
+                        "{reason} ({} consecutive bad frames)",
+                        self.consecutive_bad_frames
+                    ),
+                ));
+            }
+            return Err(CaptureError::new("bad_frame", reason));
+        }
+
+        let result = (|| {
+            let source_sequence = self.source_sequence(raw_sequence)?;
+            let _host_monotonic_ns = self.timestamp(&dequeue, flags)?;
+            Ok(source_sequence)
+        })();
+        let mut queue = queue_payload(index as u32);
+        if let Err(error) = self.call(QUEUE_BUFFER, &mut queue, "VIDIOC_QBUF") {
+            self.close();
+            return Err(error);
+        }
+        if result.is_err() {
+            self.close();
+        } else {
+            self.consecutive_bad_frames = 0;
+        }
+        result
+    }
+
     #[cfg(test)]
     pub fn read_with<T>(
         &mut self,

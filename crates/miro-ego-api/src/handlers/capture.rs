@@ -833,6 +833,7 @@ pub async fn get_preview(
         Ok(h) => h,
         Err(err) => return ctx.error_response(err),
     };
+    hub.note_demand();
     let Some(latest) = hub.latest() else {
         return ctx.error_response(ApiError::preview_unavailable(
             "no preview frame available yet",

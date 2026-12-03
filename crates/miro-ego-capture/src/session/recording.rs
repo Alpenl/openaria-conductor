@@ -1060,7 +1060,10 @@ fn validate_relative_path(relative_path: &str) -> Result<(), RecordingError> {
     Ok(())
 }
 
-pub fn jpeg_payload(payload: &[u8]) -> Result<&[u8], RecordingError> {
+pub fn jpeg_payload_bounds(payload: &[u8]) -> Result<(usize, usize), RecordingError> {
+    if let Some((start, end)) = crate::hardware::jpeg::fast_single_frame_range(payload) {
+        return Ok((start, end));
+    }
     let start = payload
         .windows(2)
         .position(|window| window == b"\xff\xd8")
@@ -1070,7 +1073,12 @@ pub fn jpeg_payload(payload: &[u8]) -> Result<&[u8], RecordingError> {
         .rposition(|window| window == b"\xff\xd9")
         .filter(|end| *end >= start)
         .ok_or_else(|| RecordingError::new("bad_frame", "原始 SBS 帧不是完整 JPEG"))?;
-    Ok(&payload[start..end + 2])
+    Ok((start, end + 2))
+}
+
+pub fn jpeg_payload(payload: &[u8]) -> Result<&[u8], RecordingError> {
+    let (start, end) = jpeg_payload_bounds(payload)?;
+    Ok(&payload[start..end])
 }
 
 /// Vendor AVI1 APP0 payload: signature, six vendor bytes, then BE24 frame counter.
@@ -1831,5 +1839,25 @@ mod tests {
         jpeg.resize(jpeg.len() + 18, 0);
         jpeg.extend_from_slice(&[0xff, 0xd9]);
         assert_eq!(avi1_counter(&jpeg), Some(0x12_3456));
+    }
+
+    #[test]
+    fn jpeg_payload_bounds_uses_o1_fast_path_and_matches_fallback() {
+        // Standard V4L2 MJPEG with APP0 + SOS + entropy + EOI + trailing zero alignment padding.
+        let mut fast = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x06, b'A', b'V', b'I', b'1'];
+        fast.extend_from_slice(&[0xff, 0xda, 0x00, 0x04, 0x01, 0x00]);
+        fast.extend_from_slice(&vec![0x42; 4096]);
+        fast.extend_from_slice(&[0xff, 0xd9, 0x00, 0x00, 0x00]);
+        let expected_end = fast.len() - 3;
+        assert_eq!(
+            super::jpeg_payload_bounds(&fast).unwrap(),
+            (0, expected_end)
+        );
+        assert_eq!(jpeg_payload(&fast).unwrap(), &fast[..expected_end]);
+
+        // Non-standard padded prefix still works via fallback scan.
+        let prefixed = [0x00, 0x11, 0xff, 0xd8, 0xaa, 0xbb, 0xff, 0xd9, 0x00];
+        assert_eq!(super::jpeg_payload_bounds(&prefixed).unwrap(), (2, 8));
+        assert_eq!(jpeg_payload(&prefixed).unwrap(), &prefixed[2..8]);
     }
 }

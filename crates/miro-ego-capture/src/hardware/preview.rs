@@ -36,11 +36,15 @@ struct State {
     latest: Option<Frame>,
 }
 
+/// Callback invoked with each newly published JPEG frame after the internal buffer lock is released.
+pub type PreviewPublishCallback = Arc<dyn Fn(&Arc<[u8]>) + Send + Sync>;
+
 /// Lock-minimal latest-frame broadcaster supporting zero-copy fan-out to many subscribers.
 pub struct LatestBuffer {
     stream_fps: u32,
     state: Mutex<State>,
     changed: Condvar,
+    on_publish: Mutex<Option<PreviewPublishCallback>>,
 }
 
 /// Independent subscriber cursor that always yields the newest unread frame without copying bytes.
@@ -92,7 +96,15 @@ impl LatestBuffer {
                 latest: None,
             }),
             changed: Condvar::new(),
+            on_publish: Mutex::new(None),
         })
+    }
+
+    /// Install or clear a direct publish hook invoked on every frame after releasing the buffer lock.
+    pub fn set_on_publish(&self, callback: Option<PreviewPublishCallback>) {
+        if let Ok(mut guard) = self.on_publish.lock() {
+            *guard = callback;
+        }
     }
 
     pub fn stream_fps(&self) -> u32 {
@@ -131,18 +143,28 @@ impl LatestBuffer {
                 "preview JPEG must be non-empty bytes",
             ));
         }
-        let mut state = self.state.lock().map_err(|_| {
-            PreviewError::new(
-                "preview_buffer_poisoned",
-                "preview buffer mutex is poisoned",
-            )
-        })?;
-        let sequence = state.sequence.checked_add(1).ok_or_else(|| {
-            PreviewError::new("sequence_overflow", "preview sequence number overflowed")
-        })?;
-        state.sequence = sequence;
-        state.latest = Some(Frame { sequence, jpeg });
-        self.changed.notify_all();
+        let sequence = {
+            let mut state = self.state.lock().map_err(|_| {
+                PreviewError::new(
+                    "preview_buffer_poisoned",
+                    "preview buffer mutex is poisoned",
+                )
+            })?;
+            let sequence = state.sequence.checked_add(1).ok_or_else(|| {
+                PreviewError::new("sequence_overflow", "preview sequence number overflowed")
+            })?;
+            state.sequence = sequence;
+            state.latest = Some(Frame {
+                sequence,
+                jpeg: Arc::clone(&jpeg),
+            });
+            self.changed.notify_all();
+            sequence
+        };
+        let hook = self.on_publish.lock().ok().and_then(|guard| guard.clone());
+        if let Some(callback) = hook {
+            callback(&jpeg);
+        }
         Ok(sequence)
     }
 
@@ -376,5 +398,30 @@ mod tests {
             reader.join().unwrap();
         }
         assert_eq!(buffer.snapshot().unwrap().sequence, 1000);
+    }
+
+    #[test]
+    fn on_publish_callback_receives_zero_copy_arc_without_holding_buffer_lock() {
+        let buffer = Arc::new(LatestBuffer::new(30).unwrap());
+        let seen = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let buf_cb = Arc::clone(&buffer);
+        buffer.set_on_publish(Some(Arc::new(move |jpeg: &Arc<[u8]>| {
+            // Re-entering `snapshot()` inside the callback must not deadlock.
+            let snap = buf_cb.snapshot().unwrap();
+            seen_cb
+                .lock()
+                .unwrap()
+                .push((jpeg.as_ptr() as usize, snap.jpeg.as_ptr() as usize));
+        })));
+
+        let frame: Arc<[u8]> = Arc::from(vec![0xff, 0xd8, 0xaa, 0xff, 0xd9]);
+        let ptr = frame.as_ptr() as usize;
+        buffer.publish_shared(frame).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![(ptr, ptr)]);
+
+        buffer.set_on_publish(None);
+        buffer.publish_shared(Arc::from(vec![1, 2, 3])).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }

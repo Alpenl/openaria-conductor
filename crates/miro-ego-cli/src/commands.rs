@@ -43,7 +43,7 @@ use miro_ego_hw::thermal::{
 };
 use miro_ego_hw::{
     AplayAudioPlayer, ButtonConfig, ButtonMonitor, DEFAULT_BUTTON_CONFIG_PATH,
-    DEFAULT_LEDS_SYSFS_ROOT, DEFAULT_VOICE_DEVICE, GpioButtonInput, IndicatorState,
+    DEFAULT_LEDS_SYSFS_ROOT, DEFAULT_VOICE_DEVICE, GpioButtonInput, GpioPin, IndicatorState,
     LocalHttpCaptureClient, PlatformGpioPin, SysfsGpioPin, SysfsLedController, VoiceController,
 };
 use miro_ego_network::{
@@ -1528,6 +1528,11 @@ fn run_button(args: ButtonArgs) -> Result<(), String> {
         })?
     };
 
+    let poll_slice_ms = if pin.supports_edge_events() {
+        button_cfg.poll_ms.max(250)
+    } else {
+        button_cfg.poll_ms
+    };
     let input = GpioButtonInput::new(pin, button_cfg.clone())
         .map_err(|err| format!("failed to initialize GPIO button input: {err}"))?;
 
@@ -1556,7 +1561,7 @@ fn run_button(args: ButtonArgs) -> Result<(), String> {
         .ok();
 
     let result = monitor
-        .run_until(&stop, button_cfg.poll_ms)
+        .run_until(&stop, poll_slice_ms)
         .map_err(|err| format!("button monitor exited with error: {err}"));
     stop.store(true, Ordering::Release);
     let _ = cancel_tx.send(());

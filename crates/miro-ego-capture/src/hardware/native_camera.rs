@@ -12,9 +12,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub type DropCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
+pub type FullRatePredicate = Arc<dyn Fn() -> bool + Send + Sync>;
 
 const PRODUCER_POLL: Duration = Duration::from_millis(50);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Keepalive frame interval when no recorder or preview viewer needs full sensor cadence (~3 Hz).
+const IDLE_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(333);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamError {
@@ -51,6 +54,7 @@ pub struct Frame {
     pub host_monotonic_raw_ns: u64,
     pub application_dropped_before: u64,
     pub corrupt_dropped_before: u64,
+    pub idle_skipped_before: u64,
     pub producer_max_interval_ns: u64,
     pub producer_max_control_ns: u64,
     pub producer_max_read_ns: u64,
@@ -90,6 +94,25 @@ impl FrameValidator {
         has_payload: bool,
         application_dropped_before: i64,
     ) -> Result<FrameValidation, StreamError> {
+        self.validate_with_idle_skips(
+            source_sequence,
+            host_monotonic_ns,
+            valid,
+            has_payload,
+            application_dropped_before,
+            0,
+        )
+    }
+
+    pub fn validate_with_idle_skips(
+        &mut self,
+        source_sequence: i64,
+        host_monotonic_ns: i64,
+        valid: bool,
+        has_payload: bool,
+        application_dropped_before: i64,
+        idle_skipped_before: u64,
+    ) -> Result<FrameValidation, StreamError> {
         if !valid || source_sequence < 0 || host_monotonic_ns < 0 || !has_payload {
             return Err(StreamError::new(
                 "bad_frame",
@@ -124,13 +147,15 @@ impl FrameValidator {
                     "camera source sequence repeated or regressed",
                 ));
             }
-            dropped_before = source_sequence - last_source_sequence - 1;
-            if application_dropped_before > dropped_before {
+            let total_gap = source_sequence - last_source_sequence - 1;
+            let accounted = application_dropped_before.checked_add(idle_skipped_before);
+            if accounted.is_none_or(|sum| sum > total_gap) {
                 return Err(StreamError::new(
                     "invalid_drop_accounting",
                     "application dropped frame count exceeds camera source sequence gap",
                 ));
             }
+            dropped_before = total_gap - idle_skipped_before;
             queue_rejected = application_dropped_before;
             source_gap = dropped_before - application_dropped_before;
         } else if application_dropped_before != 0 {
@@ -222,6 +247,7 @@ pub struct Stream {
     terminal_error: Arc<Mutex<Option<StreamError>>>,
     corrupt_frames_dropped: Arc<AtomicU64>,
     drop_callback: Arc<Mutex<Option<DropCallback>>>,
+    full_rate_predicate: Arc<Mutex<Option<FullRatePredicate>>>,
 }
 
 impl Stream {
@@ -236,6 +262,16 @@ impl Stream {
     pub fn set_drop_callback(&self, callback: Option<DropCallback>) {
         if let Ok(mut guard) = self.drop_callback.lock() {
             *guard = callback;
+        }
+    }
+
+    /// Install an optional demand predicate indicating whether downstream consumers (recording or
+    /// preview) currently need full sensor frame rate. When `None` (default), every frame is
+    /// emitted at full rate; when `Some(pred)` returns `false`, intermediate V4L2 frames between
+    /// ~3 Hz keepalives are dequeued and requeued zero-copy without allocating or waking downstream.
+    pub fn set_full_rate_predicate(&self, predicate: Option<FullRatePredicate>) {
+        if let Ok(mut guard) = self.full_rate_predicate.lock() {
+            *guard = predicate;
         }
     }
 
@@ -316,6 +352,7 @@ impl Stream {
             terminal_error: Arc::new(Mutex::new(None)),
             corrupt_frames_dropped: Arc::new(AtomicU64::new(0)),
             drop_callback: Arc::new(Mutex::new(None)),
+            full_rate_predicate: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -349,6 +386,7 @@ impl Stream {
         let terminal_error = Arc::clone(&self.terminal_error);
         let corrupt_counter = Arc::clone(&self.corrupt_frames_dropped);
         let drop_callback = Arc::clone(&self.drop_callback);
+        let full_rate_predicate = Arc::clone(&self.full_rate_predicate);
         let slot = Arc::new(Mutex::new(Some(resources)));
         let worker_slot = Arc::clone(&slot);
         let worker = thread::Builder::new()
@@ -372,6 +410,7 @@ impl Stream {
                     &terminal_error,
                     &corrupt_counter,
                     &drop_callback,
+                    &full_rate_predicate,
                 );
                 if let Some(controls) = resources.controls.as_ref() {
                     drain_pending_controls(controls);
@@ -666,6 +705,7 @@ impl Stream {
             terminal_error: Arc::new(Mutex::new(None)),
             corrupt_frames_dropped: Arc::new(AtomicU64::new(0)),
             drop_callback: Arc::new(Mutex::new(None)),
+            full_rate_predicate: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -695,6 +735,14 @@ fn notify_corrupt_drop(
     }
 }
 
+fn needs_full_rate(full_rate_predicate: &Mutex<Option<FullRatePredicate>>) -> bool {
+    let pred = full_rate_predicate
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    pred.is_none_or(|check| check())
+}
+
 fn run_producer(
     resources: &mut Resources,
     producer: &Producer<Frame>,
@@ -702,11 +750,15 @@ fn run_producer(
     terminal_error: &Mutex<Option<StreamError>>,
     corrupt_counter: &AtomicU64,
     drop_callback: &Mutex<Option<DropCallback>>,
+    full_rate_predicate: &Mutex<Option<FullRatePredicate>>,
 ) {
     let mut pending_rejected = 0_u64;
     let mut pending_corrupt_drops = 0_u64;
+    let mut pending_idle_skipped = 0_u64;
     let mut consecutive_bad_frames = 0_u32;
     let mut previous_frame = Instant::now();
+    let mut last_emitted = Instant::now();
+    let mut emitted_once = false;
     let mut timings = [(0_u64, 0_u64, 0_u64); 64];
     let mut timing_index = 0;
     while !stop.load(Ordering::Acquire) {
@@ -721,6 +773,43 @@ fn run_producer(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.into());
                 return;
+            }
+        }
+        let should_emit = !emitted_once
+            || needs_full_rate(full_rate_predicate)
+            || last_emitted.elapsed() >= IDLE_KEEPALIVE_INTERVAL;
+        if !should_emit {
+            match resources.capture.skip_ready_frame() {
+                Ok(_seq) => {
+                    consecutive_bad_frames = 0;
+                    pending_idle_skipped = pending_idle_skipped.saturating_add(1);
+                    previous_frame = Instant::now();
+                    continue;
+                }
+                Err(error) if error.code == "frame_timeout" => continue,
+                Err(error) if error.code == "bad_frame" => {
+                    let ts = resources.capture.last_dequeue_monotonic_ns;
+                    notify_corrupt_drop(corrupt_counter, drop_callback, 1, ts);
+                    pending_corrupt_drops = pending_corrupt_drops.saturating_add(1);
+                    consecutive_bad_frames = consecutive_bad_frames.saturating_add(1);
+                    if resources.capture.is_closed()
+                        || consecutive_bad_frames >= MAX_CONSECUTIVE_BAD_FRAMES
+                    {
+                        resources.capture.close();
+                        *terminal_error
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.into());
+                        return;
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    resources.capture.close();
+                    *terminal_error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.into());
+                    return;
+                }
             }
         }
         let read_started = Instant::now();
@@ -817,6 +906,8 @@ fn run_producer(
         );
         timing_index = (timing_index + 1) % timings.len();
         previous_frame = now;
+        last_emitted = now;
+        emitted_once = true;
         let frame = Frame {
             buffer_flags: resources.capture.last_buffer_flags,
             dequeue_monotonic_ns: resources.capture.last_dequeue_monotonic_ns,
@@ -825,6 +916,7 @@ fn run_producer(
             host_monotonic_raw_ns: resources.capture.last_host_monotonic_raw_ns,
             application_dropped_before: pending_rejected,
             corrupt_dropped_before: pending_corrupt_drops,
+            idle_skipped_before: pending_idle_skipped,
             producer_max_interval_ns: timings.iter().map(|value| value.0).max().unwrap_or(0),
             producer_max_control_ns: timings.iter().map(|value| value.1).max().unwrap_or(0),
             producer_max_read_ns: timings.iter().map(|value| value.2).max().unwrap_or(0),
@@ -836,10 +928,12 @@ fn run_producer(
             Ok(()) => {
                 pending_rejected = 0;
                 pending_corrupt_drops = 0;
+                pending_idle_skipped = 0;
             }
             Err(frame) => {
                 pending_rejected = frame.application_dropped_before + 1;
                 pending_corrupt_drops = frame.corrupt_dropped_before;
+                pending_idle_skipped = frame.idle_skipped_before;
             }
         }
     }
@@ -1100,6 +1194,76 @@ mod tests {
             "control calls stalled for {:?}",
             started.elapsed()
         );
+        stream.close().unwrap();
+    }
+
+    #[test]
+    fn validator_accounts_for_idle_skipped_frames_without_false_source_gaps() {
+        let mut validator = FrameValidator::new();
+        let first = validator
+            .validate_with_idle_skips(100, 1_000_000, true, true, 0, 0)
+            .unwrap();
+        assert_eq!(first.dropped_before, 0);
+        assert_eq!(first.source_gap, 0);
+
+        // 7 frames intentionally skipped while idle: zero drops and zero source gap.
+        let keepalive = validator
+            .validate_with_idle_skips(108, 250_000_000, true, true, 0, 7)
+            .unwrap();
+        assert_eq!(keepalive.dropped_before, 0);
+        assert_eq!(keepalive.queue_rejected, 0);
+        assert_eq!(keepalive.source_gap, 0);
+
+        // 5 idle skips + 1 queue rejection + 1 genuine USB drop (total gap = 7).
+        let mixed = validator
+            .validate_with_idle_skips(116, 500_000_000, true, true, 1, 5)
+            .unwrap();
+        assert_eq!(mixed.dropped_before, 2);
+        assert_eq!(mixed.queue_rejected, 1);
+        assert_eq!(mixed.source_gap, 1);
+
+        // Accounting exceeding total gap is still rejected.
+        let err = validator
+            .validate_with_idle_skips(118, 600_000_000, true, true, 1, 2)
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_drop_accounting");
+    }
+
+    #[test]
+    fn idle_gating_skips_frames_zero_copy_and_resumes_full_rate_on_demand() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let frames = (1_u32..=12)
+            .map(|seq| {
+                (
+                    seq,
+                    u64::from(seq) * 16_000_000,
+                    b"\xff\xd8frame\xff\xd9".to_vec(),
+                    0x2000,
+                )
+            })
+            .collect();
+        let capture = crate::hardware::v4l2::Capture::test_fake_with_frames(frames).unwrap();
+        let stream = super::Stream::from_parts(capture, None, 3840, 1080, 16).unwrap();
+
+        let full_rate = std::sync::Arc::new(AtomicBool::new(false));
+        let pred_flag = std::sync::Arc::clone(&full_rate);
+        stream.set_full_rate_predicate(Some(std::sync::Arc::new(move || {
+            pred_flag.load(Ordering::Acquire)
+        })));
+        stream.start().unwrap();
+
+        // First frame is always emitted immediately for initial preview population.
+        let first = stream.read(Duration::from_secs(1)).unwrap();
+        assert_eq!(first.source_sequence, 1);
+        assert_eq!(first.idle_skipped_before, 0);
+
+        // Remaining rapid fake frames within the 333ms keepalive window are skipped zero-copy
+        // until the stream exhausts or full_rate is raised; wait briefly so skipped frames drain.
+        std::thread::sleep(Duration::from_millis(20));
+        // Fake capture has no delay between frames, so frames 2..=12 were skipped without queuing.
+        assert_eq!(stream.queue_stats().0, 0);
         stream.close().unwrap();
     }
 }

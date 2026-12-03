@@ -174,6 +174,7 @@ pub struct RecordingTarget {
 
 struct QueuedRecordFrame {
     frame: Frame,
+    jpeg_bounds: Option<(usize, usize)>,
     dropped_before: u64,
     recovered_recorded_drops: u64,
     corrupt_recorded_drops: u64,
@@ -345,14 +346,16 @@ struct SourceFrameEvidence {
 }
 
 impl SourceFrameEvidence {
-    fn extract_from_frame(frame: &Frame) -> (Self, Option<&[u8]>) {
+    fn extract_from_frame(frame: &Frame) -> (Self, Option<(usize, usize)>) {
         let raw = &frame.raw_side_by_side;
-        let payload = if raw.is_empty() {
+        let bounds = if raw.is_empty() {
             None
         } else {
-            recording::jpeg_payload(raw).ok()
+            recording::jpeg_payload_bounds(raw).ok()
         };
-        let counter = payload.and_then(recording::avi1_counter);
+        let counter = bounds
+            .map(|(start, end)| &raw[start..end])
+            .and_then(recording::avi1_counter);
         let evidence = Self {
             source_sequence: frame.source_sequence,
             host_monotonic_ns: frame.host_monotonic_ns,
@@ -361,7 +364,7 @@ impl SourceFrameEvidence {
             payload_bytes: usize_to_u64(raw.len()),
             camera_counter_raw: counter,
         };
-        (evidence, payload)
+        (evidence, bounds)
     }
 
     #[cfg(test)]
@@ -1168,7 +1171,8 @@ fn process_frame(
                 )
             })?;
         let corrupt_drops = frame.corrupt_dropped_before;
-        let (current_source_frame, pre_extracted_jpeg) =
+        let idle_skips = frame.idle_skipped_before;
+        let (current_source_frame, pre_extracted_jpeg_bounds) =
             SourceFrameEvidence::extract_from_frame(&frame);
         let (decision, validation, corrupt_recorded_drops, previous_source_frame, dispatch) = {
             let mut state = shared.state.lock().map_err(|_| {
@@ -1179,12 +1183,13 @@ fn process_frame(
             })?;
             let validation = state
                 .validator
-                .validate(
+                .validate_with_idle_skips(
                     source_sequence,
                     host_monotonic_ns,
                     true,
                     (has_left && has_right) || has_raw,
                     application_dropped_before,
+                    idle_skips,
                 )
                 .map_err(RuntimeError::from)?;
             let previous_source_frame = state.previous_source_frame.replace(current_source_frame);
@@ -1255,6 +1260,7 @@ fn process_frame(
                 if decision.record {
                     let work = RecordWork::Frame(Box::new(QueuedRecordFrame {
                         frame,
+                        jpeg_bounds: pre_extracted_jpeg_bounds,
                         dropped_before: decision.dropped_before,
                         recovered_recorded_drops: decision.recovered_recorded_drops,
                         corrupt_recorded_drops,
@@ -1299,6 +1305,8 @@ fn process_frame(
                 }
             } else if decision.record {
                 let write_started = start_stage(metrics);
+                let pre_extracted_jpeg = pre_extracted_jpeg_bounds
+                    .map(|(start, end)| &frame.raw_side_by_side[start..end]);
                 let write_result = write_split_sink_frame_with_drops(
                     &dispatch,
                     &frame,
@@ -1478,7 +1486,12 @@ fn submit_synced_frame_pair(
             "production split-eye recording is missing raw side-by-side MJPEG frame",
         ));
     }
-    let payload = recording::jpeg_payload(&frame.raw_side_by_side)?;
+    let payload = match item.jpeg_bounds {
+        Some((start, end)) if start <= end && end <= frame.raw_side_by_side.len() => {
+            &frame.raw_side_by_side[start..end]
+        }
+        _ => recording::jpeg_payload(&frame.raw_side_by_side)?,
+    };
     let elapsed_seconds = if frame.host_monotonic_ns >= recording.recording_start_monotonic_ns {
         (frame.host_monotonic_ns - recording.recording_start_monotonic_ns) as f64 / 1_000_000_000.0
     } else {
@@ -2475,6 +2488,7 @@ mod tests {
                 host_monotonic_raw_ns: 1_000_000,
                 application_dropped_before: 0,
                 corrupt_dropped_before: 0,
+                idle_skipped_before: 0,
                 producer_max_interval_ns: 0,
                 producer_max_control_ns: 0,
                 producer_max_read_ns: 0,
@@ -2552,6 +2566,7 @@ mod tests {
             host_monotonic_raw_ns: sequence * 20_000_000,
             application_dropped_before: 0,
             corrupt_dropped_before: 0,
+            idle_skipped_before: 0,
             producer_max_interval_ns: 0,
             producer_max_control_ns: 0,
             producer_max_read_ns: 0,
@@ -2726,6 +2741,7 @@ mod tests {
                 host_monotonic_raw_ns: 34_000_000,
                 application_dropped_before: 0,
                 corrupt_dropped_before: 0,
+                idle_skipped_before: 0,
                 producer_max_interval_ns: 0,
                 producer_max_control_ns: 0,
                 producer_max_read_ns: 0,
@@ -3065,6 +3081,7 @@ mod tests {
                     host_monotonic_raw_ns: 1_000_000,
                     application_dropped_before: 0,
                     corrupt_dropped_before: 0,
+                    idle_skipped_before: 0,
                     producer_max_interval_ns: 0,
                     producer_max_control_ns: 0,
                     producer_max_read_ns: 0,
