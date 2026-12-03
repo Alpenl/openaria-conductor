@@ -444,6 +444,23 @@ impl CaptureCoordinator {
         ))
     }
 
+    /// Whether this coordinator enforces boot-scoped clock synchronization before capture start.
+    pub fn requires_clock_sync(&self) -> bool {
+        self.config.require_clock_sync
+    }
+
+    /// Return the current retained unsuccessful session ID (if any) for change detection.
+    pub fn retained_unsuccessful_session_id(&self) -> Option<String> {
+        let guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .retained_unsuccessful
+            .as_ref()
+            .map(|rec| rec.recording_state.session_id.clone())
+    }
+
     /// Return the typed [`CaptureBusyState`] if capture/finalization is currently active.
     pub fn current_busy_state(&self) -> StorageResult<Option<CaptureBusyState>> {
         let guard = self
@@ -2144,7 +2161,7 @@ impl CaptureCoordinator {
             message: sanitize_diag_message(error_message),
             at: now_rfc3339_utc(),
             recoverable: false,
-            details: None,
+            details: Some(json!({ "failure_stage": "start" })),
         };
         let (epoch, rev, outcome, released_ctx) = {
             let mut guard = match self.state.lock() {
@@ -2218,6 +2235,7 @@ impl CaptureCoordinator {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_unsuccessful_stop(
         &self,
         ctx: &SessionMetadata,
@@ -2226,6 +2244,7 @@ impl CaptureCoordinator {
         error_code: &str,
         error_message: &str,
         media_lost: bool,
+        from_stop: bool,
     ) -> CaptureStatusSnapshot {
         if media_lost {
             self.volume.invalidate_admission_cache();
@@ -2251,7 +2270,9 @@ impl CaptureCoordinator {
             message: safe_msg.clone(),
             at: now_rfc3339_utc(),
             recoverable: terminal_state == "recoverable",
-            details: None,
+            details: Some(json!({
+                "failure_stage": if from_stop { "save" } else { "recording" }
+            })),
         };
 
         let runtime_json = self.backend.runtime_observation().to_openapi_runtime_json();

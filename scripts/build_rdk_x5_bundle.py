@@ -38,11 +38,14 @@ MOCK_ENCODER_MARKER = b"mock-hobot-sdk:"
 REQUIRED_BINARIES = ("bin/miro-ego", "bin/miro-ego-encoder")
 REQUIRED_DEPLOY_ASSETS = ("miro-ego-data-volume", "miro-ego-data-volume.service")
 REQUIRED_VOICE_ASSETS = (
+    "clock_required.wav",
     "device_ready.wav",
+    "error_alert.wav",
     "recording_started.wav",
     "recording_stopped.wav",
+    "save_failed.wav",
+    "start_failed.wav",
     "storage_low.wav",
-    "error_alert.wav",
 )
 ENCODER_C_SOURCES = (
     "miro_ego_stereo_encoder.c",

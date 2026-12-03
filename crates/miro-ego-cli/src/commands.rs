@@ -911,10 +911,21 @@ fn run_serve(args: ServeArgs) -> Result<(), String> {
                 options.indicator = Some(Arc::new(led));
             }
         }
+        let voice_device = std::env::var("MIRO_EGO_VOICE_DEVICE")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_VOICE_DEVICE.to_owned());
+        let voice_assets_dir = std::env::var("MIRO_EGO_VOICE_ASSETS_DIR")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_VOICE_ASSETS_DIR));
         let voice_settings_path = device_config.state_root.join("voice.json");
         match VoiceController::open(
-            DEFAULT_VOICE_DEVICE,
-            DEFAULT_VOICE_ASSETS_DIR,
+            voice_device,
+            voice_assets_dir,
             &voice_settings_path,
             Arc::new(AplayAudioPlayer::default()),
         ) {

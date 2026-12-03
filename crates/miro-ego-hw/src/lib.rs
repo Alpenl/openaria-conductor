@@ -26,7 +26,7 @@ pub use thermal::{
     read_thermal_zones_in,
 };
 pub use voice::{
-    AplayAudioPlayer, AudioPlayer, DEFAULT_VOICE_DEVICE, VOICE_SETTINGS_SCHEMA,
+    ALL_VOICE_CUES, AplayAudioPlayer, AudioPlayer, DEFAULT_VOICE_DEVICE, VOICE_SETTINGS_SCHEMA,
     VOICE_STATUS_SCHEMA, VoiceController, VoiceSettings, VoiceStatus, cue_asset_filename,
     scale_pcm16_wav,
 };
@@ -68,8 +68,11 @@ pub enum IndicatorState {
 #[serde(rename_all = "snake_case")]
 pub enum VoiceCue {
     DeviceReady,
+    ClockRequired,
     RecordingStarted,
     RecordingStopped,
+    StartFailed,
+    SaveFailed,
     StorageLow,
     ErrorAlert,
 }

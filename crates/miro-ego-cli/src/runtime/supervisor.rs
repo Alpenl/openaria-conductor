@@ -58,8 +58,14 @@ where
         })
         .await;
     }
-    if let Some(voice) = backend.voice_controller() {
-        let _ = voice.play_cue(VoiceCue::DeviceReady);
+    if backend.voice_controller().is_some() {
+        let boot_backend = Arc::clone(&backend);
+        let _ = tokio::task::spawn_blocking(move || {
+            if boot_backend.is_device_clock_ready() {
+                boot_backend.announce_device_ready_once();
+            }
+        })
+        .await;
     }
 
     let bg_stop = Arc::new(AtomicBool::new(false));
@@ -111,6 +117,9 @@ where
                     let outcome = tokio::task::spawn_blocking(move || {
                         b.flush_expired_coalesced_audit();
                         let _ = a.flush_fallback_to_disk();
+                        if !b.has_announced_device_ready() && b.is_device_clock_ready() {
+                            b.announce_device_ready_once();
+                        }
                         if let Some(ref native) = cam {
                             if matches!(c.phase(), Ok(CapturePhase::Idle))
                                 && !native.is_preview_worker_running()
@@ -314,8 +323,19 @@ where
 #[derive(Debug, Default)]
 pub struct EventFeedbackTracker {
     capture_active: bool,
+    verifying_active: bool,
+    suppress_next_idle_saved_cue: bool,
+    pending_failure_cue: Option<VoiceCue>,
     blocked_latched: bool,
     error_latched_session: Option<String>,
+}
+
+fn diagnostic_failure_stage(ev: &CaptureEvent) -> Option<&str> {
+    ev.data
+        .get("diagnostic")
+        .and_then(|d| d.get("details"))
+        .and_then(|d| d.get("failure_stage"))
+        .and_then(Value::as_str)
 }
 
 impl EventFeedbackTracker {
@@ -334,6 +354,9 @@ impl EventFeedbackTracker {
                     "recording" => {
                         self.blocked_latched = false;
                         self.error_latched_session = None;
+                        self.pending_failure_cue = None;
+                        self.verifying_active = false;
+                        self.suppress_next_idle_saved_cue = false;
                         if !self.capture_active {
                             self.capture_active = true;
                             if let Some(l) = led {
@@ -347,6 +370,8 @@ impl EventFeedbackTracker {
                     "paused" => {
                         self.blocked_latched = false;
                         self.error_latched_session = None;
+                        self.pending_failure_cue = None;
+                        self.verifying_active = false;
                         if !self.capture_active {
                             self.capture_active = true;
                             if let Some(l) = led {
@@ -354,11 +379,25 @@ impl EventFeedbackTracker {
                             }
                         }
                     }
-                    "finalizing" | "encoding" | "verifying" => {
+                    "finalizing" | "encoding" => {
                         self.capture_active = true;
                     }
+                    "verifying" => {
+                        self.capture_active = true;
+                        self.verifying_active = true;
+                    }
                     "failed" | "recoverable" | "abandoned" => {
+                        let cue =
+                            self.pending_failure_cue
+                                .take()
+                                .unwrap_or(if self.verifying_active {
+                                    VoiceCue::SaveFailed
+                                } else {
+                                    VoiceCue::ErrorAlert
+                                });
                         self.capture_active = false;
+                        self.verifying_active = false;
+                        self.suppress_next_idle_saved_cue = false;
                         let already_latched = ev.session_id.is_some()
                             && self.error_latched_session.as_deref() == ev.session_id.as_deref();
                         if !already_latched {
@@ -367,20 +406,25 @@ impl EventFeedbackTracker {
                                 let _ = l.set_state(IndicatorState::Error);
                             }
                             if let Some(v) = voice {
-                                let _ = v.play_cue(VoiceCue::ErrorAlert);
+                                let _ = v.play_cue(cue);
                             }
                         }
                     }
                     "idle" => {
                         self.blocked_latched = false;
+                        self.verifying_active = false;
+                        self.pending_failure_cue = None;
                         if self.capture_active {
                             self.capture_active = false;
+                            let suppress = std::mem::take(&mut self.suppress_next_idle_saved_cue);
                             if let Some(l) = led {
                                 let _ = l.set_state(IndicatorState::Ready);
                             }
-                            if let Some(v) = voice {
+                            if !suppress && let Some(v) = voice {
                                 let _ = v.play_cue(VoiceCue::RecordingStopped);
                             }
+                        } else {
+                            self.suppress_next_idle_saved_cue = false;
                         }
                     }
                     _ => {}
@@ -393,18 +437,38 @@ impl EventFeedbackTracker {
                     .and_then(|d| d.get("severity"))
                     .and_then(Value::as_str)
                     == Some("error");
-                if is_error && !self.capture_active {
-                    let already_latched = ev.session_id.is_some()
-                        && self.error_latched_session.as_deref() == ev.session_id.as_deref();
-                    if !already_latched {
-                        self.error_latched_session = ev.session_id.clone();
-                        if let Some(l) = led {
-                            let _ = l.set_state(IndicatorState::Error);
-                        }
-                        if let Some(v) = voice {
-                            let _ = v.play_cue(VoiceCue::ErrorAlert);
+                if is_error {
+                    let stage = diagnostic_failure_stage(ev);
+                    if self.capture_active {
+                        self.pending_failure_cue = Some(match stage {
+                            Some("save") => VoiceCue::SaveFailed,
+                            Some("start") => VoiceCue::StartFailed,
+                            _ if self.verifying_active => VoiceCue::SaveFailed,
+                            _ => VoiceCue::ErrorAlert,
+                        });
+                    } else {
+                        let already_latched = ev.session_id.is_some()
+                            && self.error_latched_session.as_deref() == ev.session_id.as_deref();
+                        if !already_latched {
+                            self.error_latched_session = ev.session_id.clone();
+                            if let Some(l) = led {
+                                let _ = l.set_state(IndicatorState::Error);
+                            }
+                            let cue = match stage {
+                                Some("save") => VoiceCue::SaveFailed,
+                                Some("recording") => VoiceCue::ErrorAlert,
+                                _ => VoiceCue::StartFailed,
+                            };
+                            if let Some(v) = voice {
+                                let _ = v.play_cue(cue);
+                            }
                         }
                     }
+                }
+            }
+            CaptureEventType::SafeSwap => {
+                if self.capture_active {
+                    self.suppress_next_idle_saved_cue = true;
                 }
             }
             CaptureEventType::Snapshot => {
@@ -415,6 +479,9 @@ impl EventFeedbackTracker {
                     "recording" => {
                         self.blocked_latched = false;
                         self.error_latched_session = None;
+                        self.pending_failure_cue = None;
+                        self.verifying_active = false;
+                        self.suppress_next_idle_saved_cue = false;
                         if !self.capture_active {
                             self.capture_active = true;
                             if let Some(l) = led {
@@ -428,6 +495,8 @@ impl EventFeedbackTracker {
                     "paused" => {
                         self.blocked_latched = false;
                         self.error_latched_session = None;
+                        self.pending_failure_cue = None;
+                        self.verifying_active = false;
                         if !self.capture_active {
                             self.capture_active = true;
                             if let Some(l) = led {
@@ -435,31 +504,51 @@ impl EventFeedbackTracker {
                             }
                         }
                     }
-                    "finalizing" | "encoding" | "verifying" => {
+                    "finalizing" | "encoding" => {
                         self.blocked_latched = false;
                         self.capture_active = true;
                     }
+                    "verifying" => {
+                        self.blocked_latched = false;
+                        self.capture_active = true;
+                        self.verifying_active = true;
+                    }
                     "idle" => {
                         self.blocked_latched = false;
+                        self.verifying_active = false;
+                        self.pending_failure_cue = None;
                         if self.capture_active {
                             self.capture_active = false;
+                            let suppress = std::mem::take(&mut self.suppress_next_idle_saved_cue);
                             if let Some(l) = led {
                                 let _ = l.set_state(IndicatorState::Ready);
                             }
-                            if let Some(v) = voice {
+                            if !suppress && let Some(v) = voice {
                                 let _ = v.play_cue(VoiceCue::RecordingStopped);
                             }
+                        } else {
+                            self.suppress_next_idle_saved_cue = false;
                         }
                     }
                     "blocked" => {
+                        let cue =
+                            self.pending_failure_cue
+                                .take()
+                                .unwrap_or(if self.verifying_active {
+                                    VoiceCue::SaveFailed
+                                } else {
+                                    VoiceCue::ErrorAlert
+                                });
                         self.capture_active = false;
+                        self.verifying_active = false;
+                        self.suppress_next_idle_saved_cue = false;
                         if let Some(l) = led {
                             let _ = l.set_state(IndicatorState::Error);
                         }
                         if !self.blocked_latched && self.error_latched_session.is_none() {
                             self.blocked_latched = true;
                             if let Some(v) = voice {
-                                let _ = v.play_cue(VoiceCue::ErrorAlert);
+                                let _ = v.play_cue(cue);
                             }
                         } else {
                             self.blocked_latched = true;
@@ -468,7 +557,7 @@ impl EventFeedbackTracker {
                     _ => {}
                 }
             }
-            CaptureEventType::Progress | CaptureEventType::SafeSwap => {}
+            CaptureEventType::Progress => {}
         }
     }
 }

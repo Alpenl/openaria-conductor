@@ -28,7 +28,7 @@ use miro_ego_deploy::{
     DefaultOfflinePackageHook, DeployError, DeployRpcClient, OfflinePackageHook, ReleaseManager,
     ReleaseManagerPaths, validate_commit_sha,
 };
-use miro_ego_hw::{SysfsLedController, VoiceController};
+use miro_ego_hw::{SysfsLedController, VoiceController, VoiceCue, VoiceFeedback};
 use miro_ego_network::{
     ApplyDesiredState, ControllerStatus, MdnsScheme, NetworkError, NetworkRpcClient,
     derive_rescue_identity,
@@ -40,8 +40,8 @@ use miro_ego_storage::volume::{
 use miro_ego_storage::{
     ApiAuditEvent, AuditLogger, AuditWriteTarget, BinarySessionCatalog, CameraFocusSetRequest,
     CaptureBackend, CaptureCoordinator, CapturePhase, CaptureStartRequest, CaptureStopRequest,
-    CaptureTimerSetRequest, DeleteSessionsRequest, ExfatVolumeManager, LogStore, StorageError,
-    VolumeManager, open_manifest, open_verified_artifact_checked_with_volume,
+    CaptureTimerSetRequest, ClockSyncProbe, DeleteSessionsRequest, ExfatVolumeManager, LogStore,
+    StorageError, VolumeManager, open_manifest, open_verified_artifact_checked_with_volume,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -185,6 +185,7 @@ pub struct ProductionGatewayBackend {
     network_events: Arc<NetworkEventReplayBuffer>,
     log_etag_cache: Arc<LogEtagCache>,
     clock: Arc<ClockStateService>,
+    announced_device_ready: Arc<AtomicBool>,
     voice_fallback_volume: Mutex<u8>,
     firmware: Mutex<FirmwareRuntimeState>,
     web_assets: HashMap<String, StaticAsset>,
@@ -311,6 +312,7 @@ impl ProductionGatewayBackend {
             network_events: Arc::new(NetworkEventReplayBuffer::default()),
             log_etag_cache: Arc::new(LogEtagCache::default()),
             clock,
+            announced_device_ready: Arc::new(AtomicBool::new(false)),
             voice_fallback_volume: Mutex::new(80),
             firmware: Mutex::new(FirmwareRuntimeState::default()),
             web_assets: load_embedded_web_assets(),
@@ -353,6 +355,22 @@ impl ProductionGatewayBackend {
 
     pub fn voice_controller(&self) -> Option<&Arc<VoiceController>> {
         self.config.voice_controller.as_ref()
+    }
+
+    pub fn is_device_clock_ready(&self) -> bool {
+        !self.coordinator.requires_clock_sync() || self.clock.snapshot().source.is_synchronized()
+    }
+
+    pub fn has_announced_device_ready(&self) -> bool {
+        self.announced_device_ready.load(Ordering::Acquire)
+    }
+
+    pub fn announce_device_ready_once(&self) {
+        if let Some(voice) = self.voice_controller()
+            && !self.announced_device_ready.swap(true, Ordering::AcqRel)
+        {
+            let _ = voice.play_cue(VoiceCue::DeviceReady);
+        }
     }
 
     pub(super) fn network_probe_client(&self) -> Option<NetworkRpcClient> {
@@ -1160,12 +1178,41 @@ impl GatewayBackend for ProductionGatewayBackend {
             ApiError::bad_request(format!("invalid capture start request: {err}"))
         })?;
         let coordinator = Arc::clone(&self.coordinator);
+        let voice = self.config.voice_controller.clone();
         let key = cmd.idempotency_key;
         let principal_id = cmd.principal_id;
         run_blocking(move || {
-            let outcome = coordinator
-                .start_capture_for_principal(req, Some(&key), &principal_id)
-                .map_err(map_storage_error)?;
+            let before_unsuccessful_sid = coordinator.retained_unsuccessful_session_id();
+            let outcome =
+                match coordinator.start_capture_for_principal(req, Some(&key), &principal_id) {
+                    Ok(outcome) => outcome,
+                    Err(storage_err) => {
+                        if let Some(ref voice) = voice {
+                            let after_unsuccessful_sid =
+                                coordinator.retained_unsuccessful_session_id();
+                            let diagnostic_emitted = after_unsuccessful_sid
+                                != before_unsuccessful_sid
+                                && after_unsuccessful_sid.is_some();
+                            let code = storage_err.code();
+                            let busy_while_active =
+                                matches!(code, "capture_busy" | "invalid_state")
+                                    && coordinator.phase().is_ok_and(|p| p.is_busy());
+                            match code {
+                                "clock_unsynchronized" | "clock_sync_unavailable" => {
+                                    let _ = voice.play_cue(VoiceCue::ClockRequired);
+                                }
+                                "insufficient_space" | "insufficient_inodes" => {
+                                    let _ = voice.play_cue(VoiceCue::StorageLow);
+                                }
+                                _ if !diagnostic_emitted && !busy_while_active => {
+                                    let _ = voice.play_cue(VoiceCue::StartFailed);
+                                }
+                                _ => {}
+                            }
+                        }
+                        return Err(map_storage_error(storage_err));
+                    }
+                };
             let body = serde_json::to_value(&outcome.value).map_err(|err| {
                 ApiError::internal("serialize_failed", format!("serialize start status: {err}"))
             })?;
@@ -1669,19 +1716,32 @@ impl GatewayBackend for ProductionGatewayBackend {
 
         let clock = Arc::clone(&self.clock);
         let coordinator = Arc::clone(&self.coordinator);
+        let voice = self.config.voice_controller.clone();
+        let announced_device_ready = Arc::clone(&self.announced_device_ready);
         let principal = principal_id.to_owned();
         run_blocking(move || {
-            clock.sync_blocking(&principal, &challenge, unix_time_ms, replace, move || {
-                if coordinator.phase().map_err(map_storage_error)?.is_busy() {
-                    Err(ApiError::conflict(
-                        "capture_active",
-                        "clock sync is prohibited while capture is active",
-                    )
-                    .with_error_code_header())
-                } else {
-                    Ok(())
-                }
-            })
+            let before_synced = clock.snapshot().source.is_synchronized();
+            let result =
+                clock.sync_blocking(&principal, &challenge, unix_time_ms, replace, move || {
+                    if coordinator.phase().map_err(map_storage_error)?.is_busy() {
+                        Err(ApiError::conflict(
+                            "capture_active",
+                            "clock sync is prohibited while capture is active",
+                        )
+                        .with_error_code_header())
+                    } else {
+                        Ok(())
+                    }
+                })?;
+            let after_source = result.get("source").and_then(Value::as_str);
+            if !before_synced
+                && matches!(after_source, Some("client" | "ntp"))
+                && let Some(ref voice) = voice
+                && !announced_device_ready.swap(true, Ordering::AcqRel)
+            {
+                let _ = voice.play_cue(VoiceCue::DeviceReady);
+            }
+            Ok(result)
         })
         .await
     }

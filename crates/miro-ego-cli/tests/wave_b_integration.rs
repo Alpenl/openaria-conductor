@@ -2575,19 +2575,127 @@ fn event_feedback_tracker_and_error_translators_cover_stop_failure_focus_deploy_
     assert_eq!(led.take(), vec![IndicatorState::Error]);
     assert_eq!(voice.take(), vec![VoiceCue::ErrorAlert]);
 
-    // 4. Start-attempt failure -> Diagnostic(error) while idle -> Error + ErrorAlert!
+    // 4. Start-attempt failure -> Diagnostic(error) while idle -> Error + StartFailed!
     let sid3 = new_uuid_v7();
     tracker.observe(
         &mk_ev(
             CaptureEventType::Diagnostic,
             Some(&sid3),
-            json!({ "diagnostic": { "severity": "error", "code": "staging_failed" } }),
+            json!({
+                "diagnostic": {
+                    "severity": "error",
+                    "code": "staging_failed",
+                    "details": { "failure_stage": "start" }
+                }
+            }),
         ),
         Some(&led),
         Some(&voice),
     );
     assert_eq!(led.take(), vec![IndicatorState::Error]);
-    assert_eq!(voice.take(), vec![VoiceCue::ErrorAlert]);
+    assert_eq!(voice.take(), vec![VoiceCue::StartFailed]);
+
+    // 4b. Stop/save failure -> Recording -> Finalizing -> Diagnostic(failure_stage=save) -> State("failed")
+    //     -> must emit Error + SaveFailed once (not ErrorAlert)!
+    let sid4 = new_uuid_v7();
+    tracker.observe(
+        &mk_ev(
+            CaptureEventType::State,
+            Some(&sid4),
+            json!({ "state": "recording" }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    let _ = led.take();
+    let _ = voice.take();
+    tracker.observe(
+        &mk_ev(
+            CaptureEventType::State,
+            Some(&sid4),
+            json!({ "state": "finalizing" }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    tracker.observe(
+        &mk_ev(
+            CaptureEventType::Diagnostic,
+            Some(&sid4),
+            json!({
+                "diagnostic": {
+                    "severity": "error",
+                    "code": "seal_failed",
+                    "details": { "failure_stage": "save" }
+                }
+            }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    tracker.observe(
+        &mk_ev(
+            CaptureEventType::State,
+            Some(&sid4),
+            json!({ "state": "recoverable" }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    tracker.observe(
+        &mk_ev(
+            CaptureEventType::Snapshot,
+            None,
+            json!({ "device_state": "idle" }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    assert_eq!(led.take(), vec![IndicatorState::Error]);
+    assert_eq!(voice.take(), vec![VoiceCue::SaveFailed]);
+
+    // 4c. Active SafeSwap stop -> SafeSwap precedes Snapshot("idle") -> Ready LED, NO RecordingStopped cue!
+    let sid5 = new_uuid_v7();
+    tracker.observe(
+        &mk_ev(
+            CaptureEventType::State,
+            Some(&sid5),
+            json!({ "state": "recording" }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    assert_eq!(voice.take(), vec![VoiceCue::RecordingStarted]);
+    let _ = led.take();
+    tracker.observe(
+        &mk_ev(
+            CaptureEventType::State,
+            Some(&sid5),
+            json!({ "state": "finalizing" }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    tracker.observe(
+        &mk_ev(
+            CaptureEventType::SafeSwap,
+            Some(&sid5),
+            json!({ "release_state": "device-released" }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    tracker.observe(
+        &mk_ev(
+            CaptureEventType::Snapshot,
+            None,
+            json!({ "device_state": "idle" }),
+        ),
+        Some(&led),
+        Some(&voice),
+    );
+    assert_eq!(led.take(), vec![IndicatorState::Ready]);
+    assert!(voice.take().is_empty());
 
     // 5. Camera focus error mapping:
     let f_unsup = map_storage_error(map_camera_focus_error(
@@ -3494,5 +3602,350 @@ async fn safe_swap_stream_leases_drain_timeout_released_volume_gates_and_restart
 
     let _ = sd_tx2.send(());
     task2.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voice_cues_cover_clock_calibration_start_stop_safeswap_and_failures_with_real_wavs() {
+    use miro_ego_hw::{
+        ALL_VOICE_CUES, AudioPlayer, DEFAULT_VOICE_DEVICE, VoiceController, VoiceCue,
+        cue_asset_filename, scale_pcm16_wav,
+    };
+    use std::collections::HashMap;
+
+    struct PayloadMatchingPlayer {
+        expected: HashMap<Vec<u8>, VoiceCue>,
+        played: Mutex<Vec<VoiceCue>>,
+    }
+
+    impl AudioPlayer for PayloadMatchingPlayer {
+        fn play_wav(
+            &self,
+            _device: &str,
+            wav_bytes: &[u8],
+            _timeout: Duration,
+        ) -> miro_ego_hw::HwResult<()> {
+            let cue =
+                self.expected.get(wav_bytes).copied().unwrap_or_else(|| {
+                    panic!("unexpected WAV payload ({} bytes)", wav_bytes.len())
+                });
+            self.played.lock().unwrap().push(cue);
+            Ok(())
+        }
+    }
+
+    let share_voice = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("share")
+        .join("voice");
+    let mut expected = HashMap::new();
+    for &cue in ALL_VOICE_CUES {
+        let raw = fs::read(share_voice.join(cue_asset_filename(cue))).unwrap();
+        let scaled = scale_pcm16_wav(&raw, 80).unwrap();
+        assert!(
+            expected.insert(scaled, cue).is_none(),
+            "voice cue {cue:?} must have a distinct WAV asset"
+        );
+    }
+
+    let player = Arc::new(PayloadMatchingPlayer {
+        expected,
+        played: Mutex::new(Vec::new()),
+    });
+
+    let root = temp_test_dir("voice-cues-e2e");
+    let data_dir = root.join("data");
+    let state_dir = root.join("state");
+    let run_dir = root.join("run");
+    for d in [&data_dir, &state_dir, &run_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let _ = init_test_volume(&data_dir);
+
+    let voice = Arc::new(
+        VoiceController::open(
+            DEFAULT_VOICE_DEVICE,
+            &share_voice,
+            state_dir.join("voice.json"),
+            player.clone(),
+        )
+        .unwrap(),
+    );
+
+    let cfg = make_lab_device_config(&data_dir, &state_dir);
+    let mut opts = DaemonServeOptions::from_device_config(cfg, true);
+    opts.require_clock_sync = true;
+    opts.listen_override = Some("127.0.0.1:0".parse().unwrap());
+    opts.network_socket = None;
+    opts.deploy_socket = None;
+    opts.run_dir = Some(run_dir);
+    opts.voice_controller = Some(Arc::clone(&voice));
+
+    let bound = bind_daemon(opts).await.unwrap();
+    let addr = bound.server.local_addr();
+    let origin = format!("http://{addr}");
+    let (sd_tx, sd_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        run_bound_daemon_with_shutdown(bound, async {
+            let _ = sd_rx.await;
+        })
+        .await
+    });
+
+    let take_played = |voice: &VoiceController, player: &PayloadMatchingPlayer| -> Vec<VoiceCue> {
+        voice.flush(Duration::from_secs(3)).unwrap();
+        std::mem::take(&mut *player.played.lock().unwrap())
+    };
+
+    // 1. Unsynchronized boot must NOT prematurely announce DeviceReady.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(take_played(&voice, &player).is_empty());
+
+    // 2. Starting capture before clock sync -> 409 clock_unsynchronized + ClockRequired voice cue.
+    let (code, _, body) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/start",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-start.v1",
+                "mode": "production",
+                "take": { "kind": "new" }
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(code, 409);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+        "clock_unsynchronized"
+    );
+    assert_eq!(take_played(&voice, &player), vec![VoiceCue::ClockRequired]);
+
+    // 3. First client clock calibration -> DeviceReady announced once; replace=true does not repeat.
+    let (chk_code, _, chk_body) =
+        http_request(addr, Method::GET, "/api/v1/clock/check", &[], None).await;
+    assert_eq!(chk_code, 200);
+    let challenge1 = serde_json::from_slice::<Value>(&chk_body).unwrap()["challenge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let (sync_code, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/clock/sync",
+        &[("Content-Type", "application/json"), ("Origin", &origin)],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.clock-sync-request.v1",
+                "challenge": challenge1,
+                "unix_time_ms": now_ms,
+                "replace": false
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(sync_code, 200);
+    assert_eq!(take_played(&voice, &player), vec![VoiceCue::DeviceReady]);
+
+    let (_, _, chk_body2) = http_request(addr, Method::GET, "/api/v1/clock/check", &[], None).await;
+    let challenge2 = serde_json::from_slice::<Value>(&chk_body2).unwrap()["challenge"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (sync_code2, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/clock/sync",
+        &[("Content-Type", "application/json"), ("Origin", &origin)],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.clock-sync-request.v1",
+                "challenge": challenge2,
+                "unix_time_ms": now_ms + 1000,
+                "replace": true
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(sync_code2, 200);
+    assert!(take_played(&voice, &player).is_empty());
+
+    // 4. Start -> Pause -> Resume -> Normal Stop: plays RecordingStarted + RecordingStopped only.
+    let (sc, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/start",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-start.v1",
+                "mode": "production",
+                "take": { "kind": "new" }
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(sc, 202);
+    let (pc, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/pause",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(serde_json::to_vec(&json!({ "schema": "miro-ego.capture-pause.v1" })).unwrap()),
+    )
+    .await;
+    assert_eq!(pc, 200);
+    let (rc, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/resume",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(serde_json::to_vec(&json!({ "schema": "miro-ego.capture-resume.v1" })).unwrap()),
+    )
+    .await;
+    assert_eq!(rc, 200);
+    let (tc, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/stop",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({ "schema": "miro-ego.capture-stop.v1", "reason": "user" }))
+                .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(tc, 202);
+
+    let wait_deadline = Instant::now() + Duration::from_secs(3);
+    let mut seq = Vec::new();
+    while Instant::now() < wait_deadline {
+        seq.extend(take_played(&voice, &player));
+        if seq.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        seq,
+        vec![VoiceCue::RecordingStarted, VoiceCue::RecordingStopped]
+    );
+
+    // 5. Start -> SafeSwap stop -> suppresses RecordingStopped; subsequent start fails -> StartFailed.
+    let (sc2, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/start",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-start.v1",
+                "mode": "production",
+                "take": { "kind": "new" }
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(sc2, 202);
+    let (swap_code, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/stop",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(
+                &json!({ "schema": "miro-ego.capture-stop.v1", "reason": "safe_swap" }),
+            )
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(swap_code, 202);
+    let swap_wait_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < swap_wait_deadline {
+        let (st_code, _, st_body) =
+            http_request(addr, Method::GET, "/api/v1/capture/status", &[], None).await;
+        if st_code == 200
+            && serde_json::from_slice::<Value>(&st_body).unwrap()["snapshot"]["device_state"]
+                == "idle"
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        take_played(&voice, &player),
+        vec![VoiceCue::RecordingStarted]
+    );
+
+    let (rel_fail_code, _, rel_fail_body) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/start",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-start.v1",
+                "mode": "production",
+                "take": { "kind": "new" }
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(rel_fail_code, 409);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&rel_fail_body).unwrap()["error"]["code"],
+        "volume_released"
+    );
+    assert_eq!(take_played(&voice, &player), vec![VoiceCue::StartFailed]);
+
+    let _ = sd_tx.send(());
+    task.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(&root);
 }

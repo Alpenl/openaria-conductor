@@ -6,7 +6,7 @@ use miro_ego_core::sys::fs::{read_bounded_bytes, read_bounded_json, write_bytes_
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,8 +19,21 @@ pub const VOICE_SETTINGS_SCHEMA: &str = "miro-ego.voice-settings.v1";
 pub const DEFAULT_VOICE_DEVICE: &str = "plughw:CARD=duplexaudio,DEV=0";
 pub const MAX_VOICE_SETTINGS_BYTES: usize = 8 * 1024;
 pub const MAX_WAV_ASSET_BYTES: usize = 4 * 1024 * 1024;
-pub const DEFAULT_PLAYBACK_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_PLAYBACK_TIMEOUT: Duration = Duration::from_secs(8);
 pub const MAX_QUEUED_VOICE_CUES: usize = 4;
+const MAX_APLAY_STDERR_BYTES: usize = 512;
+
+/// Complete list of supported [`VoiceCue`] variants bundled under `share/voice/`.
+pub const ALL_VOICE_CUES: &[VoiceCue] = &[
+    VoiceCue::DeviceReady,
+    VoiceCue::ClockRequired,
+    VoiceCue::RecordingStarted,
+    VoiceCue::RecordingStopped,
+    VoiceCue::StartFailed,
+    VoiceCue::SaveFailed,
+    VoiceCue::StorageLow,
+    VoiceCue::ErrorAlert,
+];
 
 /// Public voice status matching OpenAPI `VoiceStatus` (`miro-ego.voice.v1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,7 +134,7 @@ impl AudioPlayer for AplayAudioPlayer {
         cmd.args(["-q", "-D", device, "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -140,6 +153,7 @@ impl AudioPlayer for AplayAudioPlayer {
         })?;
 
         let stdin_pipe = child.stdin.take();
+        let stderr_pipe = child.stderr.take();
         let payload = wav_bytes.to_vec();
         let writer_handle = std::thread::spawn(move || -> Result<(), std::io::Error> {
             if let Some(mut stdin) = stdin_pipe {
@@ -150,6 +164,27 @@ impl AudioPlayer for AplayAudioPlayer {
             }
             Ok(())
         });
+        let stderr_handle = std::thread::spawn(move || -> String {
+            let Some(mut stderr) = stderr_pipe else {
+                return String::new();
+            };
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 256];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if captured.len() < MAX_APLAY_STDERR_BYTES {
+                            let take = (MAX_APLAY_STDERR_BYTES - captured.len()).min(n);
+                            captured.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            String::from_utf8_lossy(&captured).trim().to_owned()
+        });
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -158,6 +193,7 @@ impl AudioPlayer for AplayAudioPlayer {
                     let write_res = writer_handle.join().unwrap_or_else(|_| {
                         Err(std::io::Error::other("aplay stdin writer thread panicked"))
                     });
+                    let stderr_text = stderr_handle.join().unwrap_or_default();
                     if status.success() {
                         if let Err(err) = write_res {
                             return Err(HwError::Io {
@@ -166,14 +202,21 @@ impl AudioPlayer for AplayAudioPlayer {
                         }
                         return Ok(());
                     }
-                    return Err(HwError::Io {
-                        message: format!("aplay exited with status {:?}", status.code()),
-                    });
+                    let detail = if stderr_text.is_empty() {
+                        format!("aplay exited with status {:?}", status.code())
+                    } else {
+                        format!(
+                            "aplay exited with status {:?}: {stderr_text}",
+                            status.code()
+                        )
+                    };
+                    return Err(HwError::Io { message: detail });
                 }
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         kill_child_process_group(&mut child);
                         let _ = writer_handle.join();
+                        let _ = stderr_handle.join();
                         return Err(HwError::Io {
                             message: "aplay playback timed out".to_owned(),
                         });
@@ -183,6 +226,7 @@ impl AudioPlayer for AplayAudioPlayer {
                 Err(err) => {
                     kill_child_process_group(&mut child);
                     let _ = writer_handle.join();
+                    let _ = stderr_handle.join();
                     return Err(HwError::Io {
                         message: format!("failed waiting on aplay: {err}"),
                     });
@@ -209,8 +253,11 @@ fn kill_child_process_group(child: &mut std::process::Child) {
 pub fn cue_asset_filename(cue: VoiceCue) -> &'static str {
     match cue {
         VoiceCue::DeviceReady => "device_ready.wav",
+        VoiceCue::ClockRequired => "clock_required.wav",
         VoiceCue::RecordingStarted => "recording_started.wav",
         VoiceCue::RecordingStopped => "recording_stopped.wav",
+        VoiceCue::StartFailed => "start_failed.wav",
+        VoiceCue::SaveFailed => "save_failed.wav",
         VoiceCue::StorageLow => "storage_low.wav",
         VoiceCue::ErrorAlert => "error_alert.wav",
     }
@@ -942,6 +989,81 @@ mod tests {
         ctrl.close();
         // Should finish after the single in-flight cue (~150ms), NOT drain all 4 (~600ms).
         assert!(t0.elapsed() < Duration::from_millis(350));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bundled_voice_assets_cover_all_cues_with_spoken_pcm16_wavs() {
+        let share_voice = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("share")
+            .join("voice");
+        assert!(
+            share_voice.is_dir(),
+            "missing bundled voice assets directory: {}",
+            share_voice.display()
+        );
+
+        for &cue in ALL_VOICE_CUES {
+            let path = share_voice.join(cue_asset_filename(cue));
+            let raw = fs::read(&path)
+                .unwrap_or_else(|err| panic!("failed reading {}: {err}", path.display()));
+            // Spoken Mandarin prompts (24 kHz mono PCM16, >= 1.0 s) are >> 48 KiB, guarding
+            // against accidental regression back to short ~5 KiB synthetic tone beeps.
+            assert!(
+                raw.len() >= 48_000,
+                "voice asset {} is unexpectedly short ({} bytes); expected spoken PCM16 prompt",
+                path.display(),
+                raw.len()
+            );
+            for volume in [0_u8, 50, 80, 100] {
+                let scaled = scale_pcm16_wav(&raw, volume).unwrap_or_else(|err| {
+                    panic!(
+                        "scale_pcm16_wav failed for {} at volume {volume}: {err}",
+                        path.display()
+                    )
+                });
+                assert_eq!(scaled.len(), raw.len());
+            }
+        }
+    }
+
+    #[test]
+    fn aplay_player_surfaces_stderr_on_nonzero_exit() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-aplay-stderr-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fail-aplay.sh");
+        fs::write(
+            &script,
+            b"#!/bin/sh\necho 'audio open error: No such card' >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let wav = make_pcm16_wav(&[500, -500]);
+        let player = AplayAudioPlayer::with_binary(&script);
+        let err = player
+            .play_wav(DEFAULT_VOICE_DEVICE, &wav, Duration::from_secs(2))
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("status Some(1)"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("audio open error: No such card"),
+            "missing stderr detail: {msg}"
+        );
 
         fs::remove_dir_all(dir).unwrap();
     }

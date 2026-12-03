@@ -628,7 +628,8 @@ impl CaptureCoordinator {
             h.abort();
         }
         let media_lost = !self.volume.is_mounted_and_writable();
-        let _ = self.record_unsuccessful_stop(&meta, progress, "failed", &code, &msg, media_lost);
+        let _ = self
+            .record_unsuccessful_stop(&meta, progress, "failed", &code, &msg, media_lost, false);
         Ok(true)
     }
 
@@ -816,6 +817,7 @@ impl CaptureCoordinator {
                     "media_lost",
                     &reserve.message,
                     true,
+                    false,
                 );
             }
             return Ok(ReserveEnforcementOutcome::FailedMediaLost {

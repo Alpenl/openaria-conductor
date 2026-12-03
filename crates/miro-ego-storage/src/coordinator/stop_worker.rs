@@ -775,6 +775,7 @@ impl CaptureCoordinator {
                 &bg_code,
                 &bg_msg,
                 media_lost,
+                false,
             );
             let wrapped = Some(failed_snap);
             if let Some((principal_id, key, req_hash)) = idem_ctx
@@ -810,6 +811,7 @@ impl CaptureCoordinator {
                     err.code(),
                     &err.to_string(),
                     media_lost,
+                    true,
                 );
                 let wrapped = Some(failed_snap);
                 if let Some((principal_id, key, req_hash)) = idem_ctx
@@ -884,6 +886,7 @@ impl CaptureCoordinator {
                     err.code(),
                     &err.to_string(),
                     media_lost,
+                    true,
                 );
                 let wrapped = Some(failed_snap);
                 if let Some((principal_id, key, req_hash)) = idem_ctx
