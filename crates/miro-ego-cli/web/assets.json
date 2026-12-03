@@ -1,0 +1,31 @@
+{
+  "schema": "miro-ego.web-assets.v1",
+  "name": "miro-ego-web",
+  "version": "0.3.0",
+  "compatibility": {
+    "device_api": {
+      "required_major": 1
+    }
+  },
+  "total_bytes": 392234,
+  "files": [
+    {
+      "path": "app.js",
+      "bytes": 349030,
+      "sha256": "097541d331c85123c1f5a329327f36a03f23d1960a8191f8b61927fae182a77c",
+      "content_type": "application/javascript; charset=utf-8"
+    },
+    {
+      "path": "index.html",
+      "bytes": 490,
+      "sha256": "6fef333a49549615526ee85f2571b38448181914808ad46a54bec720f19d2253",
+      "content_type": "text/html; charset=utf-8"
+    },
+    {
+      "path": "styles.css",
+      "bytes": 42714,
+      "sha256": "c545c572b51034ebe2ad0d7fd1722ea331237a3622ee81250a4e6c423b033068",
+      "content_type": "text/css; charset=utf-8"
+    }
+  ]
+}
