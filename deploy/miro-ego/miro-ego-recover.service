@@ -19,36 +19,15 @@ UMask=0022
 NoNewPrivileges=yes
 PrivateDevices=yes
 PrivateTmp=yes
-ProtectHome=yes
-ProtectSystem=strict
-ReadWritePaths=/opt/miro-ego
-ReadWritePaths=/var/lib/miro-ego
-ReadWritePaths=/var/lib/miro-ego-deploy
-ReadWritePaths=-/var/lib/miro-ego-network
-ReadWritePaths=/run/miro-ego
-ReadWritePaths=-/data/updates
-ReadWritePaths=/etc/miro-ego
-ReadWritePaths=-/etc/systemd/journald.conf.d
-ReadWritePaths=-/etc/systemd/system
-ReadWritePaths=-/etc/systemd/system.conf.d
-ReadWritePaths=-/etc/systemd/coredump.conf.d
-ReadWritePaths=-/etc/logrotate.d
-ReadWritePaths=-/etc/apt/apt.conf.d
-ReadWritePaths=-/etc/avahi/services
-ReadWritePaths=-/etc/default
-ReadWritePaths=-/etc/modprobe.d
-ReadWritePaths=-/etc/NetworkManager/conf.d
-ReadWritePaths=-/etc/udev/rules.d
-ReadWritePaths=-/var/cache/apt
-ReadWritePaths=/usr/local/sbin
-ReadWritePaths=/usr/lib/systemd/system
-ReadWritePaths=/usr/lib/sysusers.d
-ReadWritePaths=/usr/lib/tmpfiles.d
+# Do not enable ProtectSystem=strict, ProtectHome=yes, or ReadWritePaths=-/data/updates:
+# boot recovery restores OS assets under /etc and /usr, supports opt-in lab device-login
+# under /home, and must keep clean host /data mount propagation for SafeSwap.
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 ProtectClock=yes
-RestrictSUIDSGID=yes
+# Keep RestrictSUIDSGID unset: ReleaseManager::ensure_layout() and systemd-tmpfiles apply
+# setgid mode 02750 on /run/miro-ego (dir SGID fails with EPERM under RestrictSUIDSGID=yes).
 LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FSETID

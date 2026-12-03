@@ -14,11 +14,9 @@ TimeoutStartSec=120s
 ExecStart=/usr/local/sbin/miro-ego-data-volume ensure
 LimitCORE=0
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectHome=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-ProtectKernelLogs=yes
+# Keep this oneshot mount unit in the host mount namespace (no PrivateTmp, ProtectHome,
+# ProtectSystem, ProtectKernelModules, ProtectControlGroups, or ProtectKernelLogs) so
+# `mount -t exfat ... /data` propagates to the host instead of vanishing on exit.
 ProtectHostname=yes
 LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK

@@ -1055,21 +1055,27 @@ class FactoryRecoveryTests(unittest.TestCase):
             "NoNewPrivileges=yes",
             "PrivateDevices=yes",
             "PrivateTmp=yes",
-            "ProtectHome=yes",
-            "ProtectSystem=strict",
-            "ReadWritePaths=/opt/miro-ego",
-            "ReadWritePaths=/var/lib/miro-ego",
-            "ReadWritePaths=/var/lib/miro-ego-deploy",
-            "ReadWritePaths=-/data/updates",
-            "RestrictSUIDSGID=yes",
+            "ProtectKernelTunables=yes",
+            "ProtectKernelModules=yes",
+            "ProtectControlGroups=yes",
+            "ProtectClock=yes",
+            "LockPersonality=yes",
             (
                 "CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER "
                 "CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FSETID"
             ),
+            "AmbientCapabilities=",
             "AF_NETLINK",
             "ExecStart=/usr/local/sbin/miro-ego-recover",
         ):
             self.assertIn(line, recover_svc)
+        for forbidden in (
+            "RestrictSUIDSGID=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "ReadWritePaths=-/data/updates",
+        ):
+            self.assertNotIn(f"\n{forbidden}", recover_svc)
 
         recover_script = deploy_dir / "miro-ego-recover"
         self.assertTrue(recover_script.is_file())
@@ -1590,25 +1596,26 @@ exit 0
             "NoNewPrivileges=yes",
             "PrivateDevices=yes",
             "PrivateTmp=yes",
-            "ProtectHome=yes",
-            "ProtectSystem=strict",
-            "ReadWritePaths=/opt/miro-ego",
-            "ReadWritePaths=/var/lib/miro-ego",
-            "ReadWritePaths=/var/lib/miro-ego-deploy",
-            "ReadWritePaths=-/data/updates",
             "ProtectKernelTunables=yes",
             "ProtectKernelModules=yes",
             "ProtectControlGroups=yes",
             "ProtectClock=yes",
-            "RestrictSUIDSGID=yes",
             "LockPersonality=yes",
             "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6",
             (
                 "CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER "
                 "CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FSETID"
             ),
+            "AmbientCapabilities=",
         ):
             self.assertIn(line, deploy_svc)
+        for forbidden in (
+            "RestrictSUIDSGID=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "ReadWritePaths=-/data/updates",
+        ):
+            self.assertNotIn(f"\n{forbidden}", deploy_svc)
 
         btn_svc = (deploy_dir / "miro-ego-button.service").read_text(encoding="utf-8")
         self.assertIn("ProtectSystem=strict", btn_svc)
@@ -1618,14 +1625,20 @@ exit 0
         for line in (
             "LimitCORE=0",
             "NoNewPrivileges=yes",
-            "PrivateTmp=yes",
-            "ProtectHome=yes",
-            "ProtectKernelModules=yes",
-            "ProtectControlGroups=yes",
+            "ProtectHostname=yes",
             "LockPersonality=yes",
             "RestrictAddressFamilies=AF_UNIX AF_NETLINK",
         ):
             self.assertIn(line, data_vol_svc)
+        for forbidden in (
+            "PrivateTmp=yes",
+            "ProtectHome=yes",
+            "ProtectKernelModules=yes",
+            "ProtectControlGroups=yes",
+            "ProtectKernelLogs=yes",
+            "ProtectSystem=",
+        ):
+            self.assertNotIn(f"\n{forbidden}", data_vol_svc)
 
         login_script = (deploy_dir / "miro-ego-device-login").read_text(encoding="utf-8")
         self.assertNotIn("$6$", login_script)

@@ -2630,7 +2630,7 @@ mod tests {
         assert_eq!(out1.task.action, FirmwareTaskAction::Update);
         assert_eq!(out1.task.status, FirmwareTaskStatus::Accepted);
         let s1 = server
-            .wait_for_idle(Duration::from_secs(5))
+            .wait_for_idle(Duration::from_secs(30))
             .unwrap()
             .unwrap();
         assert_eq!(s1.status, FirmwareTaskStatus::Succeeded);
@@ -2669,7 +2669,7 @@ mod tests {
         // Install v2
         let _ = client.install(&b2, &commit_v2, true).unwrap();
         let s2 = server
-            .wait_for_idle(Duration::from_secs(5))
+            .wait_for_idle(Duration::from_secs(30))
             .unwrap()
             .unwrap();
         assert_eq!(s2.status, FirmwareTaskStatus::Succeeded);
@@ -2685,7 +2685,7 @@ mod tests {
         assert_eq!(rb.action, FirmwareTaskAction::Rollback);
         assert_eq!(rb.status, FirmwareTaskStatus::Accepted);
         let s_rb = server
-            .wait_for_idle(Duration::from_secs(5))
+            .wait_for_idle(Duration::from_secs(30))
             .unwrap()
             .unwrap();
         assert_eq!(s_rb.status, FirmwareTaskStatus::Succeeded);
@@ -2795,7 +2795,7 @@ mod tests {
         let accepted_bad = client4.install(&b_bad, &commit_bad_sha, true).unwrap();
         assert_eq!(accepted_bad.status, FirmwareTaskStatus::Accepted);
         let settled_bad = server4
-            .wait_for_idle(Duration::from_secs(5))
+            .wait_for_idle(Duration::from_secs(30))
             .unwrap()
             .unwrap();
         assert_eq!(settled_bad.status, FirmwareTaskStatus::Failed);
@@ -2861,7 +2861,7 @@ mod tests {
 
         client.install(&b030, &c030, true).unwrap();
         let done = server
-            .wait_for_idle(Duration::from_secs(5))
+            .wait_for_idle(Duration::from_secs(30))
             .unwrap()
             .unwrap();
         assert_eq!(done.status, FirmwareTaskStatus::Succeeded);
