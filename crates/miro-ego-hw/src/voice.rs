@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -93,6 +93,21 @@ impl VoiceSettings {
 /// Trait-abstracted WAV audio playback backend (`aplay` in production, mock in tests).
 pub trait AudioPlayer: Send + Sync {
     fn play_wav(&self, device: &str, wav_bytes: &[u8], timeout: Duration) -> HwResult<()>;
+
+    /// Cooperative cancellable playback invoked by [`VoiceController`] so [`VoiceController::close`]
+    /// can interrupt an in-flight `aplay` subprocess promptly instead of stalling up to 8 seconds.
+    fn play_wav_cancellable(
+        &self,
+        device: &str,
+        wav_bytes: &[u8],
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> HwResult<()> {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.play_wav(device, wav_bytes, timeout)
+    }
 }
 
 /// Real ALSA `aplay` backend piping scaled PCM16 WAV bytes on stdin with a bounded timeout.
@@ -115,21 +130,18 @@ impl AplayAudioPlayer {
             aplay_bin: path.into(),
         }
     }
-}
 
-fn validate_alsa_device(device: &str) -> HwResult<()> {
-    if device.is_empty() || device.starts_with('-') || device.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        return Err(HwError::Io {
-            message: format!("invalid ALSA audio device string: {device:?}"),
-        });
-    }
-    Ok(())
-}
-
-impl AudioPlayer for AplayAudioPlayer {
-    fn play_wav(&self, device: &str, wav_bytes: &[u8], timeout: Duration) -> HwResult<()> {
+    fn play_wav_with_cancel(
+        &self,
+        device: &str,
+        wav_bytes: &[u8],
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> HwResult<()> {
         validate_alsa_device(device)?;
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Ok(());
+        }
         let mut cmd = Command::new(&self.aplay_bin);
         cmd.args(["-q", "-D", device, "-"])
             .stdin(Stdio::piped())
@@ -188,6 +200,12 @@ impl AudioPlayer for AplayAudioPlayer {
 
         let deadline = Instant::now() + timeout;
         loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                kill_child_process_group(&mut child);
+                let _ = writer_handle.join();
+                let _ = stderr_handle.join();
+                return Ok(());
+            }
             match child.try_wait() {
                 Ok(Some(status)) => {
                     let write_res = writer_handle.join().unwrap_or_else(|_| {
@@ -233,6 +251,32 @@ impl AudioPlayer for AplayAudioPlayer {
                 }
             }
         }
+    }
+}
+
+fn validate_alsa_device(device: &str) -> HwResult<()> {
+    if device.is_empty() || device.starts_with('-') || device.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(HwError::Io {
+            message: format!("invalid ALSA audio device string: {device:?}"),
+        });
+    }
+    Ok(())
+}
+
+impl AudioPlayer for AplayAudioPlayer {
+    fn play_wav(&self, device: &str, wav_bytes: &[u8], timeout: Duration) -> HwResult<()> {
+        self.play_wav_with_cancel(device, wav_bytes, timeout, None)
+    }
+
+    fn play_wav_cancellable(
+        &self,
+        device: &str,
+        wav_bytes: &[u8],
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> HwResult<()> {
+        self.play_wav_with_cancel(device, wav_bytes, timeout, Some(cancel))
     }
 }
 
@@ -373,6 +417,7 @@ struct VoiceWorkerShared {
     audio_device: String,
     assets_dir: PathBuf,
     playback_timeout_ms: AtomicU64,
+    cancel: AtomicBool,
     player: Arc<dyn AudioPlayer>,
     state: Mutex<VoiceQueueState>,
     work_cv: Condvar,
@@ -380,6 +425,9 @@ struct VoiceWorkerShared {
 }
 
 fn execute_single_cue(shared: &VoiceWorkerShared, cue: VoiceCue, volume: u8) -> HwResult<()> {
+    if shared.cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let asset_path = shared.assets_dir.join(cue_asset_filename(cue));
     let raw_wav = read_bounded_bytes(&asset_path, MAX_WAV_ASSET_BYTES).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -396,7 +444,7 @@ fn execute_single_cue(shared: &VoiceWorkerShared, cue: VoiceCue, volume: u8) -> 
     let timeout = Duration::from_millis(shared.playback_timeout_ms.load(Ordering::Acquire).max(1));
     shared
         .player
-        .play_wav(&shared.audio_device, &scaled, timeout)
+        .play_wav_cancellable(&shared.audio_device, &scaled, timeout, &shared.cancel)
 }
 
 /// Thread-safe voice feedback controller with atomic settings persistence and non-blocking
@@ -447,6 +495,7 @@ impl VoiceController {
             audio_device,
             assets_dir: assets_dir.into(),
             playback_timeout_ms: AtomicU64::new(DEFAULT_PLAYBACK_TIMEOUT.as_millis() as u64),
+            cancel: AtomicBool::new(false),
             player,
             state: Mutex::new(VoiceQueueState {
                 queue: VecDeque::with_capacity(MAX_QUEUED_VOICE_CUES),
@@ -550,8 +599,10 @@ impl VoiceController {
         Ok(())
     }
 
-    /// Clear pending queued cues and shut down the background voice playback thread cleanly.
+    /// Clear pending queued cues, cancel any in-flight `aplay` subprocess, and shut down
+    /// the background voice playback thread cleanly.
     pub fn close(&self) {
+        self.shared.cancel.store(true, Ordering::Release);
         {
             let mut guard = self
                 .shared
@@ -1064,6 +1115,85 @@ mod tests {
             msg.contains("audio open error: No such card"),
             "missing stderr detail: {msg}"
         );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cap10_close_interrupts_active_aplay_subprocess_immediately() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-voice-cancel-{}-{unique}",
+            std::process::id()
+        ));
+        let assets = dir.join("assets");
+        fs::create_dir_all(&assets).unwrap();
+        let wav = make_pcm16_wav(&[1000, -1000, 2000, -2000]);
+        fs::write(assets.join(cue_asset_filename(VoiceCue::DeviceReady)), &wav).unwrap();
+
+        let pid_file = dir.join("aplay.pid");
+        let script = dir.join("wedged-aplay.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 10\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let ctrl = VoiceController::open(
+            DEFAULT_VOICE_DEVICE,
+            &assets,
+            dir.join("voice.json"),
+            Arc::new(AplayAudioPlayer::with_binary(&script)),
+        )
+        .unwrap()
+        .with_playback_timeout(DEFAULT_PLAYBACK_TIMEOUT);
+
+        ctrl.play_cue(VoiceCue::DeviceReady).unwrap();
+
+        // Wait for the fake wedged `aplay` child to start and publish its PID.
+        let wait_start = Instant::now();
+        let child_pid: i32 = loop {
+            if let Ok(text) = fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "timed out waiting for mock aplay subprocess to start"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // `close()` must kill the active `aplay` process group immediately instead of waiting 8s.
+        let close_start = Instant::now();
+        ctrl.close();
+        let elapsed = close_start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "VoiceController::close() stalled for {:?} instead of cancelling aplay immediately",
+            elapsed
+        );
+        #[cfg(unix)]
+        {
+            // Verify the wedged subprocess was actually terminated and reaped.
+            let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+            assert!(
+                !alive,
+                "cancelled mock aplay subprocess (pid={child_pid}) should be terminated"
+            );
+        }
 
         fs::remove_dir_all(dir).unwrap();
     }

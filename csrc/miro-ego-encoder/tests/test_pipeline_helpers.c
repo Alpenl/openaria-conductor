@@ -1054,15 +1054,102 @@ static void test_streaming_fmp4_sha256_matches_disk(void)
     miro_ego_fmp4_destroy(&mx);
 }
 
+static void test_cap01_fmp4_rejects_incomplete_ps_and_clones_cleanly(void)
+{
+    uint8_t h264_sps[7] = {0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40};
+    uint8_t h264_pps[4] = {0x68, 0xce, 0x38, 0x80};
+    uint8_t hevc_vps[8] = {0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60};
+    uint8_t hevc_sps[18] = {0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00,
+                            0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78};
+    uint8_t hevc_pps[4] = {0x44, 0x01, 0xc1, 0x73};
+
+    char path[] = "/tmp/miro_ego_cap01_ps_XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+
+    miro_ego_video_ps_t valid_h264 = {
+        .sps = h264_sps, .sps_len = sizeof(h264_sps),
+        .pps = h264_pps, .pps_len = sizeof(h264_pps),
+    };
+    miro_ego_video_ps_t valid_hevc = {
+        .vps = hevc_vps, .vps_len = sizeof(hevc_vps),
+        .sps = hevc_sps, .sps_len = sizeof(hevc_sps),
+        .pps = hevc_pps, .pps_len = sizeof(hevc_pps),
+    };
+    assert(miro_ego_video_ps_is_complete(0, &valid_h264) == 1);
+    assert(miro_ego_video_ps_is_complete(1, &valid_hevc) == 1);
+
+    /* Clone produces independent deep copy */
+    miro_ego_video_ps_t cloned = {0};
+    assert(miro_ego_video_ps_clone(&valid_hevc, &cloned) == 0);
+    assert(cloned.vps != valid_hevc.vps && cloned.vps_len == sizeof(hevc_vps));
+    assert(cloned.sps != valid_hevc.sps && cloned.sps_len == sizeof(hevc_sps));
+    assert(cloned.pps != valid_hevc.pps && cloned.pps_len == sizeof(hevc_pps));
+    assert(memcmp(cloned.vps, hevc_vps, sizeof(hevc_vps)) == 0);
+    assert(memcmp(cloned.sps, hevc_sps, sizeof(hevc_sps)) == 0);
+    assert(memcmp(cloned.pps, hevc_pps, sizeof(hevc_pps)) == 0);
+    miro_ego_video_ps_free(&cloned);
+
+    /* H.264: fail closed on missing SPS, short SPS (<4B), or missing PPS (no dummy Baseline 3.0) */
+    miro_ego_fmp4_t mx;
+    miro_ego_bbuf_t hdr = {0};
+    assert(miro_ego_fmp4_init(&mx, fd, 0, 0, 64, 32, 48000u) == 0);
+    miro_ego_video_ps_t h264_no_sps[2] = {
+        {.sps = NULL, .sps_len = 0u, .pps = h264_pps, .pps_len = sizeof(h264_pps)},
+        valid_h264,
+    };
+    assert(miro_ego_fmp4_build_header(&mx, h264_no_sps, &hdr, 0) == -1);
+    miro_ego_video_ps_t h264_short_sps[2] = {
+        {.sps = h264_sps, .sps_len = 3u, .pps = h264_pps, .pps_len = sizeof(h264_pps)},
+        valid_h264,
+    };
+    assert(miro_ego_fmp4_build_header(&mx, h264_short_sps, &hdr, 0) == -1);
+    miro_ego_video_ps_t h264_no_pps[2] = {
+        valid_h264,
+        {.sps = h264_sps, .sps_len = sizeof(h264_sps), .pps = NULL, .pps_len = 0u},
+    };
+    assert(miro_ego_fmp4_build_header(&mx, h264_no_pps, &hdr, 0) == -1);
+    miro_ego_fmp4_destroy(&mx);
+
+    /* HEVC: fail closed on empty PS, missing VPS, missing SPS, or missing PPS (no n_arrays=0) */
+    assert(miro_ego_fmp4_init(&mx, fd, 1, 0, 64, 32, 48000u) == 0);
+    miro_ego_video_ps_t hevc_empty[2] = {{0}, {0}};
+    assert(miro_ego_fmp4_build_header(&mx, hevc_empty, &hdr, 0) == -1);
+    miro_ego_video_ps_t hevc_no_vps[2] = {
+        {.vps = NULL, .vps_len = 0u, .sps = hevc_sps, .sps_len = sizeof(hevc_sps),
+         .pps = hevc_pps, .pps_len = sizeof(hevc_pps)},
+        valid_hevc,
+    };
+    assert(miro_ego_fmp4_build_header(&mx, hevc_no_vps, &hdr, 0) == -1);
+    miro_ego_video_ps_t hevc_no_sps[2] = {
+        valid_hevc,
+        {.vps = hevc_vps, .vps_len = sizeof(hevc_vps), .sps = NULL, .sps_len = 0u,
+         .pps = hevc_pps, .pps_len = sizeof(hevc_pps)},
+    };
+    assert(miro_ego_fmp4_build_header(&mx, hevc_no_sps, &hdr, 0) == -1);
+    miro_ego_video_ps_t hevc_no_pps[2] = {
+        {.vps = hevc_vps, .vps_len = sizeof(hevc_vps), .sps = hevc_sps, .sps_len = sizeof(hevc_sps),
+         .pps = hevc_pps, .pps_len = 1u},
+        valid_hevc,
+    };
+    assert(miro_ego_fmp4_build_header(&mx, hevc_no_pps, &hdr, 0) == -1);
+    miro_ego_fmp4_destroy(&mx);
+
+    miro_ego_bbuf_free(&hdr);
+    close(fd);
+    unlink(path);
+}
+
 int main(void)
 {
     test_nv12_split_and_preview();
     test_flac_frame_encoding();
     test_fmp4_writer_h264_and_hevc();
+    test_cap01_fmp4_rejects_incomplete_ps_and_clones_cleanly();
     test_streaming_fmp4_sha256_matches_disk();
     test_idr_detection();
     test_json_escaping_and_cli();
     test_packet_queue();
-    printf("test_pipeline_helpers: PASS (NV12 split + preview + FLAC + fMP4 H.264/HEVC + stream SHA256 + IDR + JSON + queue)\n");
+    printf("test_pipeline_helpers: PASS (NV12 split + preview + FLAC + fMP4 H.264/HEVC + CAP-01 PS fail-closed + stream SHA256 + IDR + JSON + queue)\n");
     return 0;
 }

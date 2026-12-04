@@ -219,6 +219,7 @@ static void on_sealed(void *user, const char *artifact_path,
 typedef enum {
     INPUT_COMPLETE,
     INPUT_EOF,
+    INPUT_STOPPED,
     INPUT_TRUNCATED,
     INPUT_ERROR
 } input_result_t;
@@ -228,12 +229,18 @@ static input_result_t read_exact(void *destination, size_t length)
     unsigned char *cursor = (unsigned char *)destination;
     const size_t requested = length;
     while (length > 0) {
+        if (g_stop_requested) {
+            return length == requested ? INPUT_STOPPED : INPUT_TRUNCATED;
+        }
         ssize_t chunk = read(STDIN_FILENO, cursor, length);
         if (chunk == 0) {
             return length == requested ? INPUT_EOF : INPUT_TRUNCATED;
         }
         if (chunk < 0) {
             if (errno == EINTR) {
+                if (g_stop_requested) {
+                    return length == requested ? INPUT_STOPPED : INPUT_TRUNCATED;
+                }
                 continue;
             }
             return INPUT_ERROR;
@@ -1222,21 +1229,31 @@ static int run_persistent_mode(const miro_ego_pipeline_config_t *base_config,
                     failure_code = "session_aborted";
                     break;
                 }
-                if (cr == 1) {
-                    ctrl_command_t mid_cmd;
-                    char mid_err[128] = {0};
-                    if (parse_ctrl_command(line, base_config, &mid_cmd,
-                                           mid_err, sizeof(mid_err)) == 0) {
-                        if (mid_cmd.kind == CTRL_CMD_ABORT_SESSION) {
+                if (cr == -2) {
+                    emit_error_event("invalid_configuration", "control command line too long");
+                } else if (cr == 1) {
+                    const char *trim = line;
+                    skip_json_ws(&trim);
+                    if (*trim != '\0') {
+                        ctrl_command_t mid_cmd;
+                        char mid_err[256] = {0};
+                        if (parse_ctrl_command(line, base_config, &mid_cmd,
+                                               mid_err, sizeof(mid_err)) != 0) {
+                            emit_error_event(
+                                "invalid_configuration",
+                                mid_err[0] != '\0' ? mid_err : "invalid mid-session command");
+                        } else if (mid_cmd.kind == CTRL_CMD_ABORT_SESSION) {
                             aborted_by_ctrl = true;
                             failure_code = "session_aborted";
                             break;
-                        }
-                        if (mid_cmd.kind == CTRL_CMD_SHUTDOWN) {
+                        } else if (mid_cmd.kind == CTRL_CMD_SHUTDOWN) {
                             aborted_by_ctrl = true;
                             shutdown_after_session = true;
                             failure_code = "session_aborted";
                             break;
+                        } else {
+                            emit_error_event("invalid_configuration",
+                                             "unexpected command while session is active");
                         }
                     }
                 }
@@ -1630,10 +1647,13 @@ int main(int argc, char **argv)
             }
             uint32_t header[2];
             input_result_t input_result = read_exact(header, sizeof(header));
-            if (input_result == INPUT_EOF) {
+            if (input_result == INPUT_EOF || input_result == INPUT_STOPPED) {
                 break;
             }
             if (input_result != INPUT_COMPLETE) {
+                if (g_stop_requested) {
+                    break;
+                }
                 input_errno = input_result == INPUT_ERROR ? errno : 0;
                 failure_code = input_result == INPUT_ERROR ? "frame_read_failed"
                                                            : "frame_header_truncated";
@@ -1653,12 +1673,18 @@ int main(int argc, char **argv)
             }
             input_result = read_exact(payload, length);
             if (input_result != INPUT_COMPLETE) {
+                if (g_stop_requested) {
+                    break;
+                }
                 input_errno = input_result == INPUT_ERROR ? errno : 0;
                 failure_code = input_result == INPUT_ERROR ? "frame_read_failed"
                                                            : "frame_truncated";
                 break;
             }
             if (miro_ego_pipeline_submit(pipeline, payload, length, 0) != 0) {
+                if (g_stop_requested) {
+                    break;
+                }
                 /* Fail closed: a frame that cannot enter the codec ends the take. */
                 failure_code = "frame_rejected";
                 break;

@@ -205,6 +205,56 @@ static int pwrite_all_fd(int fd, const uint8_t *buf, size_t len, off_t offset)
     return 0;
 }
 
+int miro_ego_video_ps_is_complete(int hevc, const miro_ego_video_ps_t *ps)
+{
+    if (ps == NULL) {
+        return 0;
+    }
+    if (hevc) {
+        return ps->vps != NULL && ps->vps_len >= 2u && ps->vps_len <= UINT16_MAX &&
+               ps->sps != NULL && ps->sps_len >= 2u && ps->sps_len <= UINT16_MAX &&
+               ps->pps != NULL && ps->pps_len >= 2u && ps->pps_len <= UINT16_MAX;
+    }
+    return ps->sps != NULL && ps->sps_len >= 4u && ps->sps_len <= UINT16_MAX &&
+           ps->pps != NULL && ps->pps_len >= 1u && ps->pps_len <= UINT16_MAX;
+}
+
+int miro_ego_video_ps_clone(const miro_ego_video_ps_t *src, miro_ego_video_ps_t *dst)
+{
+    if (src == NULL || dst == NULL) {
+        return -1;
+    }
+    memset(dst, 0, sizeof(*dst));
+    if (src->sps != NULL && src->sps_len > 0u) {
+        dst->sps = malloc(src->sps_len);
+        if (dst->sps == NULL) {
+            miro_ego_video_ps_free(dst);
+            return -1;
+        }
+        memcpy(dst->sps, src->sps, src->sps_len);
+        dst->sps_len = src->sps_len;
+    }
+    if (src->pps != NULL && src->pps_len > 0u) {
+        dst->pps = malloc(src->pps_len);
+        if (dst->pps == NULL) {
+            miro_ego_video_ps_free(dst);
+            return -1;
+        }
+        memcpy(dst->pps, src->pps, src->pps_len);
+        dst->pps_len = src->pps_len;
+    }
+    if (src->vps != NULL && src->vps_len > 0u) {
+        dst->vps = malloc(src->vps_len);
+        if (dst->vps == NULL) {
+            miro_ego_video_ps_free(dst);
+            return -1;
+        }
+        memcpy(dst->vps, src->vps, src->vps_len);
+        dst->vps_len = src->vps_len;
+    }
+    return 0;
+}
+
 void miro_ego_video_ps_free(miro_ego_video_ps_t *ps)
 {
     if (ps == NULL) {
@@ -458,16 +508,14 @@ static void write_colr_nclx(miro_ego_bbuf_t *b, int *err)
 static void write_avc1_sample_entry(miro_ego_bbuf_t *b, int vw, int vh,
                                     const miro_ego_video_ps_t *ps, int *err)
 {
-    static const uint8_t fallback_sps[4] = {0x67u, 0x42u, 0xc0u, 0x1eu};
-    static const uint8_t fallback_pps[2] = {0x68u, 0xceu};
-    const uint8_t *sps = (ps->sps != NULL && ps->sps_len >= 4u) ? ps->sps : fallback_sps;
-    size_t sps_len = (ps->sps != NULL && ps->sps_len >= 4u) ? ps->sps_len : sizeof(fallback_sps);
-    const uint8_t *pps = (ps->pps != NULL && ps->pps_len >= 1u) ? ps->pps : fallback_pps;
-    size_t pps_len = (ps->pps != NULL && ps->pps_len >= 1u) ? ps->pps_len : sizeof(fallback_pps);
-    if (sps_len > UINT16_MAX || pps_len > UINT16_MAX) {
+    if (!miro_ego_video_ps_is_complete(0, ps)) {
         *err = 1;
         return;
     }
+    const uint8_t *sps = ps->sps;
+    size_t sps_len = ps->sps_len;
+    const uint8_t *pps = ps->pps;
+    size_t pps_len = ps->pps_len;
 
     size_t avc1 = box_begin(b, "avc1", err);
     if (bbuf_zeros(b, 6u) != 0 || bbuf_u16(b, 1u) != 0 || bbuf_zeros(b, 16u) != 0 ||
@@ -496,6 +544,10 @@ static void write_avc1_sample_entry(miro_ego_bbuf_t *b, int vw, int vh,
 static void write_hvc1_sample_entry(miro_ego_bbuf_t *b, int vw, int vh,
                                     const miro_ego_video_ps_t *ps, int *err)
 {
+    if (!miro_ego_video_ps_is_complete(1, ps)) {
+        *err = 1;
+        return;
+    }
     uint8_t ptl_profile = 0x01u; /* Main */
     uint8_t ptl_compat[4] = {0x60u, 0x00u, 0x00u, 0x00u};
     uint8_t ptl_constr[6] = {0xb0u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
@@ -608,7 +660,9 @@ int miro_ego_fmp4_build_header(miro_ego_fmp4_t *mx, const miro_ego_video_ps_t ps
                                miro_ego_bbuf_t *out_hdr, int include_mehd)
 {
     if (mx == NULL || mx->fd < 0 || ps == NULL || out_hdr == NULL ||
-        (mx->has_audio && mx->timescale != 48000u)) {
+        (mx->has_audio && mx->timescale != 48000u) ||
+        !miro_ego_video_ps_is_complete(mx->hevc, &ps[0]) ||
+        !miro_ego_video_ps_is_complete(mx->hevc, &ps[1])) {
         return -1;
     }
     miro_ego_bbuf_t b = {0};

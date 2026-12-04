@@ -746,14 +746,26 @@ const PLL_MAX_DT_NS: u64 = 150_000_000;
 const PLL_DT_TOLERANCE_FRAC: f64 = 0.15;
 const PLL_MAX_STRIDE: u64 = 8;
 const PLL_WARMUP_INTERVALS: usize = 5;
+const PLL_WARMUP_POINTS: usize = PLL_WARMUP_INTERVALS + 1;
 const PLL_REBASE_NS: f64 = 1_000_000_000.0;
+
+/// Validation outcome returned by [`Capture::read_or_skip_ready_validated_with`].
+pub enum FrameProcessOutcome<T> {
+    /// Payload passed downstream validation; commit PLL/sequence state and clear bad-frame count.
+    Valid(T),
+    /// Software validation flagged a truncated/corrupt payload; execute the `BUF_FLAG_ERROR`
+    /// reset path (`timestamp_pll.reset()`, clear `last_kept_source_sequence`, increment bad count).
+    Corrupt,
+}
 
 /// Bounded 2nd-order alpha-beta PLL smoother on `host_monotonic_raw_ns` that tracks the camera's
 /// physical per-sensor-frame period (`dt_per_frame_ns = raw_dt / seq_delta`).
 ///
 /// Tracking per-sensor-frame period allows seamless transitions between full-rate (`stride = 1`)
 /// and decimated (`stride = 2`) capture without resetting the PLL on Frame 0/1, while a 5-interval
-/// median warmup prevents a single startup `uvcvideo` SOF bounce from poisoning the initial period.
+/// median warmup (locking both period and phase onto median-consistent warmup anchors) prevents a
+/// single startup `uvcvideo` SOF bounce — including on the 5th frame — from biasing initial phase
+/// or triggering an immediate reset on frame 6.
 /// Genuine sequence gaps, USB drops, corrupt frames, stream restarts, or pauses immediately reset
 /// the PLL so real gaps are never smeared.
 #[derive(Debug, Default)]
@@ -761,6 +773,7 @@ struct FrameTimestampPll {
     last_seq: Option<u64>,
     last_raw_ts: Option<u64>,
     warmup_dts: [f64; PLL_WARMUP_INTERVALS],
+    warmup_points: [(u64, u64); PLL_WARMUP_POINTS],
     warmup_len: usize,
     dt_per_frame_ns: Option<f64>,
     anchor_ns: u64,
@@ -782,6 +795,7 @@ impl FrameTimestampPll {
         self.last_seq = Some(seq);
         self.last_raw_ts = Some(raw_ts);
         self.warmup_len = 0;
+        self.warmup_points[0] = (seq, raw_ts);
         self.dt_per_frame_ns = None;
         self.anchor_ns = raw_ts;
         self.est_rel_ns = 0.0;
@@ -817,13 +831,13 @@ impl FrameTimestampPll {
 
         if let Some(dt_per_frame) = self.dt_per_frame_ns {
             let expected_dt = dt_per_frame * (seq_delta as f64);
-            let dt_err_frac = ((raw_dt as f64) - expected_dt).abs() / expected_dt;
-            if dt_err_frac > PLL_DT_TOLERANCE_FRAC {
-                return self.seed(seq, raw_ts);
-            }
             let pred_rel = self.est_rel_ns + expected_dt;
             let meas_rel = (i128::from(raw_ts) - i128::from(self.anchor_ns)) as f64;
             let err = meas_rel - pred_rel;
+            let phase_err_frac = err.abs() / expected_dt;
+            if phase_err_frac > PLL_DT_TOLERANCE_FRAC {
+                return self.seed(seq, raw_ts);
+            }
             let updated_rel = pred_rel + PLL_ALPHA * err;
             let clamped_corr = (updated_rel - meas_rel).clamp(
                 -(PLL_MAX_CORRECTION_NS as f64),
@@ -852,18 +866,39 @@ impl FrameTimestampPll {
             let candidate = u64::try_from(est_i128.max(1)).unwrap_or(raw_ts);
             self.emit_monotonic(candidate)
         } else {
-            // Warmup phase: emit exact measured timestamps while collecting per-sensor-frame
-            // intervals, then lock using the median so a single startup SOF spike cannot bias dt.
+            // Warmup phase: collect per-sensor-frame intervals and all 6 warmup (seq, raw_ts)
+            // points, then lock BOTH period and phase using medians so a startup SOF bounce on
+            // any warmup frame (including frame 5) cannot inject phase bias or reset frame 6.
             self.warmup_dts[self.warmup_len] = per_frame_dt;
             self.warmup_len += 1;
+            self.warmup_points[self.warmup_len] = (seq, raw_ts);
             self.last_seq = Some(seq);
             self.last_raw_ts = Some(raw_ts);
             self.anchor_ns = raw_ts;
             self.est_rel_ns = 0.0;
             if self.warmup_len >= PLL_WARMUP_INTERVALS {
-                let mut sorted = self.warmup_dts;
-                sorted.sort_by(f64::total_cmp);
-                self.dt_per_frame_ns = Some(sorted[PLL_WARMUP_INTERVALS / 2]);
+                let mut sorted_dts = self.warmup_dts;
+                sorted_dts.sort_by(f64::total_cmp);
+                let dt_med = sorted_dts[PLL_WARMUP_INTERVALS / 2];
+
+                let mut phase_offsets = [0.0_f64; PLL_WARMUP_POINTS];
+                for (slot, &(pt_seq, pt_raw)) in phase_offsets.iter_mut().zip(&self.warmup_points) {
+                    let seq_gap = seq.saturating_sub(pt_seq) as f64;
+                    let delta_raw = (i128::from(pt_raw) - i128::from(raw_ts)) as f64;
+                    *slot = delta_raw + seq_gap * dt_med;
+                }
+                phase_offsets.sort_by(f64::total_cmp);
+                let mid = PLL_WARMUP_POINTS / 2;
+                let median_offset = 0.5 * (phase_offsets[mid - 1] + phase_offsets[mid]);
+                let clamped_offset = median_offset.clamp(
+                    -(PLL_MAX_CORRECTION_NS as f64),
+                    PLL_MAX_CORRECTION_NS as f64,
+                );
+                self.dt_per_frame_ns = Some(dt_med);
+                self.est_rel_ns = clamped_offset;
+                let est_i128 = i128::from(self.anchor_ns) + (self.est_rel_ns.round() as i128);
+                let candidate = u64::try_from(est_i128.max(1)).unwrap_or(raw_ts);
+                return self.emit_monotonic(candidate);
             }
             self.emit_monotonic(raw_ts)
         }
@@ -1279,10 +1314,35 @@ impl Capture {
     /// the buffer zero-copy without bracketing `CLOCK_MONOTONIC_RAW` or touching payload bytes,
     /// returning `Ok(None)`. Otherwise invoke `process(source_sequence, host_monotonic_ns, payload)`
     /// directly on the zero-copy V4L2 mmap slice before requeuing and return `Ok(Some(T))`.
+    /// Resets PLL and sequence continuity after a downstream software-detected corrupt frame
+    /// (e.g. failed MJPEG decode) so subsequent frames never inherit poisoned state.
+    pub fn notify_software_corrupt_frame(&mut self) {
+        self.corrupt_frames_dropped = self.corrupt_frames_dropped.saturating_add(1);
+        self.consecutive_bad_frames = self.consecutive_bad_frames.saturating_add(1);
+        self.last_kept_source_sequence = None;
+        self.decimated_skips_since_kept = 0;
+        self.timestamp_pll.reset();
+    }
+
     pub fn read_or_skip_ready_with<T>(
         &mut self,
         should_skip_contiguous: impl FnOnce(u64) -> bool,
         process: impl FnOnce(u64, u64, &[u8]) -> Result<T, CaptureError>,
+    ) -> Result<Option<T>, CaptureError> {
+        self.read_or_skip_ready_validated_with(should_skip_contiguous, |seq, mono, payload| {
+            process(seq, mono, payload).map(FrameProcessOutcome::Valid)
+        })
+    }
+
+    /// Dequeue a ready V4L2 buffer; skips contiguous decimated frames zero-copy when
+    /// `should_skip_contiguous` returns `true`. Otherwise validates/copies the payload via
+    /// `process` BEFORE committing [`FrameTimestampPll`], `last_kept_source_sequence`, or
+    /// clearing `consecutive_bad_frames`. When `process` flags [`FrameProcessOutcome::Corrupt`],
+    /// executes the exact `BUF_FLAG_ERROR` reset path and returns `Err("bad_frame")`.
+    pub fn read_or_skip_ready_validated_with<T>(
+        &mut self,
+        should_skip_contiguous: impl FnOnce(u64) -> bool,
+        process: impl FnOnce(u64, u64, &[u8]) -> Result<FrameProcessOutcome<T>, CaptureError>,
     ) -> Result<Option<T>, CaptureError> {
         if !self.streaming {
             return Err(CaptureError::new(
@@ -1422,8 +1482,6 @@ impl Capture {
         self.last_dequeue_monotonic_raw_ns = dequeue_raw;
 
         let result = (|| {
-            let skipped = self.decimated_skips_since_kept;
-            self.decimated_skips_since_kept = 0;
             let source_sequence = self.source_sequence(raw_sequence)?;
             let host_monotonic_ns = self.timestamp(&dequeue, flags)?;
             let raw_offset = i128::from(host_monotonic_ns) - i128::from(dequeue_mono);
@@ -1433,35 +1491,59 @@ impl Capture {
             } else {
                 dequeue_raw
             };
-            let is_contiguous_kept = self.last_kept_source_sequence.is_some_and(|prev| {
-                source_sequence == prev.saturating_add(1).saturating_add(skipped)
-            });
-            if !is_contiguous_kept {
-                self.timestamp_pll.reset();
-            }
-            let mut smoothed_raw_ts = self.timestamp_pll.update(source_sequence, raw_ts);
-            if let Some(prev_raw) = self.last_raw_timestamp_ns {
-                if smoothed_raw_ts <= prev_raw {
-                    smoothed_raw_ts = prev_raw.saturating_add(1);
-                }
-            }
-            self.last_kept_source_sequence = Some(source_sequence);
-            self.last_raw_timestamp_ns = Some(smoothed_raw_ts);
-            self.last_host_monotonic_raw_ns = smoothed_raw_ts;
             let payload = self.buffers[index].bytes(bytes_used)?;
-            process(source_sequence, host_monotonic_ns, payload)
+            let outcome = process(source_sequence, host_monotonic_ns, payload)?;
+            Ok((source_sequence, raw_ts, outcome))
         })();
         let mut queue = queue_payload(index as u32);
         if let Err(error) = self.call(QUEUE_BUFFER, &mut queue, "VIDIOC_QBUF") {
             self.close();
             return Err(error);
         }
-        if result.is_err() {
-            self.close();
-        } else {
-            self.consecutive_bad_frames = 0;
+        match result {
+            Err(error) => {
+                self.close();
+                Err(error)
+            }
+            Ok((_source_sequence, _raw_ts, FrameProcessOutcome::Corrupt)) => {
+                self.notify_software_corrupt_frame();
+                if self.consecutive_bad_frames >= MAX_CONSECUTIVE_BAD_FRAMES {
+                    self.close();
+                    return Err(CaptureError::new(
+                        "bad_frame",
+                        format!(
+                            "truncated/corrupt MJPEG payload ({} consecutive bad frames)",
+                            self.consecutive_bad_frames
+                        ),
+                    ));
+                }
+                Err(CaptureError::new(
+                    "bad_frame",
+                    "truncated/corrupt MJPEG payload",
+                ))
+            }
+            Ok((source_sequence, raw_ts, FrameProcessOutcome::Valid(value))) => {
+                let skipped = self.decimated_skips_since_kept;
+                self.decimated_skips_since_kept = 0;
+                let is_contiguous_kept = self.last_kept_source_sequence.is_some_and(|prev| {
+                    source_sequence == prev.saturating_add(1).saturating_add(skipped)
+                });
+                if !is_contiguous_kept {
+                    self.timestamp_pll.reset();
+                }
+                let mut smoothed_raw_ts = self.timestamp_pll.update(source_sequence, raw_ts);
+                if let Some(prev_raw) = self.last_raw_timestamp_ns {
+                    if smoothed_raw_ts <= prev_raw {
+                        smoothed_raw_ts = prev_raw.saturating_add(1);
+                    }
+                }
+                self.last_kept_source_sequence = Some(source_sequence);
+                self.last_raw_timestamp_ns = Some(smoothed_raw_ts);
+                self.last_host_monotonic_raw_ns = smoothed_raw_ts;
+                self.consecutive_bad_frames = 0;
+                Ok(Some(value))
+            }
         }
-        result.map(Some)
     }
 
     /// Dequeue, verify sequence/timestamp continuity, and immediately requeue a ready V4L2 buffer
@@ -2694,6 +2776,110 @@ mod tests {
         assert_eq!(
             actual_17, expected_17,
             "USB drop on skipped-phase frame 16 must reset PLL before seq=17"
+        );
+    }
+
+    #[test]
+    fn cap03_software_corrupt_frame_defers_pll_resets_state_and_tracks_bad_frames() {
+        let base_mono = 40_000_000_000_u64;
+        let base_raw = 50_000_000_000_u64;
+        let sensor_dt = 16_813_000_u64;
+        // Frames 1..=7 clean -> PLL locks at frame 6.
+        // Frame 8 has valid V4L2 flags (no BUF_FLAG_ERROR) but software-corrupt MJPEG with +2 ms SOF bounce!
+        // Frame 9 is valid -> must see PLL reset (exact measured raw_ts, NOT smeared by frame 8).
+        let mut frames = Vec::new();
+        for seq in 1_u32..=9 {
+            let ideal = base_mono + u64::from(seq) * sensor_dt;
+            let (ts, bytes) = if seq == 8 {
+                (ideal + 2_000_000, b"corrupt-no-soi-eoi".to_vec())
+            } else {
+                (ideal, b"\xff\xd8valid\xff\xd9".to_vec())
+            };
+            frames.push((seq, ts, bytes, BUF_FLAG_TIMESTAMP_MONOTONIC));
+        }
+        let io = Arc::new(FakeIo {
+            monotonic_clock_ns: Some(base_mono + 200_000_000),
+            monotonic_raw_clock_ns: Some(base_raw + 200_000_000),
+            ..FakeIo::new(frames)
+        });
+        let mut cap = Capture::with_io(io, "/dev/video0", 3840, 1080, 60, "mjpg", 2).unwrap();
+        cap.start().unwrap();
+
+        for seq in 1_u64..=7 {
+            let got = cap
+                .read_or_skip_ready_validated_with(
+                    |_| false,
+                    |s, _, _| Ok(FrameProcessOutcome::Valid(s)),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, seq);
+        }
+        assert!(cap.timestamp_pll.dt_per_frame_ns.is_some());
+        let before_corrupt_raw = cap.last_host_monotonic_raw_ns;
+
+        // Frame 8 flagged corrupt by software MJPEG check: must return bad_frame, reset PLL,
+        // increment consecutive_bad_frames, and leave last_host_monotonic_raw_ns untouched!
+        let err = cap
+            .read_or_skip_ready_validated_with(
+                |_| false,
+                |_, _, _| Ok(FrameProcessOutcome::<u64>::Corrupt),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "bad_frame");
+        assert_eq!(cap.consecutive_bad_frames, 1);
+        assert_eq!(cap.corrupt_frames_dropped, 1);
+        assert_eq!(cap.last_kept_source_sequence, None);
+        assert_eq!(cap.timestamp_pll.dt_per_frame_ns, None);
+        assert_eq!(cap.last_host_monotonic_raw_ns, before_corrupt_raw);
+
+        // Frame 9 valid: re-seeds cleanly at exact measured raw_ts and resets consecutive_bad_frames.
+        let f9 = cap
+            .read_or_skip_ready_validated_with(
+                |_| false,
+                |s, _, _| Ok(FrameProcessOutcome::Valid(s)),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(f9, 9);
+        assert_eq!(cap.consecutive_bad_frames, 0);
+        assert_eq!(cap.last_host_monotonic_raw_ns, base_raw + 9 * sensor_dt);
+    }
+
+    #[test]
+    fn cap03_warmup_locks_phase_onto_median_consistent_anchor_when_frame5_bounces() {
+        let mut pll = FrameTimestampPll::default();
+        let base_ns = 90_000_000_000_u64;
+        let sensor_dt = 16_666_667_u64; // 60 fps
+
+        // Frames 0..4 exact; frame 5 (lock frame!) has a +2.5 ms SOF bounce; frame 6 returns to true cadence.
+        for seq in 0_u64..=5 {
+            let ideal = base_ns + seq * sensor_dt;
+            let raw = if seq == 5 { ideal + 2_500_000 } else { ideal };
+            let out = pll.update(seq, raw);
+            if seq == 5 {
+                // Median-consistent anchor eliminates the +2.5 ms bounce right at warmup lock!
+                assert!(
+                    (i128::from(out) - i128::from(ideal)).abs() <= 5_000,
+                    "frame 5 lock must align to median warmup phase, got err={} ns",
+                    i128::from(out) - i128::from(ideal)
+                );
+            }
+        }
+        assert!(pll.dt_per_frame_ns.is_some());
+
+        // Frame 6 at exact true cadence MUST stay locked (not falsely reset by frame 5 rebound!)
+        // and emit true phase with near-zero bias.
+        let ideal_6 = base_ns + 6 * sensor_dt;
+        let out_6 = pll.update(6, ideal_6);
+        assert!(
+            pll.dt_per_frame_ns.is_some(),
+            "frame 6 after bounced frame 5 must remain locked without spurious PLL reset"
+        );
+        assert!(
+            (i128::from(out_6) - i128::from(ideal_6)).abs() <= 5_000,
+            "frame 6 must stay phase-aligned after bounced warmup frame 5, got err={} ns",
+            i128::from(out_6) - i128::from(ideal_6)
         );
     }
 }

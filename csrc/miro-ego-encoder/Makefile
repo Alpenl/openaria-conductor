@@ -7,12 +7,17 @@
 # the full host C unit, SHM ring, SHA-256, and mock-SDK end-to-end test suite.
 
 CC ?= gcc
+TARGET_ARCH_FLAGS ?= -mcpu=cortex-a55
 CFLAGS ?= -O2 -Wall -Wextra -Werror -std=gnu11 -I/usr/include
 LDFLAGS ?= -L/usr/hobot/lib -Wl,-rpath,/usr/hobot/lib
 LDLIBS ?= -lmultimedia -lpthread
+HARDEN_CFLAGS := -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fPIE
+HARDEN_LDFLAGS := -pie -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack
+override CFLAGS += $(HARDEN_CFLAGS) $(TARGET_ARCH_FLAGS)
+override LDFLAGS += $(HARDEN_LDFLAGS)
 ifneq ($(strip $(HB_SDK_ROOT)),)
-CFLAGS += -DHB_SDK_ROOT -I$(HB_SDK_ROOT)/include
-LDFLAGS += -L$(HB_SDK_ROOT)/lib -Wl,-rpath,$(HB_SDK_ROOT)/lib
+override CFLAGS += -DHB_SDK_ROOT -I$(HB_SDK_ROOT)/include
+override LDFLAGS += -L$(HB_SDK_ROOT)/lib -Wl,-rpath,$(HB_SDK_ROOT)/lib
 ifneq ($(wildcard $(HB_SDK_ROOT)/lib/libhbmem.so),)
 LDLIBS += -lhbmem
 endif

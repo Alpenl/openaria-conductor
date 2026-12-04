@@ -22,6 +22,7 @@ typedef struct miro_ego_packet {
     size_t raw_bytes;
     int key_frame;
     int is_avcc;
+    int ps_complete;
     unsigned char *data;
 } miro_ego_packet_t;
 
@@ -110,6 +111,7 @@ static inline miro_ego_packet_t *miro_ego_packet_queue_acquire(
     packet->raw_bytes = 0u;
     packet->key_frame = 0;
     packet->is_avcc = 0;
+    packet->ps_complete = 0;
     return packet;
 }
 
@@ -124,6 +126,7 @@ static inline void miro_ego_packet_queue_recycle(miro_ego_packet_queue_t *queue,
     packet->raw_bytes = 0u;
     packet->key_frame = 0;
     packet->is_avcc = 0;
+    packet->ps_complete = 0;
     pthread_mutex_lock(&queue->lock);
     if (!queue->closed && queue->free_count < MIRO_EGO_PACKET_QUEUE_MAX_RECYCLED) {
         packet->next = queue->free_head;
@@ -160,6 +163,7 @@ static inline int miro_ego_packet_queue_push_packet(miro_ego_packet_queue_t *que
             packet->raw_bytes = 0u;
             packet->key_frame = 0;
             packet->is_avcc = 0;
+            packet->ps_complete = 0;
             packet->next = queue->free_head;
             queue->free_head = packet;
             queue->free_count += 1u;
@@ -210,6 +214,7 @@ static inline int miro_ego_packet_queue_push(miro_ego_packet_queue_t *queue,
     packet->raw_bytes = size;
     packet->key_frame = key_frame;
     packet->is_avcc = 0;
+    packet->ps_complete = 0;
     memcpy(packet->data, data, size);
     return miro_ego_packet_queue_push_packet(queue, packet);
 }
@@ -247,6 +252,7 @@ static inline void miro_ego_packet_queue_done(miro_ego_packet_queue_t *queue,
         packet->raw_bytes = 0u;
         packet->key_frame = 0;
         packet->is_avcc = 0;
+        packet->ps_complete = 0;
         packet->next = queue->free_head;
         queue->free_head = packet;
         queue->free_count += 1u;

@@ -1538,16 +1538,40 @@ const SYNC_AUDIO_WAIT_TIMEOUT_MS: u32 = 25;
 const SYNC_CLOCK_WINDOW: usize = 200;
 const SYNC_PCM_MAX_SECONDS: u64 = 12;
 const SYNC_ROBUST_MIN_POINTS: usize = 8;
+/// Run full OLS on every period during initial warmup (80 ms), then decimate to every 10th
+/// period (20 Hz) in steady state so Cortex-A55 avoids 200 Hz sort + 2-pass MAD overhead.
+const SYNC_REFIT_WARMUP_ANCHORS: u64 = 16;
+const SYNC_REFIT_DECIMATION: u64 = 10;
 const SYNC_ROBUST_MAD_SCALE: f64 = 3.5 * 1.4826;
 const SYNC_ROBUST_MIN_THRESHOLD_NS: f64 = 150_000.0;
+
+struct ClockFitSnapshot {
+    points: [(u64, u64); SYNC_CLOCK_WINDOW],
+    len: usize,
+    sample_rate_hz: u32,
+    anchor_seq: u64,
+}
+
+struct ClockFitResult {
+    ref_raw_ns: u64,
+    ref_sample: f64,
+    slope_samples_per_ns: f64,
+    max_residual_ns: Option<u64>,
+    anchor_seq: u64,
+}
 
 struct SyncedAudioBridge {
     sample_rate_hz: u32,
     channels: u16,
+    warmup_anchors: usize,
     pcm: std::collections::VecDeque<u8>,
     base_sample: u64,
     total_samples: u64,
     clock_points: std::collections::VecDeque<(u64, u64)>,
+    observed_anchors: u64,
+    last_fit_anchor_seq: u64,
+    #[cfg(test)]
+    fit_invocations: u64,
     has_anchor: bool,
     ref_raw_ns: u64,
     ref_sample: f64,
@@ -1568,12 +1592,17 @@ impl SyncedAudioBridge {
         Self {
             sample_rate_hz,
             channels,
+            warmup_anchors: SYNC_AUDIO_WARMUP_ANCHORS,
             pcm: std::collections::VecDeque::with_capacity(
                 (u64::from(sample_rate_hz) * u64::from(channels) * BYTES_PER_SAMPLE * 2) as usize,
             ),
             base_sample: 0,
             total_samples: 0,
             clock_points: std::collections::VecDeque::with_capacity(SYNC_CLOCK_WINDOW),
+            observed_anchors: 0,
+            last_fit_anchor_seq: 0,
+            #[cfg(test)]
+            fit_invocations: 0,
             has_anchor: false,
             ref_raw_ns: 0,
             ref_sample: 0.0,
@@ -1620,7 +1649,7 @@ impl SyncedAudioBridge {
     }
 
     fn fit_ols_subset(
-        points: &std::collections::VecDeque<(u64, u64)>,
+        points: &[(u64, u64)],
         indices: &[usize],
         t0: u64,
         y0: u64,
@@ -1660,22 +1689,27 @@ impl SyncedAudioBridge {
 
     #[inline]
     fn is_warmed_up(&self) -> bool {
-        self.clock_points.len() >= SYNC_AUDIO_WARMUP_ANCHORS
+        self.clock_points.len() >= self.warmup_anchors
     }
 
-    fn observe_anchor(&mut self, raw_ns: u64, hw_sample_pos: u64) {
+    fn record_anchor_for_fit(
+        &mut self,
+        raw_ns: u64,
+        hw_sample_pos: u64,
+    ) -> Option<ClockFitSnapshot> {
         if raw_ns == 0 || hw_sample_pos == 0 {
-            return;
+            return None;
         }
         if let Some(&(prev_t, prev_s)) = self.clock_points.back() {
             if raw_ns <= prev_t || hw_sample_pos <= prev_s {
-                return;
+                return None;
             }
         }
         if self.clock_points.len() >= SYNC_CLOCK_WINDOW {
             self.clock_points.pop_front();
         }
         self.clock_points.push_back((raw_ns, hw_sample_pos));
+        self.observed_anchors = self.observed_anchors.saturating_add(1);
         self.has_anchor = true;
 
         let n = self.clock_points.len();
@@ -1684,35 +1718,59 @@ impl SyncedAudioBridge {
             self.ref_raw_ns = raw_ns;
             self.ref_sample = hw_sample_pos as f64;
             self.slope_samples_per_ns = nominal;
-            return;
+            return None;
         }
 
-        let (t0, y0) = self.clock_points[0];
+        let should_refit = self.observed_anchors <= SYNC_REFIT_WARMUP_ANCHORS
+            || n == self.warmup_anchors
+            || (self.observed_anchors - SYNC_REFIT_WARMUP_ANCHORS) % SYNC_REFIT_DECIMATION == 0;
+        if !should_refit {
+            return None;
+        }
+
+        let mut points = [(0_u64, 0_u64); SYNC_CLOCK_WINDOW];
+        let (front, back) = self.clock_points.as_slices();
+        points[..front.len()].copy_from_slice(front);
+        points[front.len()..front.len() + back.len()].copy_from_slice(back);
+        Some(ClockFitSnapshot {
+            points,
+            len: n,
+            sample_rate_hz: self.sample_rate_hz,
+            anchor_seq: self.observed_anchors,
+        })
+    }
+
+    fn compute_clock_fit(snap: &ClockFitSnapshot) -> ClockFitResult {
+        let n = snap.len;
+        let points = &snap.points[..n];
+        let nominal = f64::from(snap.sample_rate_hz) / 1_000_000_000.0;
+        let (t0, y0) = points[0];
         let mut all_indices = [0_usize; SYNC_CLOCK_WINDOW];
         for (i, slot) in all_indices[..n].iter_mut().enumerate() {
             *slot = i;
         }
-        let (mx1, my1, slope1) =
-            Self::fit_ols_subset(&self.clock_points, &all_indices[..n], t0, y0, nominal);
+        let (mx1, my1, slope1) = Self::fit_ols_subset(points, &all_indices[..n], t0, y0, nominal);
 
-        let mut ranked = [(0_usize, 0.0_f64); SYNC_CLOCK_WINDOW];
-        for (i, slot) in ranked[..n].iter_mut().enumerate() {
-            let (ti, yi) = self.clock_points[i];
-            let pred_s = my1 + slope1 * ((ti.saturating_sub(t0)) as f64 - mx1);
-            let err_s = ((yi.saturating_sub(y0)) as f64 - pred_s).abs();
-            *slot = (i, err_s / slope1);
+        // During early warmup (n < SYNC_ROBUST_MIN_POINTS), MAD outlier filtering is not yet
+        // active; update the linear bridge without latching unfiltered startup jitter spikes into
+        // monotonic `max_residual_ns`.
+        if n < SYNC_ROBUST_MIN_POINTS {
+            return ClockFitResult {
+                ref_raw_ns: t0.saturating_add(mx1.round() as u64),
+                ref_sample: y0 as f64 + my1,
+                slope_samples_per_ns: slope1,
+                max_residual_ns: None,
+                anchor_seq: snap.anchor_seq,
+            };
         }
 
-        if n < SYNC_ROBUST_MIN_POINTS {
-            let mut worst_ns = 0_u64;
-            for &(_, res_ns) in &ranked[..n] {
-                worst_ns = worst_ns.max(res_ns as u64);
-            }
-            self.max_residual_ns = self.max_residual_ns.max(worst_ns);
-            self.ref_raw_ns = t0.saturating_add(mx1.round() as u64);
-            self.ref_sample = y0 as f64 + my1;
-            self.slope_samples_per_ns = slope1;
-            return;
+        let inv_slope1 = 1.0 / slope1;
+        let mut ranked = [(0_usize, 0.0_f64); SYNC_CLOCK_WINDOW];
+        for (i, slot) in ranked[..n].iter_mut().enumerate() {
+            let (ti, yi) = points[i];
+            let pred_s = my1 + slope1 * ((ti.saturating_sub(t0)) as f64 - mx1);
+            let err_s = ((yi.saturating_sub(y0)) as f64 - pred_s).abs();
+            *slot = (i, err_s * inv_slope1);
         }
 
         // Pass 2: MAD-filtered robust OLS rejecting isolated USB scheduling spikes while
@@ -1738,34 +1796,66 @@ impl SyncedAudioBridge {
         {
             *slot = idx;
         }
-        let (mx2, my2, slope2) = Self::fit_ols_subset(
-            &self.clock_points,
-            &inlier_indices[..inlier_count],
-            t0,
-            y0,
-            nominal,
-        );
+        let (mx2, my2, slope2) =
+            Self::fit_ols_subset(points, &inlier_indices[..inlier_count], t0, y0, nominal);
+        let inv_slope2 = 1.0 / slope2;
         let mut worst_ns = 0_u64;
         for &idx in &inlier_indices[..inlier_count] {
-            let (ti, yi) = self.clock_points[idx];
+            let (ti, yi) = points[idx];
             let pred_s = my2 + slope2 * ((ti.saturating_sub(t0)) as f64 - mx2);
             let err_s = ((yi.saturating_sub(y0)) as f64 - pred_s).abs();
-            let err_ns = (err_s / slope2) as u64;
+            let err_ns = (err_s * inv_slope2) as u64;
             worst_ns = worst_ns.max(err_ns);
         }
-        self.max_residual_ns = self.max_residual_ns.max(worst_ns);
-        self.ref_raw_ns = t0.saturating_add(mx2.round() as u64);
-        self.ref_sample = y0 as f64 + my2;
-        self.slope_samples_per_ns = slope2;
+        ClockFitResult {
+            ref_raw_ns: t0.saturating_add(mx2.round() as u64),
+            ref_sample: y0 as f64 + my2,
+            slope_samples_per_ns: slope2,
+            max_residual_ns: Some(worst_ns),
+            anchor_seq: snap.anchor_seq,
+        }
     }
 
-    fn map_raw_ns_to_sample(&self, raw_ns: u64) -> Option<u64> {
+    fn apply_clock_fit(&mut self, fit: ClockFitResult) {
+        if fit.anchor_seq < self.last_fit_anchor_seq {
+            return;
+        }
+        self.last_fit_anchor_seq = fit.anchor_seq;
+        #[cfg(test)]
+        {
+            self.fit_invocations = self.fit_invocations.saturating_add(1);
+        }
+        if let Some(worst_ns) = fit.max_residual_ns {
+            self.max_residual_ns = self.max_residual_ns.max(worst_ns);
+        }
+        self.ref_raw_ns = fit.ref_raw_ns;
+        self.ref_sample = fit.ref_sample;
+        self.slope_samples_per_ns = fit.slope_samples_per_ns;
+    }
+
+    #[cfg(test)]
+    fn observe_anchor(&mut self, raw_ns: u64, hw_sample_pos: u64) {
+        if let Some(snap) = self.record_anchor_for_fit(raw_ns, hw_sample_pos) {
+            let fit = Self::compute_clock_fit(&snap);
+            self.apply_clock_fit(fit);
+        }
+    }
+
+    fn map_raw_ns_to_signed_sample(&self, raw_ns: u64) -> Option<i64> {
         if !self.has_anchor {
             return None;
         }
         let dt = (i128::from(raw_ns) - i128::from(self.ref_raw_ns)) as f64;
         let pred = self.ref_sample + dt * self.slope_samples_per_ns;
-        Some(if pred <= 0.0 { 0 } else { pred.round() as u64 })
+        if !pred.is_finite() {
+            return None;
+        }
+        Some(pred.round().clamp(i64::MIN as f64, i64::MAX as f64) as i64)
+    }
+
+    fn map_raw_ns_to_sample(&self, raw_ns: u64) -> Option<u64> {
+        let signed = self.map_raw_ns_to_signed_sample(raw_ns)?;
+        u64::try_from(signed).ok()
     }
 
     fn drop_before(&mut self, sample: u64) {
@@ -1782,16 +1872,15 @@ impl SyncedAudioBridge {
         self.base_sample += u64::try_from(to_drain / bpf).unwrap_or(0);
     }
 
-    fn max_slice_frames(&self) -> u64 {
-        u64::from(self.sample_rate_hz).saturating_mul(SYNC_PCM_MAX_SECONDS)
-    }
-
-    fn validate_slice_span(&self, start_sample: u64, end_sample: u64) -> Result<usize, AudioError> {
-        if end_sample <= start_sample {
+    fn validate_slice_frames(
+        sample_rate_hz: u32,
+        channels: u16,
+        frames_needed: u64,
+    ) -> Result<usize, AudioError> {
+        if frames_needed == 0 {
             return Ok(0);
         }
-        let frames_needed = end_sample - start_sample;
-        let max_frames = self.max_slice_frames();
+        let max_frames = u64::from(sample_rate_hz).saturating_mul(SYNC_PCM_MAX_SECONDS);
         if frames_needed > max_frames {
             return Err(AudioError::new(
                 "invalid_argument",
@@ -1800,13 +1889,25 @@ impl SyncedAudioBridge {
                 ),
             ));
         }
-        let bpf = self.bytes_per_frame();
+        let bpf = usize::from(channels) * BYTES_PER_SAMPLE as usize;
         usize::try_from(frames_needed)
             .ok()
             .and_then(|n| n.checked_mul(bpf))
             .ok_or_else(|| {
                 AudioError::new("invalid_argument", "PCM slice byte length overflows usize")
             })
+    }
+
+    #[cfg(test)]
+    fn validate_slice_span(&self, start_sample: u64, end_sample: u64) -> Result<usize, AudioError> {
+        if end_sample <= start_sample {
+            return Ok(0);
+        }
+        Self::validate_slice_frames(
+            self.sample_rate_hz,
+            self.channels,
+            end_sample - start_sample,
+        )
     }
 
     #[cfg(test)]
@@ -1823,6 +1924,7 @@ impl SyncedAudioBridge {
         }
     }
 
+    #[cfg(test)]
     fn slice_pcm_into(
         &self,
         start_sample: u64,
@@ -1838,39 +1940,63 @@ impl SyncedAudioBridge {
         if !allow_tail_pad && self.total_samples < end_sample {
             return Ok(false);
         }
-        let bpf = self.bytes_per_frame();
         out.clear();
         out.resize(total_bytes, 0);
-        let copy_start = start_sample.max(self.base_sample);
-        let copy_end = end_sample.min(self.total_samples);
-        if copy_end > copy_start {
-            let dst_byte_off = (copy_start - start_sample) as usize * bpf;
-            let src_byte_off = usize::try_from(copy_start - self.base_sample)
-                .ok()
-                .and_then(|n| n.checked_mul(bpf))
-                .unwrap_or(usize::MAX);
-            let requested_bytes = (copy_end - copy_start) as usize * bpf;
-            let avail_bytes = self.pcm.len().saturating_sub(src_byte_off);
-            let n_bytes = requested_bytes.min(avail_bytes);
-            if n_bytes > 0 {
-                let (front, back) = self.pcm.as_slices();
-                if src_byte_off < front.len() {
-                    let first = n_bytes.min(front.len() - src_byte_off);
-                    out[dst_byte_off..dst_byte_off + first]
-                        .copy_from_slice(&front[src_byte_off..src_byte_off + first]);
-                    let rest = n_bytes - first;
-                    if rest > 0 {
-                        out[dst_byte_off + first..dst_byte_off + n_bytes]
-                            .copy_from_slice(&back[..rest]);
-                    }
-                } else {
-                    let back_off = src_byte_off - front.len();
-                    out[dst_byte_off..dst_byte_off + n_bytes]
-                        .copy_from_slice(&back[back_off..back_off + n_bytes]);
+        self.copy_pcm_into_prezeroed(i128::from(start_sample), i128::from(end_sample), out);
+        Ok(true)
+    }
+
+    /// Copies available PCM covering `[start_sample, end_sample)` into an already-zeroed buffer
+    /// of exact byte length `(end_sample - start_sample) * bytes_per_frame()`. Samples `< 0`,
+    /// `< self.base_sample`, or `>= self.total_samples` remain zero-padded without heap allocation.
+    fn copy_pcm_into_prezeroed(&self, start_sample: i128, end_sample: i128, out: &mut [u8]) {
+        if end_sample <= start_sample || end_sample <= 0 {
+            return;
+        }
+        let bpf = self.bytes_per_frame();
+        let copy_start = start_sample.max(i128::from(self.base_sample));
+        let copy_end = end_sample.min(i128::from(self.total_samples));
+        if copy_end <= copy_start {
+            return;
+        }
+        let dst_byte_off = match usize::try_from(copy_start - start_sample)
+            .ok()
+            .and_then(|n| n.checked_mul(bpf))
+        {
+            Some(off) => off,
+            None => return,
+        };
+        let src_byte_off = usize::try_from(copy_start - i128::from(self.base_sample))
+            .ok()
+            .and_then(|n| n.checked_mul(bpf))
+            .unwrap_or(usize::MAX);
+        let requested_bytes = match usize::try_from(copy_end - copy_start)
+            .ok()
+            .and_then(|n| n.checked_mul(bpf))
+        {
+            Some(n) => n,
+            None => return,
+        };
+        let avail_bytes = self.pcm.len().saturating_sub(src_byte_off);
+        let dst_avail = out.len().saturating_sub(dst_byte_off);
+        let n_bytes = requested_bytes.min(avail_bytes).min(dst_avail);
+        if n_bytes > 0 {
+            let (front, back) = self.pcm.as_slices();
+            if src_byte_off < front.len() {
+                let first = n_bytes.min(front.len() - src_byte_off);
+                out[dst_byte_off..dst_byte_off + first]
+                    .copy_from_slice(&front[src_byte_off..src_byte_off + first]);
+                let rest = n_bytes - first;
+                if rest > 0 {
+                    out[dst_byte_off + first..dst_byte_off + n_bytes]
+                        .copy_from_slice(&back[..rest]);
                 }
+            } else {
+                let back_off = src_byte_off - front.len();
+                out[dst_byte_off..dst_byte_off + n_bytes]
+                    .copy_from_slice(&back[back_off..back_off + n_bytes]);
             }
         }
-        Ok(true)
     }
 }
 
@@ -1902,13 +2028,27 @@ fn ingest_synced_period(
     ready_sent: &mut bool,
     ready_tx: &mpsc::SyncSender<Result<(), AudioError>>,
 ) -> Result<(), AudioError> {
-    let mut guard = state
-        .lock()
-        .map_err(|_| AudioError::new("native_audio_poisoned", "synced audio mutex poisoned"))?;
-    guard.push_pcm_bytes(pcm_bytes, frames);
-    guard.observe_anchor(anchor.1, anchor.0);
-    let warmed_up = guard.is_warmed_up();
-    changed.notify_all();
+    let (fit_job, mut warmed_up) = {
+        let mut guard = state
+            .lock()
+            .map_err(|_| AudioError::new("native_audio_poisoned", "synced audio mutex poisoned"))?;
+        guard.push_pcm_bytes(pcm_bytes, frames);
+        let fit_job = guard.record_anchor_for_fit(anchor.1, anchor.0);
+        let warmed_up = guard.is_warmed_up();
+        changed.notify_all();
+        (fit_job, warmed_up)
+    };
+    if let Some(snap) = fit_job {
+        // Compute 2-pass MAD OLS outside the shared bridge mutex so `capture-record` never
+        // blocks behind sorting or floating-point regression on Cortex-A55.
+        let fit = SyncedAudioBridge::compute_clock_fit(&snap);
+        let mut guard = state
+            .lock()
+            .map_err(|_| AudioError::new("native_audio_poisoned", "synced audio mutex poisoned"))?;
+        guard.apply_clock_fit(fit);
+        warmed_up = guard.is_warmed_up();
+        changed.notify_all();
+    }
     if !*ready_sent && warmed_up {
         *ready_sent = true;
         let _ = ready_tx.send(Ok(()));
@@ -1961,13 +2101,90 @@ impl SyncedAudioCapture {
         })
     }
 
+    /// Computes the number of 5 ms warmup anchors needed to pre-roll at least
+    /// `(-camera_audio_offset_ns).max(0) + 20 ms` of PCM before Frame 0 is admitted.
+    pub fn warmup_anchors_for_offset(camera_audio_offset_ns: i64, sample_rate_hz: u32) -> usize {
+        if camera_audio_offset_ns >= 0 || sample_rate_hz == 0 {
+            return SYNC_AUDIO_WARMUP_ANCHORS;
+        }
+        let neg_ns = u128::from(camera_audio_offset_ns.unsigned_abs());
+        let extra_samples =
+            (neg_ns.saturating_mul(u128::from(sample_rate_hz))).div_ceil(1_000_000_000);
+        let extra_anchors =
+            usize::try_from(extra_samples.div_ceil(u128::from(SYNC_AUDIO_PERIOD_FRAMES)))
+                .unwrap_or(SYNC_CLOCK_WINDOW);
+        SYNC_AUDIO_WARMUP_ANCHORS
+            .saturating_add(extra_anchors)
+            .min(SYNC_CLOCK_WINDOW)
+    }
+
+    /// Extends warmup pre-roll to cover negative `camera_audio_offset_ns` (`(-offset).max(0) + 20 ms`)
+    /// so Frame 0 maps directly into live pre-rolled ALSA PCM rather than collapsing to sample 0.
+    pub fn with_camera_audio_offset_ns(self, camera_audio_offset_ns: i64) -> Self {
+        let anchors =
+            Self::warmup_anchors_for_offset(camera_audio_offset_ns, self.config.sample_rate_hz);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.warmup_anchors = anchors;
+        }
+        self
+    }
+
+    /// Returns `true` when the background ALSA capture worker thread is currently active.
+    pub fn is_running(&self) -> bool {
+        self.worker
+            .lock()
+            .ok()
+            .is_some_and(|slot| slot.worker.is_some())
+    }
+
+    /// If a live ALSA capture worker is running and `camera_audio_offset_ns < 0`, waits until
+    /// enough pre-roll PCM has accumulated to cover `(-camera_audio_offset_ns) + 20 ms`.
+    /// No-op when `camera_audio_offset_ns >= 0` or when no worker thread is running (e.g. tests).
+    pub fn wait_for_offset_preroll_if_running(
+        &self,
+        camera_audio_offset_ns: i64,
+        timeout: Duration,
+    ) -> Result<(), AudioError> {
+        if camera_audio_offset_ns >= 0 || !self.is_running() {
+            return Ok(());
+        }
+        let required_anchors =
+            Self::warmup_anchors_for_offset(camera_audio_offset_ns, self.config.sample_rate_hz);
+        let required_samples = (required_anchors as u64).saturating_mul(SYNC_AUDIO_PERIOD_FRAMES);
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| AudioError::new("native_audio_poisoned", "synced audio mutex poisoned"))?;
+        loop {
+            if let Some(err) = &guard.error {
+                return Err(err.clone());
+            }
+            if guard.stopped
+                || (guard.total_samples >= required_samples
+                    && guard.clock_points.len() >= required_anchors)
+            {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            let (next, _) = self.changed.wait_timeout(guard, remaining).map_err(|_| {
+                AudioError::new("native_audio_poisoned", "synced audio mutex poisoned")
+            })?;
+            guard = next;
+        }
+    }
+
     pub fn start(&self) -> Result<(), AudioError> {
         let config = self.config.clone();
         self.start_with_worker(
             START_TIMEOUT,
             START_TIMEOUT_JOIN_WAIT,
             move |stop, state, changed, ready_tx| {
-                let _ = sys_clock::try_enable_realtime_priority(15);
+                // Keep ALSA open/hw-param/config I/O and buffer allocation at SCHED_OTHER so
+                // libasound never holds global non-PI locks under SCHED_FIFO.
                 let mut pcm = match Pcm::open_with_period(&config, SYNC_AUDIO_PERIOD_FRAMES) {
                     Ok(pcm) => pcm,
                     Err(error) => {
@@ -1988,33 +2205,36 @@ impl SyncedAudioCapture {
                 let mut read_samples = 0_u64;
                 let mut ready_sent = false;
 
-                let capture_res = (|| {
-                    while !stop.load(Ordering::Acquire) {
-                        match pcm.readi(&mut period_buf, period_frames)? {
-                            ReadOutcome::Frames(frames) if frames > 0 => {
-                                read_samples = read_samples.saturating_add(frames);
-                                let byte_len = frames as usize * bytes_per_frame;
-                                let anchor = pcm.clock_anchor(read_samples)?;
-                                ingest_synced_period(
-                                    &state,
-                                    &changed,
-                                    &period_buf[..byte_len],
-                                    frames,
-                                    anchor,
-                                    &mut ready_sent,
-                                    &ready_tx,
-                                )?;
-                            }
-                            ReadOutcome::Frames(_) | ReadOutcome::Again => {
-                                if stop.load(Ordering::Acquire) {
-                                    break;
+                let capture_res = {
+                    let _rt_guard = crate::RealtimePriorityGuard::enter(15);
+                    (|| {
+                        while !stop.load(Ordering::Acquire) {
+                            match pcm.readi(&mut period_buf, period_frames)? {
+                                ReadOutcome::Frames(frames) if frames > 0 => {
+                                    read_samples = read_samples.saturating_add(frames);
+                                    let byte_len = frames as usize * bytes_per_frame;
+                                    let anchor = pcm.clock_anchor(read_samples)?;
+                                    ingest_synced_period(
+                                        &state,
+                                        &changed,
+                                        &period_buf[..byte_len],
+                                        frames,
+                                        anchor,
+                                        &mut ready_sent,
+                                        &ready_tx,
+                                    )?;
                                 }
-                                let _ = pcm.wait(SYNC_AUDIO_WAIT_TIMEOUT_MS)?;
+                                ReadOutcome::Frames(_) | ReadOutcome::Again => {
+                                    if stop.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    let _ = pcm.wait(SYNC_AUDIO_WAIT_TIMEOUT_MS)?;
+                                }
                             }
                         }
-                    }
-                    Ok::<(), AudioError>(())
-                })();
+                        Ok::<(), AudioError>(())
+                    })()
+                };
 
                 let stopped_ns = sys_clock::monotonic_raw_ns().unwrap_or(started_ns);
                 let close_res = pcm.close();
@@ -2164,6 +2384,10 @@ impl SyncedAudioCapture {
         }
     }
 
+    pub fn map_raw_ns_to_signed_sample(&self, raw_ns: u64) -> Option<i64> {
+        self.state.lock().ok()?.map_raw_ns_to_signed_sample(raw_ns)
+    }
+
     pub fn map_raw_ns_to_sample(&self, raw_ns: u64) -> Option<u64> {
         self.state.lock().ok()?.map_raw_ns_to_sample(raw_ns)
     }
@@ -2186,30 +2410,81 @@ impl SyncedAudioCapture {
         timeout: Duration,
         out: &mut Vec<u8>,
     ) -> Result<(), AudioError> {
+        self.wait_and_read_pcm_slice_range_into(
+            i128::from(start_sample),
+            i128::from(end_sample),
+            timeout,
+            out,
+        )
+    }
+
+    /// Reads PCM covering signed sample range `[start_sample, end_sample)` into `out`,
+    /// zero-padding any leading samples before ALSA sample 0 (for negative camera-audio offsets)
+    /// and performing buffer allocation/zeroing outside the non-PI `state` mutex.
+    pub fn wait_and_read_pcm_slice_signed_into(
+        &self,
+        start_sample: i64,
+        end_sample: i64,
+        timeout: Duration,
+        out: &mut Vec<u8>,
+    ) -> Result<(), AudioError> {
+        self.wait_and_read_pcm_slice_range_into(
+            i128::from(start_sample),
+            i128::from(end_sample),
+            timeout,
+            out,
+        )
+    }
+
+    fn wait_and_read_pcm_slice_range_into(
+        &self,
+        start_sample: i128,
+        end_sample: i128,
+        timeout: Duration,
+        out: &mut Vec<u8>,
+    ) -> Result<(), AudioError> {
         if end_sample <= start_sample {
             out.clear();
             return Ok(());
         }
+        let frames_needed = u64::try_from(end_sample - start_sample)
+            .map_err(|_| AudioError::new("invalid_argument", "PCM slice span overflows u64"))?;
+        // Validate span and allocate/zero `out` BEFORE acquiring the non-PI `state` mutex shared
+        // with the SCHED_FIFO audio capture thread.
+        let total_bytes = SyncedAudioBridge::validate_slice_frames(
+            self.config.sample_rate_hz,
+            self.config.channels,
+            frames_needed,
+        )?;
+        out.clear();
+        out.resize(total_bytes, 0);
+        if end_sample <= 0 {
+            return Ok(());
+        }
+        let required_end = u64::try_from(end_sample).unwrap_or(u64::MAX);
         let deadline = Instant::now() + timeout;
         let mut guard = self
             .state
             .lock()
             .map_err(|_| AudioError::new("native_audio_poisoned", "synced audio mutex poisoned"))?;
-        let _ = guard.validate_slice_span(start_sample, end_sample)?;
         loop {
             if let Some(err) = &guard.error {
+                out.clear();
                 return Err(err.clone());
             }
-            if guard.slice_pcm_into(start_sample, end_sample, guard.stopped, out)? {
+            if guard.stopped || guard.total_samples >= required_end {
+                guard.copy_pcm_into_prezeroed(start_sample, end_sample, out);
                 return Ok(());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                let have = guard.total_samples;
+                drop(guard);
+                out.clear();
                 return Err(AudioError::new(
                     "audio_timeout",
                     format!(
-                        "timed out waiting for PCM samples [{start_sample}..{end_sample}) (have {})",
-                        guard.total_samples
+                        "timed out waiting for PCM samples [{start_sample}..{end_sample}) (have {have})"
                     ),
                 ));
             }
@@ -2628,6 +2903,201 @@ mod synced_bridge_tests {
             unstable.max_residual_ns >= 1_000_000,
             "sustained instability must still report large max_residual_ns, got {} ns",
             unstable.max_residual_ns
+        );
+    }
+
+    #[test]
+    fn cap02_negative_camera_audio_offset_preroll_and_signed_slice_mapping() {
+        assert_eq!(
+            SyncedAudioCapture::warmup_anchors_for_offset(0, 48_000),
+            SYNC_AUDIO_WARMUP_ANCHORS
+        );
+        assert_eq!(
+            SyncedAudioCapture::warmup_anchors_for_offset(250_000_000, 48_000),
+            SYNC_AUDIO_WARMUP_ANCHORS
+        );
+        assert_eq!(
+            SyncedAudioCapture::warmup_anchors_for_offset(-50_000_000, 48_000),
+            14
+        );
+        assert_eq!(
+            SyncedAudioCapture::warmup_anchors_for_offset(-250_000_000, 48_000),
+            54
+        );
+
+        // 1. Extended pre-roll gates readiness until (-offset).max(0) + 20 ms (54 periods for -250 ms).
+        let (step_tx, step_rx) = mpsc::channel::<(u64, u64)>();
+        let capture = Arc::new(
+            SyncedAudioCapture::new("hw:0,0", 48_000, 2)
+                .unwrap()
+                .with_camera_audio_offset_ns(-250_000_000),
+        );
+        let cap_for_starter = Arc::clone(&capture);
+        let (started_tx, started_rx) = mpsc::channel();
+        let starter = thread::spawn(move || {
+            let res = cap_for_starter.start_with_worker(
+                Duration::from_secs(2),
+                Duration::from_millis(50),
+                move |stop, state, changed, ready_tx| {
+                    let pcm = vec![0x22_u8; SYNC_AUDIO_PERIOD_FRAMES as usize * 4];
+                    let mut ready_sent = false;
+                    let mut read_samples = 0_u64;
+                    while !stop.load(Ordering::Acquire) {
+                        match step_rx.recv_timeout(Duration::from_millis(5)) {
+                            Ok((hw_sample, raw_ns)) => {
+                                read_samples =
+                                    read_samples.saturating_add(SYNC_AUDIO_PERIOD_FRAMES);
+                                ingest_synced_period(
+                                    &state,
+                                    &changed,
+                                    &pcm,
+                                    SYNC_AUDIO_PERIOD_FRAMES,
+                                    (hw_sample, raw_ns),
+                                    &mut ready_sent,
+                                    &ready_tx,
+                                )?;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    Ok(SyncedAudioSummary {
+                        device: "hw:0,0".to_owned(),
+                        sample_rate_hz: 48_000,
+                        channels: 2,
+                        sample_count: read_samples,
+                        period_frames: SYNC_AUDIO_PERIOD_FRAMES,
+                        buffer_frames: 48_000,
+                        started_monotonic_ns: 0,
+                        stopped_monotonic_ns: 0,
+                        max_residual_ns: 0,
+                        effective_rate_hz: 48_000.0,
+                    })
+                },
+            );
+            let _ = started_tx.send(res);
+        });
+
+        let base_ns = 10_000_000_000_u64;
+        for step in 1..=53_u64 {
+            step_tx
+                .send((step * SYNC_AUDIO_PERIOD_FRAMES, base_ns + step * 5_000_000))
+                .unwrap();
+        }
+        assert!(
+            started_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "start() must wait for all 54 warmup anchors covering -250 ms + 20 ms pre-roll"
+        );
+        step_tx
+            .send((54 * SYNC_AUDIO_PERIOD_FRAMES, base_ns + 54 * 5_000_000))
+            .unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        starter.join().unwrap();
+
+        // Frame 0 arriving right after 270 ms pre-roll with -250 ms offset maps to +960 (real PCM).
+        let shifted_frame0 = (base_ns + 270_000_000) - 250_000_000;
+        assert_eq!(capture.map_raw_ns_to_sample(shifted_frame0), Some(960));
+        capture.stop().unwrap();
+
+        // 2. Signed mapping & leading zero-PCM slice padding when shifted timestamps precede sample 0.
+        let short_cap = SyncedAudioCapture::new("hw:0,0", 48_000, 2).unwrap();
+        {
+            let mut guard = short_cap.state.lock().unwrap();
+            let mut pcm = Vec::with_capacity(960 * 4);
+            for s in 0..960_u64 {
+                let v = (s as i16).wrapping_add(1);
+                pcm.extend_from_slice(&v.to_le_bytes());
+                pcm.extend_from_slice(&(-v).to_le_bytes());
+            }
+            guard.push_pcm_bytes(&pcm, 960);
+            for step in 1..=4_u64 {
+                guard.observe_anchor(base_ns + step * 5_000_000, step * 240);
+            }
+        }
+        // Timestamp 230 ms before ALSA sample 0: unsigned map returns None (never clamps to Some(0)),
+        // while signed map preserves exact -11_040 sample index.
+        let pre_start_ns = base_ns - 230_000_000;
+        assert_eq!(short_cap.map_raw_ns_to_sample(pre_start_ns), None);
+        assert_eq!(
+            short_cap.map_raw_ns_to_signed_sample(pre_start_ns),
+            Some(-11_040)
+        );
+
+        let mut out = Vec::with_capacity(65_536 * 4);
+        let initial_cap = out.capacity();
+        // Fully pre-start slice [-3200, -1600): all zero PCM without waiting on ALSA.
+        short_cap
+            .wait_and_read_pcm_slice_signed_into(
+                -3_200,
+                -1_600,
+                Duration::from_millis(10),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(out.len(), 1_600 * 4);
+        assert!(out.iter().all(|&b| b == 0));
+        assert_eq!(out.capacity(), initial_cap);
+
+        // Straddling slice [-1440, +160): 1440 leading zero frames + 160 real ALSA frames [0..160).
+        short_cap
+            .wait_and_read_pcm_slice_signed_into(-1_440, 160, Duration::from_millis(10), &mut out)
+            .unwrap();
+        assert_eq!(out.len(), 1_600 * 4);
+        assert!(out[..1_440 * 4].iter().all(|&b| b == 0));
+        let first_real = i16::from_le_bytes([out[1_440 * 4], out[1_440 * 4 + 1]]);
+        assert_eq!(first_real, 1);
+        let last_real = i16::from_le_bytes([out[1_599 * 4], out[1_599 * 4 + 1]]);
+        assert_eq!(last_real, 160);
+        assert_eq!(out.capacity(), initial_cap);
+    }
+
+    #[test]
+    fn cap06_decimated_refit_and_startup_spike_does_not_poison_max_residual() {
+        let mut bridge = SyncedAudioBridge::new(48_000, 2);
+        let base_ns = 80_000_000_000_u64;
+        let true_rate = 48_004.8_f64;
+
+        // Inject a +4 ms USB scheduling spike during early warmup (step 5, n < SYNC_ROBUST_MIN_POINTS = 8).
+        for step in 1..=7_u64 {
+            let hw_sample = step * SYNC_AUDIO_PERIOD_FRAMES;
+            let ideal_ns = base_ns + ((hw_sample as f64 / true_rate) * 1e9).round() as u64;
+            let raw_ns = if step == 5 {
+                ideal_ns + 4_000_000
+            } else {
+                ideal_ns
+            };
+            bridge.observe_anchor(raw_ns, hw_sample);
+        }
+        assert_eq!(
+            bridge.max_residual_ns, 0,
+            "unfiltered warmup spikes (n < SYNC_ROBUST_MIN_POINTS) must not latch into max_residual_ns"
+        );
+
+        // Continue to 200 anchors: MAD filtering activates at n=8, rejects the step-5 spike,
+        // and steady-state refits are decimated to every 10th period after warmup (16 anchors).
+        for step in 8..=200_u64 {
+            let hw_sample = step * SYNC_AUDIO_PERIOD_FRAMES;
+            let ideal_ns = base_ns + ((hw_sample as f64 / true_rate) * 1e9).round() as u64;
+            bridge.observe_anchor(ideal_ns, hw_sample);
+        }
+        assert!(
+            bridge.max_residual_ns < 50_000,
+            "startup spike should be filtered once MAD activates, got {} ns",
+            bridge.max_residual_ns
+        );
+        assert!(
+            (bridge.effective_rate_hz() - true_rate).abs() < 1.0,
+            "decimated MAD refit must still track crystal rate accurately: {}",
+            bridge.effective_rate_hz()
+        );
+        // 13 fits during warmup (n = 4..=16) + 18 decimated fits (26, 36, ..., 196) = 31 fits vs 197 undecimated.
+        assert!(
+            bridge.fit_invocations <= 40,
+            "expected decimated refits (<= 40) across 200 periods, got {}",
+            bridge.fit_invocations
         );
     }
 }

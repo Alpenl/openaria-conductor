@@ -10,6 +10,7 @@ typedef struct {
     int height;
     int intra_period;
     int force_missing_idr;
+    int force_missing_ps;
     int force_decoder_capacity;
     int force_bad_decode_result;
     int emit_stdout_noise;
@@ -50,5 +51,7 @@ unsigned long long mock_hobot_codec_peak_count(void);
 unsigned long long mock_hobot_zero_frame_pause_count(void);
 unsigned long long mock_hobot_invalid_transition_count(void);
 int mock_hobot_last_decoder_output_queue_timeout_ms(void);
+int mock_hobot_jpu_init_stop_signals_masked(void);
+int mock_hobot_jpu_release_stop_signals_masked(void);
 
 #endif /* MIRO_EGO_MOCK_HOBOT_SDK_H */

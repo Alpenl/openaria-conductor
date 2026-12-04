@@ -35,6 +35,7 @@ const IMU_CADENCE_TRACK_BETA: f64 = 0.004;
 const IMU_MAX_PHASE_CLAMP_NS: i64 = 1_500_000;
 const IMU_CADENCE_REBASE_NS: f64 = 1_000_000_000.0;
 const SYNC_ROBUST_MIN_POINTS: usize = 6;
+const SYNC_WINDOW_POINTS: usize = 64;
 const SYNC_MIN_UNCERTAINTY_NS: u64 = 50_000;
 const SYNC_ROBUST_MAD_SCALE: f64 = 3.5 * 1.4826;
 const SYNC_ROBUST_MIN_THRESHOLD_NS: f64 = 150_000.0;
@@ -156,6 +157,7 @@ struct SyncPoint {
     device_ticks: u64,
     host_ns: u64,
     uncertainty_ns: u64,
+    weight: f64,
 }
 
 pub struct Collector {
@@ -1232,10 +1234,10 @@ struct TimeSynchronizer {
 impl Default for TimeSynchronizer {
     fn default() -> Self {
         Self {
-            points: VecDeque::with_capacity(64),
+            points: VecDeque::with_capacity(SYNC_WINDOW_POINTS),
             last_host_ns: None,
             minimum_points: 3,
-            window_points: 64,
+            window_points: SYNC_WINDOW_POINTS,
             good_residual_ns: 1_000_000,
         }
     }
@@ -1276,13 +1278,19 @@ impl TimeSynchronizer {
             }
         }
         self.last_host_ns = Some(host_ns);
-        if self.points.len() == self.window_points {
+        let cap = self.window_points.clamp(1, SYNC_WINDOW_POINTS);
+        while self.points.len() >= cap {
             self.points.pop_front();
         }
+        let uncertainty_ns = (host_read_end_ns - host_read_start_ns) / 2;
+        let sigma =
+            (uncertainty_ns.max(SYNC_MIN_UNCERTAINTY_NS) as f64) / (SYNC_MIN_UNCERTAINTY_NS as f64);
+        let weight = 1.0 / (sigma * sigma);
         self.points.push_back(SyncPoint {
             device_ticks,
             host_ns,
-            uncertainty_ns: (host_read_end_ns - host_read_start_ns) / 2,
+            uncertainty_ns,
+            weight,
         });
         self.estimate()
     }
@@ -1297,9 +1305,7 @@ impl TimeSynchronizer {
         let mut sum_wy = 0.0_f64;
         for &idx in indices {
             let point = points[idx];
-            let sigma = (point.uncertainty_ns.max(SYNC_MIN_UNCERTAINTY_NS) as f64)
-                / (SYNC_MIN_UNCERTAINTY_NS as f64);
-            let weight = 1.0 / (sigma * sigma);
+            let weight = point.weight;
             let x = (point.device_ticks - origin.device_ticks) as f64;
             let y = (point.host_ns - origin.host_ns) as f64;
             sum_w += weight;
@@ -1315,9 +1321,7 @@ impl TimeSynchronizer {
         let mut sxy = 0.0_f64;
         for &idx in indices {
             let point = points[idx];
-            let sigma = (point.uncertainty_ns.max(SYNC_MIN_UNCERTAINTY_NS) as f64)
-                / (SYNC_MIN_UNCERTAINTY_NS as f64);
-            let weight = 1.0 / (sigma * sigma);
+            let weight = point.weight;
             let x = (point.device_ticks - origin.device_ticks) as f64 - mean_dx;
             let y = (point.host_ns - origin.host_ns) as f64 - mean_dy;
             sxx += weight * x * x;
@@ -1433,10 +1437,15 @@ impl TimeSynchronizer {
             });
         }
 
-        // count >= 6: inverse-variance weighted 2-pass MAD-filtered robust regression.
-        let all_indices: Vec<usize> = (0..count).collect();
+        // count >= 6: stack-only inverse-variance weighted 2-pass MAD-filtered robust regression
+        // (zero heap allocations and zero weight fdivs on the SCHED_FIFO IMU thread).
+        let count = count.min(SYNC_WINDOW_POINTS);
+        let mut all_indices = [0_usize; SYNC_WINDOW_POINTS];
+        for (i, slot) in all_indices[..count].iter_mut().enumerate() {
+            *slot = i;
+        }
         let Some((mx1, my1, scale1)) =
-            Self::weighted_ols_subset(&self.points, origin, &all_indices)
+            Self::weighted_ols_subset(&self.points, origin, &all_indices[..count])
         else {
             return Ok(SyncEstimate {
                 offset_ns: None,
@@ -1451,15 +1460,14 @@ impl TimeSynchronizer {
             ));
         }
 
-        let mut ranked: Vec<(usize, f64)> = (0..count)
-            .map(|idx| {
-                let point = self.points[idx];
-                let x = (point.device_ticks - origin.device_ticks) as f64 - mx1;
-                let y = (point.host_ns - origin.host_ns) as f64 - my1;
-                (idx, (y - scale1 * x).abs())
-            })
-            .collect();
-        ranked.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        let mut ranked = [(0_usize, 0.0_f64); SYNC_WINDOW_POINTS];
+        for (idx, slot) in ranked[..count].iter_mut().enumerate() {
+            let point = self.points[idx];
+            let x = (point.device_ticks - origin.device_ticks) as f64 - mx1;
+            let y = (point.host_ns - origin.host_ns) as f64 - my1;
+            *slot = (idx, (y - scale1 * x).abs());
+        }
+        ranked[..count].sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
         let mad = if count % 2 == 1 {
             ranked[count / 2].1
         } else {
@@ -1467,21 +1475,29 @@ impl TimeSynchronizer {
         };
         let threshold = (SYNC_ROBUST_MAD_SCALE * mad).max(SYNC_ROBUST_MIN_THRESHOLD_NS);
         let min_inliers = (count * 3).div_ceil(5).max(3);
-        let within_threshold = ranked
+        let within_threshold = ranked[..count]
             .iter()
             .take_while(|&&(_, res)| res <= threshold)
             .count();
         let inlier_count = within_threshold.max(min_inliers).min(count);
-        let inlier_indices: Vec<usize> =
-            ranked[..inlier_count].iter().map(|&(idx, _)| idx).collect();
+        let mut inlier_indices = [0_usize; SYNC_WINDOW_POINTS];
+        for (slot, &(idx, _)) in inlier_indices[..inlier_count]
+            .iter_mut()
+            .zip(&ranked[..inlier_count])
+        {
+            *slot = idx;
+        }
 
-        let (mx2, my2, scale2, eval_indices) =
-            match Self::weighted_ols_subset(&self.points, origin, &inlier_indices) {
-                Some((mx, my, scale)) if scale.is_finite() && scale > 0.0 => {
-                    (mx, my, scale, inlier_indices.as_slice())
-                }
-                _ => (mx1, my1, scale1, all_indices.as_slice()),
-            };
+        let (mx2, my2, scale2, eval_indices) = match Self::weighted_ols_subset(
+            &self.points,
+            origin,
+            &inlier_indices[..inlier_count],
+        ) {
+            Some((mx, my, scale)) if scale.is_finite() && scale > 0.0 => {
+                (mx, my, scale, &inlier_indices[..inlier_count])
+            }
+            _ => (mx1, my1, scale1, &all_indices[..count]),
+        };
 
         let delta_from_origin = (my2 - scale2 * mx2) - scale2 * (origin.device_ticks as f64);
         if !delta_from_origin.is_finite()
@@ -1498,33 +1514,34 @@ impl TimeSynchronizer {
             ImuError::new("invalid_clock_fit", "device clock offset overflowed i64")
         })?;
 
-        let mut inlier_fit_res: Vec<f64> = eval_indices
-            .iter()
-            .map(|&idx| {
-                let point = self.points[idx];
-                let x = (point.device_ticks - origin.device_ticks) as f64 - mx2;
-                let y = (point.host_ns - origin.host_ns) as f64 - my2;
-                (y - scale2 * x).abs()
-            })
-            .collect();
-        inlier_fit_res.sort_unstable_by(f64::total_cmp);
-        let k = inlier_fit_res.len();
-        let p95_idx = ((k * 95).saturating_sub(1) / 100).min(k.saturating_sub(1));
-        let p95_fit_residual = inlier_fit_res.get(p95_idx).copied().unwrap_or(0.0);
-
-        let mut inlier_unc: Vec<u64> = eval_indices
-            .iter()
-            .map(|&idx| self.points[idx].uncertainty_ns)
-            .collect();
-        inlier_unc.sort_unstable();
+        let k = eval_indices.len();
+        let mut inlier_fit_res = [0.0_f64; SYNC_WINDOW_POINTS];
+        let mut inlier_unc = [0_u64; SYNC_WINDOW_POINTS];
+        for (slot_idx, &idx) in eval_indices.iter().enumerate() {
+            let point = self.points[idx];
+            let x = (point.device_ticks - origin.device_ticks) as f64 - mx2;
+            let y = (point.host_ns - origin.host_ns) as f64 - my2;
+            inlier_fit_res[slot_idx] = (y - scale2 * x).abs();
+            inlier_unc[slot_idx] = point.uncertainty_ns;
+        }
+        let p95_fit_residual = if k == 0 {
+            0.0
+        } else {
+            let p95_idx = ((k * 95).saturating_sub(1) / 100).min(k - 1);
+            let (_, nth, _) = inlier_fit_res[..k].select_nth_unstable_by(p95_idx, f64::total_cmp);
+            *nth
+        };
         let median_uncertainty = if k == 0 {
             0
-        } else if k % 2 == 1 {
-            inlier_unc[k / 2]
         } else {
-            let lo = u128::from(inlier_unc[k / 2 - 1]);
-            let hi = u128::from(inlier_unc[k / 2]);
-            u64::try_from((lo + hi) / 2).unwrap_or(inlier_unc[k / 2])
+            let (_, mid, _) = inlier_unc[..k].select_nth_unstable(k / 2);
+            let hi = *mid;
+            if k % 2 == 1 {
+                hi
+            } else {
+                let lo = inlier_unc[..k / 2].iter().copied().max().unwrap_or(hi);
+                u64::try_from((u128::from(lo) + u128::from(hi)) / 2).unwrap_or(hi)
+            }
         };
 
         let residual = (p95_fit_residual.ceil() as u64).saturating_add(median_uncertainty);
@@ -2196,5 +2213,63 @@ mod tests {
             .read_at_tick_edge_with(8, &stop, |_| unreachable!("must abort before reading"))
             .unwrap_err();
         assert_eq!(err.code, "invalid_state");
+    }
+
+    #[test]
+    fn cap05_time_synchronizer_stack_mad_regression_and_precomputed_weights() {
+        let mut sync = TimeSynchronizer::default();
+        let base_host_ns = 50_000_000_000_u64;
+        let tick_ns = 16_666_667_u64;
+
+        // Feed 80 ticks (wrapping past SYNC_WINDOW_POINTS = 64) with varying uncertainties and
+        // isolated +5 ms USB scheduling outliers; stack-only 2-pass MAD regression must stay "good".
+        let mut last = super::SyncEstimate {
+            offset_ns: None,
+            residual_ns: None,
+            quality: "insufficient",
+        };
+        for i in 1_u64..=80 {
+            let ideal_mid = base_host_ns + i * tick_ns;
+            let (mid, half_unc) = match i {
+                12 | 45 | 70 => (ideal_mid + 5_000_000, 1_500_000_u64),
+                _ if i % 4 == 0 => (ideal_mid, 120_000_u64),
+                _ => (ideal_mid, 50_000_u64),
+            };
+            last = sync.add(i, mid - half_unc, mid + half_unc).unwrap();
+        }
+        assert_eq!(sync.points.len(), super::SYNC_WINDOW_POINTS);
+        // Verify precomputed weights match 1 / (sigma^2).
+        for pt in &sync.points {
+            let sigma = (pt.uncertainty_ns.max(super::SYNC_MIN_UNCERTAINTY_NS) as f64)
+                / (super::SYNC_MIN_UNCERTAINTY_NS as f64);
+            let expected_w = 1.0 / (sigma * sigma);
+            assert!((pt.weight - expected_w).abs() < 1e-12);
+        }
+        assert_eq!(last.quality, "good");
+        assert!(
+            last.residual_ns.unwrap() < 300_000,
+            "stack MAD fit must reject isolated outliers, got {:?} ns",
+            last.residual_ns
+        );
+        assert!(
+            (last.offset_ns.unwrap() - base_host_ns as i64).abs() < 50_000,
+            "stack MAD fit offset drifted: {:?}",
+            last.offset_ns
+        );
+
+        // Sustained ±2 ms jitter across half the window must still be flagged "degraded".
+        let mut noisy = TimeSynchronizer::default();
+        let mut noisy_est = last;
+        for i in 1_u64..=20 {
+            let ideal = base_host_ns + i * tick_ns;
+            let mid = if i % 2 == 0 {
+                ideal + 2_000_000
+            } else {
+                ideal - 2_000_000
+            };
+            noisy_est = noisy.add(i, mid - 50_000, mid + 50_000).unwrap();
+        }
+        assert_eq!(noisy_est.quality, "degraded");
+        assert!(noisy_est.residual_ns.unwrap() >= 1_000_000);
     }
 }
