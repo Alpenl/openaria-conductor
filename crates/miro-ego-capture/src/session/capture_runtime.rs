@@ -153,7 +153,7 @@ impl SyncedImuQueue {
                     if offset_ns != 0 {
                         let ts = match *last_emitted_ns {
                             Some(prev) => shifted.max(prev.saturating_add(1)),
-                            None => shifted,
+                            None => shifted.max(1),
                         };
                         sample.host_monotonic_ns = ts;
                         *last_emitted_ns = Some(ts);
@@ -205,7 +205,7 @@ impl SyncedImuQueue {
                     let shifted = shift_timestamp_ns(sample.host_monotonic_ns, offset_ns);
                     let ts = match *last_emitted_ns {
                         Some(prev) => shifted.max(prev.saturating_add(1)),
-                        None => shifted,
+                        None => shifted.max(1),
                     };
                     sample.host_monotonic_ns = ts;
                     *last_emitted_ns = Some(ts);
@@ -1968,10 +1968,20 @@ fn flush_pending_synced_frame(
         &prev.item,
         prev.hw_sample_start,
         dur,
-        Duration::from_millis(120),
+        synced_pcm_timeout(120, synced.camera_audio_offset_ns),
         false,
         scratch,
     )
+}
+
+#[inline]
+fn synced_pcm_timeout(base_ms: u64, camera_audio_offset_ns: i64) -> Duration {
+    let extra = if camera_audio_offset_ns > 0 {
+        Duration::from_nanos(camera_audio_offset_ns as u64)
+    } else {
+        Duration::ZERO
+    };
+    Duration::from_millis(base_ms).saturating_add(extra)
 }
 
 fn run_record_loop(
@@ -2153,7 +2163,7 @@ fn run_record_loop(
                             &prev.item,
                             prev.hw_sample_start,
                             dur,
-                            Duration::from_millis(250),
+                            synced_pcm_timeout(250, synced.camera_audio_offset_ns),
                             true,
                             &mut scratch,
                         );
@@ -5548,7 +5558,7 @@ mod tests {
             vec![10_000_000, 20_000_000, 30_000_000]
         );
 
-        // 4. Negative offset saturating near zero still preserves strict monotonicity across drained samples.
+        // 4. Negative offset saturating near zero still preserves >= 1 contract & strict monotonicity.
         let q_sat = SyncedImuQueue::new();
         q_sat.push_samples(&[make_imu(1, 1_000), make_imu(2, 2_000), make_imu(3, 3_000)]);
         let mut sat_out = Vec::new();
@@ -5559,7 +5569,22 @@ mod tests {
                 .iter()
                 .map(|s| s.host_monotonic_ns)
                 .collect::<Vec<_>>(),
-            vec![0, 1, 2]
+            vec![1, 2, 3]
+        );
+
+        // 5. Positive camera_audio_offset_ns extends PCM wait timeouts so calibrated future slices never fail with audio_timeout.
+        assert_eq!(synced_pcm_timeout(120, 0), Duration::from_millis(120));
+        assert_eq!(
+            synced_pcm_timeout(120, -50_000_000),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            synced_pcm_timeout(120, 100_000_000),
+            Duration::from_millis(220)
+        );
+        assert_eq!(
+            synced_pcm_timeout(250, 250_000_000),
+            Duration::from_millis(500)
         );
     }
 }
