@@ -120,3 +120,31 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 7
+
+  test:
+    needs: [host-and-static, rust-clippy, rust-test, build-release]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all CI jobs succeeded
+        env:
+          RESULT_HOST_AND_STATIC: ${{ needs.host-and-static.result }}
+          RESULT_RUST_CLIPPY: ${{ needs.rust-clippy.result }}
+          RESULT_RUST_TEST: ${{ needs.rust-test.result }}
+          RESULT_BUILD_RELEASE: ${{ needs.build-release.result }}
+        run: |
+          failed=0
+          for pair in \
+            "host-and-static:${RESULT_HOST_AND_STATIC}" \
+            "rust-clippy:${RESULT_RUST_CLIPPY}" \
+            "rust-test:${RESULT_RUST_TEST}" \
+            "build-release:${RESULT_BUILD_RELEASE}"; do
+            job="${pair%%:*}"
+            res="${pair#*:}"
+            echo "${job}: ${res}"
+            if [ "${res}" != "success" ]; then
+              failed=1
+            fi
+          done
+          exit "${failed}"

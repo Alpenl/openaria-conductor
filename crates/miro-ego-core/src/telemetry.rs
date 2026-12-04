@@ -332,9 +332,7 @@ impl BoundedRingLog {
                         .lock()
                         .map_err(|_| CoreError::poisoned("telemetry_ring"))?;
                     let mut chunk_bytes = 0_usize;
-                    let start_idx = guard
-                        .entries
-                        .partition_point(|entry| entry.seq < next_seq);
+                    let start_idx = guard.entries.partition_point(|entry| entry.seq < next_seq);
                     for entry in guard.entries.iter().skip(start_idx) {
                         if entry.seq > last_seq {
                             break;

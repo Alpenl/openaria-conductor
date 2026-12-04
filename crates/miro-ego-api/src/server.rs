@@ -353,7 +353,9 @@ fn bucket_external_peer_ip(ip: IpAddr) -> IpAddr {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => {
             let segs = v6.segments();
-            IpAddr::V6(Ipv6Addr::new(segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0))
+            IpAddr::V6(Ipv6Addr::new(
+                segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0,
+            ))
         }
     }
 }

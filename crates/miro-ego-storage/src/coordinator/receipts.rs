@@ -1732,7 +1732,10 @@ mod tests {
             "unpersisted delete_sessions idempotency must NOT linger in RAM when unwritable"
         );
         assert!(!store.has_unpersisted_ram_changes());
-        assert_eq!(store.peek_pending_delete_intent(false), Some(intent.clone()));
+        assert_eq!(
+            store.peek_pending_delete_intent(false),
+            Some(intent.clone())
+        );
 
         // 2) Disk persist failure (receipts_dir removed) -> rolls back BOTH pending_delete AND
         //    idempotency entry AND `has_unpersisted_ram_changes`.

@@ -556,7 +556,8 @@ impl Runtime {
             self.shared
                 .last_preview_publish_ns
                 .store(0, Ordering::Release);
-            self.stream.set_recording_state(false, false, RECORD_PHASE_UNSET);
+            self.stream
+                .set_recording_state(false, false, RECORD_PHASE_UNSET);
         }
         let stream = Arc::clone(&self.stream);
         let preview = Arc::clone(&self.preview);
@@ -722,7 +723,8 @@ impl Runtime {
                 state.fanout.start_stopping();
                 state.max_consumer_frame_ns = previous_max_consumer_frame_ns;
                 sync_recording_present(&self.shared, &state);
-                self.stream.set_recording_state(false, false, RECORD_PHASE_UNSET);
+                self.stream
+                    .set_recording_state(false, false, RECORD_PHASE_UNSET);
                 self.shared.changed.notify_all();
                 return Err(RuntimeError::new(
                     "capture_runtime_worker_failed",
@@ -733,7 +735,8 @@ impl Runtime {
 
         state.recording = Some(recording_arc);
         sync_recording_present(&self.shared, &state);
-        self.stream.set_recording_state(true, false, RECORD_PHASE_UNSET);
+        self.stream
+            .set_recording_state(true, false, RECORD_PHASE_UNSET);
         if let (Some(collector), Some(on_failure)) = (imu_for_worker, on_failure_for_imu) {
             self.imu_stop.store(false, Ordering::Release);
             let shared = Arc::clone(&self.shared);
@@ -769,7 +772,8 @@ impl Runtime {
                         state.fanout.start_stopping();
                         state.max_consumer_frame_ns = previous_max_consumer_frame_ns;
                         sync_recording_present(&self.shared, &state);
-                        self.stream.set_recording_state(false, false, RECORD_PHASE_UNSET);
+                        self.stream
+                            .set_recording_state(false, false, RECORD_PHASE_UNSET);
                         self.shared.changed.notify_all();
                         let _ = rec_handle.join();
                         return Err(RuntimeError::new(
@@ -876,7 +880,8 @@ impl Runtime {
         if inflight == 0 {
             state.recording = None;
             sync_recording_present(&self.shared, &state);
-            self.stream.set_recording_state(false, false, RECORD_PHASE_UNSET);
+            self.stream
+                .set_recording_state(false, false, RECORD_PHASE_UNSET);
             self.shared.changed.notify_all();
             let snapshot = snapshot_locked(&state);
             drop(state);
@@ -961,7 +966,8 @@ impl Runtime {
             .and_then(|recording| recording.imu.clone());
         let inflight = state.fanout.start_stopping();
         sync_recording_present(&self.shared, &state);
-        self.stream.set_recording_state(false, false, RECORD_PHASE_UNSET);
+        self.stream
+            .set_recording_state(false, false, RECORD_PHASE_UNSET);
         self.imu_stop.store(true, Ordering::SeqCst);
         if let Some(recording) = &state.recording {
             recording.request_capture_stop();
@@ -1015,7 +1021,8 @@ impl Runtime {
                 state.recording = None;
                 state.fanout.start_stopping();
                 sync_recording_present(&self.shared, &state);
-                self.stream.set_recording_state(false, false, RECORD_PHASE_UNSET);
+                self.stream
+                    .set_recording_state(false, false, RECORD_PHASE_UNSET);
                 self.shared.changed.notify_all();
                 Some(snapshot_locked(&state))
             }
@@ -1206,7 +1213,9 @@ fn run_loop(
         state.recording = None;
         state.fanout.start_stopping();
         sync_recording_present(&shared, &state);
-        shared.stream.set_recording_state(false, false, RECORD_PHASE_UNSET);
+        shared
+            .stream
+            .set_recording_state(false, false, RECORD_PHASE_UNSET);
         shared.changed.notify_all();
     }
 }
@@ -1301,8 +1310,7 @@ fn process_frame(
                 {
                     synced.imu_queue.discard_up_to(frame.host_monotonic_ns);
                     if let Some(audio) = &synced.audio
-                        && let Some(s_cur) =
-                            audio.map_raw_ns_to_sample(frame.host_monotonic_raw_ns)
+                        && let Some(s_cur) = audio.map_raw_ns_to_sample(frame.host_monotonic_raw_ns)
                     {
                         audio.drop_samples_before(s_cur);
                     }
@@ -1346,8 +1354,7 @@ fn process_frame(
                 if decision.recording_active {
                     let d = state.fanout.snapshot().frame_decimation;
                     if d > 1 {
-                        let phase = (frame.source_sequence.wrapping_add(1) % d
-                            + d
+                        let phase = (frame.source_sequence.wrapping_add(1) % d + d
                             - (decision.observed_frames % d))
                             % d;
                         shared.stream.set_recording_phase(phase);
@@ -1901,7 +1908,8 @@ fn run_record_loop(
     let mut scratch = SyncedScratch::new();
 
     while let Some(work) = queue.pop() {
-        if recording.paused.load(Ordering::Acquire) || matches!(work, RecordWork::FlushPaused { .. })
+        if recording.paused.load(Ordering::Acquire)
+            || matches!(work, RecordWork::FlushPaused { .. })
         {
             if let (Some(synced), Some(prev)) = (&recording.synced, synced_pending.take()) {
                 recording
@@ -4915,9 +4923,11 @@ mod tests {
             "R2-CAP-01: trailing synced_pending source_sequence_gap must not be dropped during stop_recording"
         );
         assert_eq!(calls[0].0, "source_sequence_gap");
-        assert!(calls[0]
-            .1
-            .contains("previous_sequence=10, current_sequence=15, source_gap=4"));
+        assert!(
+            calls[0]
+                .1
+                .contains("previous_sequence=10, current_sequence=15, source_gap=4")
+        );
 
         encoder.lock().unwrap().abort();
         let _ = fs::remove_dir_all(root);
@@ -5061,7 +5071,10 @@ mod tests {
         {
             let mut state = runtime.shared.state.lock().unwrap();
             state.running = true;
-            state.validator.validate(1, 10_000_000, true, true, 0).unwrap();
+            state
+                .validator
+                .validate(1, 10_000_000, true, true, 0)
+                .unwrap();
             state.fanout.start_recording(false).unwrap();
             let _ = state.fanout.begin_frame(0, true, None).unwrap();
             state.fanout.finish_frame().unwrap();

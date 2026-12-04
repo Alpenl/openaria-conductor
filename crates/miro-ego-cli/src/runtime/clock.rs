@@ -218,7 +218,9 @@ impl ClockRuntimeInner {
             let Some(evict_key) = self
                 .challenges
                 .iter()
-                .filter(|(_, v)| counts.get(v.principal_id.as_str()).copied().unwrap_or(0) == max_count)
+                .filter(|(_, v)| {
+                    counts.get(v.principal_id.as_str()).copied().unwrap_or(0) == max_count
+                })
                 .min_by_key(|(_, v)| v.expires_at)
                 .map(|(k, _)| k.clone())
             else {
@@ -708,9 +710,11 @@ impl ClockStateService {
                                 / 1_000_000_000;
                             let (challenge, expires_in_ms) = if inspect {
                                 (
-                                    Value::String(
-                                        guard.issue_challenge(principal_id, true, can_sync),
-                                    ),
+                                    Value::String(guard.issue_challenge(
+                                        principal_id,
+                                        true,
+                                        can_sync,
+                                    )),
                                     5000_u64,
                                 )
                             } else {
@@ -748,9 +752,11 @@ impl ClockStateService {
                                 });
                                 let (challenge, expires_in_ms) = if inspect {
                                     (
-                                        Value::String(
-                                            guard.issue_challenge(principal_id, true, can_sync),
-                                        ),
+                                        Value::String(guard.issue_challenge(
+                                            principal_id,
+                                            true,
+                                            can_sync,
+                                        )),
                                         5000_u64,
                                     )
                                 } else {

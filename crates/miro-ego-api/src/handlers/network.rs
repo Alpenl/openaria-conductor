@@ -127,14 +127,16 @@ pub async fn stream_network_events(
     let sub = buffer.subscribe();
 
     let backend_for_status = Arc::clone(&state.backend);
-    let (permit, current_status) = match run_with_pinned_permit(permit, async move {
-        backend_for_status.network_status().await
-    })
-    .await
-    {
-        Ok(pair) => pair,
-        Err(err) => return ctx.error_response(err),
-    };
+    let (permit, current_status) =
+        match run_with_pinned_permit(
+            permit,
+            async move { backend_for_status.network_status().await },
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => return ctx.error_response(err),
+        };
     let initial_events = match buffer.replay_or_snapshot(cursor, current_status) {
         Ok(evs) => evs,
         Err(err) => return ctx.error_response(err),

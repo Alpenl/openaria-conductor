@@ -613,11 +613,9 @@ impl CaptureCoordinator {
                                                     .to_owned(),
                                         });
                                         trash_clear_ok = false;
-                                    } else if let Err(err) = remove_dir_tree_pinned(
-                                        del_fd.as_raw_fd(),
-                                        &c_sid,
-                                        root_dev,
-                                    ) && err.kind() != io::ErrorKind::NotFound
+                                    } else if let Err(err) =
+                                        remove_dir_tree_pinned(del_fd.as_raw_fd(), &c_sid, root_dev)
+                                        && err.kind() != io::ErrorKind::NotFound
                                     {
                                         failed_sessions.push(FailedDeleteSession {
                                             session_id: entry.session_id.clone(),

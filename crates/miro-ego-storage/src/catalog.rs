@@ -1445,7 +1445,8 @@ impl BinarySessionCatalog {
         // R2-STO-06: Derive `ManifestStatSig` strictly from the post-open `fstat` inside
         // `open_manifest_in_dir_with_stat` (eliminating pre-open `fstatat` TOCTOU) and commit
         // the stat cache entry inside the SAME `index.write()` lock as admission.
-        let (opened, manifest_st) = open_manifest_in_dir_with_stat(&dir_file, root_dev, exfat, None)?;
+        let (opened, manifest_st) =
+            open_manifest_in_dir_with_stat(&dir_file, root_dev, exfat, None)?;
         let stat_entry = ManifestStatSig::from_stat(&manifest_st, exfat)
             .map(|sig| ManifestStatCacheEntry::new(sig, current_unix_ns()));
         sweep_leftover_control_markers_best_effort(
@@ -1841,7 +1842,10 @@ impl BinarySessionCatalog {
                 let _ = file.sync_data();
             }
             self.wal_ops.store(WAL_COMPACT_THRESHOLD, Ordering::Release);
-            if matches!(err, StorageError::Io { .. } | StorageError::Unavailable { .. }) {
+            if matches!(
+                err,
+                StorageError::Io { .. } | StorageError::Unavailable { .. }
+            ) {
                 self.notify_disk_error();
             }
             return Err(err);
@@ -1984,7 +1988,7 @@ impl BinarySessionCatalog {
         let flock = self.acquire_index_flock(LockMode::Exclusive)?;
 
         // Compute the minimal delta under `index.read()` without cloning unchanged sessions.
-        let (delta, unchanged, final_count, snapshot_bytes) = {
+        let (delta, final_count, snapshot_bytes) = {
             let live = self
                 .index
                 .read()
@@ -2187,10 +2191,10 @@ impl BinarySessionCatalog {
             } else {
                 Some(encode_catalog_index_with_delta_v2(&live, &delta)?)
             };
-            (delta, unchanged, active_session_count, snapshot_bytes)
+            (delta, active_session_count, snapshot_bytes)
         };
 
-        if unchanged {
+        let Some(snapshot_bytes) = snapshot_bytes else {
             let needs_stat_update = {
                 let live = self
                     .index
@@ -2198,15 +2202,11 @@ impl BinarySessionCatalog {
                     .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
                 live.manifest_stat_cache != delta.updated_stat_cache
             };
-            if needs_stat_update
-                && let Ok(mut guard) = self.index.write()
-            {
+            if needs_stat_update && let Ok(mut guard) = self.index.write() {
                 guard.manifest_stat_cache = delta.updated_stat_cache;
             }
             return Ok(final_count);
-        }
-
-        let snapshot_bytes = snapshot_bytes.expect("non-empty delta produces snapshot bytes");
+        };
         if let Err(err) = self.write_snapshot_and_clear_wal(&snapshot_bytes, flock.is_some()) {
             if !is_persist_ignorable_on_rebuild(&err) {
                 return Err(err);
@@ -5484,10 +5484,10 @@ mod tests {
         // Cached >= 2 s after file mtime AND checked >= 2 s after mtime: clean cache hit!
         let clean_entry =
             ManifestStatCacheEntry::new(exfat_sig, base_ts + EXFAT_RACY_CLEAN_WINDOW_NS);
-        assert!(clean_entry.matches_trustworthy(
-            &exfat_sig,
-            base_ts + EXFAT_RACY_CLEAN_WINDOW_NS + 1_000_000
-        ));
+        assert!(
+            clean_entry
+                .matches_trustworthy(&exfat_sig, base_ts + EXFAT_RACY_CLEAN_WINDOW_NS + 1_000_000)
+        );
         // Future/same-tick mtime (e.g. clock step back) still rejected safely.
         assert!(!clean_entry.matches_trustworthy(&exfat_sig, base_ts + 1_000_000_000));
 
@@ -5550,11 +5550,17 @@ mod tests {
         // Reload via open_read_only (replays WAL_OP_ADMIT without scanning recordings).
         let reloaded = BinarySessionCatalog::open_read_only(paths.clone()).unwrap();
         assert!(
-            reloaded.get_indexed_session(&s1.session_id).unwrap().is_none(),
+            reloaded
+                .get_indexed_session(&s1.session_id)
+                .unwrap()
+                .is_none(),
             "conflicting old session_id at rel1 must be evicted on WAL_OP_ADMIT replay"
         );
         assert!(
-            reloaded.get_indexed_session(&s2.session_id).unwrap().is_some(),
+            reloaded
+                .get_indexed_session(&s2.session_id)
+                .unwrap()
+                .is_some(),
             "replacement session s2 must be present after WAL_OP_ADMIT replay"
         );
         let list = reloaded.list_sessions().unwrap();

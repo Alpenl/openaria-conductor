@@ -112,7 +112,10 @@ mod tests {
                 .gzip_bytes
                 .as_ref()
                 .unwrap_or_else(|| panic!("{name} must have build-time precompressed gzip bytes"));
-            assert!(gz.starts_with(&[0x1f, 0x8b]), "{name}.gz missing gzip magic");
+            assert!(
+                gz.starts_with(&[0x1f, 0x8b]),
+                "{name}.gz missing gzip magic"
+            );
             assert!(
                 gz.len() * 2 < asset.bytes.len(),
                 "{name}.gz ({}) should achieve >2x compression vs raw ({})",

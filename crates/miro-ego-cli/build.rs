@@ -37,13 +37,17 @@ fn precompress_web_assets(manifest_dir: &Path, out_dir: &Path) {
         let src_path = web_dir.join(asset_name);
         println!("cargo:rerun-if-changed={}", src_path.display());
         let out_path = out_dir.join(format!("{asset_name}.gz"));
-        let raw_len = fs::metadata(&src_path).map(|m| m.len() as usize).unwrap_or(0);
+        let raw_len = fs::metadata(&src_path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
         let compressed = Command::new("gzip")
             .args(["-9", "-n", "-c"])
             .arg(&src_path)
             .output()
             .ok()
-            .filter(|out| out.status.success() && !out.stdout.is_empty() && out.stdout.len() < raw_len)
+            .filter(|out| {
+                out.status.success() && !out.stdout.is_empty() && out.stdout.len() < raw_len
+            })
             .map(|out| out.stdout)
             .unwrap_or_default();
         if let Err(err) = fs::write(&out_path, &compressed) {

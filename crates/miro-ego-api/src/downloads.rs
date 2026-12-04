@@ -809,7 +809,10 @@ fn stream_download_body_inner(
                 if let (Ok(off_i64), Ok(len_i64)) = (i64::try_from(offset), i64::try_from(length)) {
                     let _ = fadvise_sequential(file.as_raw_fd(), off_i64, len_i64);
                 }
-                let pool = Arc::new(DownloadBufferPool::new(pool_slots, global_download_slab_pool()));
+                let pool = Arc::new(DownloadBufferPool::new(
+                    pool_slots,
+                    global_download_slab_pool(),
+                ));
                 let mut allocated_buffers: usize = 0;
                 let mut cursor = offset;
                 let mut remaining = length;

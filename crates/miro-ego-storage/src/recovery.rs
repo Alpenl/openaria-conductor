@@ -688,7 +688,8 @@ impl StagingRecoveryManager {
         // collected stray file list across manifest sizing and tail quarantine.
         let (recovered_logs, preserved_cal_names) =
             collect_recovered_fmp4_calibration_logs_with_names(partial_path)?;
-        let stray_files = collect_fmp4_stray_files_with_preserved(partial_path, &preserved_cal_names)?;
+        let stray_files =
+            collect_fmp4_stray_files_with_preserved(partial_path, &preserved_cal_names)?;
         let planned_discarded_tail_files = stray_files
             .len()
             .saturating_add(usize::from(scan.truncated_tail_bytes > 0));

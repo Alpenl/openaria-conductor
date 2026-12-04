@@ -852,7 +852,10 @@ impl VolumeMetaFileSig {
     }
 }
 
-fn validate_volume_meta_stat(st: &libc::stat, expected_dev: u64) -> StorageResult<VolumeMetaFileSig> {
+fn validate_volume_meta_stat(
+    st: &libc::stat,
+    expected_dev: u64,
+) -> StorageResult<VolumeMetaFileSig> {
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(StorageError::VolumeInvalid {
             message: "volume metadata must be a non-symlink regular file".to_owned(),
@@ -1106,9 +1109,7 @@ impl ExfatVolumeManager {
             };
             let monitor = monitor_guard.get_or_insert_with(|| ReleasedMountMonitor::open(&target));
             let remount_event = monitor.check_remount_event(&target);
-            if remount_event
-                && let ReleasedMountObservation::Mounted { mount_identity } = obs
-            {
+            if remount_event && let ReleasedMountObservation::Mounted { mount_identity } = obs {
                 return ReleasedMountObservation::Remounted { mount_identity };
             }
         }
@@ -1165,9 +1166,10 @@ impl ExfatVolumeManager {
         .map_err(|err| StorageError::VolumeInvalid {
             message: format!("volume metadata directory unreadable or invalid: {err}"),
         })?;
-        let meta_dir_st = fstat(meta_dir.as_raw_fd()).map_err(|err| StorageError::VolumeInvalid {
-            message: format!("volume metadata directory stat failed: {err}"),
-        })?;
+        let meta_dir_st =
+            fstat(meta_dir.as_raw_fd()).map_err(|err| StorageError::VolumeInvalid {
+                message: format!("volume metadata directory stat failed: {err}"),
+            })?;
         if meta_dir_st.st_dev != mount_dev {
             return Err(StorageError::VolumeInvalid {
                 message: "volume metadata directory crosses filesystem boundary".to_owned(),
@@ -1288,14 +1290,14 @@ impl ExfatVolumeManager {
         {
             return Ok(cached_vid);
         }
-        let (meta, opened_sig) = match self.read_metadata_from_dir_fd(meta_dir.as_raw_fd(), mount_dev)
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                clear_cache();
-                return Err(err);
-            }
-        };
+        let (meta, opened_sig) =
+            match self.read_metadata_from_dir_fd(meta_dir.as_raw_fd(), mount_dev) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    clear_cache();
+                    return Err(err);
+                }
+            };
         let vid = meta.volume_id;
         match self.volume_id_sig_cache.lock() {
             Ok(mut guard) => *guard = Some((opened_sig, vid.clone())),
@@ -1597,8 +1599,7 @@ impl ExfatVolumeManager {
             && cached.mount_dev_id == cap.device_id
             && cached.mount_root_ino == root_ino
             && cached.mount_identity == cap.mount_identity
-            && let Ok((meta_sig, _, _)) =
-                self.stat_volume_metadata_sig_pinned(Some(cap.device_id))
+            && let Ok((meta_sig, _, _)) = self.stat_volume_metadata_sig_pinned(Some(cap.device_id))
             && meta_sig == cached.meta_sig
         {
             let generation_id = resolve_generation_id(

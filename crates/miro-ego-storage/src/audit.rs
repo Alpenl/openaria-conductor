@@ -532,9 +532,8 @@ impl AuditLogger {
         if !guard.has_unflushed_bytes && guard.unflushed_live_lines.is_empty() {
             return Ok(());
         }
-        self.flush_live_writer_locked(&mut guard).map_err(|err| {
-            StorageError::io("audit_flush_failed", "flush active audit log", err)
-        })
+        self.flush_live_writer_locked(&mut guard)
+            .map_err(|err| StorageError::io("audit_flush_failed", "flush active audit log", err))
     }
 
     /// Flush, fsync, and close any open active audit file handle (invoked on `SafeSwap` release).
@@ -614,7 +613,7 @@ impl AuditLogger {
             Ok(()) => Ok(AuditWriteTarget::Disk),
             Err((_, start_idx)) => {
                 if start_idx == 0 {
-                    let (_, line) = batch.into_iter().next().unwrap();
+                    let [(_, line)] = batch;
                     Ok(self.push_line_to_fallback(&event.operation_id, line))
                 } else {
                     // Already salvaged by `flush_live_writer_locked` on flush failure.

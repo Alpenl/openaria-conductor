@@ -2065,7 +2065,12 @@ pub(crate) fn validate_device_session_manifest(manifest: &Value) -> Result<&'sta
     req_rfc3339(obj, "sealed_at", "manifest")?;
     req_uuid_v7(obj, "session_id", "manifest")?;
     req_uuid_v4(obj, "volume_id", "manifest")?;
-    req_enum_str(obj, "capture_mode", &["production", "calibration"], "manifest")?;
+    req_enum_str(
+        obj,
+        "capture_mode",
+        &["production", "calibration"],
+        "manifest",
+    )?;
     req_bounded_str(obj, "display_name", 1, 160, "manifest")?;
 
     validate_manifest_device(req_obj(obj, "device", "manifest")?)?;
@@ -2095,7 +2100,9 @@ pub(crate) fn validate_device_session_manifest(manifest: &Value) -> Result<&'sta
         validate_manifest_artifact(log_obj, !is_v2, &log_ctx)?;
         let role = req_str(log_obj, "role", &log_ctx)?;
         if !is_valid_log_role(role) {
-            return Err(format!("{log_ctx}.role must match ^log(?:[._-][a-z0-9]+)+$"));
+            return Err(format!(
+                "{log_ctx}.role must match ^log(?:[._-][a-z0-9]+)+$"
+            ));
         }
     }
 
@@ -2182,13 +2189,7 @@ fn req_bounded_str<'a>(
     Ok(s)
 }
 
-fn req_u64(
-    obj: &JsonObj,
-    key: &str,
-    min: u64,
-    max: Option<u64>,
-    ctx: &str,
-) -> Result<u64, String> {
+fn req_u64(obj: &JsonObj, key: &str, min: u64, max: Option<u64>, ctx: &str) -> Result<u64, String> {
     let val = obj
         .get(key)
         .and_then(Value::as_u64)
@@ -2283,7 +2284,12 @@ fn is_valid_rfc3339_datetime(s: &str) -> bool {
     ) else {
         return false;
     };
-    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' {
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return false;
     }
     let year = y_hi * 100 + y_lo;
@@ -2294,7 +2300,13 @@ fn is_valid_rfc3339_datetime(s: &str) -> bool {
     let max_day = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => if leap { 29 } else { 28 },
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
         _ => return false,
     };
     if day < 1 || day > max_day {
@@ -2456,7 +2468,10 @@ fn is_valid_media_type(s: &str) -> bool {
             && tok.bytes().all(|b| {
                 b.is_ascii_lowercase()
                     || b.is_ascii_digit()
-                    || matches!(b, b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-')
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                    )
             })
     };
     valid_token(t) && valid_token(sub)
@@ -2488,9 +2503,9 @@ fn validate_manifest_device(dev: &JsonObj) -> Result<(), String> {
     )?;
     req_uuid_v4(dev, "device_id", "manifest.device")?;
     let label = req_str(dev, "device_label", "manifest.device")?;
-    let label_suffix = label
-        .strip_prefix("Miro-Ego-")
-        .ok_or_else(|| "manifest.device.device_label must match ^Miro-Ego-[0-9A-F]{8}$".to_owned())?;
+    let label_suffix = label.strip_prefix("Miro-Ego-").ok_or_else(|| {
+        "manifest.device.device_label must match ^Miro-Ego-[0-9A-F]{8}$".to_owned()
+    })?;
     if label_suffix.len() != 8
         || !label_suffix
             .bytes()
@@ -2547,7 +2562,11 @@ fn validate_manifest_time(time: &JsonObj, is_v2: bool) -> Result<(), String> {
 }
 
 fn validate_manifest_take(take: &JsonObj) -> Result<(), String> {
-    check_allowed_keys(take, &["take_id", "sequence", "continuation_of"], "manifest.take")?;
+    check_allowed_keys(
+        take,
+        &["take_id", "sequence", "continuation_of"],
+        "manifest.take",
+    )?;
     req_uuid_v7(take, "take_id", "manifest.take")?;
     let seq = req_u64(take, "sequence", 1, None, "manifest.take")?;
     let cont = take
@@ -2623,7 +2642,14 @@ fn validate_manifest_artifact(
     } else {
         check_allowed_keys(
             art,
-            &["artifact_id", "role", "path", "media_type", "bytes", "sha256"],
+            &[
+                "artifact_id",
+                "role",
+                "path",
+                "media_type",
+                "bytes",
+                "sha256",
+            ],
             ctx,
         )?;
     }
@@ -2744,7 +2770,9 @@ fn validate_manifest_video_encoding(enc: &JsonObj, expected_codec: &str) -> Resu
     let rc = req_enum_str(enc, "rate_control", &["cbr", "vbr", "avbr", "fixqp"], ctx)?;
     let profile = req_enum_str(enc, "profile", &["high", "main"], ctx)?;
     if (codec == "h264" && profile != "high") || (codec == "hevc" && profile != "main") {
-        return Err(format!("{ctx}.profile '{profile}' does not match codec '{codec}'"));
+        return Err(format!(
+            "{ctx}.profile '{profile}' does not match codec '{codec}'"
+        ));
     }
     req_const_str(enc, "pixel_format", "yuv420p", ctx)?;
     req_u64(enc, "bit_depth", 8, Some(8), ctx)?;
@@ -2752,22 +2780,21 @@ fn validate_manifest_video_encoding(enc: &JsonObj, expected_codec: &str) -> Resu
     req_u64(enc, "intra_qp", 0, Some(51), ctx)?;
     req_u64(enc, "gop_frames", 1, Some(300), ctx)?;
 
-    let check_nullable_int = |key: &str, min: u64, max: u64, must_be_int: bool| -> Result<(), String> {
-        let val = enc
-            .get(key)
-            .ok_or_else(|| format!("{ctx} missing {key}"))?;
-        if must_be_int {
-            let n = val
-                .as_u64()
-                .ok_or_else(|| format!("{ctx}.{key} must be an integer for rate_control={rc}"))?;
-            if !(min..=max).contains(&n) {
-                return Err(format!("{ctx}.{key} must be within {min}..={max}"));
+    let check_nullable_int =
+        |key: &str, min: u64, max: u64, must_be_int: bool| -> Result<(), String> {
+            let val = enc.get(key).ok_or_else(|| format!("{ctx} missing {key}"))?;
+            if must_be_int {
+                let n = val.as_u64().ok_or_else(|| {
+                    format!("{ctx}.{key} must be an integer for rate_control={rc}")
+                })?;
+                if !(min..=max).contains(&n) {
+                    return Err(format!("{ctx}.{key} must be within {min}..={max}"));
+                }
+            } else if !val.is_null() {
+                return Err(format!("{ctx}.{key} must be null for rate_control={rc}"));
             }
-        } else if !val.is_null() {
-            return Err(format!("{ctx}.{key} must be null for rate_control={rc}"));
-        }
-        Ok(())
-    };
+            Ok(())
+        };
 
     let cbr_or_avbr = matches!(rc, "cbr" | "avbr");
     check_nullable_int("bitrate_kbps", 1, 100_000, cbr_or_avbr)?;
@@ -2819,12 +2846,32 @@ fn validate_manifest_video_v1(video: &JsonObj) -> Result<(), String> {
         check_allowed_keys(arts, &["left", "right"], &format!("{sctx}.artifacts"))?;
         let left = req_obj(arts, "left", &format!("{sctx}.artifacts"))?;
         validate_manifest_artifact(left, true, &format!("{sctx}.artifacts.left"))?;
-        req_const_str(left, "role", "video.left", &format!("{sctx}.artifacts.left"))?;
-        req_const_str(left, "media_type", "video/mp4", &format!("{sctx}.artifacts.left"))?;
+        req_const_str(
+            left,
+            "role",
+            "video.left",
+            &format!("{sctx}.artifacts.left"),
+        )?;
+        req_const_str(
+            left,
+            "media_type",
+            "video/mp4",
+            &format!("{sctx}.artifacts.left"),
+        )?;
         let right = req_obj(arts, "right", &format!("{sctx}.artifacts"))?;
         validate_manifest_artifact(right, true, &format!("{sctx}.artifacts.right"))?;
-        req_const_str(right, "role", "video.right", &format!("{sctx}.artifacts.right"))?;
-        req_const_str(right, "media_type", "video/mp4", &format!("{sctx}.artifacts.right"))?;
+        req_const_str(
+            right,
+            "role",
+            "video.right",
+            &format!("{sctx}.artifacts.right"),
+        )?;
+        req_const_str(
+            right,
+            "media_type",
+            "video/mp4",
+            &format!("{sctx}.artifacts.right"),
+        )?;
     }
     validate_manifest_video_encoding(req_obj(video, "encoding", ctx)?, codec)
 }
@@ -2859,7 +2906,14 @@ fn validate_manifest_video_v2(video: &JsonObj) -> Result<(), String> {
     let ctx = "manifest.video";
     check_allowed_keys(
         video,
-        &["layout", "codec", "container", "frame_count", "tracks", "encoding"],
+        &[
+            "layout",
+            "codec",
+            "container",
+            "frame_count",
+            "tracks",
+            "encoding",
+        ],
         ctx,
     )?;
     req_const_str(video, "layout", "split-eyes", ctx)?;
@@ -2867,9 +2921,19 @@ fn validate_manifest_video_v2(video: &JsonObj) -> Result<(), String> {
     req_const_str(video, "container", "fmp4", ctx)?;
     req_u64(video, "frame_count", 1, None, ctx)?;
     let tracks = req_obj(video, "tracks", ctx)?;
-    check_allowed_keys(tracks, &["left_track_id", "right_track_id"], "manifest.video.tracks")?;
+    check_allowed_keys(
+        tracks,
+        &["left_track_id", "right_track_id"],
+        "manifest.video.tracks",
+    )?;
     req_u64(tracks, "left_track_id", 1, Some(1), "manifest.video.tracks")?;
-    req_u64(tracks, "right_track_id", 2, Some(2), "manifest.video.tracks")?;
+    req_u64(
+        tracks,
+        "right_track_id",
+        2,
+        Some(2),
+        "manifest.video.tracks",
+    )?;
     validate_manifest_video_encoding(req_obj(video, "encoding", ctx)?, codec)
 }
 
@@ -3134,7 +3198,13 @@ fn validate_manifest_audio_v2(audio: &JsonObj) -> Result<(), String> {
                 "manifest.audio.sync",
             )?;
             req_u64(sync, "timescale", 1, None, "manifest.audio.sync")?;
-            req_u64(sync, "boundary_gap_samples", 0, Some(0), "manifest.audio.sync")?;
+            req_u64(
+                sync,
+                "boundary_gap_samples",
+                0,
+                Some(0),
+                "manifest.audio.sync",
+            )?;
             validate_optional_audio_capture_clock(audio)
         }
         other => Err(format!("manifest.audio.state has invalid value '{other}'")),
@@ -3211,7 +3281,13 @@ fn validate_manifest_integrity(integrity: &JsonObj) -> Result<(), String> {
         req_u64(qp, "max_dropped_frames_per_window", 0, Some(0), &qp_ctx)?;
     }
     if integrity.contains_key("media_write_throughput_bytes_per_second") {
-        req_u64(integrity, "media_write_throughput_bytes_per_second", 0, None, ctx)?;
+        req_u64(
+            integrity,
+            "media_write_throughput_bytes_per_second",
+            0,
+            None,
+            ctx,
+        )?;
     }
     let fatal = req_arr(integrity, "fatal_errors", ctx)?;
     if !fatal.is_empty() {

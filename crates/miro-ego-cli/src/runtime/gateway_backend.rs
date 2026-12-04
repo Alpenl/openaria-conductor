@@ -2023,206 +2023,207 @@ impl GatewayBackend for ProductionGatewayBackend {
             BACKEND_SEMAPHORE_WAIT,
             status_probe_busy_error,
             move || {
-            let released = volume.is_volume_released();
-            let (vol_cap, volume_id) = if released {
-                if let Ok(mut guard) = cached_volume_id.lock() {
-                    *guard = None;
-                }
-                (None, "00000000-0000-4000-8000-000000000000".to_owned())
-            } else {
-                let cached = cached_volume_id.lock().ok().and_then(|g| {
-                    g.as_ref()
-                        .map(|c| (c.device_id, c.mount_identity.clone(), c.volume_id.clone()))
-                });
-                if let Some((cached_dev, cached_mnt, cached_vid)) = cached {
-                    match volume.inspect_capacity_checked().ok() {
-                        Some(cap)
-                            if cap.device_id == cached_dev && cap.mount_identity == cached_mnt =>
-                        {
-                            (Some(cap), cached_vid)
-                        }
-                        Some(cap) => {
-                            let meta_vid = volume.read_metadata().ok().map(|m| m.volume_id);
-                            if let Ok(mut guard) = cached_volume_id.lock() {
-                                *guard = meta_vid.as_ref().map(|vid| CachedVolumeIdentity {
-                                    cached_at: Instant::now(),
-                                    device_id: cap.device_id,
-                                    mount_identity: cap.mount_identity.clone(),
-                                    volume_id: vid.clone(),
-                                });
-                            }
-                            let vid = meta_vid.unwrap_or_else(|| {
-                                "00000000-0000-4000-8000-000000000000".to_owned()
-                            });
-                            (Some(cap), vid)
-                        }
-                        None => {
-                            if let Ok(mut guard) = cached_volume_id.lock() {
-                                *guard = None;
-                            }
-                            let vid = volume
-                                .read_metadata()
-                                .ok()
-                                .map(|m| m.volume_id)
-                                .unwrap_or_else(|| {
-                                    "00000000-0000-4000-8000-000000000000".to_owned()
-                                });
-                            (None, vid)
-                        }
+                let released = volume.is_volume_released();
+                let (vol_cap, volume_id) = if released {
+                    if let Ok(mut guard) = cached_volume_id.lock() {
+                        *guard = None;
                     }
+                    (None, "00000000-0000-4000-8000-000000000000".to_owned())
                 } else {
-                    match volume.inspect_volume_and_capacity().ok() {
-                        Some((_info, cap, meta)) => {
-                            let meta_vid = meta.map(|m| m.volume_id);
-                            if let Some(ref vid) = meta_vid
-                                && let Ok(mut guard) = cached_volume_id.lock()
+                    let cached = cached_volume_id.lock().ok().and_then(|g| {
+                        g.as_ref()
+                            .map(|c| (c.device_id, c.mount_identity.clone(), c.volume_id.clone()))
+                    });
+                    if let Some((cached_dev, cached_mnt, cached_vid)) = cached {
+                        match volume.inspect_capacity_checked().ok() {
+                            Some(cap)
+                                if cap.device_id == cached_dev
+                                    && cap.mount_identity == cached_mnt =>
                             {
-                                *guard = Some(CachedVolumeIdentity {
-                                    cached_at: Instant::now(),
-                                    device_id: cap.device_id,
-                                    mount_identity: cap.mount_identity.clone(),
-                                    volume_id: vid.clone(),
-                                });
+                                (Some(cap), cached_vid)
                             }
-                            let vid = meta_vid.unwrap_or_else(|| {
-                                "00000000-0000-4000-8000-000000000000".to_owned()
-                            });
-                            (Some(cap), vid)
-                        }
-                        None => {
-                            let vid = volume
-                                .read_metadata()
-                                .ok()
-                                .map(|m| m.volume_id)
-                                .unwrap_or_else(|| {
+                            Some(cap) => {
+                                let meta_vid = volume.read_metadata().ok().map(|m| m.volume_id);
+                                if let Ok(mut guard) = cached_volume_id.lock() {
+                                    *guard = meta_vid.as_ref().map(|vid| CachedVolumeIdentity {
+                                        cached_at: Instant::now(),
+                                        device_id: cap.device_id,
+                                        mount_identity: cap.mount_identity.clone(),
+                                        volume_id: vid.clone(),
+                                    });
+                                }
+                                let vid = meta_vid.unwrap_or_else(|| {
                                     "00000000-0000-4000-8000-000000000000".to_owned()
                                 });
-                            (None, vid)
+                                (Some(cap), vid)
+                            }
+                            None => {
+                                if let Ok(mut guard) = cached_volume_id.lock() {
+                                    *guard = None;
+                                }
+                                let vid = volume
+                                    .read_metadata()
+                                    .ok()
+                                    .map(|m| m.volume_id)
+                                    .unwrap_or_else(|| {
+                                        "00000000-0000-4000-8000-000000000000".to_owned()
+                                    });
+                                (None, vid)
+                            }
+                        }
+                    } else {
+                        match volume.inspect_volume_and_capacity().ok() {
+                            Some((_info, cap, meta)) => {
+                                let meta_vid = meta.map(|m| m.volume_id);
+                                if let Some(ref vid) = meta_vid
+                                    && let Ok(mut guard) = cached_volume_id.lock()
+                                {
+                                    *guard = Some(CachedVolumeIdentity {
+                                        cached_at: Instant::now(),
+                                        device_id: cap.device_id,
+                                        mount_identity: cap.mount_identity.clone(),
+                                        volume_id: vid.clone(),
+                                    });
+                                }
+                                let vid = meta_vid.unwrap_or_else(|| {
+                                    "00000000-0000-4000-8000-000000000000".to_owned()
+                                });
+                                (Some(cap), vid)
+                            }
+                            None => {
+                                let vid = volume
+                                    .read_metadata()
+                                    .ok()
+                                    .map(|m| m.volume_id)
+                                    .unwrap_or_else(|| {
+                                        "00000000-0000-4000-8000-000000000000".to_owned()
+                                    });
+                                (None, vid)
+                            }
                         }
                     }
-                }
-            };
-            let writable = vol_cap.is_some();
-            let status = coordinator.capture_status().map_err(map_storage_error)?;
-            let phase = coordinator.phase().ok();
-            let phase_busy = phase.is_some_and(CapturePhase::is_busy);
+                };
+                let writable = vol_cap.is_some();
+                let status = coordinator.capture_status().map_err(map_storage_error)?;
+                let phase = coordinator.phase().ok();
+                let phase_busy = phase.is_some_and(CapturePhase::is_busy);
 
-            let (cached_commit, cached_pkg_version) = {
-                let now = Instant::now();
-                let hit = cached_release_status.lock().ok().and_then(|g| {
-                    g.as_ref()
-                        .filter(|c| {
-                            now.saturating_duration_since(c.cached_at)
-                                < DEVICE_RELEASE_STATUS_CACHE_TTL
-                        })
-                        .map(|c| (c.current_commit.clone(), c.current_version.clone()))
-                });
-                if let Some(vals) = hit {
-                    vals
-                } else {
-                    let deploy = release_manager.status().ok();
-                    let cur = deploy.as_ref().and_then(|d| d.current.clone());
-                    let ver = deploy.as_ref().and_then(|d| d.current_version.clone());
-                    if let Ok(mut guard) = cached_release_status.lock() {
-                        *guard = Some(CachedReleaseStatus {
-                            cached_at: now,
-                            current_commit: cur.clone(),
-                            current_version: ver.clone(),
-                        });
+                let (cached_commit, cached_pkg_version) = {
+                    let now = Instant::now();
+                    let hit = cached_release_status.lock().ok().and_then(|g| {
+                        g.as_ref()
+                            .filter(|c| {
+                                now.saturating_duration_since(c.cached_at)
+                                    < DEVICE_RELEASE_STATUS_CACHE_TTL
+                            })
+                            .map(|c| (c.current_commit.clone(), c.current_version.clone()))
+                    });
+                    if let Some(vals) = hit {
+                        vals
+                    } else {
+                        let deploy = release_manager.status().ok();
+                        let cur = deploy.as_ref().and_then(|d| d.current.clone());
+                        let ver = deploy.as_ref().and_then(|d| d.current_version.clone());
+                        if let Ok(mut guard) = cached_release_status.lock() {
+                            *guard = Some(CachedReleaseStatus {
+                                cached_at: now,
+                                current_commit: cur.clone(),
+                                current_version: ver.clone(),
+                            });
+                        }
+                        (cur, ver)
                     }
-                    (cur, ver)
-                }
-            };
-            let commit = cached_commit.unwrap_or(fallback_commit);
-            let pkg_version =
-                cached_pkg_version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
-            let network_mutation = network_controller_healthy.load(Ordering::Acquire);
+                };
+                let commit = cached_commit.unwrap_or(fallback_commit);
+                let pkg_version =
+                    cached_pkg_version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+                let network_mutation = network_controller_healthy.load(Ordering::Acquire);
 
-            let camera_connected = status
-                .snapshot
-                .runtime
-                .get("camera")
-                .and_then(|c| c.get("state"))
-                .and_then(Value::as_str)
-                != Some("disconnected");
-            let active_state = matches!(
-                status.snapshot.device_state.as_str(),
-                "recording" | "paused" | "finalizing" | "encoding" | "verifying"
-            );
-            let (cal_enabled, cal_disabled_reason) = if !camera_connected {
-                (false, Value::String("hardware_unavailable".to_owned()))
-            } else if phase_busy || active_state {
-                (
-                    false,
-                    Value::String("maintenance_or_capture_busy".to_owned()),
-                )
-            } else {
-                let policy = volume.policy();
-                let recording_reserve_ok = vol_cap.as_ref().is_some_and(|cap| {
-                    cap.available_bytes >= policy.minimum_available_bytes
-                        && cap.available_inodes >= policy.minimum_available_inodes
-                });
-                let storage_ready = writable
-                    && matches!(phase, Some(CapturePhase::Idle))
-                    && status.snapshot.device_state != "blocked"
-                    && recording_reserve_ok
-                    && match &policy.system_state_root {
-                        Some(state_root) => PosixVolumeProbe.probe_system(state_root).is_ok_and(
-                            |(avail, inodes)| {
-                                avail >= SYSTEM_RESERVE_BYTES && inodes >= SYSTEM_RESERVE_INODES
-                            },
-                        ),
-                        None => true,
-                    };
-                if !storage_ready {
-                    (false, Value::String("storage_unavailable".to_owned()))
+                let camera_connected = status
+                    .snapshot
+                    .runtime
+                    .get("camera")
+                    .and_then(|c| c.get("state"))
+                    .and_then(Value::as_str)
+                    != Some("disconnected");
+                let active_state = matches!(
+                    status.snapshot.device_state.as_str(),
+                    "recording" | "paused" | "finalizing" | "encoding" | "verifying"
+                );
+                let (cal_enabled, cal_disabled_reason) = if !camera_connected {
+                    (false, Value::String("hardware_unavailable".to_owned()))
+                } else if phase_busy || active_state {
+                    (
+                        false,
+                        Value::String("maintenance_or_capture_busy".to_owned()),
+                    )
                 } else {
-                    (true, Value::Null)
-                }
-            };
+                    let policy = volume.policy();
+                    let recording_reserve_ok = vol_cap.as_ref().is_some_and(|cap| {
+                        cap.available_bytes >= policy.minimum_available_bytes
+                            && cap.available_inodes >= policy.minimum_available_inodes
+                    });
+                    let storage_ready = writable
+                        && matches!(phase, Some(CapturePhase::Idle))
+                        && status.snapshot.device_state != "blocked"
+                        && recording_reserve_ok
+                        && match &policy.system_state_root {
+                            Some(state_root) => PosixVolumeProbe
+                                .probe_system(state_root)
+                                .is_ok_and(|(avail, inodes)| {
+                                    avail >= SYSTEM_RESERVE_BYTES && inodes >= SYSTEM_RESERVE_INODES
+                                }),
+                            None => true,
+                        };
+                    if !storage_ready {
+                        (false, Value::String("storage_unavailable".to_owned()))
+                    } else {
+                        (true, Value::Null)
+                    }
+                };
 
-            Ok(json!({
-                "schema": "miro-ego.device.v1",
-                "device": {
-                    "device_id": cfg.device.device_id,
-                    "device_label": cfg.device.device_label,
-                },
-                "hardware_fingerprint": cfg.device.hardware_fingerprint,
-                "api_version": "1.0",
-                "build": {
-                    "package_version": pkg_version,
-                    "commit": commit,
-                    "build_id": format!("miro-ego-{pkg_version}-rust"),
-                },
-                "security_profile": security_profile.as_str(),
-                "capabilities": {
-                    "capture": true,
-                    "preview": true,
-                    "preview_h264": preview_h264,
-                    "diagnostic_logs": true,
-                    "range_download": true,
-                    "network_mutation": network_mutation,
-                    "session_list": true,
-                    "session_detail": true,
-                    "artifact_download": true,
-                    "capture_status": true,
-                    "session_deletion": true,
-                    "calibration_capture": {
-                        "supported": true,
-                        "enabled": cal_enabled,
-                        "disabled_reason": cal_disabled_reason,
-                        "required_video_layout": "split-eyes",
+                Ok(json!({
+                    "schema": "miro-ego.device.v1",
+                    "device": {
+                        "device_id": cfg.device.device_id,
+                        "device_label": cfg.device.device_label,
                     },
-                },
-                "storage": {
-                    "volume_id": volume_id,
-                    "total_bytes": vol_cap.as_ref().map(|v| v.total_bytes).unwrap_or(0),
-                    "available_bytes": vol_cap.as_ref().map(|v| v.available_bytes).unwrap_or(0),
-                    "writable": writable,
-                },
-                "runtime": status.snapshot.runtime,
-            }))
-        },
+                    "hardware_fingerprint": cfg.device.hardware_fingerprint,
+                    "api_version": "1.0",
+                    "build": {
+                        "package_version": pkg_version,
+                        "commit": commit,
+                        "build_id": format!("miro-ego-{pkg_version}-rust"),
+                    },
+                    "security_profile": security_profile.as_str(),
+                    "capabilities": {
+                        "capture": true,
+                        "preview": true,
+                        "preview_h264": preview_h264,
+                        "diagnostic_logs": true,
+                        "range_download": true,
+                        "network_mutation": network_mutation,
+                        "session_list": true,
+                        "session_detail": true,
+                        "artifact_download": true,
+                        "capture_status": true,
+                        "session_deletion": true,
+                        "calibration_capture": {
+                            "supported": true,
+                            "enabled": cal_enabled,
+                            "disabled_reason": cal_disabled_reason,
+                            "required_video_layout": "split-eyes",
+                        },
+                    },
+                    "storage": {
+                        "volume_id": volume_id,
+                        "total_bytes": vol_cap.as_ref().map(|v| v.total_bytes).unwrap_or(0),
+                        "available_bytes": vol_cap.as_ref().map(|v| v.available_bytes).unwrap_or(0),
+                        "writable": writable,
+                    },
+                    "runtime": status.snapshot.runtime,
+                }))
+            },
         )
         .await
     }
@@ -3821,11 +3822,8 @@ impl GatewayBackend for ProductionGatewayBackend {
                 BACKEND_SEMAPHORE_WAIT,
                 firmware_busy_error,
                 move || {
-                    let (deploy, rpc_task) = load_firmware_status_parts(
-                        deploy_client.as_ref(),
-                        &release_manager,
-                        None,
-                    );
+                    let (deploy, rpc_task) =
+                        load_firmware_status_parts(deploy_client.as_ref(), &release_manager, None);
                     let current_commit = deploy
                         .as_ref()
                         .and_then(|d| d.current.clone())
@@ -3835,18 +3833,18 @@ impl GatewayBackend for ProductionGatewayBackend {
                         .and_then(|d| d.current_version.clone())
                         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
-                    let packages =
-                        if let Some(_lease) = coordinator.try_acquire_open_handle_lease() {
-                            if volume.is_mounted_and_writable() {
-                                DefaultOfflinePackageHook
-                                    .discover_packages(&updates_dir)
-                                    .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            }
+                    let packages = if let Some(_lease) = coordinator.try_acquire_open_handle_lease()
+                    {
+                        if volume.is_mounted_and_writable() {
+                            DefaultOfflinePackageHook
+                                .discover_packages(&updates_dir)
+                                .unwrap_or_default()
                         } else {
                             Vec::new()
-                        };
+                        }
+                    } else {
+                        Vec::new()
+                    };
                     // API-05: Enforce strict semver newer-version filtering on offline bundles and pick
                     // the highest valid newer semver so stale/older bundles never appear as updates.
                     let offline_pkg = packages
@@ -5793,7 +5791,10 @@ mod tests {
             );
             let overflow = coalescer
                 .pending_unauth
-                .get(&(AUDIT_UNAUTH_OVERFLOW_OP.to_owned(), "unauthorized".to_owned()))
+                .get(&(
+                    AUDIT_UNAUTH_OVERFLOW_OP.to_owned(),
+                    "unauthorized".to_owned(),
+                ))
                 .expect("overflow bucket must accumulate excess unauth keys");
             // 160 - 128 = 32 overflow keys per round * 3 rounds = 96 events (1 initial + 95 coalesced)
             assert!(
@@ -5828,7 +5829,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r2_api_03_firmware_online_ota_works_when_data_released_and_suppresses_stale_offline_cache() {
+    async fn r2_api_03_firmware_online_ota_works_when_data_released_and_suppresses_stale_offline_cache()
+     {
         use miro_ego_deploy::{
             DEPLOY_RESPONSE_SCHEMA, DeployRpcRequest, DeployRpcResponse, FirmwareTaskAction,
             FirmwareTaskSnapshot, FirmwareTaskStatus,
@@ -6245,10 +6247,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let sock_dir = std::env::temp_dir().join(format!(
-            "miro-ego-r214-net-{}-{unique}",
-            std::process::id()
-        ));
+        let sock_dir =
+            std::env::temp_dir().join(format!("miro-ego-r214-net-{}-{unique}", std::process::id()));
         fs::create_dir_all(&sock_dir).unwrap();
         let sock_path = sock_dir.join("net-sf.sock");
         let listener = UnixListener::bind(&sock_path).unwrap();
@@ -6321,7 +6321,9 @@ mod tests {
         let mut joins = Vec::new();
         for _ in 0..6 {
             let b = Arc::clone(&backend);
-            joins.push(tokio::spawn(async move { b.network_status().await.unwrap() }));
+            joins.push(tokio::spawn(
+                async move { b.network_status().await.unwrap() },
+            ));
         }
         for j in joins {
             let _ = j.await.unwrap();

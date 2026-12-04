@@ -8,6 +8,7 @@ pub mod ids;
 pub mod locks;
 pub mod media_types;
 pub mod paths;
+#[cfg(feature = "schema-validation")]
 pub mod schema_validation;
 pub mod sys;
 pub mod telemetry;

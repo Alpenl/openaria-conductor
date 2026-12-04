@@ -302,8 +302,7 @@ impl Stream {
     pub fn set_full_rate_predicate(&self, predicate: Option<FullRatePredicate>) {
         if let Ok(mut guard) = self.full_rate_predicate.lock() {
             *guard = predicate;
-            self.full_rate_predicate_gen
-                .fetch_add(1, Ordering::Release);
+            self.full_rate_predicate_gen.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -884,7 +883,11 @@ fn run_producer(
         }
         let preview_gen = skip_hint.preview_gen.load(Ordering::Acquire);
         if preview_gen != cached_preview_gen {
-            cached_preview = skip_hint.preview.lock().ok().and_then(|guard| guard.clone());
+            cached_preview = skip_hint
+                .preview
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
             cached_preview_gen = preview_gen;
         }
         let full_rate_pred_active = cached_pred.as_ref().is_none_or(|check| check());

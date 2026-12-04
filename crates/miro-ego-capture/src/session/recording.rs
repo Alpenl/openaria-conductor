@@ -236,12 +236,15 @@ impl CaptureFanoutState {
                 dropped_before = 0;
                 record = true;
             } else {
-                let gap_start = recording.observed_frames.checked_add(idle_skips).ok_or_else(|| {
-                    RecordingError::new(
-                        "counter_overflow",
-                        "recording frame gate observed overflow",
-                    )
-                })?;
+                let gap_start = recording
+                    .observed_frames
+                    .checked_add(idle_skips)
+                    .ok_or_else(|| {
+                        RecordingError::new(
+                            "counter_overflow",
+                            "recording frame gate observed overflow",
+                        )
+                    })?;
                 let corrupt_end = gap_start.checked_add(corrupt_drops).ok_or_else(|| {
                     RecordingError::new(
                         "counter_overflow",

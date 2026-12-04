@@ -1047,9 +1047,13 @@ class FactoryRecoveryTests(unittest.TestCase):
 
         main_svc = (deploy_dir / "miro-ego.service").read_text(encoding="utf-8")
         self.assertIn("TimeoutStopSec=60s", main_svc)
+        self.assertIn("ProtectSystem=full", main_svc)
+        self.assertIn("ReadOnlyPaths=/var", main_svc)
         self.assertIn("ReadWritePaths=/run/miro-ego", main_svc)
         self.assertIn("After=data.mount ", main_svc)
         self.assertNotIn("Requires=data.mount", main_svc)
+        self.assertNotIn("\nProtectSystem=strict", main_svc)
+        self.assertNotIn("\nReadWritePaths=-/data", main_svc)
 
         btn_svc = (deploy_dir / "miro-ego-button.service").read_text(encoding="utf-8")
         self.assertIn("TimeoutStopSec=30s", btn_svc)
@@ -1068,7 +1072,11 @@ class FactoryRecoveryTests(unittest.TestCase):
             "NoNewPrivileges=yes",
             "PrivateDevices=yes",
             "PrivateTmp=yes",
-            "ProtectKernelTunables=yes",
+            "ProtectKernelTunables=no",
+            (
+                "ReadOnlyPaths=/proc/sys -/proc/sysrq-trigger -/proc/latency_stats "
+                "-/proc/acpi -/proc/timer_stats -/proc/fs -/proc/irq"
+            ),
             "ProtectKernelModules=yes",
             "ProtectControlGroups=yes",
             "ProtectClock=yes",
@@ -1083,6 +1091,7 @@ class FactoryRecoveryTests(unittest.TestCase):
         ):
             self.assertIn(line, recover_svc)
         for forbidden in (
+            "ProtectKernelTunables=yes",
             "RestrictSUIDSGID=yes",
             "ProtectSystem=strict",
             "ProtectHome=yes",
@@ -1162,6 +1171,11 @@ class FactoryRecoveryTests(unittest.TestCase):
 
         wd_svc = (deploy_dir / "miro-ego-wifi-watchdog.service").read_text(encoding="utf-8")
         self.assertIn("After=data.mount ", wd_svc)
+        self.assertIn("ProtectSystem=full", wd_svc)
+        self.assertIn("ReadOnlyPaths=/var", wd_svc)
+        self.assertIn("ReadWritePaths=/run/miro-ego", wd_svc)
+        self.assertNotIn("\nProtectSystem=strict", wd_svc)
+        self.assertNotIn("\nReadWritePaths=-/data", wd_svc)
 
         fstrim_conf = (deploy_dir / "miro-ego-idle-fstrim.conf").read_text(encoding="utf-8")
         self.assertIn("RuntimeMaxSec=10min", fstrim_conf)
@@ -1609,7 +1623,11 @@ exit 0
             "NoNewPrivileges=yes",
             "PrivateDevices=yes",
             "PrivateTmp=yes",
-            "ProtectKernelTunables=yes",
+            "ProtectKernelTunables=no",
+            (
+                "ReadOnlyPaths=/proc/sys -/proc/sysrq-trigger -/proc/latency_stats "
+                "-/proc/acpi -/proc/timer_stats -/proc/fs -/proc/irq"
+            ),
             "ProtectKernelModules=yes",
             "ProtectControlGroups=yes",
             "ProtectClock=yes",
@@ -1623,6 +1641,7 @@ exit 0
         ):
             self.assertIn(line, deploy_svc)
         for forbidden in (
+            "ProtectKernelTunables=yes",
             "RestrictSUIDSGID=yes",
             "ProtectSystem=strict",
             "ProtectHome=yes",

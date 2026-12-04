@@ -9,9 +9,7 @@ use miro_ego_storage::artifact_io::{
     open_manifest, open_verified_artifact, validate_artifact_relative_path,
 };
 use miro_ego_storage::audit::{ApiAuditEvent, AuditConfig, AuditLogger, AuditWriteTarget};
-use miro_ego_storage::catalog::{
-    BinarySessionCatalog, GatewayValidatorInfo, GatewayVerification,
-};
+use miro_ego_storage::catalog::{BinarySessionCatalog, GatewayValidatorInfo, GatewayVerification};
 use miro_ego_storage::coordinator::{
     ActiveCaptureHandle, BackendStartRequest, CAPTURE_TIMER_SET_SCHEMA, CameraFocusSetRequest,
     CameraFocusStatus, CaptureBackend, CaptureCoordinator, CapturePhase, CaptureProgressSnapshot,
@@ -1879,7 +1877,13 @@ fn r2_sto_04_reconcile_persist_failure_saturates_wal_ops_and_mark_mount_clean_ch
     let rec_root = env.paths().recordings_dir();
 
     let sid1 = new_uuid_v7();
-    let _ = write_valid_v1_session(&rec_root, "2026-12-04/10-00-00", &sid1, "2026-12-04T10:00:00Z", None);
+    let _ = write_valid_v1_session(
+        &rec_root,
+        "2026-12-04/10-00-00",
+        &sid1,
+        "2026-12-04T10:00:00Z",
+        None,
+    );
     let cat = BinarySessionCatalog::open(env.paths()).unwrap();
     cat.compact().unwrap();
     let rev_on_disk = cat.revision_seq().unwrap();
@@ -1888,7 +1892,13 @@ fn r2_sto_04_reconcile_persist_failure_saturates_wal_ops_and_mark_mount_clean_ch
     // during `reconcile()`), while preserving the old `catalog.bin` snapshot to restore after.
     let saved_catalog_bin = fs::read(env.paths().catalog_file()).unwrap();
     let sid2 = new_uuid_v7();
-    let sha2 = write_valid_v1_session(&rec_root, "2026-12-04/11-00-00", &sid2, "2026-12-04T11:00:00Z", None);
+    let sha2 = write_valid_v1_session(
+        &rec_root,
+        "2026-12-04/11-00-00",
+        &sid2,
+        "2026-12-04T11:00:00Z",
+        None,
+    );
 
     fs::remove_dir_all(env.paths().hidden_meta_dir()).unwrap();
     assert_eq!(cat.reconcile().unwrap(), 2);
@@ -1920,7 +1930,10 @@ fn r2_sto_04_reconcile_persist_failure_saturates_wal_ops_and_mark_mount_clean_ch
         verdict: "usable".to_owned(),
         diagnostics: Vec::new(),
     };
-    assert!(cat.set_verification(&sid2, Some(custom_ver.clone())).unwrap());
+    assert!(
+        cat.set_verification(&sid2, Some(custom_ver.clone()))
+            .unwrap()
+    );
 
     // Reopen strictly read-only from disk: BOTH S2 and its verification verdict MUST survive!
     let reopened = BinarySessionCatalog::open_read_only(env.paths()).unwrap();

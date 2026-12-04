@@ -1041,8 +1041,7 @@ impl CaptureCoordinator {
                                 backoff_elapsed || changed_since_last_failure
                             };
                             if should_attempt {
-                                let _ =
-                                    self.reconcile_and_admit_volume(true, Some(current_mnt_id));
+                                let _ = self.reconcile_and_admit_volume(true, Some(current_mnt_id));
                             }
                         }
                         _ => {

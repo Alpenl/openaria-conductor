@@ -84,9 +84,8 @@ pub async fn serve_web_asset(
     let Some(asset) = state.backend.get_web_asset(asset_name) else {
         return ctx.error_response(ApiError::not_found("resource not found"));
     };
-    let use_gzip = accepts_gzip_encoding(&headers)
-        && asset.gzip_bytes.is_some()
-        && asset.gzip_etag.is_some();
+    let use_gzip =
+        accepts_gzip_encoding(&headers) && asset.gzip_bytes.is_some() && asset.gzip_etag.is_some();
     let selected_etag = if use_gzip {
         asset.gzip_etag.as_deref().unwrap_or(asset.etag.as_str())
     } else {

@@ -278,14 +278,8 @@ pub fn renameat_retry(
     }
     loop {
         // SAFETY: `old_name` and `new_name` are NUL-terminated C strings and descriptors are valid.
-        let rc = unsafe {
-            libc::renameat(
-                old_dir_fd,
-                old_name.as_ptr(),
-                new_dir_fd,
-                new_name.as_ptr(),
-            )
-        };
+        let rc =
+            unsafe { libc::renameat(old_dir_fd, old_name.as_ptr(), new_dir_fd, new_name.as_ptr()) };
         if rc == 0 {
             return Ok(());
         }
@@ -1497,7 +1491,9 @@ mod tests {
         let parent_dev = fstat(parent_dir.as_raw_fd()).unwrap().st_dev;
 
         // Symlinked top-level child must be rejected without touching outside target.
-        assert!(remove_dir_tree_pinned(parent_dir.as_raw_fd(), c"symlink_child", parent_dev).is_err());
+        assert!(
+            remove_dir_tree_pinned(parent_dir.as_raw_fd(), c"symlink_child", parent_dev).is_err()
+        );
         assert!(outside_file.is_file());
 
         // Real nested directory is recursively removed while symlink inside is unlinked, not followed.
