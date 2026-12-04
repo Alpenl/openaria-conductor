@@ -19,26 +19,45 @@ static inline void copy_row_fast(uint8_t *dst, const uint8_t *src, size_t width)
 {
 #if defined(__aarch64__)
     size_t offset = 0;
-    if ((((uintptr_t)dst) & 15u) == 0u) {
-        while (width - offset >= 64u) {
-            if (offset + 384u < width) {
-                prefetch_read(src + offset + 384u);
-            }
-            uint8x16_t v0 = vld1q_u8(src + offset);
-            uint8x16_t v1 = vld1q_u8(src + offset + 16u);
-            uint8x16_t v2 = vld1q_u8(src + offset + 32u);
-            uint8x16_t v3 = vld1q_u8(src + offset + 48u);
-            uint8_t *out = dst + offset;
-            /* Non-temporal paired stores bypass L1/L2 write-allocate RFO traffic on
-             * write-only 6.22 MiB/frame ION VPU input buffers. */
-            __asm__ volatile(
-                "stnp %q0, %q1, [%4]\n\t"
-                "stnp %q2, %q3, [%4, #32]"
-                :
-                : "w"(v0), "w"(v1), "w"(v2), "w"(v3), "r"(out)
-                : "memory");
-            offset += 64u;
-        }
+    if (((((uintptr_t)src) | ((uintptr_t)dst)) & 15u) == 0u && width >= 64u) {
+        /* Fused AArch64 non-temporal streaming loop (ldnp/stnp + prfm pldl1strm)
+         * avoids polluting Cortex-A55 L1D/L3 caches during 186 MiB/s NV12 stereo
+         * splits and uses a single loop-level memory barrier. */
+        const uint8_t *s = src;
+        uint8_t *d = dst;
+        size_t blocks = width / 64u;
+        offset = blocks * 64u;
+        __asm__ volatile(
+            "1:\n\t"
+            "prfm pldl1strm, [%[s], #256]\n\t"
+            "ldnp q0, q1, [%[s]]\n\t"
+            "ldnp q2, q3, [%[s], #32]\n\t"
+            "add %[s], %[s], #64\n\t"
+            "stnp q0, q1, [%[d]]\n\t"
+            "stnp q2, q3, [%[d], #32]\n\t"
+            "add %[d], %[d], #64\n\t"
+            "subs %[n], %[n], #1\n\t"
+            "b.ne 1b\n\t"
+            : [s] "+r"(s), [d] "+r"(d), [n] "+r"(blocks)
+            :
+            : "v0", "v1", "v2", "v3", "cc", "memory");
+    } else if ((((uintptr_t)dst) & 15u) == 0u && width >= 64u) {
+        const uint8_t *s = src;
+        uint8_t *d = dst;
+        size_t blocks = width / 64u;
+        offset = blocks * 64u;
+        __asm__ volatile(
+            "1:\n\t"
+            "prfm pldl1strm, [%[s], #256]\n\t"
+            "ld1 {v0.16b, v1.16b, v2.16b, v3.16b}, [%[s]], #64\n\t"
+            "stnp q0, q1, [%[d]]\n\t"
+            "stnp q2, q3, [%[d], #32]\n\t"
+            "add %[d], %[d], #64\n\t"
+            "subs %[n], %[n], #1\n\t"
+            "b.ne 1b\n\t"
+            : [s] "+r"(s), [d] "+r"(d), [n] "+r"(blocks)
+            :
+            : "v0", "v1", "v2", "v3", "cc", "memory");
     } else {
         while (width - offset >= 64u) {
             if (offset + 256u < width) {
@@ -95,7 +114,7 @@ static inline void copy_row_fast(uint8_t *dst, const uint8_t *src, size_t width)
 static inline void streaming_store_fence(void)
 {
 #if defined(__aarch64__)
-    __asm__ volatile("dmb ishst" : : : "memory");
+    __asm__ volatile("dmb ish" : : : "memory");
 #endif
 }
 
@@ -337,12 +356,21 @@ int miro_ego_downscale_nv12_half(const miro_ego_nv12_frame_t *src,
         return -1;
     }
 
-    /* 2x2 luma box filter */
+    /* 2x2 luma box filter (NEON vpaddlq_u8 + vrshrn_n_u16 matches scalar (sum + 2) >> 2 bit-for-bit) */
     for (int y = 0; y < dst_h; y += 1) {
         const uint8_t *r0 = src->y + (size_t)(y * 2) * (size_t)src_stride;
         const uint8_t *r1 = r0 + (size_t)src_stride;
         uint8_t *out = dst->y + (size_t)y * (size_t)dst_stride;
-        for (int x = 0; x < dst_w; x += 1) {
+        int x = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        for (; x + 8 <= dst_w; x += 8) {
+            uint16x8_t p0 = vpaddlq_u8(vld1q_u8(r0 + (size_t)x * 2u));
+            uint16x8_t p1 = vpaddlq_u8(vld1q_u8(r1 + (size_t)x * 2u));
+            uint8x8_t avg = vrshrn_n_u16(vaddq_u16(p0, p1), 2);
+            vst1_u8(out + x, avg);
+        }
+#endif
+        for (; x < dst_w; x += 1) {
             const unsigned sum = (unsigned)r0[x * 2] + (unsigned)r0[x * 2 + 1] +
                                  (unsigned)r1[x * 2] + (unsigned)r1[x * 2 + 1] + 2u;
             out[x] = (uint8_t)(sum >> 2);
@@ -356,7 +384,21 @@ int miro_ego_downscale_nv12_half(const miro_ego_nv12_frame_t *src,
         const uint8_t *r0 = src->uv + (size_t)(y * 2) * (size_t)src_stride;
         const uint8_t *r1 = r0 + (size_t)src_stride;
         uint8_t *out = dst->uv + (size_t)y * (size_t)dst_stride;
-        for (int p = 0; p < dst_uv_pairs; p += 1) {
+        int p = 0;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        for (; p + 8 <= dst_uv_pairs; p += 8) {
+            const size_t sx = (size_t)p * 4u;
+            uint8x16x2_t uv0 = vld2q_u8(r0 + sx);
+            uint8x16x2_t uv1 = vld2q_u8(r1 + sx);
+            uint16x8_t u_sum = vaddq_u16(vpaddlq_u8(uv0.val[0]), vpaddlq_u8(uv1.val[0]));
+            uint16x8_t v_sum = vaddq_u16(vpaddlq_u8(uv0.val[1]), vpaddlq_u8(uv1.val[1]));
+            uint8x8x2_t out_uv;
+            out_uv.val[0] = vrshrn_n_u16(u_sum, 2);
+            out_uv.val[1] = vrshrn_n_u16(v_sum, 2);
+            vst2_u8(out + (size_t)p * 2u, out_uv);
+        }
+#endif
+        for (; p < dst_uv_pairs; p += 1) {
             const size_t sx = (size_t)p * 4u;
             const unsigned u_sum = (unsigned)r0[sx] + (unsigned)r0[sx + 2u] +
                                    (unsigned)r1[sx] + (unsigned)r1[sx + 2u] + 2u;
@@ -395,7 +437,17 @@ static int cpu_split_stereo(void *ctx,
         return -1;
     }
     if (preview_dst != NULL) {
-        if (miro_ego_downscale_nv12_half(left_dst, preview_dst) != 0) {
+        /* Downscale directly from the left half of `src` rather than reading back
+         * from `left_dst` (which was just written with non-temporal `stnp` stores). */
+        miro_ego_nv12_frame_t left_src_view = {
+            .y = src->y,
+            .uv = src->uv,
+            .width = src->width / 2,
+            .height = src->height,
+            .stride = src->stride > 0 ? src->stride : src->width,
+            .size = src->size,
+        };
+        if (miro_ego_downscale_nv12_half(&left_src_view, preview_dst) != 0) {
             return -1;
         }
     }

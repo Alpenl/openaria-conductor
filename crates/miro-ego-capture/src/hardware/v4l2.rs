@@ -1127,6 +1127,22 @@ impl Capture {
         &mut self,
         process: impl FnOnce(u64, u64, &[u8]) -> Result<T, CaptureError>,
     ) -> Result<T, CaptureError> {
+        match self.read_or_skip_ready_with(|_| false, process)? {
+            Some(value) => Ok(value),
+            None => unreachable!("read_ready_with never skips frames"),
+        }
+    }
+
+    /// Dequeue a ready V4L2 buffer; if its sequence is strictly contiguous with the prior
+    /// frame and `should_skip_contiguous(source_sequence)` returns `true`, immediately requeue
+    /// the buffer zero-copy without bracketing `CLOCK_MONOTONIC_RAW` or touching payload bytes,
+    /// returning `Ok(None)`. Otherwise invoke `process(source_sequence, host_monotonic_ns, payload)`
+    /// directly on the zero-copy V4L2 mmap slice before requeuing and return `Ok(Some(T))`.
+    pub fn read_or_skip_ready_with<T>(
+        &mut self,
+        should_skip_contiguous: impl FnOnce(u64) -> bool,
+        process: impl FnOnce(u64, u64, &[u8]) -> Result<T, CaptureError>,
+    ) -> Result<Option<T>, CaptureError> {
         if !self.streaming {
             return Err(CaptureError::new(
                 "invalid_state",
@@ -1155,6 +1171,70 @@ impl Capture {
             return Err(error);
         }
         self.last_buffer_flags = flags;
+        if flags & BUF_FLAG_ERROR != 0 || bytes_used == 0 || bytes_used > self.buffers[index].len()
+        {
+            if let Ok(mono) = self.io.monotonic_ns() {
+                self.last_dequeue_monotonic_ns = mono;
+            }
+            let reason = if flags & BUF_FLAG_ERROR != 0 {
+                "V4L2 marked the buffer damaged"
+            } else {
+                "invalid V4L2 payload length"
+            };
+            let mut queue = queue_payload(index as u32);
+            if let Err(error) = self.call(QUEUE_BUFFER, &mut queue, "VIDIOC_QBUF") {
+                self.close();
+                return Err(error);
+            }
+            self.corrupt_frames_dropped = self.corrupt_frames_dropped.saturating_add(1);
+            self.consecutive_bad_frames = self.consecutive_bad_frames.saturating_add(1);
+            if self.consecutive_bad_frames >= MAX_CONSECUTIVE_BAD_FRAMES {
+                self.close();
+                return Err(CaptureError::new(
+                    "bad_frame",
+                    format!(
+                        "{reason} ({} consecutive bad frames)",
+                        self.consecutive_bad_frames
+                    ),
+                ));
+            }
+            return Err(CaptureError::new("bad_frame", reason));
+        }
+
+        // Fast zero-copy skip path for contiguous decimated frames before clock bracketing.
+        let contiguous_next_seq = self.last_raw_sequence.and_then(|previous| {
+            if previous.wrapping_add(1) == raw_sequence {
+                let next_epoch = if raw_sequence < previous {
+                    self.sequence_epoch.saturating_add(1_u64 << 32)
+                } else {
+                    self.sequence_epoch
+                };
+                Some(next_epoch + u64::from(raw_sequence))
+            } else {
+                None
+            }
+        });
+        if let Some(next_seq) = contiguous_next_seq {
+            if should_skip_contiguous(next_seq) {
+                let skip_res = (|| {
+                    let _ = self.source_sequence(raw_sequence)?;
+                    let _ = self.timestamp(&dequeue, flags)?;
+                    Ok(())
+                })();
+                let mut queue = queue_payload(index as u32);
+                if let Err(error) = self.call(QUEUE_BUFFER, &mut queue, "VIDIOC_QBUF") {
+                    self.close();
+                    return Err(error);
+                }
+                if let Err(error) = skip_res {
+                    self.close();
+                    return Err(error);
+                }
+                self.consecutive_bad_frames = 0;
+                return Ok(None);
+            }
+        }
+
         // Bracket `CLOCK_MONOTONIC` around `CLOCK_MONOTONIC_RAW` so a CFS preemption between the
         // two syscalls cannot inject multi-millisecond offset error into `host_monotonic_raw_ns`.
         let (dequeue_mono, dequeue_raw) = {
@@ -1195,32 +1275,6 @@ impl Capture {
         };
         self.last_dequeue_monotonic_ns = dequeue_mono;
         self.last_dequeue_monotonic_raw_ns = dequeue_raw;
-        if flags & BUF_FLAG_ERROR != 0 || bytes_used == 0 || bytes_used > self.buffers[index].len()
-        {
-            let reason = if flags & BUF_FLAG_ERROR != 0 {
-                "V4L2 marked the buffer damaged"
-            } else {
-                "invalid V4L2 payload length"
-            };
-            let mut queue = queue_payload(index as u32);
-            if let Err(error) = self.call(QUEUE_BUFFER, &mut queue, "VIDIOC_QBUF") {
-                self.close();
-                return Err(error);
-            }
-            self.corrupt_frames_dropped = self.corrupt_frames_dropped.saturating_add(1);
-            self.consecutive_bad_frames = self.consecutive_bad_frames.saturating_add(1);
-            if self.consecutive_bad_frames >= MAX_CONSECUTIVE_BAD_FRAMES {
-                self.close();
-                return Err(CaptureError::new(
-                    "bad_frame",
-                    format!(
-                        "{reason} ({} consecutive bad frames)",
-                        self.consecutive_bad_frames
-                    ),
-                ));
-            }
-            return Err(CaptureError::new("bad_frame", reason));
-        }
 
         let result = (|| {
             let source_sequence = self.source_sequence(raw_sequence)?;
@@ -1252,7 +1306,7 @@ impl Capture {
         } else {
             self.consecutive_bad_frames = 0;
         }
-        result
+        result.map(Some)
     }
 
     /// Dequeue, verify sequence/timestamp continuity, and immediately requeue a ready V4L2 buffer

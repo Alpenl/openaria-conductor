@@ -190,8 +190,25 @@ impl CaptureFanoutState {
 
     pub fn begin_frame_with_corrupt_drops(
         &mut self,
+        dropped_before: u64,
+        corrupt_drops: u64,
+        has_preview: bool,
+        recovery_time_ns: Option<u64>,
+    ) -> Result<CaptureFanoutDecision, RecordingError> {
+        self.begin_frame_with_drops_and_idle_skips(
+            dropped_before,
+            corrupt_drops,
+            0,
+            has_preview,
+            recovery_time_ns,
+        )
+    }
+
+    pub fn begin_frame_with_drops_and_idle_skips(
+        &mut self,
         mut dropped_before: u64,
         corrupt_drops: u64,
+        idle_skips: u64,
         has_preview: bool,
         recovery_time_ns: Option<u64>,
     ) -> Result<CaptureFanoutDecision, RecordingError> {
@@ -214,12 +231,17 @@ impl CaptureFanoutState {
         let mut corrupt_recorded_drops = 0;
         if !recording.stopping {
             if recording.observed_frames == 0 {
-                // Gaps before the first frame belong to preview, not this take.
+                // Gaps and idle/decimated skips before the first frame belong to preview, not this take.
                 recording.observed_frames = 1;
                 dropped_before = 0;
                 record = true;
             } else {
-                let gap_start = recording.observed_frames;
+                let gap_start = recording.observed_frames.checked_add(idle_skips).ok_or_else(|| {
+                    RecordingError::new(
+                        "counter_overflow",
+                        "recording frame gate observed overflow",
+                    )
+                })?;
                 let corrupt_end = gap_start.checked_add(corrupt_drops).ok_or_else(|| {
                     RecordingError::new(
                         "counter_overflow",

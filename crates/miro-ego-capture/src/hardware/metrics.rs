@@ -87,6 +87,7 @@ pub struct LossSnapshot {
     pub queue_rejected: u64,
     pub write_failure: u64,
     pub unknown_gap: u64,
+    pub corrupt_frame: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +114,7 @@ struct State {
     queue_rejected: u64,
     write_failure: u64,
     unknown_gap: u64,
+    corrupt_frame: u64,
 }
 
 impl State {
@@ -130,6 +132,7 @@ impl State {
             queue_rejected: 0,
             write_failure: 0,
             unknown_gap: 0,
+            corrupt_frame: 0,
         }
     }
 }
@@ -243,6 +246,7 @@ impl Metrics {
             "queue_rejected" => &mut state.queue_rejected,
             "write_failure" => &mut state.write_failure,
             "unknown_gap" => &mut state.unknown_gap,
+            "corrupt_frame" => &mut state.corrupt_frame,
             _ => {
                 return Err(MetricsError::new(
                     "invalid_argument",
@@ -306,6 +310,7 @@ impl Metrics {
                 queue_rejected: state.queue_rejected,
                 write_failure: state.write_failure,
                 unknown_gap: state.unknown_gap,
+                corrupt_frame: state.corrupt_frame,
             },
         })
     }
@@ -426,5 +431,19 @@ mod tests {
         metrics.record_copy("no_count", 512, 0).unwrap();
 
         assert!(metrics.state.lock().unwrap().copies.is_empty());
+    }
+
+    #[test]
+    fn record_loss_accepts_corrupt_frame_and_exposes_in_snapshot() {
+        let metrics = Metrics::new();
+        metrics.record_loss("corrupt_frame", 3).unwrap();
+        metrics.record_loss("source_gap", 2).unwrap();
+        let snap = metrics.snapshot().unwrap();
+        assert_eq!(snap.loss.corrupt_frame, 3);
+        assert_eq!(snap.loss.source_gap, 2);
+        assert_eq!(
+            metrics.record_loss("unknown_kind", 1).unwrap_err().code,
+            "invalid_argument"
+        );
     }
 }
