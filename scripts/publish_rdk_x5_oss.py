@@ -1750,12 +1750,41 @@ def _is_oss_access_denied(exc: Exception) -> bool:
     return getattr(exc, "status", 0) == 403 or getattr(exc, "code", "") == "AccessDenied"
 
 
-def _acquire_oss_publish_lock(bucket: Any, lock_key: str, oss2_mod: Any) -> str:
+def _read_lock_doc(bucket: Any, lock_key: str, public_lock_url: str | None) -> dict[str, Any]:
+    """Read and parse the OSS publish lock JSON via SDK or public-read HTTPS fallback."""
+    try:
+        existing = bucket.get_object(lock_key)
+        raw = existing.read(16 * 1024 + 1)
+    except Exception as exc:
+        if not (_is_oss_access_denied(exc) and public_lock_url):
+            raise
+        req = urllib.request.Request(public_lock_url, headers={"Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read(16 * 1024 + 1)
+    if len(raw) > 16 * 1024:
+        raise ValueError("OSS publish lock exceeds 16 KiB limit")
+    doc = json.loads(raw.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("OSS publish lock must be a JSON object")
+    return doc
+
+
+def _fmt_oss_err(op: str, key: str, exc: Exception) -> str:
+    return (
+        f"OSS {op}({key}) failed: {type(exc).__name__} "
+        f"HTTP {getattr(exc, 'status', '?')} code={getattr(exc, 'code', '?')}"
+    )
+
+
+def _acquire_oss_publish_lock(
+    bucket: Any, lock_key: str, oss2_mod: Any, *, public_lock_url: str | None = None
+) -> str:
     """Acquire an OSS publish lock via ``x-oss-forbid-overwrite: true``.
 
-    Supports least-privilege RAM policies that allow ``oss:PutObject`` /
-    ``oss:GetObject`` but deny ``oss:DeleteObject`` by reclaiming released or
-    expired lock objects via overwrite + ownership readback.
+    The lock contains only a random UUID and timestamps (zero secrets) and uses
+    ``public-read`` ACL so least-privilege RAM keys that permit ``PutObject``
+    and ``public-read`` ``GetObject`` (but deny ``DeleteObject`` and private
+    reads) can acquire, inspect, reclaim, and release the lock cleanly.
     """
     lock_id = uuid.uuid4().hex
     now = int(time.time())
@@ -1769,7 +1798,8 @@ def _acquire_oss_publish_lock(bucket: Any, lock_key: str, oss2_mod: Any) -> str:
     ).encode("utf-8")
     base_headers = {
         "Content-Type": "application/json; charset=utf-8",
-        "x-oss-object-acl": "private",
+        "Cache-Control": "no-cache",
+        "x-oss-object-acl": "public-read",
     }
     create_headers = {**base_headers, "x-oss-forbid-overwrite": "true"}
     for _attempt in range(2):
@@ -1778,15 +1808,15 @@ def _acquire_oss_publish_lock(bucket: Any, lock_key: str, oss2_mod: Any) -> str:
             return lock_id
         except Exception as exc:
             if not _is_oss_already_exists(exc, oss2_mod):
-                raise
+                raise RuntimeError(_fmt_oss_err("put_object/create", lock_key, exc)) from exc
             # Inspect existing lock to see if it is released, expired (stale), or active.
             try:
-                existing = bucket.get_object(lock_key)
-                raw = existing.read(16 * 1024 + 1)
-                doc = json.loads(raw.decode("utf-8"))
+                doc = _read_lock_doc(bucket, lock_key, public_lock_url)
                 released = bool(doc.get("released", False))
                 expires_at = int(doc.get("expires_at", 0))
             except Exception:
+                # Legacy private lock or unreadable/corrupt lock: treat as expired so
+                # reclaim can overwrite it with a readable public-read lock object.
                 released = False
                 expires_at = 0
             if not released and expires_at > int(time.time()):
@@ -1799,10 +1829,21 @@ def _acquire_oss_publish_lock(bucket: Any, lock_key: str, oss2_mod: Any) -> str:
                 bucket.delete_object(lock_key)
             except Exception as del_exc:
                 if not _is_oss_access_denied(del_exc):
-                    raise
-                bucket.put_object(lock_key, payload, headers=base_headers)
-                verify_obj = bucket.get_object(lock_key)
-                verify_doc = json.loads(verify_obj.read(16 * 1024 + 1).decode("utf-8"))
+                    raise RuntimeError(
+                        _fmt_oss_err("delete_object", lock_key, del_exc)
+                    ) from del_exc
+                try:
+                    bucket.put_object(lock_key, payload, headers=base_headers)
+                except Exception as put_exc:
+                    raise RuntimeError(
+                        _fmt_oss_err("put_object/reclaim", lock_key, put_exc)
+                    ) from put_exc
+                try:
+                    verify_doc = _read_lock_doc(bucket, lock_key, public_lock_url)
+                except Exception as get_exc:
+                    raise RuntimeError(
+                        _fmt_oss_err("get_object/verify", lock_key, get_exc)
+                    ) from get_exc
                 if verify_doc.get("lock_id") != lock_id:
                     raise RuntimeError(
                         "Concurrent OSS publish lock contention detected; aborting"
@@ -1811,11 +1852,12 @@ def _acquire_oss_publish_lock(bucket: Any, lock_key: str, oss2_mod: Any) -> str:
     raise RuntimeError("Failed to acquire OSS publish lock after reclaiming stale lock")
 
 
-def _release_oss_publish_lock(bucket: Any, lock_key: str, lock_id: str) -> None:
+def _release_oss_publish_lock(
+    bucket: Any, lock_key: str, lock_id: str, *, public_lock_url: str | None = None
+) -> None:
     """Release the OSS publish lock only if we still own *lock_id*."""
     try:
-        existing = bucket.get_object(lock_key)
-        doc = json.loads(existing.read(16 * 1024 + 1).decode("utf-8"))
+        doc = _read_lock_doc(bucket, lock_key, public_lock_url)
         if doc.get("lock_id") != lock_id:
             return
         try:
@@ -1831,7 +1873,8 @@ def _release_oss_publish_lock(bucket: Any, lock_key: str, lock_id: str) -> None:
                 released_payload,
                 headers={
                     "Content-Type": "application/json; charset=utf-8",
-                    "x-oss-object-acl": "private",
+                    "Cache-Control": "no-cache",
+                    "x-oss-object-acl": "public-read",
                 },
             )
     except Exception:
@@ -1878,7 +1921,8 @@ def publish_to_oss(
         return f"{prefix}/{rel.lstrip('/')}" if prefix else rel.lstrip("/")
 
     lock_key = full_key(".publish.lock")
-    lock_id = _acquire_oss_publish_lock(bucket, lock_key, oss2)
+    public_lock_url = f"{base_url}/.publish.lock"
+    lock_id = _acquire_oss_publish_lock(bucket, lock_key, oss2, public_lock_url=public_lock_url)
     try:
         # Read authoritative current latest.json directly from OSS (with ETag).
         latest_full_key = full_key("latest.json")
@@ -2003,7 +2047,7 @@ def publish_to_oss(
             forbid_overwrite=False,
         )
     finally:
-        _release_oss_publish_lock(bucket, lock_key, lock_id)
+        _release_oss_publish_lock(bucket, lock_key, lock_id, public_lock_url=public_lock_url)
 
 
 def main(argv: list[str] | None = None) -> int:
