@@ -6461,3 +6461,137 @@ async fn r2_api_05_07_11_13_network_scope_permit_pinning_ssid_control_and_gzip_a
     let _ = stop_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), srv_handle).await;
 }
+
+#[tokio::test]
+async fn api05_api07_and_api09_firmware_check_isolation_log_range_precheck_and_capture_abort() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let backend = Arc::new(MockGatewayBackend::new());
+    let (sid, aid, _sha) = backend.sample_session_and_artifact().unwrap();
+
+    // Seed a larger 512 KiB artifact so streaming takes multiple chunks and can be aborted mid-flight.
+    let big_payload = vec![0x42_u8; 512 * 1024];
+    let big_path = std::env::temp_dir().join(format!(
+        "miro-ego-api09-artifact-{}-{}.bin",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::write(&big_path, &big_payload).unwrap();
+
+    let srv = RunningServer::start_http(
+        Arc::clone(&backend),
+        Arc::new(SecurityPolicy::lab_default()),
+        GatewayRuntimeConfig::default(),
+    )
+    .await;
+
+    // 1. API-07: Malformed / multi-range `Range` headers on `/api/v1/logs/{name}` MUST fail fast
+    //    with `416 range_not_satisfiable` BEFORE calling `open_log_file` (even for nonexistent file).
+    for bad_range in ["bogus", "bytes=50-10", "bytes=0-1, 2-3", "bytes=-0"] {
+        let (st, _, body) = http_request(
+            srv.addr,
+            Method::GET,
+            "/api/v1/logs/does-not-exist.log",
+            &[("Range", bad_range)],
+            None,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "bad Range '{bad_range}' must return 416 before opening log file, got {st}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    // 2. API-05: Exhausting `firmware_check_semaphore` rejects `/api/v1/firmware/check` with 503
+    //    while `/api/v1/firmware` (status) remains 200 OK on its isolated `firmware_semaphore`.
+    let held_check_permits = srv
+        .state
+        .firmware_check_semaphore
+        .acquire_many(srv.state.config.max_firmware_check_slots as u32)
+        .await
+        .unwrap();
+    let (chk_st, _, _) = http_request(
+        srv.addr,
+        Method::GET,
+        "/api/v1/firmware/check?force=true",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(chk_st, StatusCode::SERVICE_UNAVAILABLE);
+    let (fw_st, _, _) = http_request(srv.addr, Method::GET, "/api/v1/firmware", &[], None).await;
+    assert_eq!(
+        fw_st,
+        StatusCode::OK,
+        "isolated firmware_check exhaustion must never block GET /api/v1/firmware"
+    );
+    drop(held_check_permits);
+
+    // 3. API-09: Starting capture while an artifact download is active signals `capture_active_rx`
+    //    and cleanly releases the download permit + stream!
+    let mut raw = tokio::net::TcpStream::connect(srv.addr).await.unwrap();
+    let req = format!(
+        "GET /api/v1/sessions/{sid}/artifacts/{aid} HTTP/1.1\r\nHost: {}\r\n\r\n",
+        srv.addr
+    );
+    raw.write_all(req.as_bytes()).await.unwrap();
+    let mut head_buf = vec![0_u8; 256];
+    let n = raw.read(&mut head_buf).await.unwrap();
+    assert!(
+        std::str::from_utf8(&head_buf[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK artifact download"
+    );
+
+    // Trigger `start_capture` -> signals `capture_active_rx = true`.
+    let mut cap_rx = backend
+        .subscribe_capture_active()
+        .expect("MockGatewayBackend exposes capture_active watch");
+    assert!(!*cap_rx.borrow());
+    let origin = format!("http://{}", srv.addr);
+    let start_body = serde_json::to_vec(&json!({
+        "schema": "miro-ego.capture-start.v1",
+        "mode": "production",
+        "display_name": "API-09 Capture Abort Test",
+        "take": { "kind": "new" }
+    }))
+    .unwrap();
+    let (start_st, _, _) = http_request(
+        srv.addr,
+        Method::POST,
+        "/api/v1/capture/start",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(start_body.into()),
+    )
+    .await;
+    assert_eq!(start_st, StatusCode::ACCEPTED);
+    assert!(
+        *cap_rx.borrow_and_update(),
+        "start_capture must publish capture_active = true"
+    );
+
+    // Verify all download permits are returned cleanly.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while srv.state.download_semaphore.available_permits()
+            < srv.state.config.max_concurrent_downloads
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("download permit must be released promptly after capture start");
+
+    drop(raw);
+    srv.shutdown().await;
+    let _ = fs::remove_file(&big_path);
+}

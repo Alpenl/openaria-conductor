@@ -3,6 +3,9 @@
 
 use crate::backend::CommandOutcome;
 use crate::error::{ApiError, ApiResult};
+use crate::middleware::{
+    DEFAULT_DOWNLOAD_MIN_BYTES_PER_SEC, DEFAULT_DOWNLOAD_STALL_TIMEOUT, TaskGuard,
+};
 use crate::range::{
     ByteRange, if_range_allows_partial, infer_log_media_type, is_valid_log_name, parse_single_range,
 };
@@ -11,7 +14,7 @@ use futures_util::Stream;
 use miro_ego_core::ids::hex_encode;
 use miro_ego_core::sys::fs::{
     DEFAULT_IO_BUFFER_BYTES, aligned_io_capacity, fadvise_dontneed, fadvise_sequential, fstat,
-    fstatat_nofollow, open_directory_safe, openat_retry, pread_retry,
+    fstatat_nofollow, open_directory_safe, openat_retry,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -53,20 +56,116 @@ struct LogEtagCacheKey {
     st_ctime_nsec: i64,
 }
 
+struct LogHashInflight {
+    result: Mutex<Option<ApiResult<String>>>,
+    cvar: Condvar,
+}
+
+impl LogHashInflight {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            result: Mutex::new(None),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn publish(&self, res: ApiResult<String>) {
+        if let Ok(mut guard) = self.result.lock() {
+            *guard = Some(res);
+            self.cvar.notify_all();
+        }
+    }
+
+    fn wait(&self) -> ApiResult<String> {
+        let Ok(guard) = self.result.lock() else {
+            return Err(ApiError::storage_unavailable(
+                "log etag single-flight state poisoned; retry",
+            ));
+        };
+        let Ok(done) = self.cvar.wait_while(guard, |slot| slot.is_none()) else {
+            return Err(ApiError::storage_unavailable(
+                "log etag single-flight waiter poisoned; retry",
+            ));
+        };
+        done.clone().unwrap_or_else(|| {
+            Err(ApiError::storage_unavailable(
+                "log etag computation interrupted; retry",
+            ))
+        })
+    }
+}
+
+struct LogHashLeaderGuard<'a> {
+    cache: &'a LogEtagCache,
+    key: LogEtagCacheKey,
+    inflight: Arc<LogHashInflight>,
+    finished: bool,
+}
+
+impl<'a> LogHashLeaderGuard<'a> {
+    fn complete(mut self, res: &ApiResult<String>) {
+        if let Ok(mut guard) = self.cache.inner.lock() {
+            guard.in_flight.remove(&self.key);
+            if let Ok(etag_hex) = res {
+                insert_log_etag_locked(&mut guard, self.key.clone(), etag_hex.clone());
+            }
+        }
+        self.finished = true;
+        self.inflight.publish(res.clone());
+    }
+}
+
+impl Drop for LogHashLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Ok(mut guard) = self.cache.inner.lock() {
+                guard.in_flight.remove(&self.key);
+            }
+            self.inflight.publish(Err(ApiError::storage_unavailable(
+                "log etag computation interrupted; retry",
+            )));
+        }
+    }
+}
+
+fn insert_log_etag_locked(guard: &mut LogEtagCacheInner, key: LogEtagCacheKey, etag_hex: String) {
+    if guard.entries.contains_key(&key) {
+        guard.entries.insert(key.clone(), etag_hex);
+        if let Some(pos) = guard.lru_order.iter().position(|k| k == &key)
+            && let Some(item) = guard.lru_order.remove(pos)
+        {
+            guard.lru_order.push_back(item);
+        }
+        return;
+    }
+    while guard.entries.len() >= guard.capacity {
+        if let Some(oldest) = guard.lru_order.pop_front() {
+            guard.entries.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+    guard.lru_order.push_back(key.clone());
+    guard.entries.insert(key, etag_hex);
+}
+
 struct LogEtagCacheInner {
     capacity: usize,
     entries: HashMap<LogEtagCacheKey, String>,
     lru_order: VecDeque<LogEtagCacheKey>,
+    in_flight: HashMap<LogEtagCacheKey, Arc<LogHashInflight>>,
 }
 
-/// Bounded LRU strong-ETag (`sha256`) cache keyed by `(logs_root, relative_name, st_dev, st_ino, size, mtime_sec, mtime_nsec, st_ctime, st_ctime_nsec)`.
+/// Bounded LRU strong-ETag (`sha256`) cache with single-flight miss coalescing keyed by
+/// `(logs_root, relative_name, st_dev, st_ino, size, mtime_sec, mtime_nsec, st_ctime, st_ctime_nsec)`.
 ///
 /// Validates `fstat` in O(1) on repeated `Range` downloads of unchanged `/api/v1/logs/{name}` files
-/// without re-reading and re-hashing the entire file on every chunk.
+/// and deduplicates concurrent cache-miss SHA-256 scans (`API-07`).
 pub struct LogEtagCache {
     inner: Mutex<LogEtagCacheInner>,
     hits: AtomicU64,
     misses: AtomicU64,
+    coalesced: AtomicU64,
 }
 
 impl Default for LogEtagCache {
@@ -83,9 +182,11 @@ impl LogEtagCache {
                 capacity: cap,
                 entries: HashMap::with_capacity(cap),
                 lru_order: VecDeque::with_capacity(cap),
+                in_flight: HashMap::new(),
             }),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            coalesced: AtomicU64::new(0),
         }
     }
 
@@ -97,6 +198,10 @@ impl LogEtagCache {
         self.misses.load(Ordering::Relaxed)
     }
 
+    pub fn coalesced(&self) -> u64 {
+        self.coalesced.load(Ordering::Relaxed)
+    }
+
     pub fn len(&self) -> usize {
         self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
     }
@@ -105,40 +210,43 @@ impl LogEtagCache {
         self.len() == 0
     }
 
-    fn get(&self, key: &LogEtagCacheKey) -> Option<String> {
-        let mut guard = self.inner.lock().ok()?;
-        let digest = guard.entries.get(key)?.clone();
-        if let Some(pos) = guard.lru_order.iter().position(|k| k == key) {
-            if let Some(item) = guard.lru_order.remove(pos) {
-                guard.lru_order.push_back(item);
+    fn get_or_compute(
+        &self,
+        key: LogEtagCacheKey,
+        compute: impl FnOnce() -> ApiResult<String>,
+    ) -> ApiResult<String> {
+        let leader = {
+            let mut guard = self.inner.lock().map_err(|_| {
+                ApiError::internal("state_poisoned", "log etag cache mutex poisoned")
+            })?;
+            if let Some(digest) = guard.entries.get(&key).cloned() {
+                if let Some(pos) = guard.lru_order.iter().position(|k| k == &key)
+                    && let Some(item) = guard.lru_order.remove(pos)
+                {
+                    guard.lru_order.push_back(item);
+                }
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(digest);
             }
-        }
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(digest)
-    }
-
-    fn insert(&self, key: LogEtagCacheKey, etag_hex: String) {
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
+            if let Some(inflight) = guard.in_flight.get(&key).cloned() {
+                self.coalesced.fetch_add(1, Ordering::Relaxed);
+                drop(guard);
+                return inflight.wait();
+            }
+            let inflight = LogHashInflight::new();
+            guard.in_flight.insert(key.clone(), Arc::clone(&inflight));
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            LogHashLeaderGuard {
+                cache: self,
+                key,
+                inflight,
+                finished: false,
+            }
         };
-        if guard.entries.contains_key(&key) {
-            guard.entries.insert(key.clone(), etag_hex);
-            if let Some(pos) = guard.lru_order.iter().position(|k| k == &key)
-                && let Some(item) = guard.lru_order.remove(pos)
-            {
-                guard.lru_order.push_back(item);
-            }
-            return;
-        }
-        while guard.entries.len() >= guard.capacity {
-            if let Some(oldest) = guard.lru_order.pop_front() {
-                guard.entries.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-        guard.lru_order.push_back(key.clone());
-        guard.entries.insert(key, etag_hex);
+
+        let res = compute();
+        leader.complete(&res);
+        res
     }
 }
 
@@ -625,6 +733,32 @@ pub fn resolve_range_selection(
     }
 }
 
+/// Streaming lifecycle, cancellation, and throughput-floor controls for download bodies
+/// (`API-01`, `API-03`, `API-09`).
+pub struct DownloadStreamOptions {
+    pub lease_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    pub range_reaches_file_eof: bool,
+    pub shutdown_rx: Option<watch::Receiver<bool>>,
+    pub capture_active_rx: Option<watch::Receiver<bool>>,
+    pub task_guard: Option<TaskGuard>,
+    pub stall_timeout: Duration,
+    pub min_bytes_per_sec: u64,
+}
+
+impl Default for DownloadStreamOptions {
+    fn default() -> Self {
+        Self {
+            lease_guard: None,
+            range_reaches_file_eof: false,
+            shutdown_rx: None,
+            capture_active_rx: None,
+            task_guard: None,
+            stall_timeout: DEFAULT_DOWNLOAD_STALL_TIMEOUT,
+            min_bytes_per_sec: DEFAULT_DOWNLOAD_MIN_BYTES_PER_SEC,
+        }
+    }
+}
+
 /// Build an async streaming `axum::body::Body` over `[offset, offset + length)` using
 /// 256 KiB–1 MiB page-aligned chunks and `posix_fadvise` sequential/dontneed hints.
 ///
@@ -644,8 +778,7 @@ pub fn stream_download_body(
         permit,
         None,
         None,
-        None,
-        false,
+        DownloadStreamOptions::default(),
     )
 }
 
@@ -668,8 +801,11 @@ pub fn stream_download_body_with_guard(
         permit,
         None,
         None,
-        lease_guard,
-        range_reaches_file_eof,
+        DownloadStreamOptions {
+            lease_guard,
+            range_reaches_file_eof,
+            ..DownloadStreamOptions::default()
+        },
     )
 }
 
@@ -691,8 +827,7 @@ pub fn stream_download_body_with_lease(
         permit,
         delete_lease,
         None,
-        None,
-        false,
+        DownloadStreamOptions::default(),
     )
 }
 
@@ -714,8 +849,7 @@ pub fn stream_download_body_with_session_lease(
         permit,
         None,
         session_lease,
-        None,
-        false,
+        DownloadStreamOptions::default(),
     )
 }
 
@@ -740,52 +874,233 @@ pub fn stream_download_body_with_session_and_guard(
         permit,
         None,
         session_lease,
-        lease_guard,
-        range_reaches_file_eof,
+        DownloadStreamOptions {
+            lease_guard,
+            range_reaches_file_eof,
+            ..DownloadStreamOptions::default()
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stream_download_body_inner(
+/// Build an async streaming `axum::body::Body` with full per-IP permit, task-tracker, shutdown,
+/// capture-active abort, and rolling throughput-floor controls (`API-01`, `API-03`, `API-09`).
+pub fn stream_download_body_with_options<P: Send + 'static>(
     source: DownloadSource,
     offset: u64,
     length: u64,
     chunk_bytes: usize,
-    permit: OwnedSemaphorePermit,
+    permit: P,
+    session_lease: Option<SessionDownloadLease>,
+    options: DownloadStreamOptions,
+) -> axum::body::Body {
+    stream_download_body_inner(
+        source,
+        offset,
+        length,
+        chunk_bytes,
+        permit,
+        None,
+        session_lease,
+        options,
+    )
+}
+
+async fn wait_optional_watch_true(rx: &mut Option<watch::Receiver<bool>>) {
+    match rx {
+        Some(r) => crate::sse::wait_for_shutdown(r).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn watch_is_true(rx: &Option<watch::Receiver<bool>>) -> bool {
+    rx.as_ref().is_some_and(|r| *r.borrow())
+}
+
+struct RollingThroughputTracker {
+    window_start: Instant,
+    window_consumed_start: u64,
+    stall_timeout: Duration,
+    min_bytes_per_sec: u64,
+    armed: bool,
+}
+
+impl RollingThroughputTracker {
+    fn new(stall_timeout: Duration, min_bytes_per_sec: u64) -> Self {
+        Self {
+            window_start: Instant::now(),
+            window_consumed_start: 0,
+            stall_timeout: stall_timeout.max(Duration::from_millis(20)),
+            min_bytes_per_sec,
+            armed: false,
+        }
+    }
+
+    /// Check whether the consumer has sustained at least `min_bytes_per_sec` over the last
+    /// `stall_timeout` window once backpressure or multi-chunk streaming engages.
+    fn check(&mut self, consumed_now: u64) -> bool {
+        if self.min_bytes_per_sec == 0 {
+            return true;
+        }
+        if !self.armed {
+            self.armed = true;
+            self.window_start = Instant::now();
+            self.window_consumed_start = consumed_now;
+            return true;
+        }
+        let elapsed = self.window_start.elapsed();
+        if elapsed < self.stall_timeout {
+            return true;
+        }
+        let delta = consumed_now.saturating_sub(self.window_consumed_start);
+        let required = ((self.min_bytes_per_sec as f64) * elapsed.as_secs_f64()).floor() as u64;
+        if delta < required.max(1) {
+            return false;
+        }
+        self.window_start = Instant::now();
+        self.window_consumed_start = consumed_now;
+        true
+    }
+}
+
+enum ChunkSendOutcome {
+    Sent,
+    ClosedOrShutdown,
+    CaptureAborted,
+    Stalled,
+}
+
+async fn send_chunk_bounded(
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>,
+    chunk: Bytes,
+    shutdown_rx: &mut Option<watch::Receiver<bool>>,
+    capture_active_rx: &mut Option<watch::Receiver<bool>>,
+    stall_timeout: Duration,
+) -> ChunkSendOutcome {
+    if watch_is_true(shutdown_rx) {
+        return ChunkSendOutcome::ClosedOrShutdown;
+    }
+    if watch_is_true(capture_active_rx) {
+        return ChunkSendOutcome::CaptureAborted;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_optional_watch_true(shutdown_rx) => ChunkSendOutcome::ClosedOrShutdown,
+        _ = wait_optional_watch_true(capture_active_rx) => ChunkSendOutcome::CaptureAborted,
+        _ = tokio::time::sleep(stall_timeout) => ChunkSendOutcome::Stalled,
+        res = tx.send(Ok(chunk)) => {
+            if res.is_ok() {
+                ChunkSendOutcome::Sent
+            } else {
+                ChunkSendOutcome::ClosedOrShutdown
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_download_body_inner<P: Send + 'static>(
+    source: DownloadSource,
+    offset: u64,
+    length: u64,
+    chunk_bytes: usize,
+    permit: P,
     delete_lease: Option<OwnedRwLockReadGuard<()>>,
     session_lease: Option<SessionDownloadLease>,
-    lease_guard: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    range_reaches_file_eof: bool,
+    options: DownloadStreamOptions,
 ) -> axum::body::Body {
+    let DownloadStreamOptions {
+        lease_guard,
+        range_reaches_file_eof,
+        mut shutdown_rx,
+        mut capture_active_rx,
+        task_guard,
+        stall_timeout,
+        min_bytes_per_sec,
+    } = options;
+    let stall_timeout = stall_timeout.max(Duration::from_millis(20));
+
     if length == 0 {
         drop(source);
         drop(lease_guard);
         drop(session_lease);
         drop(delete_lease);
         drop(permit);
+        drop(task_guard);
         return axum::body::Body::empty();
     }
     let chunk_size = aligned_io_capacity(chunk_bytes.max(DEFAULT_IO_BUFFER_BYTES));
+    let bytes_consumed = Arc::new(AtomicU64::new(0));
     match source {
         DownloadSource::Memory(bytes) => {
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(4);
+            let consumed_ref = Arc::clone(&bytes_consumed);
             tokio::spawn(async move {
+                let _task_guard = task_guard;
                 let _permit = permit;
                 let _delete_lease = delete_lease;
                 let _session_lease = session_lease;
                 let _lease_guard = lease_guard;
+                let mut throughput =
+                    RollingThroughputTracker::new(stall_timeout, min_bytes_per_sec);
                 let mut pos = offset as usize;
                 let end = (offset.saturating_add(length) as usize).min(bytes.len());
+                let mut chunks_sent: usize = 0;
                 while pos < end {
+                    if watch_is_true(&shutdown_rx) {
+                        return;
+                    }
+                    if watch_is_true(&capture_active_rx) {
+                        let _ = tx.try_send(Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "artifact download aborted: capture started",
+                        )));
+                        return;
+                    }
+                    if chunks_sent >= 4 && !throughput.check(consumed_ref.load(Ordering::Acquire)) {
+                        let _ = tx.try_send(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "download throughput below minimum sustained floor",
+                        )));
+                        return;
+                    }
                     let next_end = (pos + chunk_size).min(end);
                     let slice = bytes.slice(pos..next_end);
                     pos = next_end;
-                    if tx.send(Ok(slice)).await.is_err() {
-                        return;
+                    match send_chunk_bounded(
+                        &tx,
+                        slice,
+                        &mut shutdown_rx,
+                        &mut capture_active_rx,
+                        stall_timeout,
+                    )
+                    .await
+                    {
+                        ChunkSendOutcome::Sent => {
+                            chunks_sent += 1;
+                        }
+                        ChunkSendOutcome::ClosedOrShutdown => return,
+                        ChunkSendOutcome::CaptureAborted => {
+                            let _ = tx.try_send(Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "artifact download aborted: capture started",
+                            )));
+                            return;
+                        }
+                        ChunkSendOutcome::Stalled => {
+                            let _ = tx.try_send(Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "download consumer stalled",
+                            )));
+                            return;
+                        }
                     }
                 }
             });
-            axum::body::Body::from_stream(DownloadByteStream(rx))
+            axum::body::Body::from_stream(DownloadByteStream {
+                rx,
+                bytes_consumed,
+                pool: None,
+            })
         }
         DownloadSource::File(file) => {
             let (tx, rx) =
@@ -799,58 +1114,111 @@ fn stream_download_body_inner(
             } else {
                 length.min(chunk_size as u64) as usize
             };
+            let pool = Arc::new(DownloadBufferPool::new(
+                pool_slots,
+                global_download_slab_pool(),
+            ));
+            let pool_for_stream = Arc::clone(&pool);
+            let consumed_ref = Arc::clone(&bytes_consumed);
+            let rt_handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
+                // Reverse drop order: `file` closes FIRST, then `lease_guard` (`VolumeHandleLease`),
+                // then `session_lease` (`SessionDownloadLease`), `delete_lease`, `permit`, and
+                // finally `task_guard` (`API-03`).
+                let _task_guard = task_guard;
                 let _permit = permit;
                 let _delete_lease = delete_lease;
                 let _session_lease = session_lease;
                 let _lease_guard = lease_guard;
-                // Bind `file` AFTER all leases/guards so reverse drop order closes `Arc<File>` first.
                 let file = file;
                 if let (Ok(off_i64), Ok(len_i64)) = (i64::try_from(offset), i64::try_from(length)) {
                     let _ = fadvise_sequential(file.as_raw_fd(), off_i64, len_i64);
                 }
-                let pool = Arc::new(DownloadBufferPool::new(
-                    pool_slots,
-                    global_download_slab_pool(),
-                ));
+                let mut throughput =
+                    RollingThroughputTracker::new(stall_timeout, min_bytes_per_sec);
                 let mut allocated_buffers: usize = 0;
+                let mut chunks_sent: usize = 0;
                 let mut cursor = offset;
                 let mut remaining = length;
                 let mut evicted_until = offset.div_ceil(PAGE_BYTES).saturating_mul(PAGE_BYTES);
                 while remaining > 0 {
-                    if tx.is_closed() {
+                    if tx.is_closed() || watch_is_true(&shutdown_rx) {
+                        return;
+                    }
+                    if watch_is_true(&capture_active_rx) {
+                        let _ = tx.try_send(Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "artifact download aborted: capture started",
+                        )));
+                        return;
+                    }
+                    if chunks_sent >= DOWNLOAD_CHANNEL_DEPTH
+                        && !throughput.check(consumed_ref.load(Ordering::Acquire))
+                    {
+                        let _ = tx.try_send(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "download throughput below minimum sustained floor",
+                        )));
                         return;
                     }
                     let want = (remaining.min(chunk_size as u64)) as usize;
                     let off_t = match libc::off_t::try_from(cursor) {
                         Ok(v) => v,
                         Err(_) => {
-                            let _ = tx.blocking_send(Err(io::Error::new(
+                            let _ = tx.try_send(Err(io::Error::new(
                                 io::ErrorKind::InvalidInput,
                                 "file offset overflow",
                             )));
                             return;
                         }
                     };
-                    let Some(mut buf) = acquire_recycled_buffer(
+                    let buf_result = acquire_recycled_buffer(
                         &pool,
                         &mut allocated_buffers,
                         pool_slots,
                         buf_cap,
                         &tx,
-                    ) else {
-                        return;
+                        &shutdown_rx,
+                        &capture_active_rx,
+                        stall_timeout,
+                        &mut throughput,
+                        &consumed_ref,
+                    );
+                    let mut buf = match buf_result {
+                        BufferAcquireOutcome::Ready(buf) => buf,
+                        BufferAcquireOutcome::ClosedOrShutdown => return,
+                        BufferAcquireOutcome::CaptureAborted => {
+                            let _ = tx.try_send(Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "artifact download aborted: capture started",
+                            )));
+                            return;
+                        }
+                        BufferAcquireOutcome::Stalled => {
+                            let _ = tx.try_send(Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "download consumer stalled waiting for buffer recycle",
+                            )));
+                            return;
+                        }
                     };
                     if buf.len() < want {
                         buf.resize_with(want, MaybeUninit::uninit);
                     }
                     let mut filled = 0;
                     while filled < want {
+                        if watch_is_true(&shutdown_rx) || watch_is_true(&capture_active_rx) {
+                            let _ = tx.try_send(Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "artifact download aborted",
+                            )));
+                            return;
+                        }
                         let Some(cur_off) = libc::off_t::try_from(filled)
                             .ok()
                             .and_then(|f| off_t.checked_add(f))
                         else {
-                            let _ = tx.blocking_send(Err(io::Error::new(
+                            let _ = tx.try_send(Err(io::Error::new(
                                 io::ErrorKind::InvalidInput,
                                 "file offset overflow",
                             )));
@@ -861,13 +1229,13 @@ fn stream_download_body_inner(
                             Ok(0) => break,
                             Ok(n) => filled += n,
                             Err(err) => {
-                                let _ = tx.blocking_send(Err(err));
+                                let _ = tx.try_send(Err(err));
                                 return;
                             }
                         }
                     }
                     if filled == 0 {
-                        let _ = tx.blocking_send(Err(io::Error::new(
+                        let _ = tx.try_send(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "file truncated during download stream",
                         )));
@@ -890,12 +1258,39 @@ fn stream_download_body_inner(
                         len: filled,
                         pool: Arc::clone(&pool),
                     });
-                    if tx.blocking_send(Ok(chunk)).is_err() {
-                        return;
+                    match rt_handle.block_on(send_chunk_bounded(
+                        &tx,
+                        chunk,
+                        &mut shutdown_rx,
+                        &mut capture_active_rx,
+                        stall_timeout,
+                    )) {
+                        ChunkSendOutcome::Sent => {
+                            chunks_sent += 1;
+                        }
+                        ChunkSendOutcome::ClosedOrShutdown => return,
+                        ChunkSendOutcome::CaptureAborted => {
+                            let _ = tx.try_send(Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "artifact download aborted: capture started",
+                            )));
+                            return;
+                        }
+                        ChunkSendOutcome::Stalled => {
+                            let _ = tx.try_send(Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "download consumer stalled",
+                            )));
+                            return;
+                        }
                     }
                 }
             });
-            axum::body::Body::from_stream(DownloadByteStream(rx))
+            axum::body::Body::from_stream(DownloadByteStream {
+                rx,
+                bytes_consumed,
+                pool: Some(pool_for_stream),
+            })
         }
     }
 }
@@ -1053,41 +1448,84 @@ impl Drop for RecycledDownloadBuf {
     }
 }
 
+enum BufferAcquireOutcome {
+    Ready(Vec<MaybeUninit<u8>>),
+    ClosedOrShutdown,
+    CaptureAborted,
+    Stalled,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn acquire_recycled_buffer(
     pool: &DownloadBufferPool,
     allocated: &mut usize,
     max_slots: usize,
     buf_cap: usize,
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>,
-) -> Option<Vec<MaybeUninit<u8>>> {
+    shutdown_rx: &Option<watch::Receiver<bool>>,
+    capture_active_rx: &Option<watch::Receiver<bool>>,
+    stall_timeout: Duration,
+    throughput: &mut RollingThroughputTracker,
+    bytes_consumed: &AtomicU64,
+) -> BufferAcquireOutcome {
+    let deadline = Instant::now() + stall_timeout;
     loop {
-        if tx.is_closed() {
-            return None;
+        if tx.is_closed() || watch_is_true(shutdown_rx) {
+            return BufferAcquireOutcome::ClosedOrShutdown;
         }
-        let mut guard = pool.free.lock().ok()?;
+        if watch_is_true(capture_active_rx) {
+            return BufferAcquireOutcome::CaptureAborted;
+        }
+        let Ok(mut guard) = pool.free.lock() else {
+            return BufferAcquireOutcome::ClosedOrShutdown;
+        };
         if let Some(buf) = guard.pop() {
-            return Some(buf);
+            return BufferAcquireOutcome::Ready(buf);
         }
         if *allocated < max_slots {
             *allocated += 1;
             drop(guard);
-            return Some(pool.global.checkout(buf_cap));
+            return BufferAcquireOutcome::Ready(pool.global.checkout(buf_cap));
         }
-        let (next_guard, _) = pool
-            .available
-            .wait_timeout(guard, Duration::from_millis(20))
-            .ok()?;
+        let now = Instant::now();
+        if now >= deadline || !throughput.check(bytes_consumed.load(Ordering::Acquire)) {
+            return BufferAcquireOutcome::Stalled;
+        }
+        let step = deadline
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
+        let Ok((next_guard, _)) = pool.available.wait_timeout(guard, step) else {
+            return BufferAcquireOutcome::ClosedOrShutdown;
+        };
         drop(next_guard);
     }
 }
 
-struct DownloadByteStream(tokio::sync::mpsc::Receiver<Result<Bytes, io::Error>>);
+struct DownloadByteStream {
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, io::Error>>,
+    bytes_consumed: Arc<AtomicU64>,
+    pool: Option<Arc<DownloadBufferPool>>,
+}
+
+impl Drop for DownloadByteStream {
+    fn drop(&mut self) {
+        self.rx.close();
+        if let Some(ref pool) = self.pool {
+            pool.available.notify_all();
+        }
+    }
+}
 
 impl Stream for DownloadByteStream {
     type Item = Result<Bytes, io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx)
+        let poll = self.rx.poll_recv(cx);
+        if let Poll::Ready(Some(Ok(ref bytes))) = poll {
+            self.bytes_consumed
+                .fetch_add(bytes.len() as u64, Ordering::AcqRel);
+        }
+        poll
     }
 }
 
@@ -1174,10 +1612,7 @@ pub fn open_safe_log_file_with_cache(
         st_ctime_nsec: i64::from(stat.st_ctime_nsec),
     };
 
-    let etag_hex = if let Some(cached) = etag_cache.get(&cache_key) {
-        cached
-    } else {
-        etag_cache.misses.fetch_add(1, Ordering::Relaxed);
+    let etag_hex = etag_cache.get_or_compute(cache_key, || {
         // Compute strong SHA-256 ETag matching OpenAPI `^"[0-9a-f]{64}"$` while evicting clean pages,
         // verifying post-read `fstat` so concurrently truncated/rotated logs never mismatch ETag vs size.
         let computed = sha256_fd(&file, size)?;
@@ -1197,9 +1632,8 @@ pub fn open_safe_log_file_with_cache(
                 "diagnostic log file changed concurrently during read; retry",
             ));
         }
-        etag_cache.insert(cache_key, computed.clone());
-        computed
-    };
+        Ok(computed)
+    })?;
 
     let etag = format!("\"{etag_hex}\"");
     let media_type = infer_log_media_type(relative_name);
@@ -1207,6 +1641,32 @@ pub fn open_safe_log_file_with_cache(
 
     Ok(OpenRepresentation::from_file(media_type, etag, file, size)
         .with_content_disposition(format!("attachment; filename=\"{safe_filename}\"")))
+}
+
+struct GlobalSlabGuard<'a> {
+    pool: &'a GlobalDownloadSlabPool,
+    buf: Option<Vec<MaybeUninit<u8>>>,
+}
+
+impl<'a> GlobalSlabGuard<'a> {
+    fn checkout(pool: &'a GlobalDownloadSlabPool, min_cap: usize) -> Self {
+        Self {
+            pool,
+            buf: Some(pool.checkout(min_cap)),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [MaybeUninit<u8>] {
+        self.buf.as_deref_mut().unwrap_or(&mut [])
+    }
+}
+
+impl Drop for GlobalSlabGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            self.pool.checkin_batch(vec![buf]);
+        }
+    }
 }
 
 fn sha256_fd(file: &File, size: u64) -> ApiResult<String> {
@@ -1217,19 +1677,24 @@ fn sha256_fd(file: &File, size: u64) -> ApiResult<String> {
     let mut hasher = Sha256::new();
     let mut offset: u64 = 0;
     let mut evicted_until: u64 = 0;
-    let mut buf = vec![0_u8; DEFAULT_IO_BUFFER_BYTES];
+    // API-07: Reuse pre-sized uninitialized 256 KiB slabs from `GlobalDownloadSlabPool`
+    // instead of allocating and zero-initializing a fresh heap `Vec` on every cache miss.
+    let mut slab = GlobalSlabGuard::checkout(global_download_slab_pool(), DOWNLOAD_SLAB_BYTES);
+    let buf = slab.as_mut_slice();
     while offset < size {
         let want = (size - offset).min(buf.len() as u64) as usize;
         let off_t = libc::off_t::try_from(offset)
             .map_err(|_| ApiError::internal("invalid_source_state", "file offset overflow"))?;
-        let n = pread_retry(fd, &mut buf[..want], off_t)
+        let n = pread_uninit_retry(fd, &mut buf[..want], off_t)
             .map_err(|err| ApiError::provider_failure(format!("read log file: {err}")))?;
         if n == 0 {
             return Err(ApiError::storage_unavailable(
                 "diagnostic log file was truncated during read; retry",
             ));
         }
-        hasher.update(&buf[..n]);
+        // SAFETY: `pread_uninit_retry` initialized `buf[..n]` on `Ok(n)`.
+        let initialized = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+        hasher.update(initialized);
         offset = offset.saturating_add(n as u64);
         let reached_eof = offset >= size;
         if let Some((adv_off, adv_len, next_evicted)) =
@@ -1603,5 +2068,249 @@ mod tests {
             idle_after_second <= GLOBAL_DOWNLOAD_SLAB_POOL_CAPACITY,
             "global slab pool must stay bounded <= {GLOBAL_DOWNLOAD_SLAB_POOL_CAPACITY}"
         );
+    }
+
+    #[tokio::test]
+    async fn api01_stream_download_aborts_on_stalled_consumer_and_releases_permits() {
+        use crate::middleware::TaskTracker;
+        use futures_util::StreamExt;
+        use std::sync::atomic::AtomicBool;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "miro-ego-api01-stall-{}-{unique}.bin",
+            std::process::id()
+        ));
+        // 10 chunks of 256 KiB (>= DEFAULT_IO_BUFFER_BYTES) so channel + pool fill when consumer stalls.
+        let chunk_bytes = 256 * 1024;
+        let total_len = chunk_bytes * 10;
+        std::fs::write(&path, vec![0xab_u8; total_len]).unwrap();
+        let file = Arc::new(File::open(&path).unwrap());
+
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+        let tracker = TaskTracker::new();
+        let lease_dropped = Arc::new(AtomicBool::new(false));
+        struct FlagGuard(Arc<AtomicBool>);
+        impl Drop for FlagGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let body = stream_download_body_with_options(
+            DownloadSource::File(file),
+            0,
+            total_len as u64,
+            chunk_bytes,
+            permit,
+            None,
+            DownloadStreamOptions {
+                lease_guard: Some(Arc::new(FlagGuard(Arc::clone(&lease_dropped)))),
+                range_reaches_file_eof: true,
+                shutdown_rx: None,
+                capture_active_rx: None,
+                task_guard: Some(tracker.track()),
+                stall_timeout: Duration::from_millis(80),
+                min_bytes_per_sec: 16 * 1024,
+            },
+        );
+        let mut stream = body.into_data_stream();
+        let first = stream.next().await.expect("first chunk").unwrap();
+        assert_eq!(first.len(), chunk_bytes);
+
+        // Stall consumer well beyond stall_timeout without draining channel: producer MUST abort
+        // and release permit, TaskGuard, and lease_guard instead of pinning forever.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert!(
+            tracker.drain(Duration::from_secs(2)).await,
+            "stalled download reader must exit and drop TaskGuard"
+        );
+        assert!(
+            lease_dropped.load(Ordering::SeqCst),
+            "stalled download must release VolumeHandleLease guard"
+        );
+        assert_eq!(
+            sem.available_permits(),
+            1,
+            "stalled download must release download permit"
+        );
+        drop(stream);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn api03_and_api09_stream_download_aborts_on_shutdown_and_capture_active() {
+        use crate::middleware::TaskTracker;
+        use futures_util::StreamExt;
+        use std::sync::atomic::AtomicBool;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "miro-ego-api0309-abort-{}-{unique}.bin",
+            std::process::id()
+        ));
+        let chunk_bytes = 64 * 1024;
+        let total_len = chunk_bytes * 16;
+        std::fs::write(&path, vec![0xcd_u8; total_len]).unwrap();
+
+        struct DropCounter(Arc<AtomicBool>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // 1. API-03: shutdown_rx immediately terminates download and drains TaskTracker.
+        {
+            let file = Arc::new(File::open(&path).unwrap());
+            let sem = Arc::new(Semaphore::new(1));
+            let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+            let tracker = TaskTracker::new();
+            let (sd_tx, sd_rx) = watch::channel(false);
+            let lease_dropped = Arc::new(AtomicBool::new(false));
+            let body = stream_download_body_with_options(
+                DownloadSource::File(file),
+                0,
+                total_len as u64,
+                chunk_bytes,
+                permit,
+                None,
+                DownloadStreamOptions {
+                    lease_guard: Some(Arc::new(DropCounter(Arc::clone(&lease_dropped)))),
+                    range_reaches_file_eof: true,
+                    shutdown_rx: Some(sd_rx),
+                    capture_active_rx: None,
+                    task_guard: Some(tracker.track()),
+                    stall_timeout: Duration::from_secs(5),
+                    min_bytes_per_sec: 16 * 1024,
+                },
+            );
+            let mut stream = body.into_data_stream();
+            let _ = stream.next().await.unwrap().unwrap();
+            let _ = sd_tx.send(true);
+            assert!(tracker.drain(Duration::from_secs(2)).await);
+            assert!(lease_dropped.load(Ordering::SeqCst));
+            assert_eq!(sem.available_permits(), 1);
+        }
+
+        // 2. API-09: capture_active_rx aborts active artifact download cleanly.
+        {
+            let file = Arc::new(File::open(&path).unwrap());
+            let sem = Arc::new(Semaphore::new(1));
+            let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+            let tracker = TaskTracker::new();
+            let (cap_tx, cap_rx) = watch::channel(false);
+            let lease_dropped = Arc::new(AtomicBool::new(false));
+            let body = stream_download_body_with_options(
+                DownloadSource::File(file),
+                0,
+                total_len as u64,
+                chunk_bytes,
+                permit,
+                None,
+                DownloadStreamOptions {
+                    lease_guard: Some(Arc::new(DropCounter(Arc::clone(&lease_dropped)))),
+                    range_reaches_file_eof: true,
+                    shutdown_rx: None,
+                    capture_active_rx: Some(cap_rx),
+                    task_guard: Some(tracker.track()),
+                    stall_timeout: Duration::from_secs(5),
+                    min_bytes_per_sec: 16 * 1024,
+                },
+            );
+            let mut stream = body.into_data_stream();
+            let _ = stream.next().await.unwrap().unwrap();
+            let _ = cap_tx.send(true);
+            let mut received = chunk_bytes;
+            let mut saw_err = false;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(chunk) => received += chunk.len(),
+                    Err(_) => {
+                        saw_err = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                saw_err || received < total_len,
+                "capture_active signal must abort download before transferring all {total_len} bytes"
+            );
+            assert!(tracker.drain(Duration::from_secs(2)).await);
+            assert!(lease_dropped.load(Ordering::SeqCst));
+            assert_eq!(sem.available_permits(), 1);
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn api07_log_etag_cache_coalesces_concurrent_misses_and_reuses_slab_pool() {
+        use std::sync::Barrier;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-api07-coalesce-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("big.log");
+        let content: Vec<u8> = (0..(1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&log_path, &content).unwrap();
+
+        let (hits_before, allocs_before, _) = global_download_slab_pool().stats();
+        let cache = Arc::new(LogEtagCache::new(16));
+        let barrier = Arc::new(Barrier::new(6));
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let dir_c = dir.clone();
+            let cache_c = Arc::clone(&cache);
+            let bar_c = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar_c.wait();
+                open_safe_log_file_with_cache(&dir_c, "big.log", &cache_c)
+                    .unwrap()
+                    .etag
+            }));
+        }
+        let etags: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for e in &etags[1..] {
+            assert_eq!(e, &etags[0]);
+        }
+        assert_eq!(
+            cache.misses(),
+            1,
+            "6 concurrent cache misses on identical log inode must run exactly 1 SHA-256 hash"
+        );
+        assert_eq!(cache.coalesced() + cache.hits(), 5);
+        let (hits_after, allocs_after, _) = global_download_slab_pool().stats();
+        assert!(
+            hits_after + allocs_after > hits_before + allocs_before,
+            "sha256_fd must check out its 256 KiB slab from GlobalDownloadSlabPool"
+        );
+
+        // Deterministically verify GlobalSlabGuard returns and reuses its 256 KiB slab
+        // without racing against parallel download tests using the process-global pool.
+        let local_pool = GlobalDownloadSlabPool::new(2, DOWNLOAD_SLAB_BYTES);
+        {
+            let _guard = GlobalSlabGuard::checkout(&local_pool, DOWNLOAD_SLAB_BYTES);
+        }
+        assert_eq!(local_pool.stats(), (0, 1, 1));
+        {
+            let _guard = GlobalSlabGuard::checkout(&local_pool, DOWNLOAD_SLAB_BYTES);
+        }
+        assert_eq!(local_pool.stats(), (1, 1, 1));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

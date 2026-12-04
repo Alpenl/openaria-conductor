@@ -122,6 +122,14 @@ struct StoredCredential {
     expires_at: Instant,
 }
 
+impl Drop for StoredCredential {
+    fn drop(&mut self) {
+        if let Some(ref mut secret) = self.passphrase {
+            crate::zeroize_string(secret);
+        }
+    }
+}
+
 /// In-memory ephemeral single-use credential vault (passphrases never hit disk).
 pub struct EphemeralCredentialStore {
     ttl: Duration,
@@ -579,6 +587,7 @@ impl AuthoritativeNetworkController {
         state: NetworkStateStore,
         mut config: ControllerConfig,
     ) -> NetworkResult<Self> {
+        backend.validate_interfaces()?;
         let default_psk_path = state
             .path()
             .parent()
@@ -707,7 +716,12 @@ impl AuthoritativeNetworkController {
                     if let (Some(lkg_profile), Some(wifi)) =
                         (&full.lkg_wifi_profile, &full.desired.wifi_client)
                     {
-                        if self.core.backend.profile_path(lkg_profile).is_file() {
+                        if self
+                            .core
+                            .backend
+                            .profile_path(lkg_profile)
+                            .is_ok_and(|p| p.is_file())
+                        {
                             let spec = ProfileSpec::WifiClient {
                                 ssid: wifi.ssid.clone(),
                                 security: wifi.security,
@@ -802,7 +816,12 @@ impl AuthoritativeNetworkController {
     ) -> NetworkResult<()> {
         if full.verified || !latest_unhealthy {
             if let Some(lkg_eth) = &full.lkg_ethernet_profile {
-                if self.core.backend.profile_path(lkg_eth).is_file() {
+                if self
+                    .core
+                    .backend
+                    .profile_path(lkg_eth)
+                    .is_ok_and(|p| p.is_file())
+                {
                     let already_healthy = self
                         .core
                         .backend
@@ -951,20 +970,21 @@ impl AuthoritativeNetworkController {
     /// NetworkManager profile directory metadata) with a 15s safety TTL, eliminating 1 Hz `nmcli`
     /// forks while invalidating immediately on any link, IP, route, profile, or transaction change.
     pub fn controller_status(&self) -> NetworkResult<ControllerStatus> {
-        let full = self.core.state.full_state()?;
+        // DEP-08: Read `StateSnapshot` + `rescue_ssid` without cloning `receipts`.
+        let (snap, state_rescue_ssid) = self.core.state.status_snapshot()?;
         let rescue_ssid = self
             .core
             .rescue_info
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|i| i.ssid.clone()))
-            .or_else(|| full.rescue_ssid.clone())
+            .or(state_rescue_ssid)
             .or_else(|| {
                 derive_rescue_identity(&self.core.config.device_id)
                     .ok()
                     .map(|(ssid, _)| ssid)
             });
-        let can_use_cache = full.transaction.current.is_none();
+        let can_use_cache = snap.transaction.current.is_none();
         let probe_cache = |live_fp: &Option<KernelNetworkFingerprint>, now_ts: Instant| {
             self.core
                 .observed_cache
@@ -975,7 +995,7 @@ impl AuthoritativeNetworkController {
                         .entry
                         .as_ref()
                         .filter(|c| {
-                            if c.source_revision != full.source_revision
+                            if c.source_revision != snap.source_revision
                                 || c.rescue_ssid != rescue_ssid
                             {
                                 return false;
@@ -1081,7 +1101,7 @@ impl AuthoritativeNetworkController {
                                     (true, Some(fp)) => {
                                         guard.entry = Some(CachedObservedStatus {
                                             observed_at: Instant::now(),
-                                            source_revision: full.source_revision,
+                                            source_revision: snap.source_revision,
                                             rescue_ssid: rescue_ssid.clone(),
                                             fingerprint: fp,
                                             steady,
@@ -1101,14 +1121,14 @@ impl AuthoritativeNetworkController {
         };
         Ok(ControllerStatus {
             schema: NETWORK_CONTROLLER_STATUS_SCHEMA.to_owned(),
-            authority_epoch: full.authority_epoch,
-            source_revision: full.source_revision,
-            saved: full.saved,
-            verified: full.verified,
-            desired: full.desired,
+            authority_epoch: snap.authority_epoch,
+            source_revision: snap.source_revision,
+            saved: snap.saved,
+            verified: snap.verified,
+            desired: snap.desired,
             rescue_ssid,
             observed,
-            transaction: full.transaction,
+            transaction: snap.transaction,
             capability: MutationCapability::enabled_default(),
         })
     }
@@ -1244,7 +1264,12 @@ impl AuthoritativeNetworkController {
                 "reason": "missing_lkg_profile",
             }));
         };
-        if !self.core.backend.profile_path(lkg_profile).is_file() {
+        if !self
+            .core
+            .backend
+            .profile_path(lkg_profile)
+            .is_ok_and(|p| p.is_file())
+        {
             return Ok(serde_json::json!({
                 "action": "skipped",
                 "reason": "missing_lkg_profile",
@@ -1577,7 +1602,7 @@ impl AuthoritativeNetworkController {
                 ),
             });
         }
-        let retained_profile_path = self.core.backend.profile_path(&retained.profile_name);
+        let retained_profile_path = self.core.backend.profile_path(&retained.profile_name)?;
         let profile_valid = std::fs::symlink_metadata(&retained_profile_path)
             .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file());
         if !profile_valid {
@@ -1819,15 +1844,20 @@ impl ControllerCore {
         else {
             return false;
         };
-        wlan.connected
-            && (wlan
-                .connection
-                .as_deref()
-                .is_some_and(|c| c.contains("hotspot"))
-                || wlan
-                    .ipv4_addresses
-                    .iter()
-                    .any(|a| a == DEFAULT_HOTSPOT_IPV4_CIDR))
+        if !wlan.connected {
+            return false;
+        }
+        let rescue_profile = self
+            .rescue_info
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|i| i.profile_name.clone()))
+            .or_else(|| self.state.rescue_profile().ok().flatten());
+        // DEP-09: Match only exact `rescue_profile`, managed hotspot prefix, or verified keyfile
+        // `[wifi] mode=ap` — never arbitrary `"hotspot"` substrings or IP `10.42.0.1/24`.
+        wlan.connection.as_deref().is_some_and(|conn| {
+            rescue_profile.as_deref() == Some(conn) || self.backend.is_wlan_ap_mode(Some(conn))
+        })
     }
 
     fn execute_rescue_reconnect_locked(
@@ -1983,12 +2013,7 @@ impl ControllerCore {
     }
 
     fn cleanup_managed_ethernet_if_leaving(&self) -> NetworkResult<()> {
-        let had_lkg_eth = self
-            .state
-            .full_state()
-            .ok()
-            .and_then(|s| s.lkg_ethernet_profile)
-            .is_some();
+        let had_lkg_eth = self.state.lkg_ethernet_profile().ok().flatten().is_some();
         let active_managed_eth = self
             .backend
             .inspect_device_link_only(self.backend.ethernet_interface())
@@ -2086,7 +2111,7 @@ impl ControllerCore {
                 }
             }
         };
-        let path = self.backend.profile_path(&info.profile_name);
+        let path = self.backend.profile_path(&info.profile_name)?;
         let meta = std::fs::symlink_metadata(&path).map_err(|err| NetworkError::Backend {
             message: format!(
                 "rescue_ap_unavailable: rescue profile {} missing: {err}",
@@ -2232,12 +2257,7 @@ impl ControllerCore {
                     let _ = self
                         .backend
                         .disconnect_device(self.backend.wifi_interface());
-                    if let Some(existing_wifi) = self
-                        .state
-                        .full_state()
-                        .ok()
-                        .and_then(|s| s.lkg_wifi_profile)
-                    {
+                    if let Some(existing_wifi) = self.state.lkg_wifi_profile().ok().flatten() {
                         keep.insert(existing_wifi);
                     }
                     self.state
@@ -2300,11 +2320,11 @@ impl ControllerCore {
 
         let rescued = self.activate_rescue_hotspot_locked().is_ok();
         let mut keep = HashSet::new();
-        if let Ok(full) = self.state.full_state() {
-            if let Some(lkg_wifi) = full.lkg_wifi_profile {
+        if let Ok((lkg_wifi, lkg_eth)) = self.state.lkg_profiles() {
+            if let Some(lkg_wifi) = lkg_wifi {
                 keep.insert(lkg_wifi);
             }
-            if let Some(lkg_eth) = full.lkg_ethernet_profile {
+            if let Some(lkg_eth) = lkg_eth {
                 keep.insert(lkg_eth);
             }
         }
@@ -2648,7 +2668,7 @@ impl NetworkController for AuthoritativeNetworkController {
         validate_wifi_ssid(ssid)?;
         let _lock = self.core.acquire_op_lock()?;
         let profile_name = managed_profile_name("hotspot", ssid);
-        let existing_path = self.core.backend.profile_path(&profile_name);
+        let existing_path = self.core.backend.profile_path(&profile_name)?;
         let psk = self.core.backend.load_or_generate_rescue_psk()?;
         let spec = ProfileSpec::Hotspot {
             ssid: ssid.to_owned(),
@@ -3482,7 +3502,8 @@ mod tests {
             .unwrap()
             .lkg_wifi_profile
             .unwrap();
-        let wifi_keyfile = fs::read_to_string(ctrl.backend().profile_path(&lkg_wifi_prof)).unwrap();
+        let wifi_keyfile =
+            fs::read_to_string(ctrl.backend().profile_path(&lkg_wifi_prof).unwrap()).unwrap();
         assert!(
             wifi_keyfile.contains("autoconnect=true"),
             "verified WifiClient profile must be promoted to autoconnect=true"
@@ -3492,12 +3513,13 @@ mod tests {
                 c == &[
                     "connection".to_owned(),
                     "modify".to_owned(),
+                    "id".to_owned(),
                     lkg_wifi_prof.clone(),
                     "connection.autoconnect".to_owned(),
                     "yes".to_owned(),
                 ]
             }),
-            "verified WifiClient commit must run nmcli connection modify <profile> connection.autoconnect yes"
+            "verified WifiClient commit must run nmcli connection modify id <profile> connection.autoconnect yes"
         );
 
         drop(ctrl);
@@ -3667,7 +3689,8 @@ mod tests {
             .retained_candidate
             .unwrap()
             .profile_name;
-        let staged_txt = fs::read_to_string(ctrl.backend().profile_path(&retained_prof)).unwrap();
+        let staged_txt =
+            fs::read_to_string(ctrl.backend().profile_path(&retained_prof).unwrap()).unwrap();
         assert!(
             staged_txt.contains("autoconnect=false"),
             "unverified Ethernet candidate must remain autoconnect=false"
@@ -3683,7 +3706,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(retried.final_status, TransactionStatus::Committed);
-        let promoted_txt = fs::read_to_string(ctrl.backend().profile_path(&retained_prof)).unwrap();
+        let promoted_txt =
+            fs::read_to_string(ctrl.backend().profile_path(&retained_prof).unwrap()).unwrap();
         assert!(
             promoted_txt.contains("autoconnect=true"),
             "verified Ethernet LKG profile must be promoted to autoconnect=true"
@@ -4784,7 +4808,10 @@ mod tests {
         );
 
         // Deleting the retained profile file makes retry fail cleanly even with matching tx_id.
-        let prof_path = ctrl.backend().profile_path(&retained_before.profile_name);
+        let prof_path = ctrl
+            .backend()
+            .profile_path(&retained_before.profile_name)
+            .unwrap();
         let saved_profile_bytes = fs::read(&prof_path).unwrap();
         fs::remove_file(&prof_path).unwrap();
         let missing_err = ctrl
@@ -5194,6 +5221,141 @@ mod tests {
         }
         ctrl.wait_for_idle(Duration::from_secs(5)).unwrap();
         assert_eq!(ctrl.watchdog_mode().unwrap(), WatchdogMode::WifiClient);
+
+        drop(ctrl);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v34_dep09_dep11_watchdog_does_not_defer_on_client_10_42_or_hotspot_name_and_zeroizes_creds()
+    {
+        // DEP-09: A verified Wi-Fi client connected to a tether assigning `10.42.0.1/24` (or a
+        // client profile named `"Lab-hotspot"`) MUST NOT trigger `is_rescue_hotspot_active_on_wlan`
+        // or force `watchdog_mode()` to `Defer`!
+        struct TetherClientRunner;
+        impl CommandRunner for TetherClientRunner {
+            fn run(
+                &self,
+                _program: &str,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                let stdout = if args.contains(&"show") && args.contains(&"wlan0") {
+                    concat!(
+                        "GENERAL.STATE:100 (connected)\n",
+                        "GENERAL.CONNECTION:Lab-hotspot\n",
+                        "IP4.ADDRESS[1]:10.42.0.1/24\n",
+                        "IP4.ROUTE[1]:dst = 0.0.0.0/0, nh = 10.42.0.254, mt = 600\n",
+                    )
+                    .to_owned()
+                } else if args.contains(&"show") && !args.contains(&"eth0") {
+                    concat!(
+                        "GENERAL.DEVICE:wlan0\n",
+                        "GENERAL.TYPE:wifi\n",
+                        "GENERAL.STATE:100 (connected)\n",
+                        "GENERAL.CONNECTION:Lab-hotspot\n",
+                        "IP4.ADDRESS[1]:10.42.0.1/24\n",
+                        "IP4.ROUTE[1]:dst = 0.0.0.0/0, nh = 10.42.0.254, mt = 600\n",
+                    )
+                    .to_owned()
+                } else if args.contains(&"wifi") && args.contains(&"list") {
+                    "yes:PhoneTether:80\n".to_owned()
+                } else {
+                    String::new()
+                };
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout,
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("miro-ego-v34-ctrl-dep09-{}", new_uuid_v4()));
+        fs::create_dir_all(root.join("run")).unwrap();
+        fs::create_dir_all(root.join("profiles")).unwrap();
+        let state_path = root.join("state.json");
+        let state = NetworkStateStore::open_or_init(&state_path).unwrap();
+        let lkg_prof = "miro-ego-wifi-client-112233445566".to_owned();
+        fs::write(
+            root.join("profiles").join(format!("{lkg_prof}.nmconnection")),
+            "[connection]\nid=miro-ego-wifi-client-112233445566\ntype=wifi\nautoconnect=true\n[wifi]\nmode=infrastructure\nssid=PhoneTether\n",
+        )
+        .unwrap();
+        let accepted = state
+            .accept_transaction(
+                TransactionOperation::Apply,
+                DesiredState::wifi_client(
+                    "PhoneTether".to_owned(),
+                    WifiSecurity::Wpa2Personal,
+                    CredentialState::Stored,
+                ),
+                "op-1",
+                "k-dep09",
+                &"c".repeat(64),
+                utc_now_iso8601(),
+                true,
+                None,
+            )
+            .unwrap();
+        state.set_lkg_profile(true, Some(lkg_prof)).unwrap();
+        state
+            .transition(
+                &accepted.receipt.transaction.transaction_id,
+                TransactionUpdate {
+                    status: TransactionStatus::Committed,
+                    stage: TransactionStage::Committed,
+                    updated_at: utc_now_iso8601(),
+                    deadline: None,
+                    recovery_action: RecoveryAction::ReconnectTargetLan,
+                    ap_validated: Some(true),
+                    error: None,
+                    desired: Some(DesiredState::wifi_client(
+                        "PhoneTether".to_owned(),
+                        WifiSecurity::Wpa2Personal,
+                        CredentialState::Stored,
+                    )),
+                    publish_desired: true,
+                    saved: Some(true),
+                    verified: Some(true),
+                    retained_candidate: Some(None),
+                },
+            )
+            .unwrap();
+
+        let backend = NmcliBackend::new(
+            Arc::new(TetherClientRunner),
+            root.join("profiles"),
+            "wlan0",
+            "eth0",
+        );
+        let ctrl = AuthoritativeNetworkController::new(
+            backend,
+            state,
+            ControllerConfig::new("rdk-x5-dep09", root.join("run")),
+        )
+        .unwrap();
+        assert!(
+            !ctrl.core.is_rescue_hotspot_active_on_wlan(),
+            "DEP-09: client profile 'Lab-hotspot' with 10.42.0.1/24 must NOT be treated as rescue AP"
+        );
+        assert_eq!(
+            ctrl.watchdog_mode().unwrap(),
+            WatchdogMode::WifiClient,
+            "DEP-09: watchdog_mode() must remain WifiClient, not Defer"
+        );
+
+        // DEP-11: EphemeralCredentialStore clear/drop zeroizes stored passphrases cleanly.
+        let store = EphemeralCredentialStore::new(60);
+        let receipt = store
+            .issue_for_principal("op-1", "my-ephemeral-secret-99")
+            .unwrap();
+        store.clear();
+        assert!(
+            store
+                .consume_for_principal("op-1", &receipt.credential_ref)
+                .is_err()
+        );
 
         drop(ctrl);
         fs::remove_dir_all(root).unwrap();

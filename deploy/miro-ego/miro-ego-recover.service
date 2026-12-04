@@ -30,9 +30,13 @@ ReadOnlyPaths=/proc/sys -/proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
 # Keep RestrictSUIDSGID unset: ReleaseManager::ensure_layout() and systemd-tmpfiles apply
 # setgid mode 02750 on /run/miro-ego (dir SGID fails with EPERM under RestrictSUIDSGID=yes).
 LockPersonality=yes
+SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FSETID
 AmbientCapabilities=

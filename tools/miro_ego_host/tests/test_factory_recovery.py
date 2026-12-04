@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -785,16 +786,21 @@ class FactoryRecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "MD5 alone"):
                 prepare_image.prepare(root)
             with (
+                patch.object(prepare_image, "ARCHIVE_BYTES", len(compressed)),
                 patch.object(prepare_image, "MD5", hashlib.md5(compressed).hexdigest()),
                 self.assertRaisesRegex(RuntimeError, "MD5 alone"),
             ):
                 prepare_image.prepare(root)
             with (
+                patch.object(prepare_image, "ARCHIVE_BYTES", len(compressed)),
                 patch.object(prepare_image, "MD5", hashlib.md5(compressed).hexdigest()),
                 self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"),
             ):
                 prepare_image.prepare(root, expected_sha256="0" * 64)
-            with patch.object(prepare_image, "MD5", hashlib.md5(compressed).hexdigest()):
+            with (
+                patch.object(prepare_image, "ARCHIVE_BYTES", len(compressed)),
+                patch.object(prepare_image, "MD5", hashlib.md5(compressed).hexdigest()),
+            ):
                 prepare_image.prepare(root, expected_sha256=compressed_sha256)
             manifest = json.loads((root / "image.json").read_bytes())
             self.assertEqual(manifest["sha256"], hashlib.sha256(raw).hexdigest())
@@ -804,7 +810,10 @@ class FactoryRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / prepare_image.NAME).write_bytes(compressed)
-            with patch.object(prepare_image, "MD5", hashlib.md5(compressed).hexdigest()):
+            with (
+                patch.object(prepare_image, "ARCHIVE_BYTES", len(compressed)),
+                patch.object(prepare_image, "MD5", hashlib.md5(compressed).hexdigest()),
+            ):
                 prepare_image.prepare(root, allow_legacy_md5=True)
             self.assertTrue((root / "image.json").is_file())
 
@@ -1044,14 +1053,27 @@ class FactoryRecoveryTests(unittest.TestCase):
         self.assertIn("Requires=miro-ego-deploy.socket", deploy_svc)
         self.assertIn("Wants=miro-ego-recover.service", deploy_svc)
         self.assertNotIn("Requires=miro-ego-recover.service", deploy_svc)
+        self.assertIn("TimeoutStopSec=210s", deploy_svc)
 
         main_svc = (deploy_dir / "miro-ego.service").read_text(encoding="utf-8")
-        self.assertIn("LimitCORE=0\nLimitRTPRIO=20\n", main_svc)
+        self.assertIn("LimitCORE=0\nLimitRTPRIO=20\nLimitRTTIME=500000\n", main_svc)
         self.assertIn("\nCapabilityBoundingSet=\n", main_svc)
-        self.assertIn("TimeoutStopSec=60s", main_svc)
+        self.assertIn("TimeoutStopSec=120s", main_svc)
         self.assertIn("ProtectSystem=full", main_svc)
+        self.assertNotIn("\nReadOnlyPaths=/sys\n", main_svc)
+        self.assertIn(
+            "ReadOnlyPaths=-/sys/kernel -/sys/module -/sys/firmware -/sys/power "
+            "-/sys/fs -/sys/bus -/sys/block -/sys/hypervisor",
+            main_svc,
+        )
         self.assertIn("ReadOnlyPaths=/var", main_svc)
         self.assertIn("ReadWritePaths=/run/miro-ego", main_svc)
+        self.assertIn("RestrictNamespaces=yes", main_svc)
+        self.assertIn("SystemCallArchitectures=native", main_svc)
+        self.assertIn(
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK",
+            main_svc,
+        )
         self.assertIn("After=data.mount ", main_svc)
         self.assertNotIn("Requires=data.mount", main_svc)
         self.assertNotIn("\nProtectSystem=strict", main_svc)
@@ -1060,6 +1082,10 @@ class FactoryRecoveryTests(unittest.TestCase):
         btn_svc = (deploy_dir / "miro-ego-button.service").read_text(encoding="utf-8")
         self.assertIn("TimeoutStopSec=30s", btn_svc)
         self.assertIn("CapabilityBoundingSet=CAP_DAC_READ_SEARCH", btn_svc)
+        self.assertIn("ReadOnlyPaths=/sys", btn_svc)
+        self.assertNotIn("ReadWritePaths=-/sys/class/leds", btn_svc)
+        self.assertIn("DevicePolicy=closed", btn_svc)
+        self.assertIn("DeviceAllow=char-gpiochip rw", btn_svc)
 
         tmpfiles = (deploy_dir / "miro-ego.tmpfiles").read_text(encoding="utf-8")
         self.assertIn("d /run/miro-ego 2750 root miro-ego -", tmpfiles)
@@ -1174,8 +1200,15 @@ class FactoryRecoveryTests(unittest.TestCase):
         wd_svc = (deploy_dir / "miro-ego-wifi-watchdog.service").read_text(encoding="utf-8")
         self.assertIn("After=data.mount ", wd_svc)
         self.assertIn("ProtectSystem=full", wd_svc)
-        self.assertIn("ReadOnlyPaths=/var", wd_svc)
+        self.assertIn("ReadOnlyPaths=/opt /var", wd_svc)
         self.assertIn("ReadWritePaths=/run/miro-ego", wd_svc)
+        self.assertIn("PrivateDevices=yes", wd_svc)
+        self.assertIn("ProtectClock=yes", wd_svc)
+        self.assertIn("ProtectKernelLogs=yes", wd_svc)
+        self.assertIn("ProtectHostname=yes", wd_svc)
+        self.assertIn("RestrictNamespaces=yes", wd_svc)
+        self.assertIn("SystemCallArchitectures=native", wd_svc)
+        self.assertIn("\nAmbientCapabilities=\n", wd_svc)
         self.assertNotIn("\nProtectSystem=strict", wd_svc)
         self.assertNotIn("\nReadWritePaths=-/data", wd_svc)
 
@@ -1653,7 +1686,8 @@ exit 0
 
         btn_svc = (deploy_dir / "miro-ego-button.service").read_text(encoding="utf-8")
         self.assertIn("ProtectSystem=strict", btn_svc)
-        self.assertIn("ReadWritePaths=-/sys/class/leds", btn_svc)
+        self.assertIn("ReadOnlyPaths=/sys", btn_svc)
+        self.assertNotIn("ReadWritePaths=-/sys/class/leds", btn_svc)
 
         data_vol_svc = (deploy_dir / "miro-ego-data-volume.service").read_text(encoding="utf-8")
         for line in (
@@ -2436,45 +2470,180 @@ exit 0
             self.assertEqual(dl_manifest["sha256"], raw_sha)
             self.assertEqual(dl_manifest["archive_sha256"], comp_sha)
 
-        # 2. Single-pass extraction succeeds under pure-Python lzma fallback AND cleans up on error.
+        # 2. Pre-extract authentication works under pure-Python lzma fallback on a single fd open.
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             archive = root / prepare_image.NAME
             archive.write_bytes(compressed)
             open_counts = [0]
-            orig_path_open = Path.open
+            orig_os_open = os.open
 
-            def counting_open(self_p: Path, *a: object, **kw: object):
-                if self_p == archive:
+            def counting_os_open(path: object, *a: object, **kw: object):
+                if Path(str(path)) == archive:
                     open_counts[0] += 1
-                return orig_path_open(self_p, *a, **kw)  # type: ignore[arg-type]
+                return orig_os_open(path, *a, **kw)  # type: ignore[arg-type]
 
             with (
+                patch.object(prepare_image, "ARCHIVE_BYTES", len(compressed)),
                 patch.object(prepare_image, "MD5", comp_md5),
                 patch.object(prepare_image.shutil, "which", return_value=None),
-                patch.object(Path, "open", counting_open),
+                patch.object(prepare_image.os, "open", side_effect=counting_os_open),
             ):
                 prepare_image.prepare(root, expected_sha256=comp_sha)
 
-            # Archive was read strictly ONCE (single-pass MD5 + SHA-256 + decompression).
+            # Archive was opened strictly ONCE (verify + rewind + extract on same pinned fd).
             self.assertEqual(open_counts[0], 1)
             manifest = json.loads((root / "image.json").read_bytes())
             self.assertEqual(manifest["sha256"], raw_sha)
             self.assertEqual(manifest["archive_sha256"], comp_sha)
 
-        # 3. Mismatched archive SHA-256 unlinks .partial output cleanly.
+        # 3. REL-04: Mismatched archive size or SHA-256 aborts BEFORE spawning xz/lzma!
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / prepare_image.NAME).write_bytes(compressed)
             with (
+                patch.object(prepare_image, "ARCHIVE_BYTES", len(compressed) + 1),
                 patch.object(prepare_image, "MD5", comp_md5),
-                patch.object(prepare_image.shutil, "which", return_value=None),
+                patch.object(prepare_image.subprocess, "Popen") as popen_mock,
+                patch.object(prepare_image.lzma, "open") as lzma_mock,
+                self.assertRaisesRegex(RuntimeError, "size mismatch"),
+            ):
+                prepare_image.prepare(root, expected_sha256=comp_sha)
+            popen_mock.assert_not_called()
+            lzma_mock.assert_not_called()
+
+            with (
+                patch.object(prepare_image, "ARCHIVE_BYTES", len(compressed)),
+                patch.object(prepare_image, "MD5", comp_md5),
+                patch.object(prepare_image.subprocess, "Popen") as popen_mock,
+                patch.object(prepare_image.lzma, "open") as lzma_mock,
                 self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"),
             ):
                 prepare_image.prepare(root, expected_sha256="f" * 64)
+            popen_mock.assert_not_called()
+            lzma_mock.assert_not_called()
             img_name = prepare_image.NAME.removesuffix(".xz")
             self.assertFalse((root / img_name).exists())
             self.assertFalse((root / (img_name + ".partial")).exists())
+
+        # 4. REL-04: Hard decompressed output cap & ENOSPC cleanup without deadlock (xz & lzma).
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive = root / prepare_image.NAME
+            archive.write_bytes(compressed)
+            out_lzma = root / "out-lzma.img"
+            with (
+                patch.object(prepare_image, "ARCHIVE_BYTES", len(compressed)),
+                patch.object(prepare_image, "MD5", comp_md5),
+                patch.object(prepare_image.shutil, "which", return_value=None),
+                self.assertRaisesRegex(RuntimeError, "byte cap"),
+            ):
+                prepare_image._verify_and_extract_archive(
+                    archive, out_lzma, comp_sha, max_output_bytes=1024
+                )
+            self.assertFalse(out_lzma.exists())
+
+            if shutil.which("xz") is not None:
+                out_xz = root / "out-xz.img"
+                with (
+                    patch.object(prepare_image, "ARCHIVE_BYTES", len(compressed)),
+                    patch.object(prepare_image, "MD5", comp_md5),
+                    self.assertRaisesRegex(RuntimeError, "byte cap"),
+                ):
+                    prepare_image._verify_and_extract_archive(
+                        archive, out_xz, comp_sha, max_output_bytes=1024
+                    )
+                self.assertFalse(out_xz.exists())
+
+                # Simulated ENOSPC during write must kill xz cleanly without deadlocking!
+                out_enospc = root / "out-enospc.img"
+
+                class _FullDiskWriter:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_a: object) -> None:
+                        return None
+
+                    def write(self, _data: bytes) -> int:
+                        raise OSError(errno.ENOSPC, "No space left on device")
+
+                orig_path_open = Path.open
+
+                def enospc_open(self_p: Path, *a: object, **kw: object):
+                    if self_p == out_enospc:
+                        return _FullDiskWriter()
+                    return orig_path_open(self_p, *a, **kw)  # type: ignore[arg-type]
+
+                with (
+                    patch.object(prepare_image, "ARCHIVE_BYTES", len(compressed)),
+                    patch.object(prepare_image, "MD5", comp_md5),
+                    patch.object(Path, "open", enospc_open),
+                    self.assertRaises(OSError),
+                ):
+                    prepare_image._verify_and_extract_archive(archive, out_enospc, comp_sha)
+                self.assertFalse(out_enospc.exists())
+
+    def test_rel07_device_idle_guard_blocks_paused_encoding_and_active_recording(self) -> None:
+        # REL-07: require_idle and _probe_live_capture_idle must block paused, encoding,
+        # non-idle device states, and non-null active_recording.
+        for active_phase in ("paused", "encoding", "finalizing", "verifying"):
+            with self.assertRaisesRegex(RuntimeError, "must be idle"):
+                device.require_idle({"phase": active_phase})
+        with self.assertRaisesRegex(RuntimeError, "must be idle"):
+            device.require_idle({"active_recording": {"session_id": "s1"}})
+
+        with tempfile.TemporaryDirectory() as folder:
+            staging = Path(folder) / ".miro-ego" / "staging" / "rec-1.partial"
+            staging.mkdir(parents=True)
+            cfg = {"storage": {"mountpoint": folder}, "listen": {"host": "127.0.0.1", "port": 1}}
+            for state in ("paused", "encoding"):
+                (staging / "recording.json").write_text(
+                    json.dumps({"state": state}), encoding="utf-8"
+                )
+                with self.assertRaisesRegex(RuntimeError, "must be idle"):
+                    device._probe_live_capture_idle(cfg)
+            (staging / "recording.json").write_text(
+                json.dumps({"state": "abandoned"}), encoding="utf-8"
+            )
+
+            class _FakeResp:
+                def __init__(self, payload: dict[str, object]) -> None:
+                    self.status = 200
+                    self._body = json.dumps(payload).encode("utf-8")
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def read(self, _n: int = -1) -> bytes:
+                    return self._body
+
+            for snap in (
+                {"device_state": "paused", "active_recording": None},
+                {"device_state": "encoding", "active_recording": None},
+                {"device_state": "blocked", "active_recording": None},
+                {"device_state": "idle", "active_recording": {"session_id": "s1"}},
+            ):
+                with (
+                    patch.object(
+                        device, "_open_local_probe", return_value=_FakeResp({"snapshot": snap})
+                    ),
+                    self.assertRaisesRegex(RuntimeError, "must be idle"),
+                ):
+                    device._probe_live_capture_idle(cfg)
+
+            # Truly idle with null active_recording succeeds.
+            with patch.object(
+                device,
+                "_open_local_probe",
+                return_value=_FakeResp(
+                    {"snapshot": {"device_state": "idle", "active_recording": None}}
+                ),
+            ):
+                device._probe_live_capture_idle(cfg)
 
 
 if __name__ == "__main__":

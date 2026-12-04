@@ -136,6 +136,12 @@ def hardware() -> str:
     return hashlib.sha256(serial).hexdigest()
 
 
+_ACTIVE_RECORDING_STATES = frozenset(
+    {"starting", "recording", "paused", "stopping", "finalizing", "encoding", "verifying"}
+)
+_ACTIVE_CAPTURE_STATES = _ACTIVE_RECORDING_STATES | frozenset({"deleting"})
+
+
 def require_idle(capture: Any) -> None:
     """Reject configuration backup if capture or safe-swap is currently active."""
     if capture is None:
@@ -143,8 +149,9 @@ def require_idle(capture: Any) -> None:
     if (
         not isinstance(capture, dict)
         or capture.get("active_session")
+        or capture.get("active_recording") is not None
         or capture.get("pending_safe_swap")
-        or capture.get("phase") in {"starting", "recording", "stopping", "deleting"}
+        or capture.get("phase") in _ACTIVE_CAPTURE_STATES
     ):
         raise RuntimeError("Device must be idle without active capture before backup")
 
@@ -199,13 +206,10 @@ def _probe_live_capture_idle(config: dict[str, Any]) -> None:
         for entry in staging_dir.iterdir():
             if entry.name.endswith(".partial") and entry.is_dir() and not entry.is_symlink():
                 rec_state = _read_optional_json(entry / "recording.json")
-                if isinstance(rec_state, dict) and rec_state.get("state") in {
-                    "starting",
-                    "recording",
-                    "stopping",
-                    "finalizing",
-                    "verifying",
-                }:
+                if (
+                    isinstance(rec_state, dict)
+                    and rec_state.get("state") in _ACTIVE_RECORDING_STATES
+                ):
                     raise RuntimeError("Device must be idle without active capture before backup")
 
     listen_cfg = config.get("listen")
@@ -264,13 +268,12 @@ def _probe_live_capture_idle(config: dict[str, Any]) -> None:
                 snap = doc.get("snapshot", doc) if isinstance(doc, dict) else {}
                 if isinstance(snap, dict):
                     dev_state = snap.get("device_state")
-                    if dev_state in {
-                        "recording",
-                        "stopping",
-                        "finalizing",
-                        "verifying",
-                        "deleting",
-                    } or snap.get("pending_safe_swap"):
+                    if (
+                        dev_state in _ACTIVE_CAPTURE_STATES
+                        or dev_state not in ("idle", None)
+                        or snap.get("active_recording") is not None
+                        or snap.get("pending_safe_swap")
+                    ):
                         raise RuntimeError(
                             "Device must be idle without active capture before backup"
                         )

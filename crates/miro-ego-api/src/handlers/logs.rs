@@ -1,13 +1,15 @@
 //! Diagnostic log listing (`GET /api/v1/logs`) and traversal-proof Range streaming (`GET /api/v1/logs/{name}`).
 
 use crate::backend::ListLogsQuery;
-use crate::downloads::{resolve_range_selection, stream_download_body_with_guard};
+use crate::downloads::{
+    DownloadStreamOptions, resolve_range_selection, stream_download_body_with_options,
+};
 use crate::error::ApiError;
 use crate::handlers::{
     DownloadResponseMeta, build_download_response, parse_strict_query, run_with_pinned_permit,
 };
-use crate::middleware::{GatewayState, HeaderExtract, RequestCtx, single_header};
-use crate::range::{is_valid_log_name, is_valid_log_prefix};
+use crate::middleware::{GatewayState, HeaderExtract, PeerIp, RequestCtx, single_header};
+use crate::range::{is_valid_log_name, is_valid_log_prefix, validate_single_range_syntax};
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::header;
@@ -167,20 +169,8 @@ pub async fn get_log_file(
         return *resp;
     }
 
-    let Ok(permit) = Arc::clone(&state.download_semaphore).try_acquire_owned() else {
-        return ctx.error_response(ApiError::download_capacity_exhausted());
-    };
-
-    let backend = Arc::clone(&state.backend);
-    let (permit, representation) = match run_with_pinned_permit(permit, async move {
-        backend.open_log_file(&canonical_name).await
-    })
-    .await
-    {
-        Ok(pair) => pair,
-        Err(err) => return ctx.error_response(err),
-    };
-
+    // API-07: Validate `Range` / `If-Range` header syntax BEFORE acquiring download permits or
+    // opening/hashing the log file so malformed `Range` requests never trigger SHA-256 scans.
     let (range_header, range_is_single) = match single_header(&parts.headers, header::RANGE) {
         HeaderExtract::Missing => (None, true),
         HeaderExtract::Single(v) => (Some(v), true),
@@ -191,6 +181,44 @@ pub async fn get_log_file(
             HeaderExtract::Missing => (None, true),
             HeaderExtract::Single(v) => (Some(v), true),
             HeaderExtract::Multiple => (None, false),
+        };
+    if !range_is_single {
+        return ctx.error_response(
+            ApiError::new(
+                416,
+                "range_not_satisfiable",
+                "multiple Range headers are not supported",
+            )
+            .with_retryable(false)
+            .with_header("Content-Range", "bytes */*"),
+        );
+    }
+    if let Some(raw_range) = range_header
+        && if_range_is_single
+        && if_range_header.is_none()
+        && let Err(reason) = validate_single_range_syntax(raw_range)
+    {
+        return ctx.error_response(
+            ApiError::new(416, "range_not_satisfiable", reason)
+                .with_retryable(false)
+                .with_header("Content-Range", "bytes */*"),
+        );
+    }
+
+    let peer_ip = parts.extensions.get::<PeerIp>().map(|p| p.0);
+    let Some(permit) = state.download_limiter.try_acquire(peer_ip) else {
+        return ctx.error_response(ApiError::download_capacity_exhausted());
+    };
+
+    let backend = Arc::clone(&state.backend);
+    let (permit, representation) =
+        match run_with_pinned_permit(&state.task_tracker, permit, async move {
+            backend.open_log_file(&canonical_name).await
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => return ctx.error_response(err),
         };
 
     let resolved = match resolve_range_selection(
@@ -211,14 +239,22 @@ pub async fn get_log_file(
         .map(|r| r.content_range_header(representation.size));
     let range_reaches_file_eof =
         resolved.offset.saturating_add(resolved.length) >= representation.size;
-    let body = stream_download_body_with_guard(
+    let body = stream_download_body_with_options(
         representation.source,
         resolved.offset,
         resolved.length,
         state.config.download_chunk_bytes,
         permit,
-        representation.lease_guard,
-        range_reaches_file_eof,
+        None,
+        DownloadStreamOptions {
+            lease_guard: representation.lease_guard,
+            range_reaches_file_eof,
+            shutdown_rx: Some(state.subscribe_shutdown()),
+            capture_active_rx: None,
+            task_guard: Some(state.task_tracker.track()),
+            stall_timeout: state.config.download_stall_timeout,
+            min_bytes_per_sec: state.config.download_min_bytes_per_sec,
+        },
     );
 
     build_download_response(

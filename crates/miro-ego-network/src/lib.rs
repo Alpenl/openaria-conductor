@@ -32,7 +32,8 @@ pub use nmcli::{
     NmcliBackend, ObservedDefaultRoute, ObservedInterfaceStatus, ObservedNetworkState, ProfileSpec,
     RESCUE_HOTSPOT_PSK_FILENAME, RescueHotspotInfo, StaticIpv4Config, SystemCommandRunner,
     WifiScanEntry, WifiSecurity, derive_rescue_identity, generate_rescue_hotspot_psk,
-    is_weak_rescue_psk, managed_profile_name, parse_wifi_scan_output,
+    is_managed_hotspot_profile, is_weak_rescue_psk, managed_profile_name, parse_wifi_scan_output,
+    validate_interface_name, validate_managed_profile_name,
 };
 pub use rpc::{
     CONTROL_REQUEST_SCHEMA, CONTROL_RESPONSE_SCHEMA, DEFAULT_CONTROL_SOCKET_PATH,
@@ -71,11 +72,41 @@ pub struct WifiStatus {
     pub signal_dbm: Option<i32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Best-effort volatile zeroization of heap `String` secret bytes before deallocation (`DEP-11`).
+pub(crate) fn zeroize_string(secret: &mut String) {
+    // SAFETY: We overwrite every initialized byte of the underlying Vec<u8> with 0 via
+    // `write_volatile` and immediately clear the Vec, preserving valid UTF-8 (empty string).
+    unsafe {
+        let bytes = secret.as_mut_vec();
+        for b in bytes.iter_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        bytes.clear();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StationCredentials {
     pub ssid: String,
     pub passphrase: String,
     pub country_code: Option<String>,
+}
+
+impl std::fmt::Debug for StationCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StationCredentials")
+            .field("ssid", &self.ssid)
+            .field("passphrase", &"[REDACTED]")
+            .field("country_code", &self.country_code)
+            .finish()
+    }
+}
+
+impl Drop for StationCredentials {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.passphrase);
+    }
 }
 
 /// Privileged network control-plane trait implemented by [`AuthoritativeNetworkController`].

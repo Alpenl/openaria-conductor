@@ -7,6 +7,7 @@
 
 use crate::backend::CommandOutcome;
 use crate::error::{ApiError, ApiResult};
+use crate::middleware::TaskTracker;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -127,6 +128,7 @@ impl Drop for LeaderGuard {
 /// Bounded in-memory idempotency coalescer and replay table shared by gateway command handlers.
 pub struct IdempotencyCoalescer {
     inner: Mutex<CoalescerInner>,
+    task_tracker: Option<Arc<TaskTracker>>,
 }
 
 impl Default for IdempotencyCoalescer {
@@ -151,7 +153,14 @@ impl IdempotencyCoalescer {
                 order: VecDeque::with_capacity(cap.min(64)),
                 in_flight: HashMap::new(),
             }),
+            task_tracker: None,
         }
+    }
+
+    /// Attach a [`TaskTracker`] so detached leader mutation tasks are drained cleanly on shutdown (`API-03`).
+    pub fn with_task_tracker(mut self, tracker: Arc<TaskTracker>) -> Self {
+        self.task_tracker = Some(tracker);
+        self
     }
 
     /// Execute `fut` with in-flight duplicate coalescing and 24-hour completed `2xx` replay caching.
@@ -234,10 +243,13 @@ impl IdempotencyCoalescer {
             BeginStep::Replay(outcome) => Ok(outcome),
             BeginStep::Follower(rx) => await_watch_result(rx, true).await,
             BeginStep::Leader(leader, rx) => {
-                // Run the leader future + `LeaderGuard` in a detached task so a disconnecting
-                // leader HTTP client never aborts in-flight backend / `spawn_blocking` work.
+                // Run the leader future + `LeaderGuard` in a tracked detached task so a
+                // disconnecting leader HTTP client never aborts in-flight backend / `spawn_blocking`
+                // work while graceful daemon shutdown still drains all in-flight mutations (`API-03`).
                 let work = fut();
+                let task_guard = self.task_tracker.as_ref().map(TaskTracker::track);
                 tokio::spawn(async move {
+                    let _task_guard = task_guard;
                     let res = work.await;
                     leader.finish(&res);
                 });

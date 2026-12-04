@@ -33,18 +33,21 @@ pub fn realtime_ns() -> io::Result<u64> {
     clock_ns(libc::CLOCK_REALTIME)
 }
 
-/// Best-effort elevation of the calling thread to Linux `SCHED_FIFO` real-time priority.
+/// Best-effort elevation of the calling thread to Linux `SCHED_FIFO` real-time priority
+/// with `SCHED_RESET_ON_FORK` so child processes automatically revert to `SCHED_OTHER`.
 ///
 /// Clamps `priority` to `1..=20` (matching `LimitRTPRIO=20` in `miro-ego.service`, which permits
 /// unprivileged `SCHED_FIFO` without granting `CAP_SYS_NICE`). Returns `true` if
-/// `pthread_setschedparam` succeeded, or `false` cleanly on `EPERM` or non-Linux targets.
+/// `sched_setscheduler` succeeded, or `false` cleanly on `EPERM` or non-Linux targets.
 #[cfg(target_os = "linux")]
 pub fn try_enable_realtime_priority(priority: i32) -> bool {
     let param = libc::sched_param {
         sched_priority: priority.clamp(1, 20),
     };
-    // SAFETY: `pthread_self()` refers to the calling thread and `param` is valid initialized storage.
-    unsafe { libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) == 0 }
+    // SAFETY: `pid == 0` targets the calling thread on Linux and `param` is valid initialized storage.
+    unsafe {
+        libc::sched_setscheduler(0, libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK, &param) == 0
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -76,6 +79,29 @@ mod tests {
         std::thread::spawn(|| {
             for prio in [-10, 0, 1, 10, 15, 20, 99] {
                 let _enabled: bool = try_enable_realtime_priority(prio);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sto_08_realtime_priority_sets_sched_reset_on_fork_when_permitted() {
+        assert_ne!(
+            libc::SCHED_FIFO | libc::SCHED_RESET_ON_FORK,
+            libc::SCHED_FIFO
+        );
+        std::thread::spawn(|| {
+            let enabled = try_enable_realtime_priority(5);
+            // SAFETY: `pid == 0` queries the calling thread's scheduling policy.
+            let policy = unsafe { libc::sched_getscheduler(0) };
+            assert!(policy >= 0);
+            if enabled {
+                assert_eq!(policy & libc::SCHED_FIFO, libc::SCHED_FIFO);
+                assert_ne!(policy & libc::SCHED_RESET_ON_FORK, 0);
+            } else {
+                assert_eq!(policy, libc::SCHED_OTHER);
             }
         })
         .join()

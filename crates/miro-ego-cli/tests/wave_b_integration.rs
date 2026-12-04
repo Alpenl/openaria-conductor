@@ -1466,6 +1466,7 @@ async fn deploy_serve_rpc_fd0_activation_and_firmware_check_update_rollback_e2e(
     };
     let bin = env!("CARGO_BIN_EXE_miro-ego");
     let init_install = Command::new(bin)
+        .env("MIRO_EGO_ALLOW_DEV_SIGNING_KEY", "1")
         .args([
             "deploy",
             "install",
@@ -1525,6 +1526,7 @@ async fn deploy_serve_rpc_fd0_activation_and_firmware_check_update_rollback_e2e(
 
     let mut rpc_cmd = Command::new(bin);
     rpc_cmd
+        .env("MIRO_EGO_ALLOW_DEV_SIGNING_KEY", "1")
         .args([
             "deploy",
             "serve-rpc",
@@ -3957,12 +3959,30 @@ async fn voice_cues_cover_clock_calibration_start_stop_safeswap_and_failures_wit
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_signed_release() {
     use miro_ego_deploy::{
-        BUNDLE_SCHEMA, BUNDLE_SIGNATURE_FILENAME, BundleFileEntry, BundleManifest, DeployResult,
-        DeployRpcServer, DeployRpcServerConfig, HealthChecker, OtaTransport,
-        RELEASE_MANIFEST_SCHEMA, ReleaseManager, ReleaseManagerPaths, SystemctlRunner,
-        TARGET_PLATFORM, default_release_signing_seed, sign_bundle_manifest_with_seed,
+        BUNDLE_SCHEMA, BUNDLE_SIGNATURE_FILENAME, BundleFileEntry, BundleManifest,
+        DEFAULT_RELEASE_CHANNEL, DeployResult, DeployRpcServer, DeployRpcServerConfig,
+        HealthChecker, OtaTransport, RELEASE_MANIFEST_SCHEMA, ReleaseManager, ReleaseManagerPaths,
+        SystemctlRunner, TARGET_PLATFORM, default_release_public_key, default_release_signing_seed,
+        sign_bundle_manifest_with_seed, sign_remote_release_manifest_with_seed,
     };
     use sha2::{Digest, Sha256};
+
+    // DEP-02 cross-language parity lock: assert exact byte-for-byte signature match with
+    // `scripts/publish_rdk_x5_oss.py::sign_release_manifest_bytes(b"{\"hello\":1}\n", default_signing_seed())`.
+    if miro_ego_deploy::is_using_default_dev_signing_key() {
+        assert_eq!(
+            miro_ego_core::ids::hex_encode(&default_release_public_key()),
+            "5a67b745e95d14e189812200555c986b69dcea2e2c38fe3d13033943a3440653"
+        );
+    }
+    assert_eq!(
+        sign_remote_release_manifest_with_seed(
+            b"{\"hello\":1}\n",
+            DEFAULT_RELEASE_CHANNEL,
+            &default_release_signing_seed(),
+        ),
+        "c600bda269673cf114bc27b9bc9b01e316cc369d7974542b3baf3a743cffbef879f1b48ed709e784baad83e84792fc4efaf568af48613ac08aee37ef94f17109"
+    );
 
     struct NoopSysctl;
     impl SystemctlRunner for NoopSysctl {
@@ -3981,15 +4001,19 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
     }
     struct StaticOtaTransport {
         manifest_bytes: Vec<u8>,
+        sig_bytes: Vec<u8>,
         archive_bytes: Vec<u8>,
     }
     impl OtaTransport for StaticOtaTransport {
         fn fetch_bytes(
             &self,
-            _url: &str,
+            url: &str,
             _max_bytes: usize,
             _timeout: Duration,
         ) -> DeployResult<Vec<u8>> {
+            if url.ends_with(".sig") {
+                return Ok(self.sig_bytes.clone());
+            }
             Ok(self.manifest_bytes.clone())
         }
         fn download_to_file(
@@ -4100,17 +4124,26 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
         }
     }))
     .unwrap();
+    let remote_manifest_sig = sign_remote_release_manifest_with_seed(
+        &remote_manifest,
+        DEFAULT_RELEASE_CHANNEL,
+        &default_release_signing_seed(),
+    );
     let transport: Arc<dyn OtaTransport> = Arc::new(StaticOtaTransport {
         manifest_bytes: remote_manifest,
+        sig_bytes: format!("{remote_manifest_sig}\n").into_bytes(),
         archive_bytes,
     });
 
     let rel_paths = ReleaseManagerPaths::for_system_root(&sys_root);
-    let mgr = Arc::new(ReleaseManager::new(
-        rel_paths.clone(),
-        Arc::new(NoopSysctl),
-        Arc::new(NoopHealth),
-    ));
+    let mgr = Arc::new(
+        ReleaseManager::new(
+            rel_paths.clone(),
+            Arc::new(NoopSysctl),
+            Arc::new(NoopHealth),
+        )
+        .with_enforce_pinned_key_in_customer_profile(false),
+    );
     let deploy_sock = run_dir.join("deploy-control.sock");
     let updates_dir = data_dir.join("updates");
     let rpc_cfg = DeployRpcServerConfig::default()
@@ -4128,6 +4161,7 @@ async fn online_ota_firmware_check_and_update_downloads_verifies_and_installs_si
     opts.run_dir = Some(run_dir);
     opts.ota_manifest_url = Some(manifest_url);
     opts.ota_transport = Some(Arc::clone(&transport));
+    opts.ota_trusted_pubkey = Some(default_release_public_key());
 
     let bound = bind_daemon(opts).await.unwrap();
     let addr = bound.server.local_addr();

@@ -95,6 +95,8 @@ int miro_ego_annexb_to_avcc(int hevc, const uint8_t *in, size_t in_len,
                             miro_ego_video_ps_t *ps, miro_ego_bbuf_t *avcc_out,
                             int *out_is_idr);
 
+int miro_ego_video_ps_is_complete(int hevc, const miro_ego_video_ps_t *ps);
+int miro_ego_video_ps_clone(const miro_ego_video_ps_t *src, miro_ego_video_ps_t *dst);
 void miro_ego_video_ps_free(miro_ego_video_ps_t *ps);
 void miro_ego_bbuf_free(miro_ego_bbuf_t *buf);
 

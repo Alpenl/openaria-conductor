@@ -133,6 +133,8 @@ pub(super) struct CoordinatorState {
     pub volume_released: bool,
     pub safe_swap_in_progress: bool,
     pub volume_admission_in_progress: bool,
+    pub phase_c_deletions_in_flight: usize,
+    pub closing_requested: bool,
     pub released_mount_signature: Option<(String, u64, String)>,
     pub saw_unmount_since_release: bool,
     pub last_failed_released_mount_identity: Option<String>,
@@ -168,11 +170,20 @@ impl CoordinatorState {
     }
 
     pub(super) fn is_busy_for_ops(&self) -> bool {
-        self.phase.is_busy() || self.safe_swap_in_progress || self.volume_admission_in_progress
+        self.phase.is_busy()
+            || self.safe_swap_in_progress
+            || self.volume_admission_in_progress
+            || self.closing_requested
     }
 
     pub(super) fn busy_error(&self, action: &str) -> StorageError {
         if self.phase == CapturePhase::Idle {
+            if self.closing_requested {
+                return StorageError::conflict(
+                    "coordinator_closing",
+                    format!("cannot {action} while coordinator is closing"),
+                );
+            }
             if self.safe_swap_in_progress {
                 return StorageError::conflict(
                     "capture_busy",
@@ -183,6 +194,12 @@ impl CoordinatorState {
                 return StorageError::conflict(
                     "capture_busy",
                     format!("cannot {action} while volume admission is in progress"),
+                );
+            }
+            if self.phase_c_deletions_in_flight > 0 {
+                return StorageError::conflict(
+                    "capture_busy",
+                    format!("cannot {action} while background deletion cleanup is in progress"),
                 );
             }
         }
@@ -307,6 +324,8 @@ impl CaptureCoordinator {
                 volume_released: false,
                 safe_swap_in_progress: false,
                 volume_admission_in_progress: false,
+                phase_c_deletions_in_flight: 0,
+                closing_requested: false,
                 released_mount_signature: None,
                 saw_unmount_since_release: false,
                 last_failed_released_mount_identity: None,
@@ -2135,8 +2154,13 @@ impl CaptureCoordinator {
     }
 
     /// Gracefully close the coordinator (`Closing` terminal phase), waiting for any in-flight
-    /// `Starting`, `Stopping`, `Recovering`, or `Deleting` work before releasing `_maintenance_lock`.
+    /// `Starting`, `Stopping`, `Recovering`, `Deleting`, or Phase-C background deletion cleanup
+    /// before returning `Ok(())` (`API-03`).
     pub fn close(&self) -> StorageResult<()> {
+        self.close_with_timeout(Duration::from_secs(30))
+    }
+
+    fn close_with_timeout(&self, timeout: Duration) -> StorageResult<()> {
         let active_ctx = {
             let mut guard = self
                 .state
@@ -2145,7 +2169,11 @@ impl CaptureCoordinator {
             if guard.phase == CapturePhase::Closing {
                 return Ok(());
             }
-            let finish_deadline = Instant::now() + Duration::from_secs(30);
+            let own_closing_flag = !guard.closing_requested;
+            if own_closing_flag {
+                guard.closing_requested = true;
+            }
+            let finish_deadline = Instant::now() + timeout;
             while matches!(
                 guard.phase,
                 CapturePhase::Starting
@@ -2154,9 +2182,14 @@ impl CaptureCoordinator {
                     | CapturePhase::Deleting
             ) || guard.safe_swap_in_progress
                 || guard.volume_admission_in_progress
+                || guard.phase_c_deletions_in_flight > 0
             {
                 let now = Instant::now();
                 if now >= finish_deadline {
+                    if own_closing_flag {
+                        guard.closing_requested = false;
+                        self.phase_cv.notify_all();
+                    }
                     return Err(guard.busy_error("close coordinator"));
                 }
                 let (next_guard, _) = self
@@ -2166,9 +2199,16 @@ impl CaptureCoordinator {
                 guard = next_guard;
             }
             if guard.phase == CapturePhase::Closing {
+                if own_closing_flag {
+                    guard.closing_requested = false;
+                }
                 return Ok(());
             }
-            guard.transition(CapturePhase::Closing)?;
+            let res = guard.transition(CapturePhase::Closing);
+            if own_closing_flag {
+                guard.closing_requested = false;
+            }
+            res?;
             self.phase_cv.notify_all();
             guard.active.take()
         };
@@ -3229,6 +3269,92 @@ mod tests {
             .clone();
         assert_ne!(old_sid, new_sid);
         let _ = coord.stop_capture(crate::coordinator::types::CaptureStopRequest::user(), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn api_03_close_waits_for_inflight_phase_c_deletion_and_times_out_if_stuck() {
+        use std::sync::atomic::AtomicBool;
+
+        let seq = FSM_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("miro-ego-fsm-api03-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let paths = DataVolumePaths::new(&root);
+        let mut policy = VolumePolicy::production(1024 * 1024 * 1024, 100);
+        policy.system_state_root = Some(root.clone());
+        let probe = Arc::new(CountingVolumeProbe::new(&root));
+        let vol = Arc::new(ExfatVolumeManager::with_probe(
+            paths.clone(),
+            policy,
+            Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+        ));
+        let _ = vol.ensure_layout().unwrap();
+        let cat = Arc::new(BinarySessionCatalog::open(paths.clone()).unwrap());
+        let backend: Arc<dyn CaptureBackend> = Arc::new(StubCaptureBackend);
+        let coord = Arc::new(
+            CaptureCoordinator::new(
+                CoordinatorConfig::default(),
+                Arc::clone(&vol),
+                Arc::clone(&cat),
+                Arc::clone(&backend),
+            )
+            .with_clock_probe(Arc::new(StaticClockProbe)),
+        );
+
+        // Simulate an in-flight Phase C background deletion worker after `Deleting -> Idle`.
+        {
+            let mut guard = coord.state.lock().unwrap();
+            assert_eq!(guard.phase, CapturePhase::Idle);
+            guard.phase_c_deletions_in_flight = 1;
+        }
+
+        // 1. Short-timeout close must fail closed (`capture_busy`) without entering `Closing`.
+        let err = coord
+            .close_with_timeout(Duration::from_millis(30))
+            .unwrap_err();
+        assert_eq!(err.code(), "capture_busy");
+        assert_eq!(coord.phase().unwrap(), CapturePhase::Idle);
+
+        // 2. Full `close()` blocks until Phase C finishes and blocks new starts while draining.
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_worker = Arc::clone(&closed);
+        let coord_worker = Arc::clone(&coord);
+        let closer = thread::spawn(move || {
+            let res = coord_worker.close();
+            closed_worker.store(true, Ordering::Release);
+            res
+        });
+
+        // Wait until `close()` has registered `closing_requested`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !coord.state.lock().unwrap().closing_requested {
+            assert!(Instant::now() < deadline, "close() did not start waiting");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !closed.load(Ordering::Acquire),
+            "close() must not return Ok(()) while Phase C deletion is still in flight"
+        );
+        // New capture starts must be rejected while closing is draining.
+        let start_err = coord
+            .start_capture(CaptureStartRequest::new_production(), None)
+            .unwrap_err();
+        assert_eq!(start_err.code(), "coordinator_closing");
+
+        // Now complete Phase C deletion and wake `phase_cv`.
+        {
+            let mut guard = coord.state.lock().unwrap();
+            guard.phase_c_deletions_in_flight = 0;
+            coord.phase_cv.notify_all();
+        }
+        closer.join().unwrap().unwrap();
+        assert!(closed.load(Ordering::Acquire));
+        assert_eq!(coord.phase().unwrap(), CapturePhase::Closing);
+        assert_eq!(coord.open_handle_count(), 0);
 
         let _ = fs::remove_dir_all(&root);
     }

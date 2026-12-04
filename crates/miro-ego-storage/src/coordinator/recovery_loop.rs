@@ -16,16 +16,14 @@ use miro_ego_core::CoreError;
 use miro_ego_core::ids::is_valid_uuid_v7;
 use miro_ego_core::sys::clock::monotonic_ns;
 use miro_ego_core::sys::fs::{
-    fstat, fstatat_nofollow, fsync_directory, is_exfat_or_msdos, open_directory_safe, openat_retry,
-    read_bounded_json, remove_dir_tree_pinned,
+    fstat, fstatat_nofollow, fsync_dir_fd, is_exfat_or_msdos, open_directory_safe, openat_retry,
+    read_bounded_json, remove_dir_tree_pinned, unlinkat_retry,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::ffi::CString;
-use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -196,7 +194,7 @@ impl CaptureCoordinator {
         let mut deleted_ids = Vec::with_capacity(intent.targets.len());
         let mut forgotten_rels = Vec::with_capacity(intent.targets.len());
         let mut failed_sessions = Vec::new();
-        let mut touched_date_parents: HashSet<PathBuf> = HashSet::new();
+        let mut touched_date_segments: HashSet<String> = HashSet::new();
         let mut encountered_transient_io_err = false;
         let mut iter = intent.targets.into_iter();
         while let Some((sid, rel)) = iter.next() {
@@ -308,7 +306,7 @@ impl CaptureCoordinator {
                             match remove_dir_tree_pinned(day_dir.as_raw_fd(), &c_leaf, root_dev) {
                                 Ok(()) => {
                                     rec_removed = true;
-                                    touched_date_parents.insert(recordings_root.join(day_seg));
+                                    touched_date_segments.insert(day_seg.to_owned());
                                 }
                                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                                     rec_removed = true;
@@ -405,27 +403,51 @@ impl CaptureCoordinator {
         }
 
         let mut removed_any_parent = false;
-        for parent in &touched_date_parents {
-            match fs::remove_dir(parent) {
-                Ok(()) => {
-                    removed_any_parent = true;
+        if let Some(ref root_fd) = recordings_root_fd {
+            // STO-06: Remove empty `<date>/` dirs and sync non-empty ones strictly via pinned `root_fd`.
+            for day_seg in &touched_date_segments {
+                let Ok(c_day) = CString::new(day_seg.as_str()) else {
+                    continue;
+                };
+                let Ok(day_st) = fstatat_nofollow(root_fd.as_raw_fd(), &c_day) else {
+                    continue;
+                };
+                if (day_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || day_st.st_dev != root_dev {
+                    continue;
                 }
-                Err(_) => {
-                    if !on_exfat {
-                        let _ = fsync_directory(parent);
+                match unlinkat_retry(root_fd.as_raw_fd(), &c_day, libc::AT_REMOVEDIR) {
+                    Ok(()) => {
+                        removed_any_parent = true;
+                    }
+                    Err(_) => {
+                        if !on_exfat
+                            && let Ok(day_dir) = openat_retry(
+                                root_fd.as_raw_fd(),
+                                &c_day,
+                                libc::O_RDONLY
+                                    | libc::O_DIRECTORY
+                                    | libc::O_NOFOLLOW
+                                    | libc::O_CLOEXEC,
+                            )
+                            && fstat(day_dir.as_raw_fd()).is_ok_and(|st| st.st_dev == root_dev)
+                        {
+                            let _ = fsync_dir_fd(&day_dir);
+                        }
                     }
                 }
             }
         }
         let mut synced_fs = false;
-        if (removed_any_parent || (on_exfat && !touched_date_parents.is_empty()))
-            && recordings_root.is_dir()
+        if let Some(ref root_fd) = recordings_root_fd
+            && (removed_any_parent || (on_exfat && !touched_date_segments.is_empty()))
         {
-            let _ = fsync_directory(&recordings_root);
+            let _ = fsync_dir_fd(root_fd);
             synced_fs = true;
         }
-        if deleting_dir_fd.is_some() && !(on_exfat && synced_fs) {
-            let _ = fsync_directory(&deleting_root);
+        if let Some(ref del_fd) = deleting_dir_fd
+            && !(on_exfat && synced_fs)
+        {
+            let _ = fsync_dir_fd(del_fd);
         }
         if !forgotten_rels.is_empty() && self.catalog.forget_paths(&forgotten_rels).is_err() {
             let _ = self.catalog.forget_paths_in_memory(&forgotten_rels);

@@ -11,17 +11,20 @@ use crate::volume::ExfatVolumeManager;
 use crate::{StorageError, StorageResult};
 use miro_ego_core::paths::DataVolumePaths;
 use miro_ego_core::sys::clock::monotonic_ns;
-use miro_ego_core::sys::fs::{fstat, fsync_directory, open_directory_safe, pread_retry};
+use miro_ego_core::sys::fs::{
+    fstat, fstatat_nofollow, fsync_dir_fd, open_directory_safe, pread_retry, renameat_retry,
+    unlinkat_retry,
+};
 use miro_ego_core::telemetry::{
     BoundedRingLog, LogLevel, MAX_RING_BYTES, RingStats, TelemetryEntry,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::fs::{self, File, OpenOptions};
+use std::ffi::{CStr, CString};
+use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1037,9 +1040,13 @@ impl AuditLogger {
         let incoming = line.len() as u64;
         if guard.active_file.is_none() {
             let audit_dir = self.paths.audit_dir();
-            // Verify audit directory exists and is not a symlink only on open/rotate (never create `/data` on ext4!).
-            let _dir_guard = open_directory_safe(&audit_dir)?;
-            let (file, size) = open_active_audit_file(&self.active_log_path())?;
+            // Pin audit directory descriptor (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) and anchor
+            // active log open directly to `dir_fd` (STO-06).
+            let dir_fd = open_directory_safe(&audit_dir)?;
+            let active_c = CString::new(AUDIT_LOG_FILENAME).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid audit log filename")
+            })?;
+            let (file, size) = open_active_audit_file_in_dir(dir_fd.as_raw_fd(), &active_c)?;
             guard.active_file = Some(io::BufWriter::with_capacity(AUDIT_BUFWRITER_CAPACITY, file));
             self.open_flag.store(true, Ordering::Release);
             guard.active_bytes = size;
@@ -1050,16 +1057,19 @@ impl AuditLogger {
             && guard.active_bytes.saturating_add(incoming) > self.config.max_file_bytes
         {
             let audit_dir = self.paths.audit_dir();
-            let _dir_guard = open_directory_safe(&audit_dir)?;
-            self.rotate_locked(guard, &audit_dir)?;
+            let dir_fd = open_directory_safe(&audit_dir)?;
+            self.rotate_locked(guard, &dir_fd)?;
         }
 
         let writer = match guard.active_file.as_mut() {
             Some(writer) => writer,
             None => {
                 let audit_dir = self.paths.audit_dir();
-                let _dir_guard = open_directory_safe(&audit_dir)?;
-                let (opened, size) = open_active_audit_file(&self.active_log_path())?;
+                let dir_fd = open_directory_safe(&audit_dir)?;
+                let active_c = CString::new(AUDIT_LOG_FILENAME).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid audit log filename")
+                })?;
+                let (opened, size) = open_active_audit_file_in_dir(dir_fd.as_raw_fd(), &active_c)?;
                 guard.active_bytes = size;
                 self.open_flag.store(true, Ordering::Release);
                 guard.active_file.insert(io::BufWriter::with_capacity(
@@ -1075,7 +1085,7 @@ impl AuditLogger {
         Ok(())
     }
 
-    fn rotate_locked(&self, guard: &mut AuditDiskState, audit_dir: &Path) -> io::Result<()> {
+    fn rotate_locked(&self, guard: &mut AuditDiskState, audit_dir_fd: &File) -> io::Result<()> {
         // R2-STO-03: Flush & sync the active file BEFORE unlinking the oldest backup or renaming;
         // propagate any flush error (after salvaging buffered lines) so rotation never truncates
         // or destroys older backups on ENOSPC/EIO.
@@ -1095,36 +1105,48 @@ impl AuditLogger {
         guard.active_bytes = 0;
         guard.has_unflushed_bytes = false;
 
+        let dir_fd = audit_dir_fd.as_raw_fd();
+        let active_c = CString::new(AUDIT_LOG_FILENAME)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid audit filename"))?;
+        let rotated_c = |generation: usize| -> io::Result<CString> {
+            CString::new(format!("{AUDIT_LOG_FILENAME}.{generation}")).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid rotated audit filename",
+                )
+            })
+        };
+
+        // STO-06: Anchor every unlink/rename/open/fsync strictly to pinned `audit_dir_fd`.
         let max_backups = self.config.max_generations.saturating_sub(1);
         if max_backups == 0 {
-            let active = self.active_log_path();
-            match fs::remove_file(&active) {
+            match unlinkat_retry(dir_fd, &active_c, 0) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
             }
         } else {
-            let oldest = self.rotated_log_path(max_backups);
-            match fs::remove_file(&oldest) {
+            let oldest_c = rotated_c(max_backups)?;
+            match unlinkat_retry(dir_fd, &oldest_c, 0) {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
             }
             for generation in (1..max_backups).rev() {
-                let src = self.rotated_log_path(generation);
-                let dst = self.rotated_log_path(generation + 1);
-                if fs::symlink_metadata(&src).is_ok() {
-                    fs::rename(&src, &dst)?;
+                let src_c = rotated_c(generation)?;
+                let dst_c = rotated_c(generation + 1)?;
+                if fstatat_nofollow(dir_fd, &src_c).is_ok() {
+                    renameat_retry(dir_fd, &src_c, dir_fd, &dst_c)?;
                 }
             }
-            let active = self.active_log_path();
-            if fs::symlink_metadata(&active).is_ok() {
-                fs::rename(&active, self.rotated_log_path(1))?;
+            if fstatat_nofollow(dir_fd, &active_c).is_ok() {
+                let first_backup_c = rotated_c(1)?;
+                renameat_retry(dir_fd, &active_c, dir_fd, &first_backup_c)?;
             }
         }
-        let _ = fsync_directory(audit_dir);
+        let _ = fsync_dir_fd(audit_dir_fd);
 
-        let (file, size) = open_active_audit_file(&self.active_log_path())?;
+        let (file, size) = open_active_audit_file_in_dir(dir_fd, &active_c)?;
         guard.active_file = Some(io::BufWriter::with_capacity(AUDIT_BUFWRITER_CAPACITY, file));
         self.open_flag.store(true, Ordering::Release);
         guard.active_bytes = size;
@@ -1133,19 +1155,30 @@ impl AuditLogger {
     }
 }
 
-fn open_active_audit_file(path: &Path) -> io::Result<(File, u64)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .create(true)
-        .append(true)
-        .mode(0o640)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
+fn open_active_audit_file_in_dir(dir_fd: RawFd, name: &CStr) -> io::Result<(File, u64)> {
+    if dir_fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    let dir_dev = fstat(dir_fd)?.st_dev;
+    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let file = loop {
+        // SAFETY: `dir_fd` is a valid pinned directory fd, `name` is a NUL-terminated single
+        // component, and `0o640` is passed as `libc::c_uint` for variadic `openat(2)`.
+        let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags, 0o640 as libc::c_uint) };
+        if fd >= 0 {
+            // SAFETY: `fd` is a newly opened owned descriptor.
+            break unsafe { File::from_raw_fd(fd) };
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    };
     let st = fstat(file.as_raw_fd())?;
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_dev != dir_dev {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "audit log target is not a regular file",
+            "audit log target is not a local regular file",
         ));
     }
     #[allow(clippy::useless_conversion)]
@@ -1262,6 +1295,7 @@ fn repair_active_audit_tail(file: &File, initial_size: u64) -> io::Result<u64> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+    use std::fs::{self, OpenOptions};
 
     fn make_event(req_id: &str, op: &str) -> ApiAuditEvent {
         ApiAuditEvent::new(req_id, Some("op-1".to_owned()), op, None, "ok")
@@ -1361,7 +1395,8 @@ mod tests {
             let mut bw = io::BufWriter::with_capacity(AUDIT_BUFWRITER_CAPACITY, failing_file);
             bw.write_all(&buffered_bytes).unwrap();
             guard.active_file = Some(bw);
-            let rot_res = logger.rotate_locked(&mut guard, &paths.audit_dir());
+            let audit_dir_fd = open_directory_safe(&paths.audit_dir()).unwrap();
+            let rot_res = logger.rotate_locked(&mut guard, &audit_dir_fd);
             assert!(
                 rot_res.is_err(),
                 "rotate_locked must propagate flush error instead of truncating"
@@ -1465,6 +1500,60 @@ mod tests {
         }
         assert!(total_lines > 0);
         assert_eq!(batch_ids.len(), total_lines);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sto_06_audit_logger_rejects_symlink_dir_and_rotates_via_pinned_dirfd() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-audit-sto06-{}",
+            miro_ego_core::ids::new_uuid_v4()
+        ));
+        let paths = DataVolumePaths::new(&root);
+        let real_outside = root.join("outside_audit");
+        fs::create_dir_all(&real_outside).unwrap();
+        fs::create_dir_all(paths.hidden_meta_dir()).unwrap();
+        symlink(&real_outside, paths.audit_dir()).unwrap();
+
+        let logger = AuditLogger::new(
+            paths.clone(),
+            AuditConfig {
+                max_file_bytes: 512,
+                max_generations: 3,
+                fallback_ring_bytes: 64 * 1024,
+                idle_close_after: Duration::from_secs(30),
+            },
+            Arc::new(|| true),
+        );
+        // Must fall back to RAM ring rather than writing through symlinked `audit_dir`.
+        assert_eq!(
+            logger.record(&make_event("req-sym", "opSym")).unwrap(),
+            AuditWriteTarget::MemoryFallback
+        );
+        assert!(
+            fs::read_dir(&real_outside).unwrap().next().is_none(),
+            "audit logger must never write through symlinked audit directory"
+        );
+
+        // Replace symlink with real audit directory and verify pinned dirfd rotation across 3 gens.
+        fs::remove_file(paths.audit_dir()).unwrap();
+        fs::create_dir_all(paths.audit_dir()).unwrap();
+        for i in 0..16_u32 {
+            assert_eq!(
+                logger
+                    .record(&make_event(&format!("req-rot-{i:02}"), "opRot"))
+                    .unwrap(),
+                AuditWriteTarget::Disk
+            );
+        }
+        logger.close_active_file();
+        assert!(logger.active_log_path().is_file());
+        assert!(logger.rotated_log_path(1).is_file());
+        assert!(logger.rotated_log_path(2).is_file());
+        assert!(!logger.rotated_log_path(3).exists());
 
         let _ = fs::remove_dir_all(&root);
     }

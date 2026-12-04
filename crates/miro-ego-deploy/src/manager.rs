@@ -655,7 +655,7 @@ pub trait HealthChecker: Send + Sync {
 
 #[derive(Debug)]
 struct PinnedCertVerifier {
-    pinned_ders: Vec<CertificateDer<'static>>,
+    pinned_leaf: CertificateDer<'static>,
     supported: WebPkiSupportedAlgorithms,
 }
 
@@ -668,15 +668,13 @@ impl ServerCertVerifier for PinnedCertVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let matched = self.pinned_ders.iter().any(|pinned| {
-            pinned.as_ref().len() == end_entity.as_ref().len()
-                && bool::from(pinned.as_ref().ct_eq(end_entity.as_ref()))
-        });
+        let matched = self.pinned_leaf.as_ref().len() == end_entity.as_ref().len()
+            && bool::from(self.pinned_leaf.as_ref().ct_eq(end_entity.as_ref()));
         if matched {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(
-                "server certificate does not match pinned device certificate".to_owned(),
+                "server certificate does not match pinned device leaf certificate".to_owned(),
             ))
         }
     }
@@ -704,24 +702,29 @@ impl ServerCertVerifier for PinnedCertVerifier {
     }
 }
 
-fn build_pinned_tls_client_config(cert_pem: &[u8]) -> DeployResult<Arc<ClientConfig>> {
+fn build_pinned_cert_verifier(cert_pem: &[u8]) -> DeployResult<Arc<PinnedCertVerifier>> {
     let mut reader = Cursor::new(cert_pem);
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| DeployError::Failed {
             message: format!("failed parsing pinned TLS certificate PEM: {err}"),
         })?;
-    if certs.is_empty() {
+    let Some(pinned_leaf) = certs.into_iter().next() else {
         return Err(DeployError::Failed {
             message: "pinned TLS certificate PEM contains no CERTIFICATE blocks".to_owned(),
         });
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    };
+    let provider = rustls::crypto::ring::default_provider();
     let supported = provider.signature_verification_algorithms;
-    let verifier = Arc::new(PinnedCertVerifier {
-        pinned_ders: certs,
+    Ok(Arc::new(PinnedCertVerifier {
+        pinned_leaf,
         supported,
-    });
+    }))
+}
+
+fn build_pinned_tls_client_config(cert_pem: &[u8]) -> DeployResult<Arc<ClientConfig>> {
+    let verifier = build_pinned_cert_verifier(cert_pem)?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| DeployError::Failed {
@@ -1384,9 +1387,16 @@ impl ReleaseManager {
         })
     }
 
+    pub(crate) fn check_pinned_release_signing_key(&self) -> DeployResult<()> {
+        crate::bundle::ensure_trusted_release_signing_key_enforced(
+            self.enforce_pinned_key_in_customer_profile,
+        )
+    }
+
     /// Transactionally install a verified native Miro-Ego release bundle with automatic
     /// rollback if activation health checks fail.
     pub fn install(&self, bundle_path: &Path, activate: bool) -> DeployResult<DeploymentStatus> {
+        self.check_pinned_release_signing_key()?;
         let mut locks = self.acquire_exclusive_locks()?;
         let preflight = verify_bundle_manifest(bundle_path)?;
         self.install_verified_with_locks(&preflight, activate, &mut locks)
@@ -1420,17 +1430,9 @@ impl ReleaseManager {
         locks: &mut HeldDeployLocks,
     ) -> DeployResult<DeploymentStatus> {
         self.ensure_layout()?;
-        let _ = self.recover_locked_preserving(Some(&verified.root))?;
+        let _ = self.recover_locked_preserving(Some(&verified.root), false)?;
 
-        if self.enforce_pinned_key_in_customer_profile
-            && crate::bundle::is_using_default_dev_signing_key()
-            && self.is_customer_tls_configured()
-            && !env_flag_is_truthy("MIRO_EGO_ALLOW_DEV_SIGNING_KEY")
-        {
-            return Err(DeployError::Failed {
-                message: "refusing to install firmware bundle in customer security profile using the default development Ed25519 signing key; rebuild with MIRO_EGO_RELEASE_PUBLIC_KEY_HEX".to_owned(),
-            });
-        }
+        self.check_pinned_release_signing_key()?;
 
         self.offline_hook.pre_install_verify(verified)?;
 
@@ -1450,9 +1452,9 @@ impl ReleaseManager {
         // persisting `install-transaction.json`!
         let prepared_stage = self.prepare_staged_release_inner(verified, ota_cleanup)?;
 
-        // Quiesce running services BEFORE mutating/replacing any live release directory or unit!
-        let quiesced =
-            old_current.is_some() && (activate || release_changed || replacing_live_commit);
+        // DEP-03: Only quiesce running services when `activate` is true so `--no-activate`
+        // offline staging never stops live services without restarting them.
+        let quiesced = activate && old_current.is_some();
         if quiesced && let Err(err) = self.quiesce_services() {
             if let PreparedRelease::StagedTemp { ref stage_dir, .. } = prepared_stage {
                 let _ = fs::remove_dir_all(stage_dir);
@@ -1621,7 +1623,12 @@ impl ReleaseManager {
         };
         let _ = self.read_release_metadata(&previous)?;
 
-        self.quiesce_services()?;
+        // DEP-03: Only quiesce running services when `activate` is true so `--no-activate`
+        // rollback never stops live services without restarting them.
+        let quiesced = activate;
+        if quiesced {
+            self.quiesce_services()?;
+        }
         let tx = InstallTransaction {
             schema: INSTALL_TRANSACTION_SCHEMA.to_owned(),
             transaction_id: new_uuid_v4(),
@@ -1633,8 +1640,10 @@ impl ReleaseManager {
             backup_dir_name: None,
         };
         if let Err(err) = self.write_transaction(&tx) {
-            locks.drop_maintenance();
-            let _ = self.start_services(false);
+            if quiesced {
+                locks.drop_maintenance();
+                let _ = self.start_services(false);
+            }
             return Err(err);
         }
 
@@ -1651,10 +1660,12 @@ impl ReleaseManager {
         if let Err(err) = switch_res {
             let _ = self.sync_assets_between_releases(Some(&prev_dir), &cur_dir);
             let _ = self.revert_to_previous_links(Some(&current), Some(&previous));
-            locks.drop_maintenance();
-            let _ = self.systemctl.run_systemctl(&["daemon-reload"]);
-            let _ = self.bootstrap_system();
-            let _ = self.start_services(false);
+            if quiesced {
+                locks.drop_maintenance();
+                let _ = self.systemctl.run_systemctl(&["daemon-reload"]);
+                let _ = self.bootstrap_system();
+                let _ = self.start_services(false);
+            }
             return Err(err);
         }
 
@@ -1788,16 +1799,19 @@ impl ReleaseManager {
     }
 
     fn recover_locked(&self) -> DeployResult<DeploymentStatus> {
-        self.recover_locked_preserving(None)
+        self.recover_locked_preserving(None, true)
     }
 
     fn recover_locked_preserving(
         &self,
         preserve_ota_path: Option<&Path>,
+        ensure_watchdog_enabled: bool,
     ) -> DeployResult<DeploymentStatus> {
         self.ensure_service_ownership_if_root()?;
         let mut assets_restored = false;
+        let mut tx_recovered = false;
         if let Some(tx) = self.read_transaction()? {
+            tx_recovered = true;
             let new_dir = self.paths.releases_dir().join(&tx.new_current);
             match tx.action {
                 TransactionAction::Install => {
@@ -1927,6 +1941,16 @@ impl ReleaseManager {
         if assets_restored {
             let _ = self.systemctl.run_systemctl(&["daemon-reload"]);
             let _ = self.bootstrap_system();
+        }
+        // DEP-04: Ensure the Wi-Fi watchdog timer stays enabled after boot recovery or
+        // crash-transaction recovery whenever an active release and timer unit exist.
+        if (ensure_watchdog_enabled || assets_restored || tx_recovered)
+            && self.read_link_commit("current").ok().flatten().is_some()
+            && self.unit_exists(WATCHDOG_TIMER_UNIT).unwrap_or(false)
+        {
+            let _ = self
+                .systemctl
+                .run_systemctl(&["enable", "--now", WATCHDOG_TIMER_UNIT]);
         }
 
         // Remove any orphaned staging or backup directories left by crashed installs.
@@ -2076,7 +2100,9 @@ impl ReleaseManager {
         old_current: &str,
         old_previous: Option<&str>,
     ) -> DeployResult<()> {
-        self.quiesce_services()?;
+        // DEP-05: Quiescing during automatic rollback MUST be best-effort so a broken unit shipped
+        // by the failed candidate release can never abort asset restoration or symlink reversion.
+        self.quiesce_services_best_effort();
         let old_dir = self.paths.releases_dir().join(old_current);
         self.sync_assets_removing_stale(failed_assets, &old_dir)?;
         self.revert_to_previous_links(Some(old_current), old_previous)?;
@@ -2583,15 +2609,29 @@ impl ReleaseManager {
 
     fn is_customer_tls_configured(&self) -> bool {
         let cfg_path = self.paths.config_root.join("device.json");
-        let Ok(val) =
-            miro_ego_core::sys::fs::read_bounded_json_value(&cfg_path, MAX_DEPLOY_JSON_BYTES, 16)
-        else {
-            return false;
-        };
-        val.get("security")
-            .and_then(|s| s.get("profile"))
-            .and_then(serde_json::Value::as_str)
-            == Some("customer")
+        match miro_ego_core::sys::fs::read_bounded_json_value(&cfg_path, MAX_DEPLOY_JSON_BYTES, 16)
+        {
+            Ok(val) => {
+                // DEP-07: Fail closed into customer mode for malformed roots or non-"lab" profiles.
+                let Some(obj) = val.as_object() else {
+                    return true;
+                };
+                match obj.get("security") {
+                    None => false,
+                    Some(sec) => match sec.as_object() {
+                        Some(sec_obj) => match sec_obj.get("profile") {
+                            None => false,
+                            Some(profile) => profile.as_str() != Some("lab"),
+                        },
+                        None => true,
+                    },
+                }
+            }
+            // Only an absent `device.json` is non-customer; any read, symlink, size, or JSON parse
+            // error fails CLOSED into customer mode!
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
     }
 
     fn switch_current_for_transaction(&self, tx: &InstallTransaction) -> DeployResult<()> {
@@ -2854,7 +2894,7 @@ impl ReleaseManager {
     }
 
     fn quiesce_services(&self) -> DeployResult<()> {
-        let mut disabled_timer = false;
+        let mut stopped_timer = false;
         let mut stopped_units: Vec<&str> = Vec::new();
         let stop_order = [
             WATCHDOG_SERVICE_UNIT,
@@ -2868,10 +2908,12 @@ impl ReleaseManager {
         let exists = self.units_exist(&probe_units)?;
 
         let res = (|| -> DeployResult<()> {
+            // DEP-04: Use `stop` (never `disable --now`) so a crash/power-loss/SIGKILL during
+            // upgrade never deletes persistent `timers.target.wants` enablement.
             if exists.first().copied().unwrap_or(false) {
                 self.systemctl
-                    .run_systemctl(&["disable", "--now", WATCHDOG_TIMER_UNIT])?;
-                disabled_timer = true;
+                    .run_systemctl(&["stop", WATCHDOG_TIMER_UNIT])?;
+                stopped_timer = true;
             }
             for (idx, unit) in stop_order.iter().copied().enumerate() {
                 if exists.get(idx + 1).copied().unwrap_or(false) {
@@ -2889,14 +2931,36 @@ impl ReleaseManager {
                 }
                 let _ = self.systemctl.run_systemctl(&["start", unit]);
             }
-            if disabled_timer {
+            if stopped_timer {
                 let _ = self
                     .systemctl
-                    .run_systemctl(&["enable", "--now", WATCHDOG_TIMER_UNIT]);
+                    .run_systemctl(&["start", WATCHDOG_TIMER_UNIT]);
             }
             return Err(err);
         }
         Ok(())
+    }
+
+    /// Best-effort quiesce for automatic rollback (`DEP-05`): attempts to stop each service/timer
+    /// independently without propagating `systemctl` failures (e.g. broken `LoadState=error` units).
+    fn quiesce_services_best_effort(&self) {
+        let stop_units = [
+            WATCHDOG_TIMER_UNIT,
+            WATCHDOG_SERVICE_UNIT,
+            "miro-ego.service",
+            "miro-ego-network.socket",
+            NETWORK_SERVICE_UNIT,
+        ];
+        let exists = self.units_exist(&stop_units).ok();
+        for (idx, unit) in stop_units.iter().copied().enumerate() {
+            let should_stop = exists
+                .as_ref()
+                .and_then(|v| v.get(idx).copied())
+                .unwrap_or(true);
+            if should_stop {
+                let _ = self.systemctl.run_systemctl(&["stop", unit]);
+            }
+        }
     }
 
     fn start_services(&self, check_health: bool) -> DeployResult<()> {
@@ -4641,9 +4705,14 @@ mod tests {
             );
             assert!(cmds.iter().any(|c| c == &["start", "miro-ego.service"]));
             assert!(
-                cmds.iter()
-                    .any(|c| c == &["enable", "--now", WATCHDOG_TIMER_UNIT])
+                !cmds.iter().any(|c| {
+                    c.first().map(String::as_str) == Some("disable")
+                        && c.last().map(String::as_str) == Some(WATCHDOG_TIMER_UNIT)
+                }),
+                "DEP-04: quiesce_services must never disable {WATCHDOG_TIMER_UNIT}: {cmds:?}"
             );
+            assert!(cmds.iter().any(|c| c == &["stop", WATCHDOG_TIMER_UNIT]));
+            assert!(cmds.iter().any(|c| c == &["start", WATCHDOG_TIMER_UNIT]));
         }
 
         // Upgrade v1 -> v2 failing health check MUST prune failed `releases/<commit_v2>`!
@@ -5715,6 +5784,467 @@ mod tests {
             "got: {hang_err}"
         );
         assert!(hang_start.elapsed() < Duration::from_secs(2));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v34_dep01_dep04_dep06_gap01_dep10_dep13_units_and_scripts_regression() {
+        let deploy_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/miro-ego");
+
+        // DEP-01: miro-ego-button.service locks down /dev and /sys.
+        let button_unit = fs::read_to_string(deploy_dir.join("miro-ego-button.service")).unwrap();
+        assert!(button_unit.contains("\nDevicePolicy=closed\n"));
+        assert!(button_unit.contains("\nDeviceAllow=char-gpiochip rw\n"));
+        assert!(button_unit.contains("\nRestrictNamespaces=yes\n"));
+        assert!(button_unit.contains("\nSystemCallArchitectures=native\n"));
+        assert!(
+            button_unit.contains("\nReadOnlyPaths=/sys\n"),
+            "button unit must set ReadOnlyPaths=/sys"
+        );
+        assert!(
+            !button_unit.contains("ReadWritePaths=-/sys/class/leds"),
+            "button unit does not drive LEDs and must not request /sys/class/leds write access"
+        );
+
+        // DEP-06 + GAP-01: miro-ego.service hardening without breaking Hobot/V4L2/ION/ALSA/LEDs.
+        let main_unit = fs::read_to_string(deploy_dir.join("miro-ego.service")).unwrap();
+        assert!(main_unit.contains("\nTimeoutStopSec=120s\n"));
+        assert!(main_unit.contains("\nLimitRTTIME=500000\n"));
+        assert!(main_unit.contains("\nRestrictNamespaces=yes\n"));
+        assert!(main_unit.contains("\nSystemCallArchitectures=native\n"));
+        assert!(
+            main_unit.contains("\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n")
+        );
+        assert!(
+            !main_unit.contains("MemoryDenyWriteExecute=yes"),
+            "miro-ego.service must not enable MemoryDenyWriteExecute for Hobot vendor libs"
+        );
+        assert!(
+            !main_unit.contains("\nReadOnlyPaths=/sys\n"),
+            "miro-ego.service must not mount /sys RO (breaks /sys/class/leds -> ../../devices symlinks with EROFS)"
+        );
+        assert!(
+            main_unit.contains(
+                "\nReadOnlyPaths=-/sys/kernel -/sys/module -/sys/firmware -/sys/power -/sys/fs -/sys/bus -/sys/block -/sys/hypervisor\n"
+            ),
+            "miro-ego.service must lock down non-device sysfs subtrees explicitly"
+        );
+        assert!(
+            main_unit.contains("\nReadWritePaths=-/sys/class/leds\n"),
+            "miro-ego.service must keep ReadWritePaths=-/sys/class/leds"
+        );
+
+        // DEP-06: miro-ego-wifi-watchdog.service hardening.
+        let wd_unit =
+            fs::read_to_string(deploy_dir.join("miro-ego-wifi-watchdog.service")).unwrap();
+        assert!(wd_unit.contains("\nPrivateDevices=yes\n"));
+        assert!(wd_unit.contains("\nProtectClock=yes\n"));
+        assert!(wd_unit.contains("\nProtectKernelLogs=yes\n"));
+        assert!(wd_unit.contains("\nProtectHostname=yes\n"));
+        assert!(wd_unit.contains("\nReadOnlyPaths=/opt /var\n"));
+        assert!(wd_unit.contains("\nAmbientCapabilities=\n"));
+        assert!(wd_unit.contains("\nRestrictNamespaces=yes\n"));
+        assert!(wd_unit.contains("\nSystemCallArchitectures=native\n"));
+
+        // DEP-04 + DEP-06: deploy, recover, network units.
+        let deploy_unit = fs::read_to_string(deploy_dir.join("miro-ego-deploy.service")).unwrap();
+        let deploy_stop_secs: u64 = deploy_unit
+            .lines()
+            .find_map(|l| l.strip_prefix("TimeoutStopSec="))
+            .and_then(|v| v.strip_suffix('s'))
+            .and_then(|v| v.parse().ok())
+            .expect("TimeoutStopSec present on miro-ego-deploy.service");
+        assert!(
+            deploy_stop_secs > ACTIVATION_SYSTEMCTL_TIMEOUT.as_secs(),
+            "DEP-04: deploy TimeoutStopSec ({deploy_stop_secs}s) must exceed ACTIVATION_SYSTEMCTL_TIMEOUT"
+        );
+        for unit in [
+            "miro-ego-deploy.service",
+            "miro-ego-recover.service",
+            "miro-ego-network.service",
+        ] {
+            let text = fs::read_to_string(deploy_dir.join(unit)).unwrap();
+            assert!(text.contains("\nProtectKernelLogs=yes\n"), "{unit}");
+            assert!(text.contains("\nProtectHostname=yes\n"), "{unit}");
+            assert!(text.contains("\nRestrictNamespaces=yes\n"), "{unit}");
+            assert!(
+                text.contains("\nSystemCallArchitectures=native\n"),
+                "{unit}"
+            );
+        }
+
+        // DEP-06: miro-ego-data-volume.service bounds capabilities without mount namespaces.
+        let dv_unit = fs::read_to_string(deploy_dir.join("miro-ego-data-volume.service")).unwrap();
+        let cap_line = dv_unit
+            .lines()
+            .find(|l| l.starts_with("CapabilityBoundingSet="))
+            .expect("data-volume unit must set CapabilityBoundingSet=");
+        assert!(cap_line.contains("CAP_SYS_ADMIN"));
+        assert!(cap_line.contains("CAP_SETUID"));
+        assert!(cap_line.contains("CAP_SETGID"));
+        for forbidden_cap in ["CAP_SYS_MODULE", "CAP_SYS_RAWIO", "CAP_SYS_BOOT"] {
+            assert!(
+                !cap_line.contains(forbidden_cap),
+                "data-volume CapabilityBoundingSet must not include {forbidden_cap}"
+            );
+        }
+        assert!(dv_unit.contains("\nAmbientCapabilities=\n"));
+
+        // DEP-07: miro-ego-device-login fails closed on multiline customer JSON, corrupt JSON, and symlink.
+        let root = std::env::temp_dir().join(format!("miro-ego-v34-scripts-{}", new_uuid_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let login_script = deploy_dir.join("miro-ego-device-login");
+        let cfg_file = root.join("device-login.env");
+        fs::write(&cfg_file, "MIRO_EGO_DEVICE_LOGIN_ENABLED=1\n").unwrap();
+        fs::set_permissions(&cfg_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let multiline_customer = root.join("customer-multiline.json");
+        fs::write(
+            &multiline_customer,
+            "{\n  \"security\": {\n    \"profile\":\n      \"customer\"\n  }\n}\n",
+        )
+        .unwrap();
+        let out_cust = Command::new("/bin/sh")
+            .arg(&login_script)
+            .env("MIRO_EGO_DEVICE_LOGIN_CONFIG", &cfg_file)
+            .env("MIRO_EGO_DEVICE_CONFIG", &multiline_customer)
+            .output()
+            .unwrap();
+        assert!(
+            out_cust.status.success(),
+            "DEP-07: multiline customer device.json must cleanly no-op (exit 0), stderr: {}",
+            String::from_utf8_lossy(&out_cust.stderr)
+        );
+
+        let corrupt_dev = root.join("corrupt.json");
+        fs::write(&corrupt_dev, b"{not valid json").unwrap();
+        let out_corrupt = Command::new("/bin/sh")
+            .arg(&login_script)
+            .env("MIRO_EGO_DEVICE_LOGIN_CONFIG", &cfg_file)
+            .env("MIRO_EGO_DEVICE_CONFIG", &corrupt_dev)
+            .output()
+            .unwrap();
+        assert!(
+            !out_corrupt.status.success(),
+            "DEP-07: corrupt device.json must fail closed in miro-ego-device-login"
+        );
+
+        let sym_dev = root.join("symlink-device.json");
+        symlink(&multiline_customer, &sym_dev).unwrap();
+        let out_sym = Command::new("/bin/sh")
+            .arg(&login_script)
+            .env("MIRO_EGO_DEVICE_LOGIN_CONFIG", &cfg_file)
+            .env("MIRO_EGO_DEVICE_CONFIG", &sym_dev)
+            .output()
+            .unwrap();
+        assert!(
+            !out_sym.status.success(),
+            "DEP-07: symlink device.json must fail closed in miro-ego-device-login"
+        );
+
+        // DEP-10: miro-ego-wifi-watchdog rejects flag-injection / malformed interface, module, gateway.
+        let wd_script = deploy_dir.join("miro-ego-wifi-watchdog");
+        for (env_k, env_v) in [
+            ("WIFI_INTERFACE", "-o"),
+            ("WIFI_INTERFACE", "../eth0"),
+            ("WIFI_INTERFACE", "abcdefghijklmnop"),
+            ("WIFI_DRIVER_MODULE", "-f"),
+            ("WIFI_DRIVER_MODULE", "mod;id"),
+            ("WIFI_GATEWAY", "-c"),
+            ("WIFI_GATEWAY", "999.1.1.1"),
+            ("WIFI_GATEWAY", "01.2.3.4"),
+        ] {
+            let out = Command::new("/bin/sh")
+                .arg(&wd_script)
+                .arg("check")
+                .env(env_k, env_v)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "DEP-10: watchdog must reject {env_k}={env_v:?} with exit 2"
+            );
+        }
+
+        // DEP-13: miro-ego-recover tries previous/new_current BEFORE old_current on rollback tx.
+        let rec_root = root.join("recover-root");
+        let old_sha = "a".repeat(40);
+        let prev_sha = "b".repeat(40);
+        let old_bin_dir = rec_root.join("releases").join(&old_sha).join("bin");
+        let prev_bin_dir = rec_root.join("releases").join(&prev_sha).join("bin");
+        fs::create_dir_all(&old_bin_dir).unwrap();
+        fs::create_dir_all(&prev_bin_dir).unwrap();
+        symlink(
+            PathBuf::from("releases").join(&prev_sha),
+            rec_root.join("previous"),
+        )
+        .unwrap();
+        symlink(
+            PathBuf::from("releases").join(&old_sha),
+            rec_root.join("current"),
+        )
+        .unwrap();
+        let rec_log = root.join("recover-invocations.log");
+        let broken_bin = old_bin_dir.join("miro-ego");
+        fs::write(
+            &broken_bin,
+            format!(
+                "#!/bin/sh\nprintf 'broken\\n' >> '{}'\nexit 42\n",
+                rec_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&broken_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let good_bin = prev_bin_dir.join("miro-ego");
+        fs::write(
+            &good_bin,
+            format!(
+                "#!/bin/sh\nprintf 'good\\n' >> '{}'\nexit 0\n",
+                rec_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&good_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tx_file = root.join("install-transaction.json");
+        fs::write(
+            &tx_file,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "schema": INSTALL_TRANSACTION_SCHEMA,
+                "transaction_id": "tx-rb-1",
+                "action": "rollback",
+                "old_current": old_sha,
+                "old_previous": prev_sha,
+                "new_current": prev_sha,
+                "state": "prepared",
+                "backup_dir_name": null
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let rec_out = Command::new("/bin/sh")
+            .arg(deploy_dir.join("miro-ego-recover"))
+            .env("MIRO_EGO_TX_FILE", &tx_file)
+            .env("MIRO_EGO_INSTALL_ROOT", &rec_root)
+            .output()
+            .unwrap();
+        assert!(
+            rec_out.status.success(),
+            "DEP-13: rollback recovery must succeed via previous/good binary, stderr: {}",
+            String::from_utf8_lossy(&rec_out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(&rec_log).unwrap().trim(),
+            "good",
+            "DEP-13: rollback recovery must invoke known-good previous binary BEFORE broken old_current"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v34_dep03_dep04_dep05_dep07_dep12_manager_security_and_reliability_regression() {
+        let (root, paths) = temp_env("v34-mgr-reg");
+        let sysctl = MockSystemctl::new();
+        let health = Arc::new(ToggleHealth {
+            healthy: AtomicBool::new(true),
+        });
+        let mgr = ReleaseManager::new(paths.clone(), sysctl.clone(), health.clone());
+
+        let c1 = "1".repeat(40);
+        let c2 = "2".repeat(40);
+        let c3 = "3".repeat(40);
+        let b1 = root.join("b1");
+        let b2 = root.join("b2");
+        let b3 = root.join("b3");
+        build_valid_bundle(
+            &b1,
+            "0.3.1",
+            &c1,
+            &[("miro-ego.service", b"[Unit]\nDescription=v1\n", false)],
+        );
+        build_valid_bundle(
+            &b2,
+            "0.3.2",
+            &c2,
+            &[("miro-ego.service", b"[Unit]\nDescription=v2\n", false)],
+        );
+        build_valid_bundle(
+            &b3,
+            "0.3.3",
+            &c3,
+            &[(
+                "miro-ego.service",
+                b"[Unit]\nDescription=v3-broken\n",
+                false,
+            )],
+        );
+
+        // DEP-03: `install(..., false)` and `rollback(false)` with existing release must NEVER
+        // call `quiesce_services()` (`stop miro-ego.service`, `stop miro-ego-wifi-watchdog.timer`).
+        mgr.install(&b1, true).unwrap();
+        sysctl.take_commands();
+        mgr.install(&b2, false).unwrap();
+        let no_act_install_cmds = sysctl.take_commands();
+        assert!(
+            !no_act_install_cmds
+                .iter()
+                .any(|c| c.first().map(String::as_str) == Some("stop")),
+            "DEP-03: install(..., false) must not quiesce running services: {no_act_install_cmds:?}"
+        );
+        mgr.rollback(false).unwrap();
+        let no_act_rb_cmds = sysctl.take_commands();
+        assert!(
+            !no_act_rb_cmds
+                .iter()
+                .any(|c| c.first().map(String::as_str) == Some("stop")),
+            "DEP-03: rollback(false) must not quiesce running services: {no_act_rb_cmds:?}"
+        );
+
+        // DEP-04: `recover(true)` ensures `WATCHDOG_TIMER_UNIT` is re-enabled when installed.
+        sysctl.take_commands();
+        mgr.recover(true).unwrap();
+        let rec_cmds = sysctl.take_commands();
+        assert!(
+            rec_cmds
+                .iter()
+                .any(|c| c == &["enable", "--now", WATCHDOG_TIMER_UNIT]),
+            "DEP-04: recover(true) must ensure {WATCHDOG_TIMER_UNIT} is enabled: {rec_cmds:?}"
+        );
+
+        // DEP-05: Automatic rollback completes even if `systemctl stop` fails on broken units.
+        struct FailStopDuringRollbackSysctl {
+            fail_stops: AtomicBool,
+            commands: Mutex<Vec<Vec<String>>>,
+        }
+        impl SystemctlRunner for FailStopDuringRollbackSysctl {
+            fn run_systemctl(&self, args: &[&str]) -> DeployResult<()> {
+                self.commands
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| (*s).to_owned()).collect());
+                if self.fail_stops.load(Ordering::SeqCst) && args.first().copied() == Some("stop") {
+                    return Err(DeployError::Failed {
+                        message: "unit LoadState=error".to_owned(),
+                    });
+                }
+                Ok(())
+            }
+            fn unit_load_state(&self, _unit: &str) -> DeployResult<String> {
+                Ok("error".to_owned())
+            }
+        }
+        struct TriggerStopFailHealth {
+            sysctl: Arc<FailStopDuringRollbackSysctl>,
+        }
+        impl HealthChecker for TriggerStopFailHealth {
+            fn check_health(&self) -> DeployResult<()> {
+                // Once activation runs and health check fails, subsequent `stop` calls during
+                // automatic rollback return Err (simulating broken unit files in candidate release).
+                self.sysctl.fail_stops.store(true, Ordering::SeqCst);
+                Err(DeployError::Failed {
+                    message: "candidate health failed".to_owned(),
+                })
+            }
+        }
+        let dep05_sysctl = Arc::new(FailStopDuringRollbackSysctl {
+            fail_stops: AtomicBool::new(false),
+            commands: Mutex::new(Vec::new()),
+        });
+        let dep05_health = Arc::new(TriggerStopFailHealth {
+            sysctl: Arc::clone(&dep05_sysctl),
+        });
+        let dep05_mgr = ReleaseManager::new(paths.clone(), dep05_sysctl.clone(), dep05_health);
+        let rb_err = dep05_mgr.install(&b3, true).unwrap_err();
+        assert!(
+            rb_err
+                .to_string()
+                .contains(&format!("automatically rolled back to {c1}")),
+            "DEP-05: rollback must complete despite broken unit stop errors, got: {rb_err}"
+        );
+        assert_eq!(
+            dep05_mgr.status().unwrap().current.as_deref(),
+            Some(c1.as_str())
+        );
+        assert!(
+            fs::read_to_string(root.join("usr/lib/systemd/system/miro-ego.service"))
+                .unwrap()
+                .contains("Description=v1")
+        );
+
+        // DEP-07: `is_customer_tls_configured()` fails CLOSED on corrupt/oversized/symlink/unknown
+        // `device.json`, and enforced ReleaseManager rejects default dev signing key in LAB profile too.
+        let cfg_path = paths.config_root.join("device.json");
+        let _ = fs::remove_file(&cfg_path);
+        assert!(!mgr.is_customer_tls_configured());
+        fs::write(&cfg_path, b"{\"security\":{\"profile\":\"lab\"}}\n").unwrap();
+        assert!(!mgr.is_customer_tls_configured());
+        fs::write(&cfg_path, b"{\"security\":{\"profile\":\"customer\"}}\n").unwrap();
+        assert!(mgr.is_customer_tls_configured());
+        fs::write(&cfg_path, b"{corrupt json").unwrap();
+        assert!(mgr.is_customer_tls_configured());
+        fs::write(&cfg_path, b"[]").unwrap();
+        assert!(mgr.is_customer_tls_configured());
+        fs::write(&cfg_path, b"{\"security\":{\"profile\":\"unexpected\"}}\n").unwrap();
+        assert!(mgr.is_customer_tls_configured());
+        fs::write(&cfg_path, vec![b' '; MAX_DEPLOY_JSON_BYTES + 16]).unwrap();
+        assert!(mgr.is_customer_tls_configured());
+        fs::write(&cfg_path, b"{\"security\":{\"profile\":\"lab\"}}\n").unwrap();
+
+        if crate::bundle::is_using_default_dev_signing_key()
+            && !env_flag_is_truthy("MIRO_EGO_ALLOW_DEV_SIGNING_KEY")
+        {
+            let enforced_lab = ReleaseManager::new(
+                paths.clone(),
+                MockSystemctl::new(),
+                Arc::new(ToggleHealth {
+                    healthy: AtomicBool::new(true),
+                }),
+            )
+            .with_enforce_pinned_key_in_customer_profile(true);
+            let err_dev = enforced_lab.install(&b3, true).unwrap_err();
+            assert!(
+                err_dev
+                    .to_string()
+                    .contains("default development Ed25519 signing key"),
+                "DEP-07: enforced manager must reject dev key in lab profile too, got: {err_dev}"
+            );
+        }
+
+        // DEP-12: `build_pinned_cert_verifier` / `build_pinned_tls_client_config` pins strictly
+        // leaf `certs[0]`, rejecting a server presenting the second PEM block (intermediate/CA cert)!
+        let leaf_cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let other_cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let combined_pem = format!("{}{}", leaf_cert.cert.pem(), other_cert.cert.pem());
+        let _ = build_pinned_tls_client_config(combined_pem.as_bytes()).unwrap();
+        let verifier = build_pinned_cert_verifier(combined_pem.as_bytes()).unwrap();
+        let server_name = ServerName::try_from("localhost").unwrap();
+        assert!(
+            verifier
+                .verify_server_cert(
+                    leaf_cert.cert.der(),
+                    &[],
+                    &server_name,
+                    &[],
+                    UnixTime::now(),
+                )
+                .is_ok(),
+            "DEP-12: leaf cert (certs[0]) must match pinned verifier"
+        );
+        assert!(
+            verifier
+                .verify_server_cert(
+                    other_cert.cert.der(),
+                    &[],
+                    &server_name,
+                    &[],
+                    UnixTime::now(),
+                )
+                .is_err(),
+            "DEP-12: non-leaf cert (certs[1]) must NOT match pinned leaf verifier"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

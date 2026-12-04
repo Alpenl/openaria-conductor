@@ -14,16 +14,15 @@ use miro_ego_core::ids::hex_encode;
 use miro_ego_core::paths::DataVolumePaths;
 use miro_ego_core::sys::fs::{
     fadvise_dontneed, fadvise_sequential, fstat, fstatat_nofollow, is_exfat_or_msdos,
-    open_directory_safe, openat_retry, pread_retry,
+    list_dir_names_pinned_bounded, open_directory_safe, openat_retry, pread_retry,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -370,8 +369,9 @@ impl LogStore {
         let mut collected: Vec<(i128, LogFileEntry)> = Vec::new();
         let mut scanned = 0_usize;
         let mut visited = 0_usize;
+        let mut raw_budget = MAX_VISITED_ENTRIES;
+        let mut raw_truncated = false;
         scan_logs_recursive(
-            &logs_root,
             &root_dir,
             root_dev,
             "",
@@ -379,6 +379,8 @@ impl LogStore {
             normalized_prefix,
             &mut scanned,
             &mut visited,
+            &mut raw_budget,
+            &mut raw_truncated,
             &mut collected,
         )?;
 
@@ -387,7 +389,8 @@ impl LogStore {
 
         let truncated = collected.len() > effective_limit
             || scanned >= MAX_SCANNED_FILES
-            || visited >= MAX_VISITED_ENTRIES;
+            || visited >= MAX_VISITED_ENTRIES
+            || raw_truncated;
         let items: Vec<LogFileEntry> = collected
             .into_iter()
             .take(effective_limit)
@@ -503,7 +506,6 @@ fn entry_or_subdir_could_match_prefix(rel_path: &str, filter_prefix: &str) -> bo
 
 #[allow(clippy::too_many_arguments)]
 fn scan_logs_recursive(
-    dir_path: &Path,
     dir_file: &File,
     root_dev: u64,
     rel_prefix: &str,
@@ -511,27 +513,39 @@ fn scan_logs_recursive(
     filter_prefix: Option<&str>,
     scanned: &mut usize,
     visited: &mut usize,
+    raw_budget: &mut usize,
+    raw_truncated: &mut bool,
     out: &mut Vec<(i128, LogFileEntry)>,
 ) -> StorageResult<()> {
-    if depth > MAX_SCAN_DEPTH || *scanned >= MAX_SCANNED_FILES || *visited >= MAX_VISITED_ENTRIES {
+    if depth > MAX_SCAN_DEPTH
+        || *scanned >= MAX_SCANNED_FILES
+        || *visited >= MAX_VISITED_ENTRIES
+        || *raw_budget == 0
+    {
+        if *raw_budget == 0 {
+            *raw_truncated = true;
+        }
         return Ok(());
     }
 
-    let entries = match fs::read_dir(dir_path) {
-        Ok(it) => it,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(StorageError::io(
-                "logs_readdir_failed",
-                "read diagnostic logs directory",
-                err,
-            ));
-        }
-    };
+    // STO-06: Enumerate strictly via the pinned `dir_file` descriptor with a bounded raw entry
+    // cap so neither path TOCTOU nor giant directories can bypass `O_NOFOLLOW` or exhaust RAM.
+    let read_cap = (*raw_budget).saturating_add(1);
+    let mut raw_entries =
+        list_dir_names_pinned_bounded(dir_file.as_raw_fd(), read_cap).map_err(|err| {
+            StorageError::io("logs_readdir_failed", "read diagnostic logs directory", err)
+        })?;
+    if raw_entries.len() > *raw_budget {
+        raw_entries.truncate(*raw_budget);
+        *raw_budget = 0;
+        *raw_truncated = true;
+    } else {
+        *raw_budget = raw_budget.saturating_sub(raw_entries.len());
+    }
 
-    let mut names: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        if let Ok(name) = entry.file_name().into_string() {
+    let mut names: Vec<String> = Vec::with_capacity(raw_entries.len());
+    for c_name in raw_entries {
+        if let Ok(name) = c_name.into_string() {
             if is_valid_log_segment(&name) {
                 names.push(name);
             }
@@ -579,7 +593,6 @@ fn scan_logs_recursive(
                 if let Ok(child_st) = fstat(child_dir.as_raw_fd()) {
                     if child_st.st_dev == root_dev {
                         scan_logs_recursive(
-                            &dir_path.join(&name),
                             &child_dir,
                             root_dev,
                             &rel_path,
@@ -587,6 +600,8 @@ fn scan_logs_recursive(
                             filter_prefix,
                             scanned,
                             visited,
+                            raw_budget,
+                            raw_truncated,
                             out,
                         )?;
                     }
@@ -703,5 +718,87 @@ pub fn media_type_for_log(name: &str) -> &'static str {
         "text/plain"
     } else {
         "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn sto_06_scan_logs_recursive_uses_pinned_dirfd_and_bounds_raw_enumeration() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-logs-sto06-{}-{nanos}",
+            std::process::id()
+        ));
+        let logs_dir = root.join("logs");
+        let outside = root.join("outside");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.log"), b"do-not-expose").unwrap();
+        symlink(&outside, logs_dir.join("escape")).unwrap();
+        for i in 0..25_u32 {
+            fs::write(logs_dir.join(format!("entry_{i:02}.log")), b"ok\n").unwrap();
+        }
+
+        let dir_file = open_directory_safe(&logs_dir).unwrap();
+        let root_dev = fstat(dir_file.as_raw_fd()).unwrap().st_dev;
+
+        // Enforce a tight raw budget (5 entries) on a 26-entry dir: must truncate cleanly
+        // without enumerating or sorting the full directory.
+        let mut scanned = 0_usize;
+        let mut visited = 0_usize;
+        let mut raw_budget = 5_usize;
+        let mut raw_truncated = false;
+        let mut out = Vec::new();
+        scan_logs_recursive(
+            &dir_file,
+            root_dev,
+            "",
+            0,
+            None,
+            &mut scanned,
+            &mut visited,
+            &mut raw_budget,
+            &mut raw_truncated,
+            &mut out,
+        )
+        .unwrap();
+        assert!(raw_truncated);
+        assert_eq!(raw_budget, 0);
+        assert!(out.len() <= 5);
+        assert!(!out.iter().any(|(_, e)| e.name.contains("secret")));
+
+        // Full budget scans all 25 real files and never follows the `escape` symlink.
+        let mut scanned_all = 0_usize;
+        let mut visited_all = 0_usize;
+        let mut budget_all = MAX_VISITED_ENTRIES;
+        let mut trunc_all = false;
+        let mut out_all = Vec::new();
+        scan_logs_recursive(
+            &dir_file,
+            root_dev,
+            "",
+            0,
+            None,
+            &mut scanned_all,
+            &mut visited_all,
+            &mut budget_all,
+            &mut trunc_all,
+            &mut out_all,
+        )
+        .unwrap();
+        assert!(!trunc_all);
+        assert_eq!(out_all.len(), 25);
+        assert!(!out_all.iter().any(|(_, e)| e.name.contains("secret")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

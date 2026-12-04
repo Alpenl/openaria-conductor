@@ -146,6 +146,16 @@ pub trait GatewayBackend: Send + Sync + 'static {
         let val = self.device_info(security_profile).await?;
         encode_value_json_bytes(&val)
     }
+    /// Peer-aware variant of [`Self::device_info_json`] allowing production backends to reserve
+    /// dedicated blocking headroom for loopback health probes (`API-02`).
+    async fn device_info_json_for_peer(
+        &self,
+        security_profile: SecurityProfile,
+        is_loopback: bool,
+    ) -> ApiResult<Bytes> {
+        let _ = is_loopback;
+        self.device_info_json(security_profile).await
+    }
 
     /// Return `true` when the backend implements its own durable volume-bound completed
     /// idempotency store (such as `ReceiptStore`) for capture, focus, and session-deletion
@@ -224,6 +234,11 @@ pub trait GatewayBackend: Send + Sync + 'static {
     /// Return `Some("recording" | "paused" | "finalizing" | "encoding" | "verifying")` when capture
     /// currently owns device I/O resources and artifact downloads must return `423 capture_busy`.
     async fn artifact_io_busy_state(&self) -> ApiResult<Option<String>>;
+    /// Subscribe to a live capture-active signal (`true` while capture owns microSD I/O) so
+    /// already-streaming artifact downloads cleanly abort on `start_capture` (`API-09`).
+    fn subscribe_capture_active(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        None
+    }
     async fn open_session_artifact(
         &self,
         session_id: &str,
@@ -478,6 +493,7 @@ mod mock {
         capture_events: Arc<EventReplayBuffer>,
         network_events: Arc<NetworkEventReplayBuffer>,
         log_etag_cache: Arc<LogEtagCache>,
+        capture_active_tx: tokio::sync::watch::Sender<bool>,
         fail_audit: AtomicBool,
     }
 
@@ -700,6 +716,7 @@ mod mock {
                 capture_events: Arc::new(EventReplayBuffer::default()),
                 network_events: Arc::new(NetworkEventReplayBuffer::default()),
                 log_etag_cache: Arc::new(LogEtagCache::default()),
+                capture_active_tx: tokio::sync::watch::channel(false).0,
                 fail_audit: AtomicBool::new(false),
             }
         }
@@ -738,9 +755,15 @@ mod mock {
         }
 
         pub fn set_device_state(&self, state: impl Into<String>) {
+            let next = state.into();
+            let active = matches!(
+                next.as_str(),
+                "recording" | "paused" | "finalizing" | "encoding" | "verifying"
+            );
             if let Ok(mut guard) = self.state.lock() {
-                guard.device_state = state.into();
+                guard.device_state = next;
             }
+            let _ = self.capture_active_tx.send(active);
         }
 
         pub fn set_camera_connected(&self, connected: bool) {
@@ -1541,6 +1564,7 @@ mod mock {
                 }
             };
             if let Some(ev) = state_event {
+                let _ = self.capture_active_tx.send(true);
                 let _ = self.capture_events.publish(ev);
             }
             Ok(outcome)
@@ -1584,6 +1608,7 @@ mod mock {
                 (outcome, Some(ev))
             };
             if let Some(ev) = state_event {
+                let _ = self.capture_active_tx.send(true);
                 let _ = self.capture_events.publish(ev);
             }
             Ok(outcome)
@@ -1630,6 +1655,7 @@ mod mock {
                 (outcome, Some(ev))
             };
             if let Some(ev) = state_event {
+                let _ = self.capture_active_tx.send(true);
                 let _ = self.capture_events.publish(ev);
             }
             Ok(outcome)
@@ -1667,6 +1693,7 @@ mod mock {
                 }
             };
             if let Some(ev) = stop_event {
+                let _ = self.capture_active_tx.send(false);
                 let _ = self.capture_events.publish(ev);
             }
             Ok(outcome)
@@ -1885,6 +1912,10 @@ mod mock {
                 return Ok(Some(state.device_state.clone()));
             }
             Ok(None)
+        }
+
+        fn subscribe_capture_active(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+            Some(self.capture_active_tx.subscribe())
         }
 
         async fn open_session_artifact(

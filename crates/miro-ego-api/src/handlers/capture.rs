@@ -5,11 +5,14 @@ use crate::backend::IdempotentCommand;
 use crate::error::ApiError;
 use crate::handlers::{parse_strict_query, run_with_pinned_permit, truncate_untrusted_field};
 use crate::middleware::{
-    GatewayState, HeaderExtract, RequestCtx, read_strict_json_object_with_timeout,
+    GatewayState, HeaderExtract, PeerIp, RequestCtx, read_strict_json_object_with_timeout,
     single_header_str,
 };
-use crate::preview::{MJPEG_CONTENT_TYPE, h264_stream_body_with_gop, mjpeg_stream_body};
-use crate::sse::{EventCursor, capture_sse_body, parse_last_event_id};
+use crate::preview::{
+    MJPEG_CONTENT_TYPE, h264_stream_body_with_options, mjpeg_stream_body_with_timeout,
+};
+use crate::server::ConnectionSocketControl;
+use crate::sse::{EventCursor, capture_sse_body_with_options, parse_last_event_id};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header;
@@ -777,32 +780,37 @@ pub async fn stream_capture_events(
     {
         return *resp;
     }
-    let Ok(permit) = Arc::clone(&state.sse_semaphore).try_acquire_owned() else {
+    let peer_ip = parts.extensions.get::<PeerIp>().map(|p| p.0);
+    let Some(permit) = state.sse_limiter.try_acquire(peer_ip) else {
         return ctx.error_response(ApiError::stream_capacity_exhausted());
     };
+    if let Some(socket_ctrl) = parts.extensions.get::<Arc<ConnectionSocketControl>>() {
+        socket_ctrl.shrink_sndbuf_for_sse();
+    }
 
     // Subscribe BEFORE replay_or_snapshot_async so concurrent publishes never miss a broadcast wakeup,
     // and evaluate capture_snapshot_event() INSIDE the publish_count loop to prevent stale anchors.
-    // Pin `permit` inside a detached task (`R2-API-07`) so client disconnects cannot release the
-    // SSE permit before `capture_snapshot_event()` finishes.
+    // Pin `permit` inside a tracked detached task (`R2-API-07`, `API-03`) so client disconnects
+    // cannot release the SSE permit before `capture_snapshot_event()` finishes.
     let buffer = state.backend.capture_event_buffer();
     let sub = buffer.subscribe();
 
     let backend_for_snap = Arc::clone(&state.backend);
     let buffer_for_snap = Arc::clone(&buffer);
-    let (permit, initial_events) = match run_with_pinned_permit(permit, async move {
-        buffer_for_snap
-            .replay_or_snapshot_async(cursor, || {
-                let b = Arc::clone(&backend_for_snap);
-                async move { b.capture_snapshot_event().await }
-            })
-            .await
-    })
-    .await
-    {
-        Ok(pair) => pair,
-        Err(err) => return ctx.error_response(err),
-    };
+    let (permit, initial_events) =
+        match run_with_pinned_permit(&state.task_tracker, permit, async move {
+            buffer_for_snap
+                .replay_or_snapshot_async(cursor, || {
+                    let b = Arc::clone(&backend_for_snap);
+                    async move { b.capture_snapshot_event().await }
+                })
+                .await
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => return ctx.error_response(err),
+        };
     let initial_cursor = initial_events
         .last()
         .map(|ev| ev.delivery_id)
@@ -812,21 +820,24 @@ pub async fn stream_capture_events(
         })
         .unwrap_or(0);
 
-    let body = capture_sse_body(
+    let body = capture_sse_body_with_options(
         buffer,
         sub,
         Arc::clone(&state.backend),
         initial_events,
         initial_cursor,
         state.config.sse_heartbeat_interval,
+        state.config.sse_send_stall_timeout,
         permit,
         state.subscribe_shutdown(),
+        Some(state.task_tracker.track()),
     );
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CONNECTION, "close")
         .header("X-Accel-Buffering", "no");
     builder = ctx.apply_common_headers(builder, &[]);
     builder.body(body).unwrap_or_else(|_| {
@@ -895,14 +906,15 @@ pub async fn get_preview(
         return *resp;
     }
 
-    // Acquire preview semaphore BEFORE calling `open_preview_mjpeg` so capacity-exhausted
-    // requests never invoke backend preview initialization.
-    let Ok(permit) = Arc::clone(&state.preview_semaphore).try_acquire_owned() else {
+    // Acquire preview limiter BEFORE calling `open_preview_mjpeg` so capacity-exhausted
+    // requests never invoke backend preview initialization (`API-01`).
+    let peer_ip = parts.extensions.get::<PeerIp>().map(|p| p.0);
+    let Some(permit) = state.preview_limiter.try_acquire(peer_ip) else {
         return ctx.error_response(ApiError::preview_capacity_exhausted());
     };
 
     let backend_for_preview = Arc::clone(&state.backend);
-    let (permit, hub) = match run_with_pinned_permit(permit, async move {
+    let (permit, hub) = match run_with_pinned_permit(&state.task_tracker, permit, async move {
         backend_for_preview.open_preview_mjpeg(fps).await
     })
     .await
@@ -926,7 +938,7 @@ pub async fn get_preview(
 
     if !wants_multipart {
         drop(permit);
-        let frame_bytes = (*latest.jpeg).clone();
+        let frame_bytes = latest.jpeg;
         let len = frame_bytes.len();
         let mut builder = Response::builder()
             .status(StatusCode::OK)
@@ -942,7 +954,14 @@ pub async fn get_preview(
         });
     }
 
-    let body = mjpeg_stream_body(hub, fps, latest, permit, state.subscribe_shutdown());
+    let body = mjpeg_stream_body_with_timeout(
+        hub,
+        fps,
+        latest,
+        permit,
+        state.subscribe_shutdown(),
+        state.config.preview_frame_inactivity_timeout,
+    );
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, MJPEG_CONTENT_TYPE)
@@ -1037,13 +1056,14 @@ pub async fn get_preview_h264(
         return *resp;
     }
 
-    // Acquire preview semaphore BEFORE calling `open_preview_h264`.
-    let Ok(permit) = Arc::clone(&state.preview_semaphore).try_acquire_owned() else {
+    // Acquire preview limiter BEFORE calling `open_preview_h264` (`API-01`).
+    let peer_ip = parts.extensions.get::<PeerIp>().map(|p| p.0);
+    let Some(permit) = state.preview_limiter.try_acquire(peer_ip) else {
         return ctx.error_response(ApiError::preview_capacity_exhausted());
     };
 
     let backend_for_h264 = Arc::clone(&state.backend);
-    let (permit, hub) = match run_with_pinned_permit(permit, async move {
+    let (permit, hub) = match run_with_pinned_permit(&state.task_tracker, permit, async move {
         backend_for_h264.open_preview_h264(fps, bitrate_kbps).await
     })
     .await
@@ -1060,12 +1080,14 @@ pub async fn get_preview_h264(
     };
     hub.record_stream_hints(fps, bitrate_kbps);
     let content_type = hub.content_type().to_owned();
-    let body = h264_stream_body_with_gop(
+    let body = h264_stream_body_with_options(
         Some(init),
         gop_fragments,
         rx,
         permit,
         state.subscribe_shutdown(),
+        state.config.preview_frame_inactivity_timeout,
+        Some(state.task_tracker.track()),
     );
 
     let mut builder = Response::builder()

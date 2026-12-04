@@ -68,6 +68,73 @@ require_unsigned_integer()
     esac
 }
 
+require_interface_name()
+{
+    name=$1
+    value=$2
+    case "$value" in
+        ''|[-.]*|*..*|*[!A-Za-z0-9_.-]*)
+            log "invalid $name: $value"
+            exit 2
+            ;;
+    esac
+    if [ "${#value}" -gt 15 ]; then
+        log "invalid $name (too long): $value"
+        exit 2
+    fi
+}
+
+require_driver_module()
+{
+    name=$1
+    value=$2
+    case "$value" in
+        ''|-*|*[!A-Za-z0-9_-]*)
+            log "invalid $name: $value"
+            exit 2
+            ;;
+    esac
+    if [ "${#value}" -gt 64 ]; then
+        log "invalid $name (too long): $value"
+        exit 2
+    fi
+}
+
+is_valid_ipv4()
+{
+    addr=$1
+    case "$addr" in
+        ''|*[!0-9.]*|.*|*.|*..*) return 1 ;;
+    esac
+    old_ifs=$IFS
+    IFS=.
+    # shellcheck disable=SC2086
+    set -- $addr
+    IFS=$old_ifs
+    [ "$#" -eq 4 ] || return 1
+    for octet in "$@"; do
+        case "$octet" in
+            ''|*[!0-9]*|0[0-9]*) return 1 ;;
+        esac
+        [ "$octet" -le 255 ] || return 1
+    done
+    return 0
+}
+
+require_optional_ipv4()
+{
+    name=$1
+    value=$2
+    [ -n "$value" ] || return 0
+    if ! is_valid_ipv4 "$value"; then
+        log "invalid $name: $value"
+        exit 2
+    fi
+}
+
+require_interface_name WIFI_INTERFACE "$INTERFACE"
+require_optional_ipv4 WIFI_GATEWAY "$GATEWAY"
+require_driver_module WIFI_DRIVER_MODULE "$DRIVER_MODULE"
 require_unsigned_integer WIFI_FAILURE_THRESHOLD "$FAILURE_THRESHOLD"
 require_unsigned_integer WIFI_RELOAD_TIMEOUT_SECONDS "$RELOAD_TIMEOUT"
 require_unsigned_integer WIFI_NMCLI_TIMEOUT_SECONDS "$NMCLI_TIMEOUT"
@@ -261,7 +328,7 @@ write_failure_count()
 {
     temporary=$FAILURE_FILE.$$
     printf '%s\n' "$1" >"$temporary"
-    mv "$temporary" "$FAILURE_FILE"
+    mv -- "$temporary" "$FAILURE_FILE"
 }
 
 resolve_gateway()
@@ -279,7 +346,8 @@ is_healthy()
     [ -e "$SYS_CLASS_NET/$INTERFACE" ] || return 1
     target=$(resolve_gateway)
     [ -n "$target" ] || return 1
-    ping -n -q -I "$INTERFACE" -c 2 -W 2 "$target" >/dev/null 2>&1
+    is_valid_ipv4 "$target" || return 1
+    ping -n -q -I "$INTERFACE" -c 2 -W 2 -- "$target" >/dev/null 2>&1
 }
 
 wait_until_healthy()
@@ -385,12 +453,12 @@ reload_driver()
     log "reloading kernel module $DRIVER_MODULE for $INTERFACE"
     timeout "$NMCLI_TIMEOUT" nmcli device disconnect "$INTERFACE" >/dev/null 2>&1 || true
     sleep 2
-    if ! timeout 20 modprobe -r "$DRIVER_MODULE"; then
+    if ! timeout 20 modprobe -r -- "$DRIVER_MODULE"; then
         log "failed to unload $DRIVER_MODULE"
         return 1
     fi
     sleep 2
-    if ! timeout 20 modprobe "$DRIVER_MODULE"; then
+    if ! timeout 20 modprobe -- "$DRIVER_MODULE"; then
         log "failed to load $DRIVER_MODULE"
         return 1
     fi

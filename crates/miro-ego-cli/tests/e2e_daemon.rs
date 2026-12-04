@@ -1066,8 +1066,29 @@ fn cli_binary_subcommands_e2e() {
             .arg("--no-systemctl");
     };
 
+    if miro_ego_deploy::is_using_default_dev_signing_key() {
+        let mut denied = Command::new(bin);
+        denied
+            .env_remove("MIRO_EGO_ALLOW_DEV_SIGNING_KEY")
+            .args(["deploy", "install"])
+            .arg(&bundle_v1)
+            .arg("--no-activate");
+        root_flags(&mut denied);
+        let denied_out = denied.output().unwrap();
+        assert!(
+            !denied_out.status.success(),
+            "DEP-07: dev signing key install must fail closed without MIRO_EGO_ALLOW_DEV_SIGNING_KEY=1"
+        );
+        assert!(
+            String::from_utf8_lossy(&denied_out.stderr).contains("dev_signing_key_rejected"),
+            "DEP-07 expected dev_signing_key_rejected, got: {}",
+            String::from_utf8_lossy(&denied_out.stderr)
+        );
+    }
+
     let mut cmd = Command::new(bin);
-    cmd.args(["deploy", "install"])
+    cmd.env("MIRO_EGO_ALLOW_DEV_SIGNING_KEY", "1")
+        .args(["deploy", "install"])
         .arg(&bundle_v1)
         .arg("--no-activate");
     root_flags(&mut cmd);
@@ -1079,7 +1100,8 @@ fn cli_binary_subcommands_e2e() {
     );
 
     let mut cmd = Command::new(bin);
-    cmd.args(["deploy", "install"])
+    cmd.env("MIRO_EGO_ALLOW_DEV_SIGNING_KEY", "1")
+        .args(["deploy", "install"])
         .arg(&bundle_v2)
         .arg("--no-activate");
     root_flags(&mut cmd);

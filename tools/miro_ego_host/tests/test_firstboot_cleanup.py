@@ -804,7 +804,6 @@ class FirstbootAndCleanupTests(unittest.TestCase):
                 patch.object(firstboot, "ROOT", state_root),
                 patch.object(firstboot, "BOOT", boot_reg),
                 patch.object(firstboot, "FIRSTBOOT_UNIT", unit_path),
-                patch.object(firstboot, "_mount_boot_vfat_private"),
                 patch.object(firstboot, "run", side_effect=fake_reg_run),
             ):
                 firstboot.register()
@@ -853,48 +852,39 @@ class FirstbootAndCleanupTests(unittest.TestCase):
             self.assertFalse((boot_fail / "profile.bin").exists())
             self.assertFalse((state_fail / "profile.bin").exists())
 
-            # _mount_boot_vfat_private runs findmnt + umount + fresh mount -t vfat -o rw,umask=0077.
-            fake_boot = base / "vfat_mount"
-            fake_boot.mkdir(mode=0o700)
-            mount_cmds: list[tuple[str, ...]] = []
+            # REL-12: dead _mount_boot_vfat_private helper is removed and provision docs match
+            # synchronous pre-SSH evacuation; _evacuate_boot_profile enforces MAX_PROFILE_BYTES.
+            self.assertFalse(hasattr(firstboot, "_mount_boot_vfat_private"))
+            self.assertNotIn("umask=0077", provision.seal_profile.__doc__ or "")
+            self.assertIn("evacuates", provision.seal_profile.__doc__ or "")
 
-            class FakeProc:
-                def __init__(self, rc: int = 0, stdout: str = "") -> None:
-                    self.returncode = rc
-                    self.stdout = stdout
-
-            def fake_subproc_run(args: tuple[str, ...] | list[str], **_kw: object) -> FakeProc:
-                cmd = tuple(args)
-                mount_cmds.append(cmd)
-                if cmd[0] == "findmnt":
-                    return FakeProc(0, "/dev/mmcblk0p1\n")
-                return FakeProc(0, "")
-
-            def fake_mount_run(*args: str, **_kw: object) -> None:
-                mount_cmds.append(args)
-
+            boot_over = base / "boot_over" / "miro-ego"
+            boot_over.mkdir(parents=True)
+            state_over = base / "state_over"
+            (boot_over / "profile.bin").write_bytes(b"X" * 2048)
             with (
-                patch.object(firstboot.subprocess, "run", side_effect=fake_subproc_run),
-                patch.object(firstboot, "run", side_effect=fake_mount_run),
+                patch.object(firstboot, "ROOT", state_over),
+                patch.object(firstboot, "BOOT", boot_over),
+                patch.object(provision, "MAX_PROFILE_BYTES", 1024),
+                self.assertRaisesRegex(RuntimeError, "maximum allowed size"),
             ):
-                self.assertTrue(firstboot._mount_boot_vfat_private(fake_boot))
+                firstboot._evacuate_boot_profile()
+            self.assertFalse((state_over / "profile.bin").exists())
 
-            self.assertIn(("umount", str(fake_boot)), mount_cmds)
-            self.assertIn(
-                ("mount", "-t", "vfat", "-o", "rw,umask=0077", "/dev/mmcblk0p1", str(fake_boot)),
-                mount_cmds,
-            )
-            self.assertFalse(any("remount" in " ".join(c) for c in mount_cmds))
-
-            # If permissions remain world/group readable after mount, fail closed!
-            if os.name == "posix":
-                fake_boot.chmod(0o755)
-                with (
-                    patch.object(firstboot.subprocess, "run", side_effect=fake_subproc_run),
-                    patch.object(firstboot, "run", side_effect=fake_mount_run),
-                    self.assertRaisesRegex(RuntimeError, "0077"),
-                ):
-                    firstboot._mount_boot_vfat_private(fake_boot)
+            # Symlinked profile.bin must be refused before reading.
+            boot_sym = base / "boot_sym" / "miro-ego"
+            boot_sym.mkdir(parents=True)
+            state_sym = base / "state_sym"
+            target_secret = base / "outside-secret"
+            target_secret.write_bytes(b"outside")
+            (boot_sym / "profile.bin").symlink_to(target_secret)
+            with (
+                patch.object(firstboot, "ROOT", state_sym),
+                patch.object(firstboot, "BOOT", boot_sym),
+                self.assertRaisesRegex(RuntimeError, "Unsafe"),
+            ):
+                firstboot._evacuate_boot_profile()
+            self.assertFalse((state_sym / "profile.bin").exists())
 
     def test_firstboot_env_key_precedence_and_strict_uncompressed_tar(self) -> None:
         from cryptography.hazmat.primitives import serialization

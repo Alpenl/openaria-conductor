@@ -1,12 +1,15 @@
 use crate::hardware::bounded::{self, Consumer, Producer};
 use crate::hardware::jpeg;
-use crate::hardware::preview::LatestBuffer;
+use crate::hardware::preview::{LatestBuffer, PreviewDemandPredicate};
 use crate::hardware::turbojpeg::{TransformHandle, TurboJpegError};
 use crate::hardware::v4l2::{
-    Capture, CaptureError, ExposureConfig, FocusStatus, MAX_CONSECUTIVE_BAD_FRAMES,
+    Capture, CaptureError, ExposureConfig, FocusStatus, FrameProcessOutcome,
+    MAX_CONSECUTIVE_BAD_FRAMES,
 };
 use miro_ego_core::config::ExposureSetting;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::fmt;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -47,6 +50,197 @@ impl From<TurboJpegError> for StreamError {
     }
 }
 
+/// Number of independent pool slots for zero-alloc frame byte recycling on the RT camera thread.
+const FRAME_POOL_SLOTS: usize = 32;
+/// Buffers pre-allocated and pre-faulted on `SCHED_OTHER` before `native-camera` enters `SCHED_FIFO`.
+const FRAME_POOL_PREWARM: usize = 12;
+/// Maximum retained capacity per pooled buffer (prevents hoarding an anomalous multi-MiB frame).
+const FRAME_POOL_MAX_RETAINED_BYTES: usize = 4 * 1024 * 1024;
+
+/// Lock-free-on-RT byte buffer pool using independent per-slot `try_lock` cells so the
+/// `SCHED_FIFO` `native-camera` producer never blocks on `SCHED_OTHER` consumers recycling frames.
+pub(crate) struct FrameBufferPool {
+    slots: [Mutex<Option<Vec<u8>>>; FRAME_POOL_SLOTS],
+    acquire_cursor: AtomicUsize,
+    recycle_cursor: AtomicUsize,
+    initial_capacity: usize,
+    #[cfg(test)]
+    heap_allocations: AtomicU64,
+}
+
+impl FrameBufferPool {
+    pub(crate) fn new(width: i32, height: i32) -> Arc<Self> {
+        let initial_capacity = ((width.max(0) as usize).saturating_mul(height.max(0) as usize) / 4)
+            .clamp(64 * 1024, 768 * 1024);
+        let pool = Arc::new(Self {
+            slots: std::array::from_fn(|_| Mutex::new(None)),
+            acquire_cursor: AtomicUsize::new(0),
+            recycle_cursor: AtomicUsize::new(0),
+            initial_capacity,
+            #[cfg(test)]
+            heap_allocations: AtomicU64::new(0),
+        });
+        // Pre-allocate and pre-fault buffers while still SCHED_OTHER to eliminate RT page faults.
+        for slot in pool.slots.iter().take(FRAME_POOL_PREWARM) {
+            let mut buf = vec![0_u8; initial_capacity];
+            buf.clear();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(buf);
+            }
+        }
+        pool
+    }
+
+    pub(crate) fn acquire_copy(self: &Arc<Self>, payload: &[u8]) -> FrameBytes {
+        let start = self.acquire_cursor.fetch_add(1, Ordering::Relaxed);
+        let mut chosen: Option<Vec<u8>> = None;
+        for offset in 0..FRAME_POOL_SLOTS {
+            let idx = (start + offset) % FRAME_POOL_SLOTS;
+            if let Ok(mut guard) = self.slots[idx].try_lock()
+                && let Some(buf) = guard.take()
+            {
+                chosen = Some(buf);
+                break;
+            }
+        }
+        let mut buf = match chosen {
+            Some(mut buf) => {
+                buf.clear();
+                if buf.capacity() < payload.len() {
+                    #[cfg(test)]
+                    self.heap_allocations.fetch_add(1, Ordering::Relaxed);
+                    buf.reserve(payload.len());
+                }
+                buf
+            }
+            None => {
+                #[cfg(test)]
+                self.heap_allocations.fetch_add(1, Ordering::Relaxed);
+                Vec::with_capacity(payload.len().max(self.initial_capacity))
+            }
+        };
+        buf.extend_from_slice(payload);
+        FrameBytes::Pooled(PooledFrameBytes {
+            data: buf,
+            pool: Arc::clone(self),
+        })
+    }
+
+    fn recycle(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > FRAME_POOL_MAX_RETAINED_BYTES {
+            return;
+        }
+        buf.clear();
+        let start = self.recycle_cursor.fetch_add(1, Ordering::Relaxed);
+        for offset in 0..FRAME_POOL_SLOTS {
+            let idx = (start + offset) % FRAME_POOL_SLOTS;
+            if let Ok(mut guard) = self.slots[idx].try_lock()
+                && guard.is_none()
+            {
+                *guard = Some(buf);
+                return;
+            }
+        }
+    }
+}
+
+pub struct PooledFrameBytes {
+    data: Vec<u8>,
+    pool: Arc<FrameBufferPool>,
+}
+
+impl Drop for PooledFrameBytes {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.data);
+        self.pool.recycle(buf);
+    }
+}
+
+/// Owned frame byte storage backed either by a recycled [`FrameBufferPool`] buffer (zero per-frame
+/// heap allocation on the RT camera thread) or a shared `Arc<[u8]>`.
+pub enum FrameBytes {
+    Pooled(PooledFrameBytes),
+    Shared(Arc<[u8]>),
+}
+
+impl FrameBytes {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Pooled(buf) => buf.data.as_slice(),
+            Self::Shared(arc) => arc,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    /// Materializes a shared `Arc<[u8]>` for preview fan-out (invoked only on `SCHED_OTHER`
+    /// when a preview consumer is active).
+    pub fn to_shared_arc(&self) -> Arc<[u8]> {
+        match self {
+            Self::Pooled(buf) => Arc::from(buf.data.as_slice()),
+            Self::Shared(arc) => Arc::clone(arc),
+        }
+    }
+}
+
+impl Default for FrameBytes {
+    fn default() -> Self {
+        Self::Shared(Arc::from([]))
+    }
+}
+
+impl Deref for FrameBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for FrameBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl fmt::Debug for FrameBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameBytes")
+            .field("len", &self.len())
+            .field("pooled", &matches!(self, Self::Pooled(_)))
+            .finish()
+    }
+}
+
+impl From<Arc<[u8]>> for FrameBytes {
+    fn from(arc: Arc<[u8]>) -> Self {
+        Self::Shared(arc)
+    }
+}
+
+impl From<Vec<u8>> for FrameBytes {
+    fn from(vec: Vec<u8>) -> Self {
+        Self::Shared(Arc::from(vec))
+    }
+}
+
+impl From<&[u8]> for FrameBytes {
+    fn from(slice: &[u8]) -> Self {
+        Self::Shared(Arc::from(slice))
+    }
+}
+
 pub struct Frame {
     pub buffer_flags: u32,
     pub dequeue_monotonic_ns: u64,
@@ -62,7 +256,7 @@ pub struct Frame {
     pub jpeg_bounds: Option<(usize, usize)>,
     pub left: Vec<u8>,
     pub right: Vec<u8>,
-    pub raw_side_by_side: Arc<[u8]>,
+    pub raw_side_by_side: FrameBytes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -475,7 +669,6 @@ impl Stream {
         let worker = thread::Builder::new()
             .name("native-camera".to_owned())
             .spawn(move || {
-                let _ = miro_ego_core::sys::clock::try_enable_realtime_priority(12);
                 let mut resources = match worker_slot
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -487,17 +680,24 @@ impl Stream {
                         return None;
                     }
                 };
-                run_producer(
-                    &mut resources,
-                    &producer,
-                    &stop,
-                    &terminal_error,
-                    &corrupt_counter,
-                    &drop_callback,
-                    &full_rate_predicate,
-                    &full_rate_predicate_gen,
-                    &skip_hint,
-                );
+                // Pre-allocate and pre-fault the recycled frame buffer pool at SCHED_OTHER before
+                // elevating `native-camera` to SCHED_FIFO prio 12 for the steady-state frame loop.
+                let frame_pool = FrameBufferPool::new(resources.width, resources.height);
+                {
+                    let _rt_guard = crate::RealtimePriorityGuard::enter(12);
+                    run_producer(
+                        &mut resources,
+                        &producer,
+                        &frame_pool,
+                        &stop,
+                        &terminal_error,
+                        &corrupt_counter,
+                        &drop_callback,
+                        &full_rate_predicate,
+                        &full_rate_predicate_gen,
+                        &skip_hint,
+                    );
+                }
                 if let Some(controls) = resources.controls.as_ref() {
                     drain_pending_controls(controls);
                 }
@@ -823,22 +1023,18 @@ fn notify_corrupt_drop(
     }
 }
 
-enum ZeroCopyReadOutcome {
-    Valid {
-        source_sequence: u64,
-        host_monotonic_ns: u64,
-        jpeg_bounds: Option<(usize, usize)>,
-        raw_side_by_side: Arc<[u8]>,
-    },
-    Corrupt {
-        host_monotonic_ns: u64,
-    },
+struct ValidatedReadFrame {
+    source_sequence: u64,
+    host_monotonic_ns: u64,
+    jpeg_bounds: Option<(usize, usize)>,
+    raw_side_by_side: FrameBytes,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_producer(
     resources: &mut Resources,
     producer: &Producer<Frame>,
+    frame_pool: &Arc<FrameBufferPool>,
     stop: &AtomicBool,
     terminal_error: &Mutex<Option<StreamError>>,
     corrupt_counter: &AtomicU64,
@@ -860,6 +1056,8 @@ fn run_producer(
     let mut cached_pred: Option<FullRatePredicate> = None;
     let mut cached_preview_gen = u64::MAX;
     let mut cached_preview: Option<Arc<LatestBuffer>> = None;
+    let mut cached_preview_demand_gen = u64::MAX;
+    let mut cached_preview_demand_pred: Option<PreviewDemandPredicate> = None;
     while !stop.load(Ordering::Acquire) {
         let control_started = Instant::now();
         process_control_commands(resources);
@@ -890,6 +1088,8 @@ fn run_producer(
                 .ok()
                 .and_then(|guard| guard.clone());
             cached_preview_gen = preview_gen;
+            cached_preview_demand_gen = u64::MAX;
+            cached_preview_demand_pred = None;
         }
         let full_rate_pred_active = cached_pred.as_ref().is_none_or(|check| check());
         let recording_active = skip_hint.recording_active.load(Ordering::Acquire);
@@ -897,9 +1097,12 @@ fn run_producer(
         let decimation = skip_hint.frame_decimation.load(Ordering::Acquire).max(1);
         let record_phase = skip_hint.record_phase.load(Ordering::Acquire);
         let sensor_fps = skip_hint.sensor_fps.load(Ordering::Acquire).max(1);
-        let preview_active = cached_preview
-            .as_ref()
-            .is_some_and(|preview| preview.has_active_consumers());
+        let preview_active = cached_preview.as_ref().is_some_and(|preview| {
+            preview.has_active_consumers_with_cache(
+                &mut cached_preview_demand_gen,
+                &mut cached_preview_demand_pred,
+            )
+        });
 
         // While paused with no active preview viewer, throttle to ~3 Hz keepalive zero-copy.
         let want_full_rate = if recording_paused {
@@ -946,29 +1149,28 @@ fn run_producer(
 
         // During decimated recording (e.g. 60 fps sensor -> 30 fps recording with frame_decimation=2),
         // skip contiguous non-recording frames zero-copy at V4L2 whenever no preview consumer needs
-        // higher than the decimated cadence.
+        // higher than the decimated cadence. Reuses `preview_active` computed above without re-locking.
         let can_decimate_at_source = emitted_once
             && (recording_active || recording_paused)
             && decimation > 1
             && record_phase != RECORD_PHASE_UNSET
             && cached_preview.as_ref().is_none_or(|preview| {
-                !preview.has_active_consumers()
-                    || (sensor_fps / decimation) >= u64::from(preview.stream_fps())
+                !preview_active || (sensor_fps / decimation) >= u64::from(preview.stream_fps())
             });
 
         let read_started = Instant::now();
-        let read_res = resources.capture.read_or_skip_ready_with(
+        let read_res = resources.capture.read_or_skip_ready_validated_with(
             |seq| can_decimate_at_source && (seq % decimation) != record_phase,
             |source_sequence, host_monotonic_ns, payload| {
                 // Validate complete MJPEG SOI..EOI framing directly on the zero-copy V4L2 mmap
-                // slice before allocating/copying into `Arc<[u8]>`, and forward exact bounds to
-                // eliminate the duplicate downstream header scan.
+                // slice before copying into a recycled pool buffer; returning `Corrupt` ensures
+                // V4L2 resets `FrameTimestampPll` and increments `consecutive_bad_frames`.
                 let jpeg_bounds = if let Some(bounds) = jpeg::fast_single_frame_range(payload) {
                     Some(bounds)
                 } else {
                     let found = jpeg::ranges(payload);
                     if found.is_empty() {
-                        return Ok(ZeroCopyReadOutcome::Corrupt { host_monotonic_ns });
+                        return Ok(FrameProcessOutcome::Corrupt);
                     }
                     if found.len() == 1 {
                         Some(found[0])
@@ -976,12 +1178,12 @@ fn run_producer(
                         None
                     }
                 };
-                Ok(ZeroCopyReadOutcome::Valid {
+                Ok(FrameProcessOutcome::Valid(ValidatedReadFrame {
                     source_sequence,
                     host_monotonic_ns,
                     jpeg_bounds,
-                    raw_side_by_side: Arc::<[u8]>::from(payload),
-                })
+                    raw_side_by_side: frame_pool.acquire_copy(payload),
+                }))
             },
         );
         let (source_sequence, host_monotonic_ns, jpeg_bounds, raw_side_by_side) = match read_res {
@@ -991,7 +1193,7 @@ fn run_producer(
                 previous_frame = Instant::now();
                 continue;
             }
-            Ok(Some(ZeroCopyReadOutcome::Valid {
+            Ok(Some(ValidatedReadFrame {
                 source_sequence,
                 host_monotonic_ns,
                 jpeg_bounds,
@@ -1002,24 +1204,6 @@ fn run_producer(
                 jpeg_bounds,
                 raw_side_by_side,
             ),
-            Ok(Some(ZeroCopyReadOutcome::Corrupt { host_monotonic_ns })) => {
-                notify_corrupt_drop(corrupt_counter, drop_callback, 1, host_monotonic_ns);
-                pending_corrupt_drops = pending_corrupt_drops.saturating_add(1);
-                consecutive_bad_frames = consecutive_bad_frames.saturating_add(1);
-                if consecutive_bad_frames >= MAX_CONSECUTIVE_BAD_FRAMES {
-                    resources.capture.close();
-                    *terminal_error
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(StreamError::new(
-                        "bad_frame",
-                        format!(
-                            "camera produced {consecutive_bad_frames} consecutive truncated/corrupt MJPEG frames"
-                        ),
-                    ));
-                    return;
-                }
-                continue;
-            }
             Err(error) if error.code == "frame_timeout" => continue,
             Err(error) if error.code == "bad_frame" => {
                 let ts = resources.capture.last_dequeue_monotonic_ns;
@@ -1056,6 +1240,7 @@ fn run_producer(
         let (left, right) = match split_res {
             Ok(pair) => pair,
             Err(error) => {
+                resources.capture.notify_software_corrupt_frame();
                 notify_corrupt_drop(corrupt_counter, drop_callback, 1, host_monotonic_ns);
                 pending_corrupt_drops = pending_corrupt_drops.saturating_add(1);
                 consecutive_bad_frames = consecutive_bad_frames.saturating_add(1);
@@ -1117,23 +1302,34 @@ fn process_control_commands(resources: &Resources) {
     let Some(controls) = resources.controls.as_ref() else {
         return;
     };
-    loop {
-        match controls.try_recv() {
-            Ok(ControlCommand::FocusStatus(response)) => {
+    let first = match controls.try_recv() {
+        Ok(cmd) => cmd,
+        Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
+    };
+    // Temporarily drop back to SCHED_OTHER around blocking V4L2/UVC control ioctls so slow
+    // USB control transfers never execute at SCHED_FIFO real-time priority.
+    let dropped_rt = crate::try_restore_normal_priority();
+    let mut current = Some(first);
+    while let Some(command) = current.take() {
+        match command {
+            ControlCommand::FocusStatus(response) => {
                 let _ = response.send(resources.capture.focus_status());
             }
-            Ok(ControlCommand::SetFocus {
+            ControlCommand::SetFocus {
                 value,
                 auto_enabled,
                 response,
-            }) => {
+            } => {
                 let _ = response.send(resources.capture.set_focus(value, auto_enabled));
             }
-            Ok(ControlCommand::SetExposure { exposure, response }) => {
+            ControlCommand::SetExposure { exposure, response } => {
                 let _ = response.send(resources.capture.set_exposure(&exposure));
             }
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
         }
+        current = controls.try_recv().ok();
+    }
+    if dropped_rt {
+        let _ = miro_ego_core::sys::clock::try_enable_realtime_priority(12);
     }
 }
 
@@ -1533,5 +1729,43 @@ mod tests {
             "paused frames with 0 preview consumers must be skipped zero-copy"
         );
         stream_p.close().unwrap();
+    }
+
+    #[test]
+    fn cap04_frame_buffer_pool_recycles_buffers_with_zero_steady_state_heap_allocs() {
+        let pool = super::FrameBufferPool::new(3840, 1080);
+        let payload = vec![0xab_u8; 400 * 1024];
+
+        // Steady-state acquire -> consume -> drop across 100 frames must perform ZERO heap allocs.
+        let mut seen_ptrs = std::collections::HashSet::new();
+        for _ in 0..100 {
+            let bytes = pool.acquire_copy(&payload);
+            assert_eq!(bytes.len(), payload.len());
+            assert_eq!(bytes[0], 0xab);
+            seen_ptrs.insert(bytes.as_ptr() as usize);
+            drop(bytes);
+        }
+        assert_eq!(
+            pool.heap_allocations
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "steady-state frame capture must reuse pre-warmed buffers with zero heap allocations"
+        );
+        assert!(
+            seen_ptrs.len() <= super::FRAME_POOL_PREWARM,
+            "expected recycled pointers within pre-warmed pool, saw {}",
+            seen_ptrs.len()
+        );
+
+        // `to_shared_arc()` creates an independent preview Arc while keeping pooled recycling intact.
+        let pooled = pool.acquire_copy(&payload);
+        let shared = pooled.to_shared_arc();
+        assert_eq!(&*shared, payload.as_slice());
+        drop(pooled);
+        assert_eq!(
+            pool.heap_allocations
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
     }
 }

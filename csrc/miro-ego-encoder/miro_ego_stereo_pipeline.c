@@ -127,6 +127,8 @@ typedef struct {
     media_codec_context_t *codec;
     pthread_t thread;
     miro_ego_packet_queue_t packets;
+    pthread_mutex_t ps_lock;
+    int ps_lock_initialized;
     miro_ego_video_ps_t ps;
     int ps_complete;
     int codec_started;
@@ -242,6 +244,20 @@ static void set_current_thread_name(const char *name)
 #else
     (void)name;
 #endif
+}
+
+static int spawn_thread_masked(pthread_t *thread, void *(*start_routine)(void *), void *arg)
+{
+    sigset_t block_mask, old_mask;
+    sigemptyset(&block_mask);
+    sigaddset(&block_mask, SIGINT);
+    sigaddset(&block_mask, SIGTERM);
+    const int masked = (pthread_sigmask(SIG_BLOCK, &block_mask, &old_mask) == 0);
+    const int ret = pthread_create(thread, NULL, start_routine, arg);
+    if (masked) {
+        (void)pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+    }
+    return ret;
 }
 
 static void fail(miro_ego_pipeline_t *pipeline, const char *format, ...)
@@ -603,7 +619,7 @@ int miro_ego_warm_codecs_create(const miro_ego_pipeline_config_t *config,
         .ret = 0,
     };
     pthread_t jpu_thread;
-    const int jpu_async = (pthread_create(&jpu_thread, NULL, jpu_prepare_thread_main, &jpu_task) == 0);
+    const int jpu_async = (spawn_thread_masked(&jpu_thread, jpu_prepare_thread_main, &jpu_task) == 0);
     if (!jpu_async) {
         jpu_prepare_thread_main(&jpu_task);
     }
@@ -714,7 +730,7 @@ void miro_ego_warm_codecs_destroy(miro_ego_warm_codecs_t *warm)
     pthread_t jpu_thread;
     int jpu_async = 0;
     if (warm->decoder_initialized && has_vpu) {
-        jpu_async = (pthread_create(&jpu_thread, NULL, jpu_release_thread_main, &jpu_task) == 0);
+        jpu_async = (spawn_thread_masked(&jpu_thread, jpu_release_thread_main, &jpu_task) == 0);
     }
 
     for (int eye = 0; eye < MIRO_EGO_EYES; eye += 1) {
@@ -1247,39 +1263,65 @@ static void *mux_combiner_thread_main(void *argument)
             }
 
             if (writable && !mx_opened) {
-                miro_ego_bbuf_t hdr_buf = {0};
-                const miro_ego_video_ps_t eye_ps[MIRO_EGO_EYES] = {
-                    pipeline->eyes[0].ps,
-                    pipeline->eyes[1].ps,
-                };
-                do {
-                    out_fd = open(abs_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
-                                  0640);
-                } while (out_fd < 0 && errno == EINTR);
-                if (out_fd < 0) {
-                    fail(pipeline, "segment_open_failed: open %s: %s",
-                         rel_path, strerror(errno));
-                    writable = 0;
-                } else if (miro_ego_fmp4_init(&mx, out_fd, pipeline->config.hevc,
-                                              pipeline->audio_tracks, pipeline->eye_width,
-                                              pipeline->config.height,
-                                              pipeline->timescale) != 0 ||
-                           miro_ego_fmp4_build_header(&mx, eye_ps, &hdr_buf, 0) != 0 ||
-                           write_all_fd(out_fd, hdr_buf.data, hdr_buf.len) != 0 ||
-                           durable_sync_fd(out_fd) != 0) {
-                    miro_ego_bbuf_free(&hdr_buf);
-                    fail(pipeline, "muxer_header_failed: %s", rel_path);
+                if (!pkt_l->ps_complete || !pkt_r->ps_complete) {
+                    fail(pipeline, "video_missing_parameter_sets: frame=%llu", ordinal);
                     writable = 0;
                 } else {
-                    miro_ego_sha256_init(&pipeline->stream_sha);
-                    miro_ego_sha256_update(&pipeline->stream_sha, hdr_buf.data, hdr_buf.len);
-                    pipeline->stream_sha_bytes = (uint64_t)hdr_buf.len;
-                    pipeline->stream_sha_init = 1;
-                    miro_ego_bbuf_free(&hdr_buf);
-                    pthread_mutex_lock(&pipeline->writer_lock);
-                    pipeline->writer_fd = out_fd;
-                    pthread_mutex_unlock(&pipeline->writer_lock);
-                    mx_opened = 1;
+                    miro_ego_bbuf_t hdr_buf = {0};
+                    miro_ego_video_ps_t eye_ps[MIRO_EGO_EYES] = {{0}, {0}};
+                    int ps_ok = 1;
+                    for (int e = 0; e < MIRO_EGO_EYES; e += 1) {
+                        pthread_mutex_lock(&pipeline->eyes[e].ps_lock);
+                        if (!pipeline->eyes[e].ps_complete ||
+                            !miro_ego_video_ps_is_complete(pipeline->config.hevc,
+                                                           &pipeline->eyes[e].ps) ||
+                            miro_ego_video_ps_clone(&pipeline->eyes[e].ps, &eye_ps[e]) != 0) {
+                            ps_ok = 0;
+                        }
+                        pthread_mutex_unlock(&pipeline->eyes[e].ps_lock);
+                    }
+                    if (!ps_ok) {
+                        for (int e = 0; e < MIRO_EGO_EYES; e += 1) {
+                            miro_ego_video_ps_free(&eye_ps[e]);
+                        }
+                        fail(pipeline, "video_missing_parameter_sets: frame=%llu", ordinal);
+                        writable = 0;
+                    } else {
+                        do {
+                            out_fd = open(abs_path,
+                                          O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+                                          0640);
+                        } while (out_fd < 0 && errno == EINTR);
+                        if (out_fd < 0) {
+                            fail(pipeline, "segment_open_failed: open %s: %s",
+                                 rel_path, strerror(errno));
+                            writable = 0;
+                        } else if (miro_ego_fmp4_init(&mx, out_fd, pipeline->config.hevc,
+                                                      pipeline->audio_tracks, pipeline->eye_width,
+                                                      pipeline->config.height,
+                                                      pipeline->timescale) != 0 ||
+                                   miro_ego_fmp4_build_header(&mx, eye_ps, &hdr_buf, 0) != 0 ||
+                                   write_all_fd(out_fd, hdr_buf.data, hdr_buf.len) != 0 ||
+                                   durable_sync_fd(out_fd) != 0) {
+                            miro_ego_bbuf_free(&hdr_buf);
+                            fail(pipeline, "muxer_header_failed: %s", rel_path);
+                            writable = 0;
+                        } else {
+                            miro_ego_sha256_init(&pipeline->stream_sha);
+                            miro_ego_sha256_update(&pipeline->stream_sha,
+                                                   hdr_buf.data, hdr_buf.len);
+                            pipeline->stream_sha_bytes = (uint64_t)hdr_buf.len;
+                            pipeline->stream_sha_init = 1;
+                            miro_ego_bbuf_free(&hdr_buf);
+                            pthread_mutex_lock(&pipeline->writer_lock);
+                            pipeline->writer_fd = out_fd;
+                            pthread_mutex_unlock(&pipeline->writer_lock);
+                            mx_opened = 1;
+                        }
+                        for (int e = 0; e < MIRO_EGO_EYES; e += 1) {
+                            miro_ego_video_ps_free(&eye_ps[e]);
+                        }
+                    }
                 }
             }
 
@@ -1833,27 +1875,34 @@ static void *encoder_output_thread(void *argument)
                 .len = 0u,
                 .cap = pkt->cap,
             };
-            miro_ego_video_ps_t *ps_target = eye->ps_complete ? NULL : &eye->ps;
             int is_idr = 0;
-            parse_ret = miro_ego_annexb_to_avcc(pipeline->config.hevc,
-                                                buffer.vstream_buf.vir_ptr,
-                                                raw_len, ps_target,
-                                                &avcc_view, &is_idr);
+            int pkt_ps_complete = 0;
+            if (eye->ps_complete) {
+                parse_ret = miro_ego_annexb_to_avcc(pipeline->config.hevc,
+                                                    buffer.vstream_buf.vir_ptr,
+                                                    raw_len, NULL,
+                                                    &avcc_view, &is_idr);
+                pkt_ps_complete = 1;
+            } else {
+                pthread_mutex_lock(&eye->ps_lock);
+                parse_ret = miro_ego_annexb_to_avcc(pipeline->config.hevc,
+                                                    buffer.vstream_buf.vir_ptr,
+                                                    raw_len, &eye->ps,
+                                                    &avcc_view, &is_idr);
+                if (parse_ret == 0 &&
+                    miro_ego_video_ps_is_complete(pipeline->config.hevc, &eye->ps)) {
+                    eye->ps_complete = 1;
+                }
+                pkt_ps_complete = eye->ps_complete;
+                pthread_mutex_unlock(&eye->ps_lock);
+            }
             pkt->data = avcc_view.data;
             pkt->cap = avcc_view.cap;
             pkt->size = avcc_view.len;
             pkt->raw_bytes = raw_len;
             pkt->key_frame = is_idr;
             pkt->is_avcc = 1;
-            if (parse_ret == 0 && !eye->ps_complete) {
-                if (pipeline->config.hevc) {
-                    if (eye->ps.vps != NULL && eye->ps.sps != NULL && eye->ps.pps != NULL) {
-                        eye->ps_complete = 1;
-                    }
-                } else if (eye->ps.sps != NULL && eye->ps.pps != NULL) {
-                    eye->ps_complete = 1;
-                }
-            }
+            pkt->ps_complete = pkt_ps_complete;
         }
         /* Release the VPU buffer before any queue or filesystem operation can block. */
         int qret = hb_mm_mc_queue_output_buffer(eye->codec, &buffer, ENCODER_OUTPUT_TIMEOUT_MS);
@@ -2334,6 +2383,10 @@ int miro_ego_pipeline_open_with_warm(const miro_ego_pipeline_config_t *config,
                                          (size_t)config->fps * MUX_QUEUE_SECONDS);
         if (ret != 0) goto sync_failed;
         pipeline->eyes[eye].packets_initialized = 1;
+        resource = eye == 0 ? "left ps lock" : "right ps lock";
+        ret = pthread_mutex_init(&pipeline->eyes[eye].ps_lock, NULL);
+        if (ret != 0) goto sync_failed;
+        pipeline->eyes[eye].ps_lock_initialized = 1;
     }
 
     if (pipeline->split_ops->init != NULL) {
@@ -2708,6 +2761,9 @@ void miro_ego_pipeline_close(miro_ego_pipeline_t *pipeline)
             miro_ego_packet_queue_destroy(&pipeline->eyes[eye].packets);
         }
         miro_ego_video_ps_free(&pipeline->eyes[eye].ps);
+        if (pipeline->eyes[eye].ps_lock_initialized) {
+            pthread_mutex_destroy(&pipeline->eyes[eye].ps_lock);
+        }
     }
     while (pipeline->sync_head != NULL) {
         sync_item_t *item = pipeline->sync_head;

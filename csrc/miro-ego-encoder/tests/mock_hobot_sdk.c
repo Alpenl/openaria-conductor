@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -47,6 +48,8 @@ static atomic_ullong g_codec_peak_count = 0;
 static atomic_ullong g_zero_frame_pause_count = 0;
 static atomic_ullong g_invalid_transition_count = 0;
 static atomic_int g_last_decoder_output_queue_timeout_ms = -1;
+static atomic_int g_jpu_init_stop_signals_masked = 0;
+static atomic_int g_jpu_release_stop_signals_masked = 0;
 static pthread_once_t g_env_once = PTHREAD_ONCE_INIT;
 static const char *g_stats_path = NULL;
 
@@ -151,6 +154,8 @@ void mock_hobot_reset(const mock_hobot_config_t *cfg)
     atomic_store(&g_zero_frame_pause_count, 0ULL);
     atomic_store(&g_invalid_transition_count, 0ULL);
     atomic_store(&g_last_decoder_output_queue_timeout_ms, -1);
+    atomic_store(&g_jpu_init_stop_signals_masked, 0);
+    atomic_store(&g_jpu_release_stop_signals_masked, 0);
     pthread_mutex_unlock(&g_mock_lock);
 }
 
@@ -256,6 +261,16 @@ int mock_hobot_last_decoder_output_queue_timeout_ms(void)
     return atomic_load(&g_last_decoder_output_queue_timeout_ms);
 }
 
+int mock_hobot_jpu_init_stop_signals_masked(void)
+{
+    return atomic_load(&g_jpu_init_stop_signals_masked);
+}
+
+int mock_hobot_jpu_release_stop_signals_masked(void)
+{
+    return atomic_load(&g_jpu_release_stop_signals_masked);
+}
+
 typedef enum {
     MOCK_CODEC_INITIALIZED = 1,
     MOCK_CODEC_CONFIGURED = 2,
@@ -321,6 +336,14 @@ hb_s32 hb_mm_mc_initialize(media_codec_context_t *context)
     pthread_cond_init(&mc->ready, NULL);
     mc->state = MOCK_CODEC_INITIALIZED;
     mc->is_encoder = context->encoder ? 1 : 0;
+    if (!mc->is_encoder) {
+        sigset_t cur_mask;
+        if (pthread_sigmask(SIG_SETMASK, NULL, &cur_mask) == 0 &&
+            sigismember(&cur_mask, SIGINT) == 1 &&
+            sigismember(&cur_mask, SIGTERM) == 1) {
+            atomic_store(&g_jpu_init_stop_signals_masked, 1);
+        }
+    }
     mc->codec_id = context->codec_id;
     context->instance_handle = mc;
     atomic_fetch_add(&g_codec_init_count, 1ULL);
@@ -528,6 +551,14 @@ hb_s32 hb_mm_mc_release(media_codec_context_t *context)
         if (cur_state != MOCK_CODEC_STOPPED) {
             atomic_fetch_add(&g_codec_unstarted_release_count, 1ULL);
         }
+        if (!mc->is_encoder) {
+            sigset_t cur_mask;
+            if (pthread_sigmask(SIG_SETMASK, NULL, &cur_mask) == 0 &&
+                sigismember(&cur_mask, SIGINT) == 1 &&
+                sigismember(&cur_mask, SIGTERM) == 1) {
+                atomic_store(&g_jpu_release_stop_signals_masked, 1);
+            }
+        }
         atomic_fetch_add(&g_codec_release_count, 1ULL);
         atomic_fetch_sub(&g_codec_active_count, 1ULL);
         pthread_mutex_destroy(&mc->lock);
@@ -702,14 +733,31 @@ hb_s32 hb_mm_mc_dequeue_output_buffer(media_codec_context_t *context,
         size_t len = 0;
         if (mc->codec_id == MEDIA_CODEC_ID_H265) {
             if (is_idr && seq == 0u) {
-                /* Minimal Annex-B VPS(32) + SPS(33) + PPS(34) */
-                static const uint8_t vps_sps_pps[] = {
+                if (g_cfg.force_missing_ps) {
+                    /* Omit VPS on packet 0 so PS is incomplete on first IDR */
+                    static const uint8_t sps_pps_only[] = {
+                        0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78,
+                        0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x73,
+                    };
+                    memcpy(p, sps_pps_only, sizeof(sps_pps_only));
+                    len = sizeof(sps_pps_only);
+                } else {
+                    /* Minimal Annex-B VPS(32) + SPS(33) + PPS(34) */
+                    static const uint8_t vps_sps_pps[] = {
+                        0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0,
+                        0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78,
+                        0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x73,
+                    };
+                    memcpy(p, vps_sps_pps, sizeof(vps_sps_pps));
+                    len = sizeof(vps_sps_pps);
+                }
+            } else if (g_cfg.force_missing_ps && seq == 1u) {
+                /* Late VPS on packet 1 exercises concurrent eye->ps mutation window */
+                static const uint8_t late_vps[] = {
                     0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0,
-                    0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78,
-                    0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x73,
                 };
-                memcpy(p, vps_sps_pps, sizeof(vps_sps_pps));
-                len = sizeof(vps_sps_pps);
+                memcpy(p, late_vps, sizeof(late_vps));
+                len = sizeof(late_vps);
             }
             /* Annex B H.265: type 19 (IDR_W_RADL) => byte3 = (19 << 1) = 0x26, byte4 = 0x01
              *                type 1  (TRAIL_R)    => byte3 = (1 << 1)  = 0x02, byte4 = 0x01 */
@@ -722,12 +770,28 @@ hb_s32 hb_mm_mc_dequeue_output_buffer(media_codec_context_t *context,
             len += 56u;
         } else {
             if (is_idr && seq == 0u) {
-                static const uint8_t sps_pps[] = {
-                    0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40,
+                if (g_cfg.force_missing_ps) {
+                    /* Omit PPS on packet 0 so PS is incomplete on first IDR */
+                    static const uint8_t sps_only[] = {
+                        0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40,
+                    };
+                    memcpy(p, sps_only, sizeof(sps_only));
+                    len = sizeof(sps_only);
+                } else {
+                    static const uint8_t sps_pps[] = {
+                        0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9, 0x40,
+                        0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80,
+                    };
+                    memcpy(p, sps_pps, sizeof(sps_pps));
+                    len = sizeof(sps_pps);
+                }
+            } else if (g_cfg.force_missing_ps && seq == 1u) {
+                /* Late PPS on packet 1 exercises concurrent eye->ps mutation window */
+                static const uint8_t late_pps[] = {
                     0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80,
                 };
-                memcpy(p, sps_pps, sizeof(sps_pps));
-                len = sizeof(sps_pps);
+                memcpy(p, late_pps, sizeof(late_pps));
+                len = sizeof(late_pps);
             }
             /* Annex B H.264: IDR (0x65) or non-IDR slice (0x41) */
             p[len++] = 0; p[len++] = 0; p[len++] = 0; p[len++] = 1;

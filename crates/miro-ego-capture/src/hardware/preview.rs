@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -51,6 +51,7 @@ pub struct LatestBuffer {
     has_on_publish: AtomicBool,
     demand_predicate: Mutex<Option<PreviewDemandPredicate>>,
     has_demand_predicate: AtomicBool,
+    demand_predicate_gen: AtomicU64,
     active_subscribers: AtomicUsize,
     active_waiters: AtomicUsize,
 }
@@ -131,6 +132,7 @@ impl LatestBuffer {
             has_on_publish: AtomicBool::new(false),
             demand_predicate: Mutex::new(None),
             has_demand_predicate: AtomicBool::new(false),
+            demand_predicate_gen: AtomicU64::new(0),
             active_subscribers: AtomicUsize::new(0),
             active_waiters: AtomicUsize::new(0),
         })
@@ -152,6 +154,7 @@ impl LatestBuffer {
             let has_pred = predicate.is_some();
             *guard = predicate;
             self.has_demand_predicate.store(has_pred, Ordering::Release);
+            self.demand_predicate_gen.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -182,6 +185,36 @@ impl LatestBuffer {
             .ok()
             .and_then(|guard| guard.clone())
             .is_none_or(|pred| pred())
+    }
+
+    /// Lock-free hot-path consumer check for RT threads (`native-camera`): refreshes the cached
+    /// demand predicate only when `set_demand_predicate` bumps `demand_predicate_gen`.
+    pub(crate) fn has_active_consumers_with_cache(
+        &self,
+        cached_gen: &mut u64,
+        cached_pred: &mut Option<PreviewDemandPredicate>,
+    ) -> bool {
+        if self.active_subscribers.load(Ordering::Acquire) > 0
+            || self.active_waiters.load(Ordering::Acquire) > 0
+        {
+            return true;
+        }
+        if !self.has_on_publish.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.has_demand_predicate.load(Ordering::Acquire) {
+            return true;
+        }
+        let pred_gen = self.demand_predicate_gen.load(Ordering::Acquire);
+        if pred_gen != *cached_gen {
+            *cached_pred = self
+                .demand_predicate
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
+            *cached_gen = pred_gen;
+        }
+        cached_pred.as_ref().is_none_or(|pred| pred())
     }
 
     pub fn stream_fps(&self) -> u32 {
@@ -541,5 +574,30 @@ mod tests {
         assert!(buffer.has_active_consumers());
         buffer.set_on_publish(None);
         assert!(!buffer.has_active_consumers());
+    }
+
+    #[test]
+    fn cap04_cached_demand_predicate_tracks_updates_without_per_frame_lock() {
+        let buffer = Arc::new(LatestBuffer::new(30).unwrap());
+        let active = Arc::new(AtomicBool::new(false));
+        let active_cb = Arc::clone(&active);
+        buffer.set_on_publish(Some(Arc::new(|_| {})));
+        buffer.set_demand_predicate(Some(Arc::new(move || active_cb.load(Ordering::Acquire))));
+
+        let mut cached_gen = u64::MAX;
+        let mut cached_pred = None;
+        assert!(!buffer.has_active_consumers_with_cache(&mut cached_gen, &mut cached_pred));
+        assert_eq!(cached_gen, 1);
+
+        // Flip atomic demand without changing predicate: cached path sees new state immediately
+        // without changing generation or re-locking demand_predicate.
+        active.store(true, Ordering::Release);
+        assert!(buffer.has_active_consumers_with_cache(&mut cached_gen, &mut cached_pred));
+        assert_eq!(cached_gen, 1);
+
+        // Replacing predicate bumps generation and refreshes cache cleanly.
+        buffer.set_demand_predicate(Some(Arc::new(|| false)));
+        assert!(!buffer.has_active_consumers_with_cache(&mut cached_gen, &mut cached_pred));
+        assert_eq!(cached_gen, 2);
     }
 }

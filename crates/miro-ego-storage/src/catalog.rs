@@ -16,7 +16,7 @@ use crate::artifact_io::{
     extract_all_manifest_artifacts, open_manifest_in_dir_with_stat, open_pinned_directory,
     open_relative_regular_in_dir, unique_downloadable_artifact_bytes,
 };
-use crate::recovery::sweep_control_markers_best_effort_pinned;
+use crate::recovery::sweep_control_markers_best_effort_in_pinned_dir;
 use crate::util::{
     UNKNOWN_DATE_DIR_NAME, base64url_decode, base64url_encode, crc32_ieee,
     is_canonical_session_relative_dir, is_date_dir_name, now_rfc3339_utc, parse_rfc3339_utc_nanos,
@@ -27,13 +27,15 @@ use crate::{
     CATALOG_WAL_V2_MAGIC, CatalogEntry, SessionCatalog, SessionState, StorageError, StorageResult,
 };
 use miro_ego_core::CoreError;
-use miro_ego_core::artifact_verify::is_valid_media_type;
+use miro_ego_core::artifact_verify::{
+    is_allowed_artifact_media_type, validate_artifact_storage_encoding,
+};
 use miro_ego_core::ids::{is_valid_sha256, is_valid_uuid_v4, is_valid_uuid_v7, new_uuid_v4};
 use miro_ego_core::locks::{FlockGuard, LockMode, acquire_flock};
 use miro_ego_core::paths::DataVolumePaths;
 use miro_ego_core::sys::fs::{
-    fstat, fstatat_nofollow, fsync_directory, is_exfat_or_msdos, open_directory_safe, openat_retry,
-    read_bounded_bytes, write_bytes_atomic,
+    fstat, fstatat_nofollow, fsync_directory, is_exfat_or_msdos, list_dir_names_pinned,
+    open_directory_safe, openat_retry, read_bounded_bytes, write_bytes_atomic,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1449,10 +1451,7 @@ impl BinarySessionCatalog {
             open_manifest_in_dir_with_stat(&dir_file, root_dev, exfat, None)?;
         let stat_entry = ManifestStatSig::from_stat(&manifest_st, exfat)
             .map(|sig| ManifestStatCacheEntry::new(sig, current_unix_ns()));
-        sweep_leftover_control_markers_best_effort(
-            &self.paths.recordings_dir().join(relative_dir),
-            &opened.parsed,
-        );
+        sweep_leftover_control_markers_best_effort(&dir_file, root_dev, &opened.parsed);
         let mut indexed =
             parse_indexed_session_from_manifest(relative_dir, &opened.parsed, &opened.sha256)?;
         indexed.verification = Some(verify_discovered_session_artifacts(
@@ -1950,10 +1949,26 @@ impl BinarySessionCatalog {
         // If a concurrent in-process catalog mutation raced our lock-free scan, retry briefly
         // before falling back to scanning under `write_lock` (still outside `catalog.lock`).
         let mut attempts = 0_usize;
-        let (persist_guard, outcomes) = loop {
-            let hints = self.snapshot_compact_scan_hints()?;
-            let outcomes =
-                scan_recordings_tree_delta(&recordings_root, Some(&hints), false, !force_bump)?;
+        let (persist_guard, mut outcomes) = loop {
+            // STO-05: On `force_bump == true` (`rebuild_index()`), pass `previous = None` so
+            // Phase 1 always re-verifies every session's artifacts on disk and sweeps any
+            // leftover control markers outside locks instead of reusing stale `"usable"` verdicts.
+            let (base_rev, outcomes) = if force_bump {
+                let rev = {
+                    let guard = self
+                        .index
+                        .read()
+                        .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
+                    guard.revision_seq
+                };
+                let outcomes = scan_recordings_tree_delta(&recordings_root, None, false, false)?;
+                (rev, outcomes)
+            } else {
+                let hints = self.snapshot_compact_scan_hints()?;
+                let outcomes =
+                    scan_recordings_tree_delta(&recordings_root, Some(&hints), false, true)?;
+                (hints.base_revision_seq, outcomes)
+            };
 
             let persist_guard = self
                 .write_lock
@@ -1966,25 +1981,75 @@ impl BinarySessionCatalog {
                     .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
                 guard.revision_seq
             };
-            if live_rev == hints.base_revision_seq {
+            if live_rev == base_rev {
                 break (persist_guard, outcomes);
             }
             attempts += 1;
             if attempts > MAX_LOCKFREE_RECONCILE_RETRIES {
-                let fresh_hints = self.snapshot_compact_scan_hints()?;
-                let fresh_outcomes = scan_recordings_tree_delta(
-                    &recordings_root,
-                    Some(&fresh_hints),
-                    false,
-                    !force_bump,
-                )?;
+                let fresh_outcomes = if force_bump {
+                    scan_recordings_tree_delta(&recordings_root, None, false, false)?
+                } else {
+                    let fresh_hints = self.snapshot_compact_scan_hints()?;
+                    scan_recordings_tree_delta(&recordings_root, Some(&fresh_hints), false, true)?
+                };
                 break (persist_guard, fresh_outcomes);
             }
             drop(persist_guard);
         };
         let _persist_guard = persist_guard;
 
-        // Phase 2: Acquire `catalog.lock` ONLY for the fast delta check + snapshot commit.
+        // STO-05: Resolve reusable verifications from live RAM index and perform any fallback
+        // disk verification BEFORE acquiring `catalog.lock` (and without holding `index.read()`
+        // across disk I/O), passing the observed `exfat` boolean into manifest verification.
+        let mut missing_verification_indices: Vec<usize> = Vec::new();
+        {
+            let live = self
+                .index
+                .read()
+                .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
+            for (idx, outcome) in outcomes.iter_mut().enumerate() {
+                if let ScannedPathOutcome::Parsed {
+                    entry,
+                    reuse_existing_verification,
+                    ..
+                } = outcome
+                {
+                    if *reuse_existing_verification
+                        && entry.verification.is_none()
+                        && let Some(prev_entry) = live.by_id.get(&entry.session_id)
+                        && prev_entry.relative_dir == entry.relative_dir
+                        && prev_entry.manifest_sha256 == entry.manifest_sha256
+                        && let Some(ver) = prev_entry
+                            .verification
+                            .as_ref()
+                            .filter(|v| v.manifest_sha256 == entry.manifest_sha256)
+                    {
+                        entry.verification = Some(ver.clone());
+                    }
+                    if entry.verification.is_none() {
+                        missing_verification_indices.push(idx);
+                    }
+                }
+            }
+        }
+        for idx in missing_verification_indices {
+            if let ScannedPathOutcome::Parsed { entry, .. } = &mut outcomes[idx]
+                && let Ok((session_dir, root_dev, exfat)) =
+                    open_pinned_directory(&recordings_root, &entry.relative_dir)
+                && let Ok((opened, _)) =
+                    open_manifest_in_dir_with_stat(&session_dir, root_dev, exfat, None)
+            {
+                entry.verification = Some(verify_discovered_session_artifacts(
+                    &session_dir,
+                    root_dev,
+                    &opened.parsed,
+                    &entry.manifest_sha256,
+                ));
+            }
+        }
+
+        // Phase 2: Acquire `catalog.lock` ONLY for the fast delta check + snapshot commit
+        // (zero disk I/O inside `catalog.lock` + `index.read()`).
         let flock = self.acquire_index_flock(LockMode::Exclusive)?;
 
         // Compute the minimal delta under `index.read()` without cloning unchanged sessions.
@@ -2078,37 +2143,12 @@ impl BinarySessionCatalog {
                         }
                     }
                     ScannedPathOutcome::Parsed {
-                        mut entry,
+                        entry,
                         stat_entry,
-                        reuse_existing_verification,
+                        reuse_existing_verification: _,
                     } => {
                         if duplicate_paths.contains(&entry.relative_dir) {
                             continue;
-                        }
-                        if reuse_existing_verification
-                            && entry.verification.is_none()
-                            && let Some(prev_entry) = live.by_id.get(&entry.session_id)
-                            && prev_entry.relative_dir == entry.relative_dir
-                            && prev_entry.manifest_sha256 == entry.manifest_sha256
-                            && let Some(ver) = prev_entry
-                                .verification
-                                .as_ref()
-                                .filter(|v| v.manifest_sha256 == entry.manifest_sha256)
-                        {
-                            entry.verification = Some(ver.clone());
-                        }
-                        if entry.verification.is_none()
-                            && let Ok((session_dir, root_dev, _)) =
-                                open_pinned_directory(&recordings_root, &entry.relative_dir)
-                            && let Ok((opened, _)) =
-                                open_manifest_in_dir_with_stat(&session_dir, root_dev, false, None)
-                        {
-                            entry.verification = Some(verify_discovered_session_artifacts(
-                                &session_dir,
-                                root_dev,
-                                &opened.parsed,
-                                &entry.manifest_sha256,
-                            ));
                         }
                         active_session_count += 1;
                         if let Some(se) = stat_entry {
@@ -2378,11 +2418,14 @@ impl SessionCatalog for BinarySessionCatalog {
 }
 
 fn dir_has_entries(dir: &Path, required_suffix: Option<&str>) -> bool {
-    let Ok(it) = fs::read_dir(dir) else {
+    let Ok(dir_file) = open_directory_safe(dir) else {
         return false;
     };
-    for entry in it.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+    let Ok(entries) = list_dir_names_pinned(dir_file.as_raw_fd()) else {
+        return false;
+    };
+    for c_name in entries {
+        let Ok(name) = c_name.to_str() else {
             return true;
         };
         if name.starts_with('.') {
@@ -2400,72 +2443,75 @@ fn dir_has_entries(dir: &Path, required_suffix: Option<&str>) -> bool {
 ///
 /// Catches offline deletions (which would otherwise leave ghost catalog entries) and offline
 /// additions made while the SD card was mounted on another host, without opening or parsing
-/// any `manifest.json` files on the clean-boot fast path.
+/// any `manifest.json` files on the clean-boot fast path. Anchored strictly to pinned dirfds (`STO-06`).
 fn recordings_tree_matches_index(recordings_dir: &Path, loaded: &CatalogIndex) -> bool {
-    match fs::symlink_metadata(recordings_dir) {
-        Ok(meta) => {
-            if !meta.is_dir() || meta.file_type().is_symlink() {
+    let root_dir = match open_directory_safe(recordings_dir) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return loaded.by_id.is_empty();
+        }
+        Err(_) => return false,
+    };
+    let Ok(root_st) = fstat(root_dir.as_raw_fd()) else {
+        return false;
+    };
+    let root_dev = root_st.st_dev;
+    let Ok(date_names) = list_dir_names_pinned(root_dir.as_raw_fd()) else {
+        return false;
+    };
+
+    let mut disk_dirs: HashSet<String> = HashSet::with_capacity(loaded.by_id.len());
+    for day_c in date_names {
+        let Ok(date_name) = day_c.to_str() else {
+            return false;
+        };
+        if date_name.starts_with('.') || date_name.ends_with(".partial") {
+            continue;
+        }
+        if !is_date_dir_name(date_name) && date_name != UNKNOWN_DATE_DIR_NAME {
+            continue;
+        }
+        let Ok(day_st) = fstatat_nofollow(root_dir.as_raw_fd(), &day_c) else {
+            return false;
+        };
+        if (day_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || day_st.st_dev != root_dev {
+            return false;
+        }
+        let Ok(day_dir) = openat_retry(
+            root_dir.as_raw_fd(),
+            &day_c,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ) else {
+            return false;
+        };
+        let Ok(day_open_st) = fstat(day_dir.as_raw_fd()) else {
+            return false;
+        };
+        if day_open_st.st_dev != root_dev {
+            return false;
+        }
+        let Ok(sess_names) = list_dir_names_pinned(day_dir.as_raw_fd()) else {
+            return false;
+        };
+        for sess_c in sess_names {
+            let Ok(sess_name) = sess_c.to_str() else {
+                return false;
+            };
+            if sess_name.starts_with('.') || sess_name.ends_with(".partial") {
+                continue;
+            }
+            let rel = format!("{date_name}/{sess_name}");
+            if !is_canonical_session_relative_dir(&rel) {
+                continue;
+            }
+            let Ok(sess_st) = fstatat_nofollow(day_dir.as_raw_fd(), &sess_c) else {
+                return false;
+            };
+            if (sess_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || sess_st.st_dev != root_dev {
                 return false;
             }
+            disk_dirs.insert(rel);
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return loaded.by_id.is_empty();
-        }
-        Err(_) => return false,
-    }
-    let mut disk_dirs: HashSet<String> = HashSet::with_capacity(loaded.by_id.len());
-    match fs::read_dir(recordings_dir) {
-        Ok(date_entries) => {
-            for date_res in date_entries {
-                let Ok(date_entry) = date_res else {
-                    return false;
-                };
-                let Ok(date_name) = date_entry.file_name().into_string() else {
-                    return false;
-                };
-                if date_name.starts_with('.') || date_name.ends_with(".partial") {
-                    continue;
-                }
-                if !is_date_dir_name(&date_name) && date_name != UNKNOWN_DATE_DIR_NAME {
-                    continue;
-                }
-                let Ok(date_ft) = date_entry.file_type() else {
-                    return false;
-                };
-                if !date_ft.is_dir() || date_ft.is_symlink() {
-                    return false;
-                }
-                let Ok(session_entries) = fs::read_dir(date_entry.path()) else {
-                    return false;
-                };
-                for sess_res in session_entries {
-                    let Ok(sess_entry) = sess_res else {
-                        return false;
-                    };
-                    let Ok(sess_name) = sess_entry.file_name().into_string() else {
-                        return false;
-                    };
-                    if sess_name.starts_with('.') || sess_name.ends_with(".partial") {
-                        continue;
-                    }
-                    let rel = format!("{date_name}/{sess_name}");
-                    if !is_canonical_session_relative_dir(&rel) {
-                        continue;
-                    }
-                    let Ok(sess_ft) = sess_entry.file_type() else {
-                        return false;
-                    };
-                    if !sess_ft.is_dir() || sess_ft.is_symlink() {
-                        return false;
-                    }
-                    disk_dirs.insert(rel);
-                }
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return loaded.by_id.is_empty();
-        }
-        Err(_) => return false,
     }
     disk_dirs.len() == loaded.by_id.len()
         && loaded
@@ -3371,10 +3417,10 @@ fn scan_recordings_tree_delta(
     let manifest_c = CString::new("manifest.json")
         .map_err(|_| StorageError::invalid_input("invalid_path", "invalid manifest filename"))?;
 
-    let mut day_names: Vec<String> = fs::read_dir(recordings_root)
+    let mut day_names: Vec<String> = list_dir_names_pinned(root_dir.as_raw_fd())
         .map_err(|err| StorageError::io("recordings_readdir_failed", "readdir recordings", err))?
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
+        .into_iter()
+        .filter_map(|c_name| c_name.into_string().ok())
         .filter(|name| !name.starts_with('.') && !name.ends_with(".partial"))
         .collect();
     day_names.sort();
@@ -3401,12 +3447,14 @@ fn scan_recordings_tree_delta(
         ) else {
             continue;
         };
+        if !fstat(day_dir.as_raw_fd()).is_ok_and(|st| st.st_dev == root_dev) {
+            continue;
+        }
 
-        let day_path = recordings_root.join(&day_name);
-        let mut child_names: Vec<String> = match fs::read_dir(&day_path) {
+        let mut child_names: Vec<String> = match list_dir_names_pinned(day_dir.as_raw_fd()) {
             Ok(it) => it
-                .flatten()
-                .filter_map(|e| e.file_name().into_string().ok())
+                .into_iter()
+                .filter_map(|c_name| c_name.into_string().ok())
                 .filter(|name| !name.starts_with('.') && !name.ends_with(".partial"))
                 .collect(),
             Err(_) => continue,
@@ -3441,7 +3489,22 @@ fn scan_recordings_tree_delta(
                 &child_c,
                 libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             ) {
-                Ok(dir) => dir,
+                Ok(dir) => {
+                    if fstat(dir.as_raw_fd()).is_ok_and(|st| st.st_dev == root_dev) {
+                        dir
+                    } else {
+                        outcomes.push(ScannedPathOutcome::Diagnostic {
+                            relative_dir: rel_dir,
+                            diagnostic: SessionDiscoveryDiagnostic {
+                                quarantine_id: new_uuid_v4(),
+                                code: DiscoveryDiagnosticCode::ManifestUnreadable,
+                                observed_at: now_rfc3339_utc(),
+                                message: "session directory crosses filesystem boundary".to_owned(),
+                            },
+                        });
+                        continue;
+                    }
+                }
                 Err(_) => {
                     outcomes.push(ScannedPathOutcome::Diagnostic {
                         relative_dir: rel_dir,
@@ -3499,7 +3562,8 @@ fn scan_recordings_tree_delta(
                                 });
                             if !read_only && !prev_id_matches {
                                 sweep_leftover_control_markers_best_effort(
-                                    &day_path.join(&child),
+                                    &session_dir,
+                                    root_dev,
                                     &opened.parsed,
                                 );
                             }
@@ -3548,7 +3612,7 @@ fn scan_recordings_tree_delta(
     Ok(outcomes)
 }
 
-fn sweep_leftover_control_markers_best_effort(session_path: &Path, manifest: &Value) {
+fn sweep_leftover_control_markers_best_effort(session_dir: &File, root_dev: u64, manifest: &Value) {
     if manifest.get("sealed").and_then(Value::as_bool) != Some(true) {
         return;
     }
@@ -3568,7 +3632,7 @@ fn sweep_leftover_control_markers_best_effort(session_path: &Path, manifest: &Va
     } else {
         Vec::new()
     };
-    sweep_control_markers_best_effort_pinned(session_path, &declared_logs);
+    sweep_control_markers_best_effort_in_pinned_dir(session_dir, root_dev, &declared_logs);
 }
 
 /// Perform a pinned-descriptor stat + size + regular-file integrity check over all declared
@@ -4182,91 +4246,20 @@ fn validate_closed_artifact(raw: &Value, expected_role: Option<&str>) -> Storage
     let media_type = obj
         .get("media_type")
         .and_then(Value::as_str)
-        .filter(|m| is_valid_media_type(m))
+        .filter(|m| is_allowed_artifact_media_type(m))
         .ok_or_else(|| {
-            StorageError::integrity("manifest_invalid", "invalid artifact.media_type")
+            StorageError::integrity(
+                "manifest_invalid",
+                "invalid or disallowed artifact.media_type",
+            )
         })?;
     let path = obj
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| StorageError::integrity("manifest_invalid", "missing artifact.path"))?;
     crate::artifact_io::validate_artifact_relative_path(path)?;
-
-    if let Some(se_val) = obj.get("storage_encoding") {
-        let se = se_val.as_object().ok_or_else(|| {
-            StorageError::integrity("manifest_invalid", "storage_encoding must be object")
-        })?;
-        ensure_allowed_keys(
-            se,
-            &[
-                "codec",
-                "level",
-                "block_bytes",
-                "uncompressed_bytes",
-                "uncompressed_sha256",
-                "pcm_bytes",
-                "pcm_sha256",
-            ],
-            "artifact.storage_encoding",
-        )?;
-        match se.get("codec").and_then(Value::as_str) {
-            Some("zstd") => {
-                if se.get("level").and_then(Value::as_u64) != Some(1)
-                    || se.get("block_bytes").and_then(Value::as_u64) != Some(1_048_576)
-                    || se
-                        .get("uncompressed_bytes")
-                        .and_then(Value::as_u64)
-                        .is_none()
-                    || !se
-                        .get("uncompressed_sha256")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_valid_sha256)
-                {
-                    return Err(StorageError::integrity(
-                        "manifest_invalid",
-                        "invalid zstd storage_encoding metadata",
-                    ));
-                }
-            }
-            Some("flac") => {
-                if se.get("pcm_bytes").and_then(Value::as_u64).is_none()
-                    || !se
-                        .get("pcm_sha256")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_valid_sha256)
-                {
-                    return Err(StorageError::integrity(
-                        "manifest_invalid",
-                        "invalid flac storage_encoding metadata",
-                    ));
-                }
-            }
-            _ => {
-                return Err(StorageError::integrity(
-                    "manifest_invalid",
-                    "unsupported storage_encoding.codec",
-                ));
-            }
-        }
-    } else if media_type == "application/zstd" || media_type == "audio/flac" {
-        return Err(StorageError::integrity(
-            "manifest_invalid",
-            format!("{media_type} artifact requires storage_encoding"),
-        ));
-    }
-
-    if media_type == "application/zstd" && !path.ends_with(".ndjson.zst") {
-        return Err(StorageError::integrity(
-            "manifest_invalid",
-            "application/zstd artifact path must end with .ndjson.zst",
-        ));
-    }
-    if media_type == "audio/flac" && !path.ends_with(".flac") {
-        return Err(StorageError::integrity(
-            "manifest_invalid",
-            "audio/flac artifact path must end with .flac",
-        ));
-    }
+    validate_artifact_storage_encoding(obj, media_type, path)
+        .map_err(|err| StorageError::integrity("manifest_invalid", err.message))?;
     Ok(())
 }
 

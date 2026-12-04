@@ -1056,15 +1056,19 @@ fn json_contains_keys(value: &Value, forbidden: &[&str]) -> bool {
 }
 
 fn seal_rpc_response(response: RpcResponse) -> RpcResponse {
-    if let Ok(val) = serde_json::to_value(&response) {
-        if json_contains_keys(&val, RESPONSE_FORBIDDEN_SECRET_KEYS) {
-            return RpcResponse::error(
-                "response_invalid",
-                "network-control response redacted for safety",
-                response.operation.as_deref(),
-                false,
-            );
-        }
+    // DEP-08: Inspect `response.body` directly instead of deep-cloning the entire response via
+    // `serde_json::to_value(&response)` on every RPC call.
+    if response
+        .body
+        .as_ref()
+        .is_some_and(|body| json_contains_keys(body, RESPONSE_FORBIDDEN_SECRET_KEYS))
+    {
+        return RpcResponse::error(
+            "response_invalid",
+            "network-control response redacted for safety",
+            response.operation.as_deref(),
+            false,
+        );
     }
     response
 }
@@ -2070,5 +2074,26 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v34_dep08_seal_rpc_response_redacts_body_secrets_directly() {
+        let clean = RpcResponse::ok("status", 200, json!({ "mode": "hotspot", "ok": true }));
+        let sealed_clean = seal_rpc_response(clean.clone());
+        assert!(sealed_clean.ok);
+        assert_eq!(sealed_clean.body, clean.body);
+
+        let leaky = RpcResponse::ok(
+            "status",
+            200,
+            json!({ "nested": [{ "psk": "top-secret-psk" }] }),
+        );
+        let sealed_leaky = seal_rpc_response(leaky);
+        assert!(!sealed_leaky.ok);
+        assert_eq!(
+            sealed_leaky.error.as_ref().map(|e| e.code.as_str()),
+            Some("response_invalid")
+        );
+        assert!(sealed_leaky.body.is_none());
     }
 }

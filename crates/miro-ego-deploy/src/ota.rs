@@ -5,35 +5,43 @@
 use crate::bundle::{
     BUNDLE_SIGNATURE_FILENAME, MAX_BINARY_BYTES, MAX_BUNDLE_FILES, MAX_MANIFEST_BYTES,
     MAX_SIGNATURE_FILE_BYTES, MAX_TOTAL_BUNDLE_BYTES, REQUIRED_BINARIES, TARGET_PLATFORM,
-    VerifiedBundle, is_allowed_bundle_asset_path, validate_aarch64_elf64_header,
-    validate_bundle_relative_path, validate_commit_sha, verify_bundle_manifest_bytes,
+    VerifiedBundle, decode_signature_hex_strict, default_release_public_key,
+    ensure_trusted_release_signing_key, is_allowed_bundle_asset_path,
+    validate_aarch64_elf64_header, validate_bundle_relative_path, validate_commit_sha,
+    verify_bundle_manifest_bytes,
 };
 use crate::{DeployError, DeployResult};
 use miro_ego_core::ids::{hex_encode, is_valid_sha256, new_uuid_v4};
 use miro_ego_core::sys::fs::{
     fstat, open_directory_safe, open_readonly_safe, openat_retry, parse_strict_json_value,
 };
+use ring::signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 
 pub const RELEASE_MANIFEST_SCHEMA: &str = "miro-ego.rdk-x5-release.v1";
+pub const RELEASE_MANIFEST_SIGNATURE_DOMAIN: &[u8] = b"miro-ego.rdk-x5-release-manifest.v1\n";
+pub const DEFAULT_RELEASE_CHANNEL: &str = "production";
 pub const DEFAULT_RELEASE_MANIFEST_URL: &str =
     "https://openaria-firmware-cn.oss-cn-beijing.aliyuncs.com/rdk-x5/latest.json";
 pub const MAX_REMOTE_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_RELEASE_NOTES_BYTES: usize = 16 * 1024;
 pub const DEFAULT_MANIFEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const WALL_CLOCK_SANE_MIN_EPOCH: i64 = 1_735_689_600; // 2025-01-01T00:00:00Z
+const MAX_MANIFEST_FUTURE_SKEW_SECS: i64 = 86_400; // 24 hours
 const MAX_ARCHIVE_ENTRIES: usize = MAX_BUNDLE_FILES + 64;
 const MAX_OTA_REDIRECTS: usize = 3;
 const MAX_PAX_HEADER_BYTES: usize = 16 * 1024;
@@ -151,6 +159,313 @@ fn extract_https_origin(url: &str) -> DeployResult<String> {
     Ok(authority.to_ascii_lowercase())
 }
 
+/// Validate an OTA release channel name (`^[a-z0-9][a-z0-9._-]{0,31}$`).
+pub fn validate_release_channel(channel: &str) -> DeployResult<()> {
+    let bytes = channel.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return Err(DeployError::InvalidBundle {
+            message: format!("invalid release channel {channel:?}: length must be 1..=32"),
+        });
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "invalid release channel {channel:?}: must start with lowercase ASCII alphanumeric"
+            ),
+        });
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(DeployError::InvalidBundle {
+            message: format!("invalid release channel {channel:?}: only [a-z0-9._-] are permitted"),
+        });
+    }
+    Ok(())
+}
+
+/// Resolve and validate the configured OTA release channel (`MIRO_EGO_RELEASE_CHANNEL`,
+/// defaulting to `"production"`). Fails closed if the env var is malformed.
+pub fn configured_release_channel() -> DeployResult<String> {
+    match std::env::var("MIRO_EGO_RELEASE_CHANNEL") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(DEFAULT_RELEASE_CHANNEL.to_owned())
+            } else {
+                validate_release_channel(trimmed)?;
+                Ok(trimmed.to_owned())
+            }
+        }
+        Err(_) => Ok(DEFAULT_RELEASE_CHANNEL.to_owned()),
+    }
+}
+
+/// Construct and verify the detached signature URL `format!("{manifest_url}.sig")` on the exact
+/// same HTTPS origin as `manifest_url`.
+pub fn release_manifest_signature_url(manifest_url: &str) -> DeployResult<String> {
+    let expected_origin = extract_https_origin(manifest_url)?;
+    if manifest_url.contains('?') || manifest_url.contains('#') {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "release manifest URL must not contain query or fragment components: {manifest_url}"
+            ),
+        });
+    }
+    let sig_url = format!("{manifest_url}.sig");
+    let sig_origin = extract_https_origin(&sig_url)?;
+    if sig_origin != expected_origin {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "release signature URL origin {sig_origin:?} does not match manifest origin {expected_origin:?}"
+            ),
+        });
+    }
+    Ok(sig_url)
+}
+
+fn build_remote_manifest_signing_payload(channel: &str, raw_manifest: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(
+        RELEASE_MANIFEST_SIGNATURE_DOMAIN.len() + channel.len() + 1 + raw_manifest.len(),
+    );
+    msg.extend_from_slice(RELEASE_MANIFEST_SIGNATURE_DOMAIN);
+    msg.extend_from_slice(channel.as_bytes());
+    msg.push(b'\n');
+    msg.extend_from_slice(raw_manifest);
+    msg
+}
+
+/// Sign exact `latest.json` bytes bound to `channel` under domain
+/// `b"miro-ego.rdk-x5-release-manifest.v1\n"` using a 32-byte Ed25519 seed, returning the
+/// 128-character lowercase hex signature string (matching `scripts/publish_rdk_x5_oss.py`).
+pub fn sign_remote_release_manifest_with_seed(
+    manifest_bytes: &[u8],
+    channel: &str,
+    seed: &[u8; 32],
+) -> String {
+    let msg = build_remote_manifest_signing_payload(channel, manifest_bytes);
+    match Ed25519KeyPair::from_seed_unchecked(seed) {
+        Ok(kp) => hex_encode(kp.sign(&msg).as_ref()),
+        Err(_) => String::new(),
+    }
+}
+
+/// Verify detached Ed25519 signature bytes (`latest.json.sig`) over
+/// `b"miro-ego.rdk-x5-release-manifest.v1\n" || channel || b"\n" || raw_manifest` against
+/// `trusted_pubkey`.
+pub fn verify_remote_release_manifest_signature(
+    raw_manifest: &[u8],
+    raw_sig: &[u8],
+    channel: &str,
+    trusted_pubkey: &[u8; 32],
+) -> DeployResult<()> {
+    validate_release_channel(channel)?;
+    if raw_manifest.is_empty() || raw_manifest.len() > MAX_REMOTE_MANIFEST_BYTES {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "remote release manifest size {} out of bounds (1..={MAX_REMOTE_MANIFEST_BYTES})",
+                raw_manifest.len()
+            ),
+        });
+    }
+    if raw_sig.is_empty() || raw_sig.len() > MAX_SIGNATURE_FILE_BYTES {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "latest.json.sig size {} out of bounds (1..={MAX_SIGNATURE_FILE_BYTES})",
+                raw_sig.len()
+            ),
+        });
+    }
+    let signature_bytes = decode_signature_hex_strict(raw_sig, "latest.json.sig")?;
+    let signed_message = build_remote_manifest_signing_payload(channel, raw_manifest);
+    let verifier = UnparsedPublicKey::new(&ED25519, trusted_pubkey);
+    verifier
+        .verify(&signed_message, &signature_bytes)
+        .map_err(|_| DeployError::InvalidBundle {
+            message: format!(
+                "latest.json.sig Ed25519 signature verification failed for channel {channel:?}"
+            ),
+        })
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Convert Gregorian `(year, month, day)` to days since `1970-01-01` (Howard Hinnant algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64; // [0, 399]
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut acc = 0u32;
+    for &b in bytes {
+        acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    Some(acc)
+}
+
+/// Strictly parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`) into
+/// UTC Unix seconds.
+pub fn parse_rfc3339_utc_secs(ts: &str) -> Option<i64> {
+    let b = ts.as_bytes();
+    if b.len() < 20 || b.len() > 64 {
+        return None;
+    }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year = i64::from(parse_ascii_digits_u32(&b[0..4])?);
+    let month = parse_ascii_digits_u32(&b[5..7])?;
+    let day = parse_ascii_digits_u32(&b[8..10])?;
+    let hour = parse_ascii_digits_u32(&b[11..13])?;
+    let minute = parse_ascii_digits_u32(&b[14..16])?;
+    let second = parse_ascii_digits_u32(&b[17..19])?;
+
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+
+    let mut pos = 19usize;
+    if pos < b.len() && b[pos] == b'.' {
+        pos += 1;
+        let frac_start = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let frac_len = pos - frac_start;
+        if frac_len == 0 || frac_len > 9 {
+            return None;
+        }
+    }
+
+    let offset_secs: i64 = match b.get(pos).copied()? {
+        b'Z' | b'z' => {
+            if pos + 1 != b.len() {
+                return None;
+            }
+            0
+        }
+        sign @ (b'+' | b'-') => {
+            if pos + 6 != b.len() || b[pos + 3] != b':' {
+                return None;
+            }
+            let off_h = parse_ascii_digits_u32(&b[pos + 1..pos + 3])?;
+            let off_m = parse_ascii_digits_u32(&b[pos + 4..pos + 6])?;
+            if off_h > 23 || off_m > 59 {
+                return None;
+            }
+            let total = i64::from(off_h) * 3600 + i64::from(off_m) * 60;
+            if sign == b'+' { total } else { -total }
+        }
+        _ => return None,
+    };
+
+    let days = days_from_civil(year, month, day);
+    let secs_of_day = i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second.min(59));
+    days.checked_mul(86_400)?
+        .checked_add(secs_of_day)?
+        .checked_sub(offset_secs)
+}
+
+fn configured_max_manifest_age_days() -> DeployResult<Option<u64>> {
+    match std::env::var("MIRO_EGO_MAX_MANIFEST_AGE_DAYS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let days = trimmed
+                .parse::<u64>()
+                .map_err(|_| DeployError::InvalidBundle {
+                    message: format!("invalid MIRO_EGO_MAX_MANIFEST_AGE_DAYS value: {trimmed:?}"),
+                })?;
+            if days == 0 {
+                return Err(DeployError::InvalidBundle {
+                    message: "MIRO_EGO_MAX_MANIFEST_AGE_DAYS must be >= 1".to_owned(),
+                });
+            }
+            Ok(Some(days))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn validate_published_at_freshness(
+    published: &str,
+    now_secs: i64,
+    max_age_days: Option<u64>,
+) -> DeployResult<()> {
+    let Some(published_secs) = parse_rfc3339_utc_secs(published) else {
+        return Err(DeployError::InvalidBundle {
+            message: format!("remote release published_at is not valid RFC 3339: {published:?}"),
+        });
+    };
+    if now_secs >= WALL_CLOCK_SANE_MIN_EPOCH {
+        if published_secs > now_secs.saturating_add(MAX_MANIFEST_FUTURE_SKEW_SECS) {
+            return Err(DeployError::InvalidBundle {
+                message: format!(
+                    "remote release published_at ({published}) exceeds 24h future clock skew"
+                ),
+            });
+        }
+        if let Some(max_days) = max_age_days {
+            if max_days == 0 {
+                return Err(DeployError::InvalidBundle {
+                    message: "MIRO_EGO_MAX_MANIFEST_AGE_DAYS must be >= 1".to_owned(),
+                });
+            }
+            let max_age_secs = i64::try_from(max_days.saturating_mul(86_400)).unwrap_or(i64::MAX);
+            if now_secs.saturating_sub(published_secs) > max_age_secs {
+                return Err(DeployError::InvalidBundle {
+                    message: format!(
+                        "remote release manifest expired: published_at ({published}) exceeds max age of {max_days} days"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate that `url` is a clean `https://` URL.
 pub fn validate_https_url(url: &str) -> DeployResult<String> {
     extract_https_origin(url)
@@ -229,12 +544,19 @@ pub fn parse_and_validate_remote_manifest(
             message: format!("remote release notes exceed {MAX_RELEASE_NOTES_BYTES} byte limit"),
         });
     }
-    if let Some(ref published) = manifest.published_at
-        && (published.is_empty() || published.len() > 128)
-    {
-        return Err(DeployError::InvalidBundle {
-            message: "remote release published_at has invalid length".to_owned(),
-        });
+    if let Some(ref published) = manifest.published_at {
+        if published.is_empty() || published.len() > 128 {
+            return Err(DeployError::InvalidBundle {
+                message: "remote release published_at has invalid length".to_owned(),
+            });
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
+        let max_age_days = configured_max_manifest_age_days()?;
+        validate_published_at_freshness(published, now_secs, max_age_days)?;
     }
     if let Some(ref msha) = manifest.manifest_sha256
         && !is_valid_sha256(msha)
@@ -581,6 +903,7 @@ fn stream_curl_bounded(
             "=https",
             "--proto-redir",
             "=https",
+            "--tlsv1.2",
             "--max-redirs",
             "0",
             "-fsS",
@@ -929,13 +1252,43 @@ impl OtaTransport for CurlOtaTransport {
     }
 }
 
-/// Fetch and validate the remote OTA release manifest from `manifest_url`.
+/// Fetch, cryptographically verify (`latest.json.sig` via pinned Ed25519 key + channel domain
+/// separation), and validate the remote OTA release manifest from `manifest_url`.
 pub fn fetch_remote_release_manifest(
     transport: &dyn OtaTransport,
     manifest_url: &str,
     timeout: Duration,
 ) -> DeployResult<RemoteReleaseManifest> {
-    fetch_remote_release_manifest_cancellable(transport, manifest_url, timeout, None)
+    ensure_trusted_release_signing_key()?;
+    let channel = configured_release_channel()?;
+    let pubkey = default_release_public_key();
+    fetch_remote_release_manifest_cancellable_with_key_and_channel(
+        transport,
+        manifest_url,
+        timeout,
+        &pubkey,
+        &channel,
+        None,
+    )
+}
+
+/// Fetch, cryptographically verify (`latest.json.sig`), and validate the remote OTA release
+/// manifest against an explicit 32-byte Ed25519 `trusted_pubkey` and release `channel`.
+pub fn fetch_remote_release_manifest_with_key_and_channel(
+    transport: &dyn OtaTransport,
+    manifest_url: &str,
+    timeout: Duration,
+    trusted_pubkey: &[u8; 32],
+    channel: &str,
+) -> DeployResult<RemoteReleaseManifest> {
+    fetch_remote_release_manifest_cancellable_with_key_and_channel(
+        transport,
+        manifest_url,
+        timeout,
+        trusted_pubkey,
+        channel,
+        None,
+    )
 }
 
 pub(crate) fn fetch_remote_release_manifest_cancellable(
@@ -944,13 +1297,50 @@ pub(crate) fn fetch_remote_release_manifest_cancellable(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> DeployResult<RemoteReleaseManifest> {
+    let channel = configured_release_channel()?;
+    let pubkey = default_release_public_key();
+    fetch_remote_release_manifest_cancellable_with_key_and_channel(
+        transport,
+        manifest_url,
+        timeout,
+        &pubkey,
+        &channel,
+        cancel,
+    )
+}
+
+pub(crate) fn fetch_remote_release_manifest_cancellable_with_key_and_channel(
+    transport: &dyn OtaTransport,
+    manifest_url: &str,
+    timeout: Duration,
+    trusted_pubkey: &[u8; 32],
+    channel: &str,
+    cancel: Option<&AtomicBool>,
+) -> DeployResult<RemoteReleaseManifest> {
+    validate_release_channel(channel)?;
+    let sig_url = release_manifest_signature_url(manifest_url)?;
     let raw = transport.fetch_bytes_cancellable(
         manifest_url,
         MAX_REMOTE_MANIFEST_BYTES,
         timeout,
         cancel,
     )?;
-    parse_and_validate_remote_manifest(&raw, manifest_url)
+    let sig_raw =
+        transport.fetch_bytes_cancellable(&sig_url, MAX_SIGNATURE_FILE_BYTES, timeout, cancel)?;
+    // Verify Ed25519 signature over raw `latest.json` bytes BEFORE parsing untrusted JSON.
+    verify_remote_release_manifest_signature(&raw, &sig_raw, channel, trusted_pubkey)?;
+    let manifest = parse_and_validate_remote_manifest(&raw, manifest_url)?;
+    if let Some(ref declared_pubkey_hex) = manifest.public_key_hex {
+        let trusted_pubkey_hex = hex_encode(trusted_pubkey);
+        if declared_pubkey_hex != &trusted_pubkey_hex {
+            return Err(DeployError::InvalidBundle {
+                message: format!(
+                    "public_key_mismatch: channel manifest public_key_hex {declared_pubkey_hex} does not match trusted key {trusted_pubkey_hex}"
+                ),
+            });
+        }
+    }
+    Ok(manifest)
 }
 
 /// RAII guard cleaning up temporary `.ota-*` staging directories.
@@ -1920,6 +2310,72 @@ fn parse_and_extract_tar_stream(
     })
 }
 
+fn verify_archive_fd_digest_before_extract(
+    archive_file: &mut File,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> DeployResult<()> {
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(DeployError::Blocked {
+                message: "ota_cancelled: archive verification cancelled during shutdown".to_owned(),
+            });
+        }
+        if Instant::now() >= deadline {
+            return Err(DeployError::InvalidBundle {
+                message: "archive pre-extraction SHA-256 verification timed out".to_owned(),
+            });
+        }
+        let n = match archive_file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(DeployError::InvalidBundle {
+                    message: format!("failed reading downloaded archive: {err}"),
+                });
+            }
+        };
+        total = total.saturating_add(n as u64);
+        if total > expected_bytes {
+            return Err(DeployError::InvalidBundle {
+                message: format!(
+                    "downloaded archive size mismatch: expected {expected_bytes} bytes, read >= {total}"
+                ),
+            });
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    if total != expected_bytes {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "downloaded archive truncated: expected {expected_bytes} bytes, hashed {total}"
+            ),
+        });
+    }
+    let actual_sha = hex_encode(hasher.finalize().as_slice());
+    if !bool::from(actual_sha.as_bytes().ct_eq(expected_sha256.as_bytes())) {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "downloaded archive sha256 mismatch: expected {expected_sha256}, got {actual_sha}"
+            ),
+        });
+    }
+    archive_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|err| DeployError::InvalidBundle {
+            message: format!("failed rewinding verified archive fd: {err}"),
+        })?;
+    Ok(())
+}
+
 fn stream_hash_and_extract_single_fd(
     archive: &Path,
     dest_dir: &Path,
@@ -1945,14 +2401,24 @@ fn stream_hash_and_extract_single_fd(
             ),
         });
     }
-    if let Some((expected_bytes, _)) = expected_compressed
-        && actual_file_size != expected_bytes
-    {
-        return Err(DeployError::InvalidBundle {
-            message: format!(
-                "downloaded archive size mismatch: expected {expected_bytes} bytes, got {actual_file_size}"
-            ),
-        });
+    let deadline = Instant::now() + timeout.max(Duration::from_secs(5));
+    if let Some((expected_bytes, expected_sha)) = expected_compressed {
+        if actual_file_size != expected_bytes {
+            return Err(DeployError::InvalidBundle {
+                message: format!(
+                    "downloaded archive size mismatch: expected {expected_bytes} bytes, got {actual_file_size}"
+                ),
+            });
+        }
+        // DEP-02: Verify exact byte length and SHA-256 of the downloaded archive from the single
+        // pinned fd BEFORE spawning `/usr/bin/gzip -dc` or creating any extraction output!
+        verify_archive_fd_digest_before_extract(
+            &mut archive_file,
+            expected_bytes,
+            expected_sha,
+            deadline,
+            cancel,
+        )?;
     }
 
     // Read initial header chunk ONCE from the single open fd to detect gzip vs uncompressed tar.
@@ -1977,7 +2443,6 @@ fn stream_hash_and_extract_single_fd(
         });
     }
 
-    let deadline = Instant::now() + timeout.max(Duration::from_secs(5));
     let max_compressed = expected_compressed.map_or(MAX_TOTAL_BUNDLE_BYTES, |(b, _)| b);
     let is_gzip = head[0] == 0x1f && head[1] == 0x8b;
 
@@ -2725,6 +3190,7 @@ mod tests {
 
     struct MockOtaTransport {
         manifest_bytes: Vec<u8>,
+        manifest_sig_bytes: Option<Vec<u8>>,
         archive_bytes: Vec<u8>,
         fetched_urls: Mutex<Vec<String>>,
     }
@@ -2737,6 +3203,14 @@ mod tests {
             _timeout: Duration,
         ) -> DeployResult<Vec<u8>> {
             self.fetched_urls.lock().unwrap().push(url.to_owned());
+            if url.ends_with(".sig") {
+                return self
+                    .manifest_sig_bytes
+                    .clone()
+                    .ok_or_else(|| DeployError::Failed {
+                        message: format!("unexpected HTTP status 404 fetching {url}"),
+                    });
+            }
             Ok(self.manifest_bytes.clone())
         }
 
@@ -2839,8 +3313,18 @@ mod tests {
         }))
         .unwrap();
 
+        let manifest_sig = format!(
+            "{}\n",
+            sign_remote_release_manifest_with_seed(
+                &manifest_doc,
+                DEFAULT_RELEASE_CHANNEL,
+                &default_release_signing_seed(),
+            )
+        )
+        .into_bytes();
         let transport = MockOtaTransport {
             manifest_bytes: manifest_doc,
+            manifest_sig_bytes: Some(manifest_sig),
             archive_bytes: archive_bytes.clone(),
             fetched_urls: Mutex::new(Vec::new()),
         };
@@ -2848,6 +3332,10 @@ mod tests {
         let manifest =
             fetch_remote_release_manifest(&transport, manifest_url, DEFAULT_MANIFEST_TIMEOUT)
                 .unwrap();
+        assert_eq!(
+            transport.fetched_urls.lock().unwrap().as_slice(),
+            &[manifest_url.to_owned(), format!("{manifest_url}.sig"),]
+        );
         let updates_root = root.join("updates");
         let mut stages = Vec::new();
         let staging_path = {
@@ -2886,6 +3374,7 @@ mod tests {
         bad_bytes[0] ^= 0xff;
         let bad_transport = MockOtaTransport {
             manifest_bytes: Vec::new(),
+            manifest_sig_bytes: None,
             archive_bytes: bad_bytes,
             fetched_urls: Mutex::new(Vec::new()),
         };
@@ -3036,7 +3525,11 @@ esac
             .unwrap();
         assert_eq!(body, b"hello-ota");
         let logged = fs::read_to_string(&argv_log).unwrap();
-        assert!(logged.contains("-q --globoff --proto =https --proto-redir =https --max-redirs 0"));
+        assert!(
+            logged.contains(
+                "-q --globoff --proto =https --proto-redir =https --tlsv1.2 --max-redirs 0"
+            )
+        );
 
         // 2. Cross-origin 302 rejected BEFORE connecting to evil.invalid.
         let err_redir = transport
@@ -3243,6 +3736,7 @@ esac
         };
         let extra_transport = MockOtaTransport {
             manifest_bytes: Vec::new(),
+            manifest_sig_bytes: None,
             archive_bytes: extra_bytes,
             fetched_urls: Mutex::new(Vec::new()),
         };
@@ -3273,6 +3767,7 @@ esac
         let actual_pubkey_hex = hex_encode(&default_release_public_key());
         let clean_transport = MockOtaTransport {
             manifest_bytes: Vec::new(),
+            manifest_sig_bytes: None,
             archive_bytes: clean_bytes,
             fetched_urls: Mutex::new(Vec::new()),
         };
@@ -3337,6 +3832,215 @@ esac
         )
         .unwrap();
         assert_eq!(ok_verified.manifest_sha256, actual_manifest_sha);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dep02_remote_manifest_detached_signature_channel_freshness_and_pre_gzip_sha256() {
+        let root = std::env::temp_dir().join(format!("miro-ego-dep02-ota-{}", new_uuid_v4()));
+        fs::create_dir_all(&root).unwrap();
+
+        let commit = "4".repeat(40);
+        let (archive_path, bytes, sha) = build_signed_bundle_tar_gz(&root, "0.3.5", &commit);
+        let archive_bytes = fs::read(&archive_path).unwrap();
+        let seed = default_release_signing_seed();
+        let pubkey = default_release_public_key();
+
+        let manifest_url = "https://example.invalid/rdk-x5/latest.json";
+        let manifest_doc = serde_json::to_vec(&serde_json::json!({
+            "schema": RELEASE_MANIFEST_SCHEMA,
+            "platform": TARGET_PLATFORM,
+            "version": "0.3.5",
+            "commit": commit,
+            "release_notes": "Signed channel manifest test",
+            "published_at": "2026-12-03T12:00:00Z",
+            "bundle": {
+                "url": format!("https://example.invalid/rdk-x5/releases/{commit}/{sha}.tar.gz"),
+                "bytes": bytes,
+                "sha256": sha,
+            }
+        }))
+        .unwrap();
+        let prod_sig = format!(
+            "{}\n",
+            sign_remote_release_manifest_with_seed(&manifest_doc, "production", &seed)
+        )
+        .into_bytes();
+        let staging_sig = format!(
+            "{}\n",
+            sign_remote_release_manifest_with_seed(&manifest_doc, "staging", &seed)
+        )
+        .into_bytes();
+
+        // 1. Valid production signature succeeds.
+        let ok_transport = MockOtaTransport {
+            manifest_bytes: manifest_doc.clone(),
+            manifest_sig_bytes: Some(prod_sig.clone()),
+            archive_bytes: archive_bytes.clone(),
+            fetched_urls: Mutex::new(Vec::new()),
+        };
+        let verified_manifest = fetch_remote_release_manifest_with_key_and_channel(
+            &ok_transport,
+            manifest_url,
+            DEFAULT_MANIFEST_TIMEOUT,
+            &pubkey,
+            "production",
+        )
+        .unwrap();
+        assert_eq!(verified_manifest.version, "0.3.5");
+
+        // 2. Missing `latest.json.sig` MUST fail closed.
+        let missing_sig = MockOtaTransport {
+            manifest_bytes: manifest_doc.clone(),
+            manifest_sig_bytes: None,
+            archive_bytes: archive_bytes.clone(),
+            fetched_urls: Mutex::new(Vec::new()),
+        };
+        assert!(
+            fetch_remote_release_manifest_with_key_and_channel(
+                &missing_sig,
+                manifest_url,
+                DEFAULT_MANIFEST_TIMEOUT,
+                &pubkey,
+                "production",
+            )
+            .is_err()
+        );
+
+        // 3. Tampered `latest.json` bytes MUST fail Ed25519 signature check.
+        let mut tampered_doc = manifest_doc.clone();
+        tampered_doc.push(b' ');
+        let tampered_transport = MockOtaTransport {
+            manifest_bytes: tampered_doc,
+            manifest_sig_bytes: Some(prod_sig.clone()),
+            archive_bytes: archive_bytes.clone(),
+            fetched_urls: Mutex::new(Vec::new()),
+        };
+        let err_tampered = fetch_remote_release_manifest_with_key_and_channel(
+            &tampered_transport,
+            manifest_url,
+            DEFAULT_MANIFEST_TIMEOUT,
+            &pubkey,
+            "production",
+        )
+        .unwrap_err();
+        assert!(
+            err_tampered
+                .to_string()
+                .contains("Ed25519 signature verification failed"),
+            "got: {err_tampered}"
+        );
+
+        // 4. Cross-channel confusion: signature produced for `"staging"` MUST fail on `"production"`.
+        let wrong_channel_transport = MockOtaTransport {
+            manifest_bytes: manifest_doc.clone(),
+            manifest_sig_bytes: Some(staging_sig.clone()),
+            archive_bytes: archive_bytes.clone(),
+            fetched_urls: Mutex::new(Vec::new()),
+        };
+        let err_channel = fetch_remote_release_manifest_with_key_and_channel(
+            &wrong_channel_transport,
+            manifest_url,
+            DEFAULT_MANIFEST_TIMEOUT,
+            &pubkey,
+            "production",
+        )
+        .unwrap_err();
+        assert!(
+            err_channel
+                .to_string()
+                .contains("Ed25519 signature verification failed"),
+            "got: {err_channel}"
+        );
+        // Same staging signature succeeds when channel explicitly matches `"staging"`.
+        assert!(
+            fetch_remote_release_manifest_with_key_and_channel(
+                &wrong_channel_transport,
+                manifest_url,
+                DEFAULT_MANIFEST_TIMEOUT,
+                &pubkey,
+                "staging",
+            )
+            .is_ok()
+        );
+
+        // 5. Channel validation rejects invalid channel names.
+        for bad_ch in [
+            "",
+            "Production",
+            "-prod",
+            ".prod",
+            "prod/sub",
+            "prod\nproduction",
+            &"a".repeat(33),
+        ] {
+            assert!(
+                validate_release_channel(bad_ch).is_err(),
+                "expected {bad_ch:?} rejected"
+            );
+        }
+        for ok_ch in ["production", "staging-1", "beta.2_rc", "0"] {
+            assert!(
+                validate_release_channel(ok_ch).is_ok(),
+                "expected {ok_ch:?} accepted"
+            );
+        }
+
+        // 6. RFC 3339 parsing and freshness/skew validation.
+        assert_eq!(parse_rfc3339_utc_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_utc_secs("2025-01-01T00:00:00Z"),
+            Some(1_735_689_600)
+        );
+        assert_eq!(
+            parse_rfc3339_utc_secs("2024-02-29T12:34:56Z"),
+            Some(1_709_210_096)
+        );
+        assert_eq!(
+            parse_rfc3339_utc_secs("2024-02-29T20:34:56.123+08:00"),
+            Some(1_709_210_096)
+        );
+        assert!(parse_rfc3339_utc_secs("2025-02-29T00:00:00Z").is_none());
+        assert!(parse_rfc3339_utc_secs("not-a-timestamp").is_none());
+
+        let now = 1_765_000_000i64; // > 2025-01-01
+        // >24h future skew rejected when wall clock >= 2025-01-01.
+        assert!(validate_published_at_freshness("2030-01-01T00:00:00Z", now, None).is_err());
+        // Allowed when wall clock is unsynchronized (< 2025-01-01, e.g. RTC-less boot).
+        assert!(
+            validate_published_at_freshness("2030-01-01T00:00:00Z", 1_000_000, Some(30)).is_ok()
+        );
+        // Optional max age rejects expired manifest and accepts fresh manifest.
+        assert!(validate_published_at_freshness("2025-01-01T00:00:00Z", now, Some(30)).is_err());
+        assert!(validate_published_at_freshness("2025-12-01T00:00:00Z", now, Some(30)).is_ok());
+
+        // 7. Mismatched archive SHA-256 MUST fail BEFORE spawning `/usr/bin/gzip -dc` and BEFORE
+        // creating or writing any file in `dest_dir`, even if the file starts with gzip magic (`1f 8b`)!
+        let mut fake_gzip_mismatch = archive_bytes.clone();
+        let last = fake_gzip_mismatch.len() - 1;
+        fake_gzip_mismatch[last] ^= 0x01; // Keeps 0x1f 0x8b gzip magic, breaks SHA-256!
+        let mismatch_archive_path = root.join("mismatch.tar.gz");
+        fs::write(&mismatch_archive_path, &fake_gzip_mismatch).unwrap();
+        let extract_dest = root.join("must-never-be-created");
+        let pre_err = match stream_hash_and_extract_single_fd(
+            &mismatch_archive_path,
+            &extract_dest,
+            Some((bytes, &sha)),
+            Duration::from_secs(10),
+            None,
+        ) {
+            Ok(_) => panic!("expected pre-gzip SHA-256 mismatch error"),
+            Err(err) => err,
+        };
+        assert!(
+            pre_err.to_string().contains("sha256 mismatch"),
+            "expected pre-gzip sha256 mismatch, got: {pre_err}"
+        );
+        assert!(
+            !extract_dest.exists(),
+            "DEP-02: pre-gzip SHA-256 failure must reject BEFORE spawning gzip or creating extract dir"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

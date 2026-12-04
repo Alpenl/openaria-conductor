@@ -599,13 +599,14 @@ fn parse_artifact_descriptor(raw: &Value) -> Result<ArtifactDescriptor, SessionI
             "invalid artifact SHA-256",
         ));
     }
-    if !is_valid_media_type(media_type) {
+    if !is_allowed_artifact_media_type(media_type) {
         return Err(SessionIoError::new(
             "manifest_invalid",
-            "invalid artifact media_type",
+            "invalid or disallowed artifact media_type",
         ));
     }
     validate_relative_artifact_path(path)?;
+    validate_artifact_storage_encoding(object, media_type, path)?;
     Ok(ArtifactDescriptor {
         artifact_id: artifact_id.to_owned(),
         role: role.to_owned(),
@@ -676,6 +677,115 @@ pub fn is_valid_media_type(value: &str) -> bool {
         && right.bytes().all(is_media_token_byte)
 }
 
+/// Returns `true` if `value` is a browser-active media type blocked for stored artifacts
+/// (XSS defense-in-depth, shared across pre-publish verify, catalog, and artifact I/O).
+pub fn is_disallowed_artifact_media_type(value: &str) -> bool {
+    matches!(
+        value,
+        "text/html" | "application/xhtml+xml" | "image/svg+xml"
+    )
+}
+
+/// Validate an artifact `media_type`: syntactically valid RFC 6838 lowercase `type/subtype`
+/// and not in the browser-active XSS blocklist (`STO-10`).
+pub fn is_allowed_artifact_media_type(value: &str) -> bool {
+    is_valid_media_type(value) && !is_disallowed_artifact_media_type(value)
+}
+
+/// Strictly validate optional `storage_encoding` metadata on an artifact descriptor and
+/// enforce pairing with `application/zstd` (`.ndjson.zst`) and `audio/flac` (`.flac`) (`STO-10`).
+pub fn validate_artifact_storage_encoding(
+    object: &Map<String, Value>,
+    media_type: &str,
+    path: &str,
+) -> Result<(), SessionIoError> {
+    if let Some(se_val) = object.get("storage_encoding") {
+        let se = se_val.as_object().ok_or_else(|| {
+            SessionIoError::new("manifest_invalid", "storage_encoding must be object")
+        })?;
+        match se.get("codec").and_then(Value::as_str) {
+            Some("zstd") => {
+                const ALLOWED: &[&str] = &[
+                    "codec",
+                    "level",
+                    "block_bytes",
+                    "uncompressed_bytes",
+                    "uncompressed_sha256",
+                ];
+                if !se.keys().all(|k| ALLOWED.contains(&k.as_str()))
+                    || se.get("level").and_then(Value::as_u64) != Some(1)
+                    || se.get("block_bytes").and_then(Value::as_u64) != Some(1_048_576)
+                    || se
+                        .get("uncompressed_bytes")
+                        .and_then(Value::as_u64)
+                        .is_none()
+                    || !se
+                        .get("uncompressed_sha256")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_valid_sha256)
+                {
+                    return Err(SessionIoError::new(
+                        "manifest_invalid",
+                        "invalid zstd storage_encoding metadata",
+                    ));
+                }
+                if media_type != "application/zstd" || !path.ends_with(".ndjson.zst") {
+                    return Err(SessionIoError::new(
+                        "manifest_invalid",
+                        "zstd storage_encoding requires application/zstd and .ndjson.zst suffix",
+                    ));
+                }
+            }
+            Some("flac") => {
+                const ALLOWED: &[&str] = &["codec", "pcm_bytes", "pcm_sha256"];
+                if !se.keys().all(|k| ALLOWED.contains(&k.as_str()))
+                    || se.get("pcm_bytes").and_then(Value::as_u64).is_none()
+                    || !se
+                        .get("pcm_sha256")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_valid_sha256)
+                {
+                    return Err(SessionIoError::new(
+                        "manifest_invalid",
+                        "invalid flac storage_encoding metadata",
+                    ));
+                }
+                if media_type != "audio/flac" || !path.ends_with(".flac") {
+                    return Err(SessionIoError::new(
+                        "manifest_invalid",
+                        "flac storage_encoding requires audio/flac and .flac suffix",
+                    ));
+                }
+            }
+            _ => {
+                return Err(SessionIoError::new(
+                    "manifest_invalid",
+                    "unsupported storage_encoding.codec",
+                ));
+            }
+        }
+    } else if media_type == "application/zstd" || media_type == "audio/flac" {
+        return Err(SessionIoError::new(
+            "manifest_invalid",
+            format!("{media_type} artifact requires storage_encoding"),
+        ));
+    }
+
+    if media_type == "application/zstd" && !path.ends_with(".ndjson.zst") {
+        return Err(SessionIoError::new(
+            "manifest_invalid",
+            "application/zstd artifact path must end with .ndjson.zst",
+        ));
+    }
+    if media_type == "audio/flac" && !path.ends_with(".flac") {
+        return Err(SessionIoError::new(
+            "manifest_invalid",
+            "audio/flac artifact path must end with .flac",
+        ));
+    }
+    Ok(())
+}
+
 fn is_media_token_byte(byte: u8) -> bool {
     byte.is_ascii_lowercase()
         || byte.is_ascii_digit()
@@ -724,10 +834,7 @@ pub fn validate_relative_regular_path(path: &str) -> Result<(), SessionIoError> 
             "invalid relative artifact path",
         ));
     }
-    if path
-        .bytes()
-        .any(|byte| byte < 32 || (127..=159).contains(&byte))
-    {
+    if path.chars().any(char::is_control) {
         return Err(SessionIoError::new(
             "manifest_invalid",
             "control characters in artifact path",
@@ -952,5 +1059,158 @@ mod tests {
             collector.collect(&entry_b).unwrap_err().code,
             "manifest_invalid"
         );
+    }
+
+    #[test]
+    fn sto_10_blocks_xss_media_types_and_validates_storage_encoding() {
+        let sha = "a".repeat(64);
+        for blocked in ["text/html", "application/xhtml+xml", "image/svg+xml"] {
+            assert!(!is_allowed_artifact_media_type(blocked));
+            let entry = serde_json::json!({
+                "artifact_id": sha,
+                "role": "logs.device",
+                "path": "logs/index.html",
+                "media_type": blocked,
+                "bytes": 12,
+                "sha256": sha,
+            });
+            assert_eq!(
+                parse_artifact_descriptor(&entry).unwrap_err().code,
+                "manifest_invalid",
+                "media_type {blocked} must be rejected"
+            );
+        }
+
+        // Valid zstd descriptor succeeds.
+        let valid_zstd = serde_json::json!({
+            "artifact_id": sha,
+            "role": "imu.samples",
+            "path": "imu/imu.ndjson.zst",
+            "media_type": "application/zstd",
+            "bytes": 64,
+            "sha256": sha,
+            "storage_encoding": {
+                "codec": "zstd",
+                "level": 1,
+                "block_bytes": 1_048_576,
+                "uncompressed_bytes": 256,
+                "uncompressed_sha256": sha,
+            }
+        });
+        assert!(parse_artifact_descriptor(&valid_zstd).is_ok());
+
+        // Valid flac descriptor succeeds.
+        let valid_flac = serde_json::json!({
+            "artifact_id": sha,
+            "role": "audio.segment",
+            "path": "audio/seg_00000.flac",
+            "media_type": "audio/flac",
+            "bytes": 128,
+            "sha256": sha,
+            "storage_encoding": {
+                "codec": "flac",
+                "pcm_bytes": 512,
+                "pcm_sha256": sha,
+            }
+        });
+        assert!(parse_artifact_descriptor(&valid_flac).is_ok());
+
+        // Invalid/unvalidated storage_encoding payloads and missing storage_encoding are rejected.
+        for bad in [
+            serde_json::json!({
+                "artifact_id": sha,
+                "role": "session.synced_fmp4",
+                "path": "session.mp4",
+                "media_type": "video/mp4",
+                "bytes": 16,
+                "sha256": sha,
+                "storage_encoding": "arbitrary-string"
+            }),
+            serde_json::json!({
+                "artifact_id": sha,
+                "role": "imu.samples",
+                "path": "imu/imu.ndjson.zst",
+                "media_type": "application/zstd",
+                "bytes": 64,
+                "sha256": sha,
+                "storage_encoding": { "codec": "gzip" }
+            }),
+            serde_json::json!({
+                "artifact_id": sha,
+                "role": "imu.samples",
+                "path": "imu/imu.ndjson.zst",
+                "media_type": "application/zstd",
+                "bytes": 64,
+                "sha256": sha,
+                "storage_encoding": {
+                    "codec": "zstd",
+                    "level": 3,
+                    "block_bytes": 1_048_576,
+                    "uncompressed_bytes": 256,
+                    "uncompressed_sha256": sha,
+                }
+            }),
+            serde_json::json!({
+                "artifact_id": sha,
+                "role": "imu.samples",
+                "path": "imu/imu.ndjson.zst",
+                "media_type": "application/zstd",
+                "bytes": 64,
+                "sha256": sha,
+            }),
+            serde_json::json!({
+                "artifact_id": sha,
+                "role": "audio.segment",
+                "path": "audio/seg_00000.flac",
+                "media_type": "audio/flac",
+                "bytes": 128,
+                "sha256": sha,
+                "storage_encoding": {
+                    "codec": "flac",
+                    "pcm_bytes": 512,
+                    "pcm_sha256": "not-a-sha",
+                }
+            }),
+        ] {
+            assert_eq!(
+                parse_artifact_descriptor(&bad).unwrap_err().code,
+                "manifest_invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn sto_13_accepts_multibyte_utf8_paths_with_0x80_0x9f_continuation_bytes_and_rejects_controls()
+    {
+        // Multi-byte UTF-8 characters whose UTF-8 encodings contain bytes in 0x80..=0x9F:
+        // 'À' = [0xC3, 0x80], '一' = [0xE4, 0xB8, 0x80], '中' = [0xE4, 0xB8, 0xAD].
+        assert!("À".as_bytes().contains(&0x80));
+        assert!("一".as_bytes().contains(&0x80));
+        for valid in [
+            "logs/À_café.json",
+            "logs/一二三.ndjson",
+            "logs/日本語_テスト.txt",
+        ] {
+            assert!(
+                validate_relative_regular_path(valid).is_ok(),
+                "valid UTF-8 path {valid:?} must be accepted"
+            );
+        }
+
+        // Actual C0, DEL, and C1 Unicode control characters must still be rejected.
+        for invalid in [
+            "logs/bad\x00name.txt",
+            "logs/bad\nname.txt",
+            "logs/bad\x7fname.txt",
+            "logs/bad\u{0080}name.txt",
+            "logs/bad\u{0085}name.txt",
+            "logs/bad\u{009f}name.txt",
+        ] {
+            assert_eq!(
+                validate_relative_regular_path(invalid).unwrap_err().code,
+                "manifest_invalid",
+                "control-character path {invalid:?} must be rejected"
+            );
+        }
     }
 }

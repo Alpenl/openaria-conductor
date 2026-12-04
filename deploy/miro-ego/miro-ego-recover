@@ -12,17 +12,36 @@ try_recover() {
 }
 
 if [ -f "$TX_FILE" ]; then
+    action=$(sed -n 's/.*"action"[[:space:]]*:[[:space:]]*"\([a-z_]*\)".*/\1/p' "$TX_FILE" 2>/dev/null | head -n 1 || true)
     bak=$(sed -n 's/.*"backup_dir_name"[[:space:]]*:[[:space:]]*"\(\.[0-9a-f]\{40\}\.backup-[0-9a-f]\{32\}\)".*/\1/p' "$TX_FILE" 2>/dev/null | head -n 1 || true)
-    if [ -n "$bak" ]; then
-        try_recover "$INSTALL_ROOT/releases/$bak/bin/miro-ego"
-    fi
-
     old=$(sed -n 's/.*"old_current"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' "$TX_FILE" 2>/dev/null | head -n 1 || true)
-    if [ -n "$old" ]; then
-        try_recover "$INSTALL_ROOT/releases/$old/bin/miro-ego"
-    fi
+    old_prev=$(sed -n 's/.*"old_previous"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' "$TX_FILE" 2>/dev/null | head -n 1 || true)
+    new_cur=$(sed -n 's/.*"new_current"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' "$TX_FILE" 2>/dev/null | head -n 1 || true)
 
-    try_recover "$INSTALL_ROOT/previous/bin/miro-ego"
+    if [ "$action" = "rollback" ]; then
+        # Interrupted rollback: `old_current` is the broken release being rolled back FROM,
+        # while `previous` / `new_current` / `old_previous` is the known-good target release.
+        try_recover "$INSTALL_ROOT/previous/bin/miro-ego"
+        if [ -n "$new_cur" ]; then
+            try_recover "$INSTALL_ROOT/releases/$new_cur/bin/miro-ego"
+        fi
+        if [ -n "$old_prev" ] && [ "$old_prev" != "$new_cur" ]; then
+            try_recover "$INSTALL_ROOT/releases/$old_prev/bin/miro-ego"
+        fi
+        if [ -n "$old" ]; then
+            try_recover "$INSTALL_ROOT/releases/$old/bin/miro-ego"
+        fi
+    else
+        if [ -n "$bak" ]; then
+            try_recover "$INSTALL_ROOT/releases/$bak/bin/miro-ego"
+        fi
+
+        if [ -n "$old" ]; then
+            try_recover "$INSTALL_ROOT/releases/$old/bin/miro-ego"
+        fi
+
+        try_recover "$INSTALL_ROOT/previous/bin/miro-ego"
+    fi
 fi
 
 try_recover "$INSTALL_ROOT/current/bin/miro-ego"

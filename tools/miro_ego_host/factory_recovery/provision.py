@@ -149,8 +149,9 @@ def seal_profile(profile: dict[str, Any]) -> bytes:
     Security model: ``MEB1`` provides stretched board-binding and tamper authenticity so a
     recovery SD card cannot accidentally restore secrets onto a different RDK X5 board.
     Because the board serial number is readable on the target device itself, ``firstboot.py``
-    additionally restricts ``/boot/config`` (``umask=0077``) during recovery and zero-wipes
-    ``profile.bin`` in place before unlinking.
+    synchronously evacuates ``profile.bin`` off FAT32 into root-only ``0700``/``0600``
+    staging before SSH starts (``Before=ssh.service sshd.service``) and zero-wipes every
+    copy in place before unlinking.
     """
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 

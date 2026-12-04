@@ -112,12 +112,13 @@ where
     let bg_stop = Arc::new(AtomicBool::new(false));
     let supervisor_stop = SupervisorStopSignal::new();
 
-    // Task 1: Capture event bridge -> SSE replay buffer + LED + voice feedback.
+    // Task 1: Capture event bridge -> SSE replay buffer + LED + voice feedback + capture-active watch (`API-09`).
     let event_sub = backend.coordinator().subscribe_events();
     let event_buf = backend.capture_event_buffer();
     let event_stop = Arc::clone(&bg_stop);
     let event_led = backend.indicator().cloned();
     let event_voice = backend.voice_controller().cloned();
+    let event_backend = Arc::clone(&backend);
     let event_thread = thread::Builder::new()
         .name("miro-ego-event-bridge".to_owned())
         .spawn(move || {
@@ -128,6 +129,7 @@ where
                         let led_ref = event_led.as_deref().map(|l| l as &dyn IndicatorController);
                         let voice_ref = event_voice.as_deref().map(|v| v as &dyn VoiceFeedback);
                         forward_capture_event(&mut tracker, &ev, &event_buf, led_ref, voice_ref);
+                        event_backend.set_capture_active(tracker.is_capture_active());
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -271,12 +273,17 @@ where
             .ok()
     });
 
+    // Retain handle to GatewayState so shutdown can drain all tracked detached gateway tasks
+    // before closing coordinator and deciding whether to persist `mount.clean` (`API-03`).
+    let gateway_state = server.state();
+
     // Run HTTP/HTTPS gateway until shutdown signal resolves.
     let serve_result = server.serve_with_graceful_shutdown(shutdown).await;
 
     // Graceful shutdown sequence:
     // 1. Stop periodic supervisor threads first so they do not race with final capture stop/seal.
     supervisor_stop.trigger();
+    backend.signal_shutdown();
     let _ = tokio::task::spawn_blocking(move || {
         if let Some(h) = reserve_thread {
             let _ = h.join();
@@ -290,9 +297,21 @@ where
     })
     .await;
 
+    // 1b. Drain all tracked detached gateway & backend tasks (in-flight mutations, session
+    //     deletes, file-streaming download readers, offline firmware lease watchers, and
+    //     single-flight refresh tasks) BEFORE coordinator teardown and `mark_mount_clean()` (`API-03`).
+    let gateway_drained = gateway_state
+        .drain_background_tasks(Duration::from_secs(15))
+        .await;
+    let backend_drained = backend
+        .drain_background_tasks(Duration::from_secs(10))
+        .await;
+    let tasks_drained = gateway_drained && backend_drained;
+    drop(gateway_state);
+
     // 2. Cleanly settle `Starting`/`Recording`/`Stopping`, seal any active capture, close coordinator,
     //    flush coalesced + RAM-fallback audit events on the dedicated audit writer thread, and write
-    //    `mount.clean` if volume is writable.
+    //    `mount.clean` ONLY when detached tasks drained AND `coordinator.close()` succeeded (`API-03`).
     let shutdown_coord = Arc::clone(backend.coordinator());
     let shutdown_catalog = Arc::clone(backend.catalog());
     let shutdown_volume = Arc::clone(backend.volume());
@@ -317,12 +336,17 @@ where
         {
             thread::sleep(Duration::from_millis(20));
         }
-        let _ = shutdown_coord.close();
+        let close_ok = shutdown_coord.close().is_ok();
         if let Some(native) = shutdown_backend.native_capture() {
             native.shutdown();
         }
         shutdown_backend.shutdown_audit_writer();
-        if !shutdown_volume.is_volume_released() && shutdown_volume.is_mounted_and_writable() {
+        if should_mark_mount_clean(
+            tasks_drained,
+            close_ok,
+            shutdown_volume.is_volume_released(),
+            shutdown_volume.is_mounted_and_writable(),
+        ) {
             shutdown_catalog.mark_mount_clean();
         }
     })
@@ -375,6 +399,10 @@ fn diagnostic_failure_stage(ev: &CaptureEvent) -> Option<&str> {
 }
 
 impl EventFeedbackTracker {
+    pub fn is_capture_active(&self) -> bool {
+        self.capture_active
+    }
+
     pub fn observe(
         &mut self,
         ev: &CaptureEvent,
@@ -644,6 +672,17 @@ pub async fn wait_for_termination_signal() {
     }
 }
 
+/// Gate `mark_mount_clean()` strictly on complete background-task drain AND `coordinator.close().is_ok()`
+/// while `/data` remains mounted and writable (`API-03`).
+fn should_mark_mount_clean(
+    tasks_drained: bool,
+    close_ok: bool,
+    volume_released: bool,
+    mounted_writable: bool,
+) -> bool {
+    tasks_drained && close_ok && !volume_released && mounted_writable
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,5 +732,64 @@ mod tests {
                 "tx_active=false must use 1s poll for phase={phase:?}"
             );
         }
+    }
+
+    #[test]
+    fn api03_and_api09_mount_clean_gate_and_capture_active_tracker() {
+        // API-03: `mark_mount_clean()` requires BOTH full task drain AND `coordinator.close().is_ok()`.
+        assert!(should_mark_mount_clean(true, true, false, true));
+        assert!(!should_mark_mount_clean(false, true, false, true));
+        assert!(!should_mark_mount_clean(true, false, false, true));
+        assert!(!should_mark_mount_clean(true, true, true, true));
+        assert!(!should_mark_mount_clean(true, true, false, false));
+
+        // API-09: `EventFeedbackTracker::is_capture_active()` tracks capture-busy states.
+        let mut tracker = EventFeedbackTracker::default();
+        assert!(!tracker.is_capture_active());
+        tracker.observe(
+            &CaptureEvent {
+                schema: "miro-ego.capture-event.v1".to_owned(),
+                sse_delivery_id: "1".to_owned(),
+                authority_epoch: "epoch-1".to_owned(),
+                source_revision: 1,
+                event_type: CaptureEventType::State,
+                occurred_at: "2026-12-04T05:00:00Z".to_owned(),
+                session_id: Some("sess-1".to_owned()),
+                data: serde_json::json!({ "state": "recording" }),
+            },
+            None,
+            None,
+        );
+        assert!(tracker.is_capture_active());
+        tracker.observe(
+            &CaptureEvent {
+                schema: "miro-ego.capture-event.v1".to_owned(),
+                sse_delivery_id: "1".to_owned(),
+                authority_epoch: "epoch-1".to_owned(),
+                source_revision: 2,
+                event_type: CaptureEventType::State,
+                occurred_at: "2026-12-04T05:00:05Z".to_owned(),
+                session_id: Some("sess-1".to_owned()),
+                data: serde_json::json!({ "state": "finalizing" }),
+            },
+            None,
+            None,
+        );
+        assert!(tracker.is_capture_active());
+        tracker.observe(
+            &CaptureEvent {
+                schema: "miro-ego.capture-event.v1".to_owned(),
+                sse_delivery_id: "1".to_owned(),
+                authority_epoch: "epoch-1".to_owned(),
+                source_revision: 3,
+                event_type: CaptureEventType::State,
+                occurred_at: "2026-12-04T05:00:06Z".to_owned(),
+                session_id: None,
+                data: serde_json::json!({ "state": "idle" }),
+            },
+            None,
+            None,
+        );
+        assert!(!tracker.is_capture_active());
     }
 }

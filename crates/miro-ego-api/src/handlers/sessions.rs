@@ -3,21 +3,22 @@
 
 use crate::backend::{CommandOutcome, IdempotentCommand, ListSessionsQuery};
 use crate::downloads::{
-    DeleteBeginResult, DeleteReplayLookup, DownloadSource, resolve_range_selection,
-    stream_download_body, stream_download_body_with_session_and_guard,
+    DeleteBeginResult, DeleteReplayLookup, DownloadSource, DownloadStreamOptions,
+    resolve_range_selection, stream_download_body_with_options,
 };
 use crate::error::{ApiError, ApiResult, HEADER_MANIFEST_SHA256};
 use crate::handlers::{
     DownloadResponseMeta, build_download_response, parse_strict_query, run_with_pinned_permit,
 };
 use crate::middleware::{
-    GatewayState, HeaderExtract, RequestCtx, read_strict_json_object_with_timeout, single_header,
+    GatewayState, HeaderExtract, PeerIp, RequestCtx, read_strict_json_object_with_timeout,
+    single_header,
 };
 use axum::body::Body;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::header;
-use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
+use axum::http::{Method, Request, Response, StatusCode};
 use miro_ego_core::ids::{is_valid_sha256, is_valid_uuid_v7};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -142,12 +143,13 @@ pub async fn list_sessions(
 pub async fn get_session_manifest(
     State(state): State<Arc<GatewayState>>,
     path_res: Result<Path<String>, PathRejection>,
-    method: Method,
-    headers: HeaderMap,
+    req: Request<Body>,
 ) -> Response<Body> {
-    let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
+    let (parts, _) = req.into_parts();
+    let peer_ip = parts.extensions.get::<PeerIp>().map(|p| p.0);
+    let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
     let principal = match ctx
-        .authenticate_for_operation(&state, &headers, "getSession")
+        .authenticate_for_operation(&state, &parts.headers, "getSession")
         .await
     {
         Ok(p) => p,
@@ -181,11 +183,11 @@ pub async fn get_session_manifest(
     {
         return *resp;
     }
-    let Ok(permit) = Arc::clone(&state.download_semaphore).try_acquire_owned() else {
+    let Some(permit) = state.download_limiter.try_acquire(peer_ip) else {
         return ctx.error_response(ApiError::download_capacity_exhausted());
     };
     let backend = Arc::clone(&state.backend);
-    let (permit, manifest) = match run_with_pinned_permit(permit, async move {
+    let (permit, manifest) = match run_with_pinned_permit(&state.task_tracker, permit, async move {
         backend.open_session_manifest(&session_id).await
     })
     .await
@@ -207,12 +209,20 @@ pub async fn get_session_manifest(
         drop(permit);
         Body::empty()
     } else {
-        stream_download_body(
+        stream_download_body_with_options(
             DownloadSource::Memory(manifest.bytes),
             0,
             len as u64,
             state.config.download_chunk_bytes,
             permit,
+            None,
+            DownloadStreamOptions {
+                shutdown_rx: Some(state.subscribe_shutdown()),
+                task_guard: Some(state.task_tracker.track()),
+                stall_timeout: state.config.download_stall_timeout,
+                min_bytes_per_sec: state.config.download_min_bytes_per_sec,
+                ..DownloadStreamOptions::default()
+            },
         )
     };
     builder.body(body).unwrap_or_else(|_| {
@@ -227,12 +237,16 @@ pub async fn get_session_manifest(
 pub async fn get_unsuccessful_outcome(
     State(state): State<Arc<GatewayState>>,
     path_res: Result<Path<String>, PathRejection>,
-    method: Method,
-    headers: HeaderMap,
+    req: Request<Body>,
 ) -> Response<Body> {
-    let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
+    let (parts, _) = req.into_parts();
+    let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
     let principal = match ctx
-        .authenticate_for_operation(&state, &headers, "getRetainedUnsuccessfulSessionOutcome")
+        .authenticate_for_operation(
+            &state,
+            &parts.headers,
+            "getRetainedUnsuccessfulSessionOutcome",
+        )
         .await
     {
         Ok(p) => p,
@@ -289,9 +303,12 @@ pub async fn get_unsuccessful_outcome(
 pub async fn session_artifact(
     State(state): State<Arc<GatewayState>>,
     path_res: Result<Path<(String, String)>, PathRejection>,
-    method: Method,
-    headers: HeaderMap,
+    req: Request<Body>,
 ) -> Response<Body> {
+    let (parts, _) = req.into_parts();
+    let peer_ip = parts.extensions.get::<PeerIp>().map(|p| p.0);
+    let method = parts.method;
+    let headers = parts.headers;
     let head = method == Method::HEAD;
     let op_id = if head {
         "headSessionArtifact"
@@ -330,6 +347,10 @@ pub async fn session_artifact(
         Err(err) => return ctx.error_response(err),
     };
 
+    // API-09: Subscribe to capture-active signal BEFORE Admission Gate 1 so a concurrent
+    // `start_capture` transitioning during artifact open cannot slip past the watch channel.
+    let capture_active_rx = state.backend.subscribe_capture_active();
+
     // Admission Gate 1: capture busy -> 423.
     match state.backend.artifact_io_busy_state().await {
         Ok(Some(busy_state)) => {
@@ -343,8 +364,8 @@ pub async fn session_artifact(
         }
     }
 
-    // Bounded concurrent download semaphore.
-    let Ok(permit) = Arc::clone(&state.download_semaphore).try_acquire_owned() else {
+    // Bounded concurrent download limiter with per-IP cap + loopback reservation (`API-01`).
+    let Some(permit) = state.download_limiter.try_acquire(peer_ip) else {
         drop(session_lease);
         return ctx.error_response(ApiError::download_capacity_exhausted());
     };
@@ -352,7 +373,7 @@ pub async fn session_artifact(
     // Admission Gate 2: open verified artifact while pinning `(permit, session_lease)` across disconnect.
     let backend = Arc::clone(&state.backend);
     let ((permit, session_lease), representation) =
-        match run_with_pinned_permit((permit, session_lease), async move {
+        match run_with_pinned_permit(&state.task_tracker, (permit, session_lease), async move {
             backend
                 .open_session_artifact(&session_id, &artifact_id)
                 .await
@@ -362,6 +383,21 @@ pub async fn session_artifact(
             Ok(pair) => pair,
             Err(err) => return ctx.error_response(err),
         };
+
+    // API-09: Re-check capture-active before committing HTTP 200/206 response headers.
+    if capture_active_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        let busy_state = state
+            .backend
+            .artifact_io_busy_state()
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "recording".to_owned());
+        drop(representation);
+        drop(session_lease);
+        drop(permit);
+        return ctx.error_response(ApiError::capture_busy(&busy_state, 1));
+    }
 
     let (range_header, range_is_single) = match single_header(&headers, header::RANGE) {
         HeaderExtract::Missing => (None, true),
@@ -407,15 +443,22 @@ pub async fn session_artifact(
         drop(permit);
         Body::empty()
     } else {
-        stream_download_body_with_session_and_guard(
+        stream_download_body_with_options(
             source,
             resolved.offset,
             resolved.length,
             state.config.download_chunk_bytes,
             permit,
             Some(session_lease),
-            lease_guard,
-            range_reaches_file_eof,
+            DownloadStreamOptions {
+                lease_guard,
+                range_reaches_file_eof,
+                shutdown_rx: Some(state.subscribe_shutdown()),
+                capture_active_rx,
+                task_guard: Some(state.task_tracker.track()),
+                stall_timeout: state.config.download_stall_timeout,
+                min_bytes_per_sec: state.config.download_min_bytes_per_sec,
+            },
         )
     };
 
@@ -548,10 +591,12 @@ pub async fn delete_sessions(
         Err(err) => return ctx.error_response(err),
     };
 
-    // Execute deletion + guard inside a detached task so a disconnecting HTTP client cannot drop
-    // `deleting_sessions` protection while files are still being unlinked on disk.
+    // Execute deletion + guard inside a tracked detached task so a disconnecting HTTP client cannot
+    // drop `deleting_sessions` protection while files are unlinked, and graceful shutdown drains it (`API-03`).
     let backend = Arc::clone(&state.backend);
+    let task_guard = state.task_tracker.track();
     tokio::spawn(async move {
+        let _task_guard = task_guard;
         let res = backend.delete_sessions(cmd).await;
         exec_guard.finish(&res);
     });

@@ -525,9 +525,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         if cargo_bin is not None:
             if args.stage in ("all", "rust-clippy") and not args.fast:
-                _run(cargo_bin, "clippy", "--workspace", "--all-targets", "--", "-D", "warnings")
+                _run(
+                    cargo_bin,
+                    "clippy",
+                    "--locked",
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                )
             if args.stage in ("all", "rust-test"):
-                test_cmd = [cargo_bin, "test", "--workspace"]
+                test_cmd = [cargo_bin, "test", "--locked", "--workspace"]
                 if args.fast:
                     test_cmd.append("--lib")
                 _run(*test_cmd)

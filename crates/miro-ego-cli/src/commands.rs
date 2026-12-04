@@ -1030,6 +1030,60 @@ pub fn load_and_apply_settings_for_device(
     Ok(true)
 }
 
+/// Create a private (`0o700`), non-symlink temporary directory with an unpredictable UUID suffix
+/// for `miro-ego serve --mock` so other local users on shared `/tmp` cannot pre-create or hijack it (`API-11`).
+fn create_secure_mock_temp_dir(base_dir: &Path, prefix: &str) -> Result<PathBuf, String> {
+    for _ in 0..8 {
+        let candidate = base_dir.join(format!("{prefix}-{}", new_uuid_v4()));
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&candidate).map_err(|err| {
+                    format!(
+                        "failed to inspect mock directory {}: {err}",
+                        candidate.display()
+                    )
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "refusing non-directory or symlink mock path {}",
+                        candidate.display()
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perms = fs::Permissions::from_mode(0o700);
+                    fs::set_permissions(&candidate, perms).map_err(|err| {
+                        format!(
+                            "failed to set 0700 mode on mock directory {}: {err}",
+                            candidate.display()
+                        )
+                    })?;
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "failed to create mock directory {}: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to allocate unique mock directory under {}",
+        base_dir.display()
+    ))
+}
+
 fn load_or_build_serve_config(args: &ServeArgs) -> Result<DeviceConfig, String> {
     if let Some(ref cfg_path) = args.config {
         let mut cfg = load_device_config(cfg_path)
@@ -1073,24 +1127,30 @@ fn load_or_build_serve_config(args: &ServeArgs) -> Result<DeviceConfig, String> 
         ));
     }
 
-    let mountpoint = args.data_dir.clone().unwrap_or_else(|| {
-        env::temp_dir().join(format!("miro-ego-mock-data-{}", std::process::id()))
-    });
-    let state_root = args.state_dir.clone().unwrap_or_else(|| {
-        env::temp_dir().join(format!("miro-ego-mock-state-{}", std::process::id()))
-    });
-    fs::create_dir_all(&mountpoint).map_err(|err| {
-        format!(
-            "failed to create mock data directory {}: {err}",
-            mountpoint.display()
-        )
-    })?;
-    fs::create_dir_all(&state_root).map_err(|err| {
-        format!(
-            "failed to create mock state directory {}: {err}",
-            state_root.display()
-        )
-    })?;
+    let mountpoint = match args.data_dir.clone() {
+        Some(dir) => {
+            fs::create_dir_all(&dir).map_err(|err| {
+                format!(
+                    "failed to create mock data directory {}: {err}",
+                    dir.display()
+                )
+            })?;
+            dir
+        }
+        None => create_secure_mock_temp_dir(&env::temp_dir(), "miro-ego-mock-data")?,
+    };
+    let state_root = match args.state_dir.clone() {
+        Some(dir) => {
+            fs::create_dir_all(&dir).map_err(|err| {
+                format!(
+                    "failed to create mock state directory {}: {err}",
+                    dir.display()
+                )
+            })?;
+            dir
+        }
+        None => create_secure_mock_temp_dir(&env::temp_dir(), "miro-ego-mock-state")?,
+    };
     let paths = DataVolumePaths::new(mountpoint.clone());
     let _ = paths.ensure_layout();
     let _ = ensure_volume_metadata(&paths);
@@ -2083,9 +2143,25 @@ pub(crate) fn validate_device_session_manifest(manifest: &Value) -> Result<&'sta
     if is_v2 {
         validate_manifest_media_v2(req_obj(obj, "media", "manifest")?)?;
         validate_manifest_video_v2(req_obj(obj, "video", "manifest")?)?;
-        validate_manifest_imu_v2(req_obj(obj, "imu", "manifest")?)?;
-        validate_manifest_frames_v2(req_obj(obj, "frames", "manifest")?)?;
-        validate_manifest_audio_v2(req_obj(obj, "audio", "manifest")?)?;
+        let imu_track_id = validate_manifest_imu_v2(req_obj(obj, "imu", "manifest")?)?;
+        let frames_track_id = validate_manifest_frames_v2(req_obj(obj, "frames", "manifest")?)?;
+        let audio_recorded = validate_manifest_audio_v2(req_obj(obj, "audio", "manifest")?)?;
+        if imu_track_id != frames_track_id {
+            return Err(format!(
+                "manifest.imu.track_id ({imu_track_id}) must equal manifest.frames.track_id ({frames_track_id})"
+            ));
+        }
+        let expected_sync_track_id = if audio_recorded { 4 } else { 3 };
+        if imu_track_id != expected_sync_track_id {
+            return Err(format!(
+                "manifest.imu.track_id and manifest.frames.track_id must be {expected_sync_track_id} when manifest.audio.state is {}",
+                if audio_recorded {
+                    "recorded"
+                } else {
+                    "not_recorded"
+                }
+            ));
+        }
     } else {
         validate_manifest_video_v1(req_obj(obj, "video", "manifest")?)?;
         validate_manifest_imu_v1(req_obj(obj, "imu", "manifest")?)?;
@@ -2961,7 +3037,7 @@ fn validate_manifest_imu_v1(imu: &JsonObj) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_manifest_imu_v2(imu: &JsonObj) -> Result<(), String> {
+fn validate_manifest_imu_v2(imu: &JsonObj) -> Result<u64, String> {
     let ctx = "manifest.imu";
     check_allowed_keys(
         imu,
@@ -2976,12 +3052,12 @@ fn validate_manifest_imu_v2(imu: &JsonObj) -> Result<(), String> {
         ctx,
     )?;
     req_const_str(imu, "embedded_in", "media.session", ctx)?;
-    req_u64(imu, "track_id", 3, Some(4), ctx)?;
+    let track_id = req_u64(imu, "track_id", 3, Some(4), ctx)?;
     req_const_str(imu, "mime_type", "application/x-miro-ego-sync+json", ctx)?;
     req_u64(imu, "sample_count", 0, None, ctx)?;
     req_const_str(imu, "units", "raw_int16", ctx)?;
     req_const_str(imu, "coordinate_frame", "raw_device_axes", ctx)?;
-    Ok(())
+    Ok(track_id)
 }
 
 fn validate_manifest_frames_v1(frames: &JsonObj) -> Result<(), String> {
@@ -3000,7 +3076,7 @@ fn validate_manifest_frames_v1(frames: &JsonObj) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_manifest_frames_v2(frames: &JsonObj) -> Result<(), String> {
+fn validate_manifest_frames_v2(frames: &JsonObj) -> Result<u64, String> {
     let ctx = "manifest.frames";
     check_allowed_keys(
         frames,
@@ -3008,10 +3084,10 @@ fn validate_manifest_frames_v2(frames: &JsonObj) -> Result<(), String> {
         ctx,
     )?;
     req_const_str(frames, "embedded_in", "media.session", ctx)?;
-    req_u64(frames, "track_id", 3, Some(4), ctx)?;
+    let track_id = req_u64(frames, "track_id", 3, Some(4), ctx)?;
     req_const_str(frames, "mime_type", "application/x-miro-ego-sync+json", ctx)?;
     req_u64(frames, "count", 1, None, ctx)?;
-    Ok(())
+    Ok(track_id)
 }
 
 fn validate_not_recorded_audio(audio: &JsonObj) -> Result<(), String> {
@@ -3155,10 +3231,13 @@ fn validate_manifest_audio_v1(audio: &JsonObj) -> Result<(), String> {
     }
 }
 
-fn validate_manifest_audio_v2(audio: &JsonObj) -> Result<(), String> {
+fn validate_manifest_audio_v2(audio: &JsonObj) -> Result<bool, String> {
     let ctx = "manifest.audio";
     match req_str(audio, "state", ctx)? {
-        "not_recorded" => validate_not_recorded_audio(audio),
+        "not_recorded" => {
+            validate_not_recorded_audio(audio)?;
+            Ok(false)
+        }
         "recorded" => {
             check_allowed_keys(
                 audio,
@@ -3207,7 +3286,8 @@ fn validate_manifest_audio_v2(audio: &JsonObj) -> Result<(), String> {
                 Some(0),
                 "manifest.audio.sync",
             )?;
-            validate_optional_audio_capture_clock(audio)
+            validate_optional_audio_capture_clock(audio)?;
+            Ok(true)
         }
         other => Err(format!("manifest.audio.state has invalid value '{other}'")),
     }
@@ -3982,5 +4062,94 @@ mod tests {
         let mut bad_v2_no_media = valid_v1.clone();
         bad_v2_no_media["schema"] = serde_json::json!("miro-ego.device-session.v2");
         assert!(validate_device_session_manifest(&bad_v2_no_media).is_err());
+
+        // 8. API-12: Cross-validate v2 `imu.track_id == frames.track_id == (if recorded {4} else {3})`.
+        // Valid v2 with `audio.state == "recorded"` -> imu/frames track_id == 4 passes:
+        let mut v2_recorded_ok = valid_v2.clone();
+        v2_recorded_ok["imu"]["track_id"] = serde_json::json!(4);
+        v2_recorded_ok["frames"]["track_id"] = serde_json::json!(4);
+        v2_recorded_ok["audio"] = serde_json::json!({
+            "state": "recorded",
+            "requested_mode": "enabled",
+            "resolved_mode": "enabled",
+            "codec": "flac",
+            "container": "fmp4",
+            "track_id": 3,
+            "sample_format": "S16_LE",
+            "sample_rate": 48000,
+            "channels": 2,
+            "sample_count": 48000,
+            "sync": {
+                "time_base": "audio_hardware_samples",
+                "timescale": 48000,
+                "boundary_gap_samples": 0
+            }
+        });
+        validate_device_session_manifest(&v2_recorded_ok)
+            .expect("v2 with recorded audio on track 3 and imu/frames on track 4 must pass");
+
+        // Reject imu.track_id != frames.track_id:
+        let mut v2_mismatch = valid_v2.clone();
+        v2_mismatch["imu"]["track_id"] = serde_json::json!(3);
+        v2_mismatch["frames"]["track_id"] = serde_json::json!(4);
+        let err_mismatch = validate_device_session_manifest(&v2_mismatch).unwrap_err();
+        assert!(err_mismatch.contains("track_id"), "got: {err_mismatch}");
+
+        // Reject recorded audio colliding with imu/frames on track 3:
+        let mut v2_audio_collision = v2_recorded_ok.clone();
+        v2_audio_collision["imu"]["track_id"] = serde_json::json!(3);
+        v2_audio_collision["frames"]["track_id"] = serde_json::json!(3);
+        let err_collision = validate_device_session_manifest(&v2_audio_collision).unwrap_err();
+        assert!(err_collision.contains('4'), "got: {err_collision}");
+
+        // Valid v2 with `audio.state == "not_recorded"` -> imu/frames track_id == 3 passes:
+        let mut v2_not_recorded_ok = valid_v2.clone();
+        v2_not_recorded_ok["imu"]["track_id"] = serde_json::json!(3);
+        v2_not_recorded_ok["frames"]["track_id"] = serde_json::json!(3);
+        v2_not_recorded_ok["audio"] = serde_json::json!({
+            "state": "not_recorded",
+            "requested_mode": "disabled",
+            "resolved_mode": "disabled",
+            "reason": "user_disabled"
+        });
+        validate_device_session_manifest(&v2_not_recorded_ok)
+            .expect("v2 with not_recorded audio and imu/frames on track 3 must pass");
+
+        // Reject not_recorded audio with imu/frames on track 4 instead of 3:
+        let mut v2_no_audio_wrong_track = v2_not_recorded_ok.clone();
+        v2_no_audio_wrong_track["imu"]["track_id"] = serde_json::json!(4);
+        v2_no_audio_wrong_track["frames"]["track_id"] = serde_json::json!(4);
+        let err_no_audio = validate_device_session_manifest(&v2_no_audio_wrong_track).unwrap_err();
+        assert!(err_no_audio.contains('3'), "got: {err_no_audio}");
+    }
+
+    #[test]
+    fn api11_create_secure_mock_temp_dir_uses_random_uuid_and_0700_mode() {
+        let base = std::env::temp_dir().join(format!("miro-ego-api11-mock-{}", new_uuid_v4()));
+        fs::create_dir_all(&base).unwrap();
+
+        let dir1 = create_secure_mock_temp_dir(&base, "miro-ego-mock-data").unwrap();
+        let dir2 = create_secure_mock_temp_dir(&base, "miro-ego-mock-data").unwrap();
+        assert_ne!(dir1, dir2, "mock temp directories must use random UUIDs");
+        for dir in [&dir1, &dir2] {
+            let name = dir.file_name().unwrap().to_str().unwrap();
+            let suffix = name.strip_prefix("miro-ego-mock-data-").unwrap();
+            assert!(
+                is_valid_uuid_v4(suffix),
+                "mock directory suffix must be random UUIDv4, got {suffix}"
+            );
+            let meta = fs::symlink_metadata(dir).unwrap();
+            assert!(meta.is_dir() && !meta.file_type().is_symlink());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    meta.permissions().mode() & 0o777,
+                    0o700,
+                    "mock directory must have private 0700 mode"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 }

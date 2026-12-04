@@ -2,7 +2,7 @@ use crate::ids::hex_encode;
 use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsStr};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
@@ -44,12 +44,38 @@ fn temp_nonce_ns() -> u64 {
     mono ^ real.rotate_left(17)
 }
 
-fn create_unique_temp_file_with_nonce(
-    parent: &Path,
-    target_name: &std::ffi::OsStr,
+/// Safely create a new regular file exclusively inside a pinned directory descriptor
+/// (`openat(dir_fd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)`).
+pub fn openat_create_exclusive(dir_fd: RawFd, name: &CStr, mode: u32) -> io::Result<File> {
+    if dir_fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    validate_single_child_cstr(name)?;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    loop {
+        // SAFETY: `dir_fd` is a valid directory fd, `name` is a validated NUL-terminated single
+        // component, and `mode` is promoted to `libc::c_uint` for variadic `openat(2)`.
+        let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags, mode as libc::c_uint) };
+        if fd >= 0 {
+            // SAFETY: `fd` is a newly created owned file descriptor.
+            return Ok(unsafe { File::from_raw_fd(fd) });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn create_unique_temp_file_at_with_nonce(
+    dir_fd: RawFd,
+    target_name: &OsStr,
     mode: u32,
     mut nonce_fn: impl FnMut() -> u64,
-) -> io::Result<(PathBuf, File)> {
+) -> io::Result<(CString, File)> {
+    if dir_fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
     let mut last_err = None;
     for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
         let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -59,9 +85,14 @@ fn create_unique_temp_file_with_nonce(
             target_name.to_string_lossy(),
             std::process::id(),
         );
-        let temp_path = parent.join(temp_name);
-        match open_create_exclusive(&temp_path, mode) {
-            Ok(file) => return Ok((temp_path, file)),
+        let temp_c = CString::new(temp_name.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "temporary file name contains NUL byte",
+            )
+        })?;
+        match openat_create_exclusive(dir_fd, &temp_c, mode) {
+            Ok(file) => return Ok((temp_c, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 last_err = Some(err);
             }
@@ -76,11 +107,35 @@ fn create_unique_temp_file_with_nonce(
     }))
 }
 
+/// Create a unique temporary file anchored directly to an already-open parent `dir_fd`
+/// using PID, nanosecond nonce, and monotonic sequence (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`).
+pub fn create_unique_temp_file_at(
+    dir_fd: RawFd,
+    target_name: &OsStr,
+    mode: u32,
+) -> io::Result<(CString, File)> {
+    create_unique_temp_file_at_with_nonce(dir_fd, target_name, mode, temp_nonce_ns)
+}
+
+fn create_unique_temp_file_with_nonce(
+    parent: &Path,
+    target_name: &OsStr,
+    mode: u32,
+    nonce_fn: impl FnMut() -> u64,
+) -> io::Result<(PathBuf, File)> {
+    let dir = open_directory_safe(parent)?;
+    let (temp_c, file) =
+        create_unique_temp_file_at_with_nonce(dir.as_raw_fd(), target_name, mode, nonce_fn)?;
+    let temp_path = normalize_dir_path(parent).join(OsStr::from_bytes(temp_c.as_bytes()));
+    Ok((temp_path, file))
+}
+
 /// Create a unique temporary file in `parent` using PID, nanosecond nonce, and monotonic sequence,
-/// retrying boundedly on `AlreadyExists` so stale `.tmp` files from same-PID crashes never block saves.
+/// anchoring `parent` via `open_directory_safe` (`O_DIRECTORY | O_NOFOLLOW`) and retrying
+/// boundedly on `AlreadyExists` so stale `.tmp` files from same-PID crashes never block saves.
 pub fn create_unique_temp_file(
     parent: &Path,
-    target_name: &std::ffi::OsStr,
+    target_name: &OsStr,
     mode: u32,
 ) -> io::Result<(PathBuf, File)> {
     create_unique_temp_file_with_nonce(parent, target_name, mode, temp_nonce_ns)
@@ -266,6 +321,40 @@ pub fn renameat2_noreplace(old_path: &CStr, new_path: &CStr) -> io::Result<()> {
     }
 }
 
+/// Rename a directory entry without replacing an existing destination, anchored to open
+/// parent directory descriptors (`renameat2(..., RENAME_NOREPLACE)`).
+pub fn renameat2_noreplace_at(
+    old_dir_fd: RawFd,
+    old_name: &CStr,
+    new_dir_fd: RawFd,
+    new_name: &CStr,
+) -> io::Result<()> {
+    if old_dir_fd < 0 || new_dir_fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    validate_single_child_cstr(old_name)?;
+    validate_single_child_cstr(new_name)?;
+    loop {
+        // SAFETY: `old_name` and `new_name` are validated NUL-terminated C strings and fds are valid.
+        let rc = unsafe {
+            libc::renameat2(
+                old_dir_fd,
+                old_name.as_ptr(),
+                new_dir_fd,
+                new_name.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 /// Rename a single directory entry anchored to open parent directory descriptors (`renameat`).
 pub fn renameat_retry(
     old_dir_fd: RawFd,
@@ -325,6 +414,16 @@ impl Drop for DirStreamGuard {
 /// using a duplicated descriptor + `fdopendir`/`readdir` so callers never depend on mutable paths
 /// and never mutate a directory while an active `DIR*` stream iterates it.
 pub fn list_dir_names_pinned(dir_fd: RawFd) -> io::Result<Vec<CString>> {
+    list_dir_names_pinned_bounded(dir_fd, usize::MAX)
+}
+
+/// Like [`list_dir_names_pinned`], but stops reading directory entries once `max_entries`
+/// non-`.` / non-`..` names have been collected so huge directories cannot cause unbounded
+/// RAM/CPU allocation (`STO-06`).
+pub fn list_dir_names_pinned_bounded(
+    dir_fd: RawFd,
+    max_entries: usize,
+) -> io::Result<Vec<CString>> {
     let dup_fd = dup_cloexec(dir_fd)?;
     // Reset file offset of the duplicated fd to start of directory stream (shared open-file-desc).
     // SAFETY: `dup_fd` is a valid directory descriptor; `lseek(0, SEEK_SET)` rewinds readdir.
@@ -341,7 +440,7 @@ pub fn list_dir_names_pinned(dir_fd: RawFd) -> io::Result<Vec<CString>> {
     }
     let _guard = DirStreamGuard(dir_ptr);
     let mut names = Vec::new();
-    loop {
+    while names.len() < max_entries {
         // Clear errno before `readdir` so EOF (`null` with errno==0) is distinguished from error.
         // SAFETY: `__errno_location()` returns the thread-local errno pointer on Linux/glibc/musl.
         unsafe {
@@ -575,13 +674,9 @@ where
     Err(sync_err)
 }
 
-/// Flush directory metadata to disk (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
-///
-/// When `fsync` on a directory descriptor returns `EINVAL`, `ENOSYS`, or `EOPNOTSUPP`
-/// on Linux exFAT / FAT filesystems, falls back to `syncfs(dir_fd)` so directory-entry
-/// renames and creations are actually committed to the backing block device.
-pub fn fsync_directory(path: &Path) -> io::Result<()> {
-    let dir = open_directory_safe(path)?;
+/// Flush directory metadata for an already-open pinned directory descriptor, falling back to
+/// `syncfs(dir_fd)` when `fsync` returns `EINVAL`/`ENOSYS`/`EOPNOTSUPP`/`EBADF` on exFAT/FAT.
+pub fn fsync_dir_fd(dir: &File) -> io::Result<()> {
     let fd = dir.as_raw_fd();
     if let Err(error) = dir.sync_all() {
         finish_directory_sync(
@@ -591,6 +686,16 @@ pub fn fsync_directory(path: &Path) -> io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Flush directory metadata to disk (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
+///
+/// When `fsync` on a directory descriptor returns `EINVAL`, `ENOSYS`, or `EOPNOTSUPP`
+/// on Linux exFAT / FAT filesystems, falls back to `syncfs(dir_fd)` so directory-entry
+/// renames and creations are actually committed to the backing block device.
+pub fn fsync_directory(path: &Path) -> io::Result<()> {
+    let dir = open_directory_safe(path)?;
+    fsync_dir_fd(&dir)
 }
 
 /// Explicitly flush the entire filesystem containing `path` via `syncfs(2)`.
@@ -862,8 +967,10 @@ impl<W: Write> Write for Sha256Writer<W> {
     }
 }
 
-/// Atomically write `payload` to `path` via an exclusive temp file + `fchmod` + `fsync` + `rename`
-/// (+ parent directory `fsync` when `sync_dir` is true). Tolerates exFAT `fchmod` rejection.
+/// Atomically write `payload` to `path` anchored to a pinned `O_DIRECTORY | O_NOFOLLOW` parent
+/// descriptor via `openat(O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC)` + `fchmod` + `fsync` +
+/// `renameat` (+ pinned `dir_fd` sync with exFAT `syncfs` fallback when `sync_dir` is true).
+/// Tolerates exFAT `fchmod` rejection.
 pub fn write_bytes_atomic(
     path: &Path,
     payload: &[u8],
@@ -883,7 +990,19 @@ pub fn write_bytes_atomic(
             "atomic write path has no file name",
         )
     })?;
-    let (temp_path, mut file) = create_unique_temp_file(parent, name, mode)?;
+    let name_c = CString::new(name.as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "atomic write file name contains NUL byte",
+        )
+    })?;
+    validate_single_child_cstr(&name_c)?;
+
+    // Anchor parent directory first (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`) so symlinked or
+    // TOCTOU-swapped parent directories can never be written through (STO-01).
+    let parent_dir = open_directory_safe(parent)?;
+    let dir_fd = parent_dir.as_raw_fd();
+    let (temp_name_c, mut file) = create_unique_temp_file_at(dir_fd, name, mode)?;
 
     let result = (|| -> io::Result<()> {
         let fd = file.as_raw_fd();
@@ -901,15 +1020,15 @@ pub fn write_bytes_atomic(
         file.write_all(payload)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temp_path, path)?;
+        renameat_retry(dir_fd, &temp_name_c, dir_fd, &name_c)?;
         if sync_dir {
-            fsync_directory(parent)?;
+            fsync_dir_fd(&parent_dir)?;
         }
         Ok(())
     })();
 
     if result.is_err() {
-        let _ = std::fs::remove_file(&temp_path);
+        let _ = unlinkat_retry(dir_fd, &temp_name_c, 0);
     }
     result
 }
@@ -1507,5 +1626,42 @@ mod tests {
 
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn sto_01_write_bytes_atomic_and_temp_creation_reject_symlink_parent_before_any_write() {
+        let root = temp_dir("sto01-symlink-parent");
+        let real_target = root.join("real_target");
+        fs::create_dir(&real_target).unwrap();
+        let parent_link = root.join("parent_link");
+        symlink(&real_target, &parent_link).unwrap();
+
+        for sync_dir in [true, false] {
+            let err = write_bytes_atomic(
+                &parent_link.join("settings.json"),
+                br#"{"pwned":true}"#,
+                0o640,
+                sync_dir,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+                "expected ELOOP or ENOTDIR for symlink parent (sync_dir={sync_dir}), got {err:?}"
+            );
+            assert!(
+                fs::read_dir(&real_target).unwrap().next().is_none(),
+                "no file or temp file may be written into symlink target (sync_dir={sync_dir})"
+            );
+        }
+
+        let tmp_err =
+            create_unique_temp_file(&parent_link, OsStr::new("manifest.json"), 0o640).unwrap_err();
+        assert!(matches!(
+            tmp_err.raw_os_error(),
+            Some(libc::ELOOP | libc::ENOTDIR)
+        ));
+        assert!(fs::read_dir(&real_target).unwrap().next().is_none());
+
+        fs::remove_dir_all(root).unwrap();
     }
 }
