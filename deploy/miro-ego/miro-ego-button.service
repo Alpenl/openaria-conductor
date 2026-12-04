@@ -24,7 +24,6 @@ ProtectSystem=strict
 ProtectKernelTunables=no
 ReadOnlyPaths=/sys
 ReadOnlyPaths=/proc/sys -/proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/proc/timer_stats -/proc/fs -/proc/irq
-ReadWritePaths=-/sys/class/leds
 DevicePolicy=closed
 DeviceAllow=char-gpiochip rw
 ProtectKernelModules=yes

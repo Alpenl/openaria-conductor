@@ -269,7 +269,7 @@ impl Default for GatewayRuntimeConfig {
             max_concurrent_downloads: 8,
             max_downloads_per_ip: 2,
             download_loopback_reserve: 1,
-            max_sse_connections: 4,
+            max_sse_connections: 6,
             max_sse_per_ip: 2,
             sse_loopback_reserve: 1,
             max_preview_streams: 3,
@@ -1363,6 +1363,38 @@ mod tests {
         );
         drop((p3, p_v6_2, p_lo));
         assert_eq!(total_sem.available_permits(), 4);
+
+        // Default SSE runtime config (6 total, 1 loopback reserve, 2 per IP) supports at least
+        // 2 full LAN Web UI operators (2 SSE streams each = 4 external) plus reserved loopback.
+        let defaults = GatewayRuntimeConfig::default();
+        assert_eq!(defaults.max_sse_connections, 6);
+        assert_eq!(defaults.max_sse_per_ip, 2);
+        assert_eq!(defaults.sse_loopback_reserve, 1);
+        let sse_sem = Arc::new(Semaphore::new(defaults.max_sse_connections));
+        let sse_limiter = FairSlotLimiter::new(
+            Arc::clone(&sse_sem),
+            defaults.max_sse_connections,
+            defaults.sse_loopback_reserve,
+            defaults.max_sse_per_ip,
+        );
+        let op1_a = sse_limiter
+            .try_acquire(Some(ext_a))
+            .expect("op1 capture sse");
+        let op1_b = sse_limiter
+            .try_acquire(Some(ext_a))
+            .expect("op1 network sse");
+        assert!(sse_limiter.try_acquire(Some(ext_a)).is_none());
+        let op2_a = sse_limiter
+            .try_acquire(Some(ext_other))
+            .expect("op2 capture sse");
+        let op2_b = sse_limiter
+            .try_acquire(Some(ext_other))
+            .expect("op2 network sse");
+        let lo_sse = sse_limiter
+            .try_acquire(Some(loopback))
+            .expect("reserved loopback sse");
+        drop((op1_a, op1_b, op2_a, op2_b, lo_sse));
+        assert_eq!(sse_sem.available_permits(), 6);
     }
 
     #[tokio::test]

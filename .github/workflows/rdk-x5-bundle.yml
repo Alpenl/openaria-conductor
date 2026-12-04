@@ -194,7 +194,7 @@ jobs:
             csrc/miro-ego-encoder/miro_ego_fmp4.c
           )
           echo "Building non-release CI smoke miro-ego-encoder against mock_hobot_sdk.c"
-          zig cc -target aarch64-linux-gnu.2.28 -mcpu=cortex-a55 -O2 \
+          zig cc -target aarch64-linux-gnu.2.28 -mcpu=cortex_a55 -O2 \
             -fPIE -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 \
             -ffunction-sections -fdata-sections \
             -Wall -Wextra -Werror -std=gnu11 \
@@ -503,7 +503,7 @@ jobs:
           if [[ -f "${HOBOT_SDK_LIB}/libhbmem.so" ]]; then
             sdk_libs+=(-lhbmem)
           fi
-          zig cc -target aarch64-linux-gnu.2.28 -mcpu=cortex-a55 -O2 \
+          zig cc -target aarch64-linux-gnu.2.28 -mcpu=cortex_a55 -O2 \
             -fPIE -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 \
             -ffunction-sections -fdata-sections \
             -Wall -Wextra -Werror -std=gnu11 \
@@ -623,6 +623,7 @@ jobs:
           EXPECTED_PUBLIC_KEY_SHA256: ${{ needs.build-release-unsigned.outputs.public_key_sha256 }}
           CONFIGURED_PUBLIC_KEY_HEX: ${{ vars.MIRO_EGO_RELEASE_PUBLIC_KEY_HEX || '' }}
           MIRO_EGO_RELEASE_SIGNING_SEED_HEX: ${{ secrets.MIRO_EGO_RELEASE_SIGNING_SEED_HEX || '' }}
+          OSS_PUBLIC_BASE_URL: ${{ vars.OSS_PUBLIC_BASE_URL || secrets.OSS_PUBLIC_BASE_URL || '' }}
         run: |
           if [[ -z "${MIRO_EGO_RELEASE_SIGNING_SEED_HEX}" ]]; then
             echo "::error::MIRO_EGO_RELEASE_SIGNING_SEED_HEX is required for production tag releases." >&2
@@ -781,7 +782,7 @@ jobs:
           OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
           OSS_ENDPOINT: ${{ secrets.OSS_ENDPOINT || '' }}
           OSS_BUCKET: ${{ secrets.OSS_BUCKET || '' }}
-          OSS_PUBLIC_BASE_URL: ${{ secrets.OSS_PUBLIC_BASE_URL || '' }}
+          OSS_PUBLIC_BASE_URL: ${{ vars.OSS_PUBLIC_BASE_URL || secrets.OSS_PUBLIC_BASE_URL || '' }}
           MIRO_EGO_RELEASE_PUBLIC_KEY_HEX: ${{ vars.MIRO_EGO_RELEASE_PUBLIC_KEY_HEX || secrets.MIRO_EGO_RELEASE_PUBLIC_KEY_HEX || '' }}
           EXPECTED_PUBLIC_KEY_SHA256: ${{ needs.sign-release.outputs.public_key_sha256 }}
         run: |

@@ -1140,7 +1140,7 @@ echo "CONTINUED" > {str(marker_file)!r}
         )
         self.assertNotIn("CARGO_PROFILE_RELEASE_LTO", build_rel_dump)
         for flag in (
-            "-mcpu=cortex-a55",
+            "-mcpu=cortex_a55",
             "-fPIE",
             "-pie",
             "-fstack-protector-strong",
@@ -1152,7 +1152,7 @@ echo "CONTINUED" > {str(marker_file)!r}
         ):
             self.assertIn(flag, build_rel_dump)
 
-        # sign-release: wheel-only requirements-sign.txt, seed ONLY, zero OSS/apt/oss2/compilers.
+        # sign-release: wheel-only requirements-sign.txt, seed ONLY, zero OSS creds/compilers.
         sign_dump = json.dumps(sign_rel)
         self.assertNotIn("cargo ", sign_dump)
         self.assertNotIn("rustup ", sign_dump)
@@ -1161,7 +1161,13 @@ echo "CONTINUED" > {str(marker_file)!r}
         self.assertNotIn("apt-get", sign_dump)
         self.assertNotIn("requirements-oss.txt", sign_dump)
         self.assertNotIn("OSS_ACCESS_KEY_", sign_dump)
-        self.assertNotIn("secrets.OSS_", sign_dump)
+        self.assertNotIn("secrets.OSS_ACCESS_KEY", sign_dump)
+        self.assertNotIn("secrets.OSS_ENDPOINT", sign_dump)
+        self.assertNotIn("secrets.OSS_BUCKET", sign_dump)
+        self.assertIn(
+            "vars.OSS_PUBLIC_BASE_URL || secrets.OSS_PUBLIC_BASE_URL",
+            sign_dump,
+        )
         self.assertIn("requirements-sign.txt", sign_dump)
         self.assertIn("--require-hashes --no-deps --no-cache --only-binary :all:", sign_dump)
         self.assertIn("sha256sum --check --strict", sign_dump)
@@ -1628,6 +1634,109 @@ echo "CONTINUED" > {str(marker_file)!r}
                 req, None, 302, "Found", {}, "http://evil.example.com/fake.lock"
             )
 
+    def test_rel01_append_cas_lock_handles_403_missing_and_fails_closed_on_conflict(self) -> None:
+        import io
+        import types
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        class AccessDeniedErr(Exception):
+            status = 403
+            code = "AccessDenied"
+
+        class PosConflictErr(Exception):
+            status = 409
+            code = "PositionNotEqualToLength"
+
+        class NotAppendableErr(Exception):
+            status = 409
+            code = "ObjectNotAppendable"
+
+        class FakeOss2Errs:
+            class NoSuchKey(Exception):
+                status = 404
+
+            class ObjectAlreadyExists(Exception):
+                status = 409
+
+        fake_oss2 = types.SimpleNamespace(exceptions=FakeOss2Errs)
+        store: dict[str, bytearray] = {}
+        normal_private: set[str] = set()
+        append_private: set[str] = set()
+        put_calls: list[str] = []
+
+        class PrivateBucket:
+            def get_object(self, key: str) -> object:
+                raise AccessDeniedErr("RAM denies private GetObject")
+
+            def append_object(
+                self,
+                key: str,
+                position: int,
+                data: bytes,
+                headers: dict[str, str] | None = None,
+            ) -> object:
+                if key in normal_private:
+                    raise NotAppendableErr("normal private object exists")
+                cur = store.get(key)
+                if cur is None:
+                    if position != 0:
+                        raise PosConflictErr("missing key requires position 0")
+                    store[key] = bytearray(data)
+                    return types.SimpleNamespace(next_position=len(data))
+                if position != len(cur):
+                    raise PosConflictErr(f"expected {len(cur)}, got {position}")
+                cur.extend(data)
+                return types.SimpleNamespace(next_position=len(cur))
+
+            def put_object(
+                self, key: str, data: bytes, headers: dict[str, str] | None = None
+            ) -> None:
+                put_calls.append(key)
+
+        def fake_urlopen_403_on_missing(req: urllib.request.Request, *, timeout: int) -> object:
+            key = urllib.parse.urlparse(req.full_url).path.lstrip("/")
+            if key in normal_private or key in append_private or key not in store:
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)  # type: ignore[arg-type]
+            return io.BytesIO(bytes(store[key]))
+
+        bucket = PrivateBucket()
+        base_url = "https://example.com/rdk-x5"
+
+        # 1. Brand-new lock keys returning 403 acquire cleanly via atomic AppendObject(0).
+        with patch.object(pub, "_urlopen_https", side_effect=fake_urlopen_403_on_missing):
+            lock_state = pub._acquire_oss_publish_lock(
+                bucket, "rdk-x5", base_url, "0.3.5", fake_oss2
+            )
+            self.assertEqual(lock_state["mode"], "append_cas")
+            self.assertEqual(put_calls, [])
+            pub._verify_oss_publish_lock_owner(bucket, lock_state, fake_oss2)
+            pub._release_oss_publish_lock(bucket, lock_state, fake_oss2)
+
+        # 2. Pre-existing unreadable appendable lock (403 + 409) fails closed.
+        store.clear()
+        store["rdk-x5/.publish-cas.lock"] = bytearray(b'{"op":"acquire","released":false}\n')
+        append_private.add("rdk-x5/.publish-cas.lock")
+        with (
+            patch.object(pub, "_urlopen_https", side_effect=fake_urlopen_403_on_missing),
+            self.assertRaisesRegex(pub.PublishError, r"unreadable \(403\) and already exists"),
+        ):
+            pub._acquire_oss_publish_lock(bucket, "rdk-x5", base_url, "0.3.6", fake_oss2)
+        self.assertEqual(put_calls, [])
+        append_private.clear()
+
+        # 3. Pre-existing unreadable normal lock (403 + 409 ObjectNotAppendable) fails closed
+        #    and MUST NOT fall back to _acquire_put_lock or call put_object!
+        store.clear()
+        normal_private.add("rdk-x5/.publish-cas.lock")
+        with (
+            patch.object(pub, "_urlopen_https", side_effect=fake_urlopen_403_on_missing),
+            self.assertRaisesRegex(pub.PublishError, r"unreadable \(403\) and already exists"),
+        ):
+            pub._acquire_oss_publish_lock(bucket, "rdk-x5", base_url, "0.3.7", fake_oss2)
+        self.assertEqual(put_calls, [])
+
     def test_rel06_error_reporting_and_partial_publish_rollback(self) -> None:
         import io
 
@@ -1873,7 +1982,7 @@ echo "CONTINUED" > {str(marker_file)!r}
         self.assertEqual(len(captured_cmds), 2)
         for cmd in captured_cmds:
             for req_flag in (
-                "-mcpu=cortex-a55",
+                "-mcpu=cortex_a55",
                 "-fPIE",
                 "-pie",
                 "-fstack-protector-strong",
@@ -1882,6 +1991,28 @@ echo "CONTINUED" > {str(marker_file)!r}
                 "-Wl,-z,noexecstack",
             ):
                 self.assertIn(req_flag, cmd)
+
+        gcc_cmds: list[list[str]] = []
+
+        def fake_gcc_run(cmd: list[str], **_kw: object) -> None:
+            gcc_cmds.append(list(cmd))
+
+        with (
+            patch.object(
+                builder.shutil,
+                "which",
+                side_effect=lambda name: (
+                    "/usr/bin/aarch64-linux-gnu-gcc" if name == "aarch64-linux-gnu-gcc" else None
+                ),
+            ),
+            patch.object(builder.subprocess, "run", side_effect=fake_gcc_run),
+        ):
+            builder.compile_encoder_binary(
+                self.tmp / "enc-gcc-out", hb_sdk_root=fake_sdk, allow_mock_encoder=False
+            )
+        self.assertEqual(len(gcc_cmds), 1)
+        self.assertIn("-mcpu=cortex-a55", gcc_cmds[0])
+        self.assertNotIn("-mcpu=cortex_a55", gcc_cmds[0])
 
 
 if __name__ == "__main__":

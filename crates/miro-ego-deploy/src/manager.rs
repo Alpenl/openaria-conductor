@@ -5798,15 +5798,16 @@ mod tests {
         assert!(button_unit.contains("\nDeviceAllow=char-gpiochip rw\n"));
         assert!(button_unit.contains("\nRestrictNamespaces=yes\n"));
         assert!(button_unit.contains("\nSystemCallArchitectures=native\n"));
-        let btn_ro_sys = button_unit
-            .find("\nReadOnlyPaths=/sys\n")
-            .expect("button unit must set ReadOnlyPaths=/sys");
-        let btn_rw_leds = button_unit
-            .find("\nReadWritePaths=-/sys/class/leds\n")
-            .expect("button unit must keep ReadWritePaths=-/sys/class/leds");
-        assert!(btn_ro_sys < btn_rw_leds);
+        assert!(
+            button_unit.contains("\nReadOnlyPaths=/sys\n"),
+            "button unit must set ReadOnlyPaths=/sys"
+        );
+        assert!(
+            !button_unit.contains("ReadWritePaths=-/sys/class/leds"),
+            "button unit does not drive LEDs and must not request /sys/class/leds write access"
+        );
 
-        // DEP-06 + GAP-01: miro-ego.service hardening without breaking Hobot/V4L2/ION/ALSA.
+        // DEP-06 + GAP-01: miro-ego.service hardening without breaking Hobot/V4L2/ION/ALSA/LEDs.
         let main_unit = fs::read_to_string(deploy_dir.join("miro-ego.service")).unwrap();
         assert!(main_unit.contains("\nTimeoutStopSec=120s\n"));
         assert!(main_unit.contains("\nLimitRTTIME=500000\n"));
@@ -5819,13 +5820,20 @@ mod tests {
             !main_unit.contains("MemoryDenyWriteExecute=yes"),
             "miro-ego.service must not enable MemoryDenyWriteExecute for Hobot vendor libs"
         );
-        let main_ro_sys = main_unit
-            .find("\nReadOnlyPaths=/sys\n")
-            .expect("miro-ego.service must set ReadOnlyPaths=/sys");
-        let main_rw_leds = main_unit
-            .find("\nReadWritePaths=-/sys/class/leds\n")
-            .expect("miro-ego.service must keep ReadWritePaths=-/sys/class/leds");
-        assert!(main_ro_sys < main_rw_leds);
+        assert!(
+            !main_unit.contains("\nReadOnlyPaths=/sys\n"),
+            "miro-ego.service must not mount /sys RO (breaks /sys/class/leds -> ../../devices symlinks with EROFS)"
+        );
+        assert!(
+            main_unit.contains(
+                "\nReadOnlyPaths=-/sys/kernel -/sys/module -/sys/firmware -/sys/power -/sys/fs -/sys/bus -/sys/block -/sys/hypervisor\n"
+            ),
+            "miro-ego.service must lock down non-device sysfs subtrees explicitly"
+        );
+        assert!(
+            main_unit.contains("\nReadWritePaths=-/sys/class/leds\n"),
+            "miro-ego.service must keep ReadWritePaths=-/sys/class/leds"
+        );
 
         // DEP-06: miro-ego-wifi-watchdog.service hardening.
         let wd_unit =

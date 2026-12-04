@@ -30,11 +30,14 @@ PrivateTmp=yes
 ProtectHome=yes
 # Use ProtectSystem=full (not strict + ReadWritePaths=-/data) so systemd never
 # creates a private bind-mount over /data that blocks host SafeSwap / RO->RW
-# `umount /data` with EBUSY or shadows late /data mounts. Lock down /var and /sys
-# explicitly while keeping /var/lib/miro-ego and /sys/class/leds writable.
+# `umount /data` with EBUSY or shadows late /data mounts. Lock down /var and
+# non-device /sys subtrees explicitly: `/sys/class/leds/<led>` symlinks resolve
+# into `/sys/devices/.../leds/<led>`, so `ReadOnlyPaths=/sys` would break sysfs
+# LED writes with EROFS. `User=miro-ego` + `CapabilityBoundingSet=` + udev
+# `90-miro-ego-leds.rules` enforce DAC least privilege on `/sys/devices/*`.
 ProtectSystem=full
 ProtectKernelTunables=no
-ReadOnlyPaths=/sys
+ReadOnlyPaths=-/sys/kernel -/sys/module -/sys/firmware -/sys/power -/sys/fs -/sys/bus -/sys/block -/sys/hypervisor
 ReadOnlyPaths=/proc/sys -/proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/proc/timer_stats -/proc/fs -/proc/irq
 ReadOnlyPaths=/var
 ProtectKernelModules=yes

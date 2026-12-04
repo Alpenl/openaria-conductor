@@ -24,7 +24,7 @@ use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -514,14 +514,26 @@ fn configure_tcp_keepalive(stream: &tokio::net::TcpStream) {
 fn configure_tcp_keepalive(_stream: &tokio::net::TcpStream) {}
 
 /// Safe handle allowing an HTTP handler (specifically SSE endpoints) to tighten `SO_SNDBUF` on the
-/// active TCP socket without risking use-after-close fd reuse (`API-01`).
+/// active TCP socket and mark the connection as SSE (exempting idle heartbeats from the 64 KiB
+/// sustained bulk-write floor) without risking use-after-close fd reuse (`API-01`).
 pub(crate) struct ConnectionSocketControl {
     #[cfg(unix)]
     fd: Mutex<Option<std::os::fd::RawFd>>,
+    sse_mode: AtomicBool,
 }
 
 impl ConnectionSocketControl {
+    #[cfg(test)]
+    fn detached() -> Arc<Self> {
+        Arc::new(Self {
+            #[cfg(unix)]
+            fd: Mutex::new(None),
+            sse_mode: AtomicBool::new(false),
+        })
+    }
+
     pub(crate) fn shrink_sndbuf_for_sse(&self) {
+        self.sse_mode.store(true, Ordering::Release);
         #[cfg(unix)]
         {
             if let Ok(guard) = self.fd.lock()
@@ -542,6 +554,10 @@ impl ConnectionSocketControl {
             }
         }
     }
+
+    fn is_sse(&self) -> bool {
+        self.sse_mode.load(Ordering::Acquire)
+    }
 }
 
 struct ManagedTcpStream {
@@ -556,10 +572,13 @@ impl ManagedTcpStream {
             use std::os::fd::AsRawFd;
             Arc::new(ConnectionSocketControl {
                 fd: Mutex::new(Some(stream.as_raw_fd())),
+                sse_mode: AtomicBool::new(false),
             })
         };
         #[cfg(not(unix))]
-        let control = Arc::new(ConnectionSocketControl {});
+        let control = Arc::new(ConnectionSocketControl {
+            sse_mode: AtomicBool::new(false),
+        });
         (
             Self {
                 stream,
@@ -721,6 +740,7 @@ struct IdleTimeoutIo<IO> {
     write_stall_timeout: Duration,
     min_write_stall_progress_bytes: usize,
     tracker: Arc<ConnectionIdleTracker>,
+    socket_control: Arc<ConnectionSocketControl>,
     observed_epoch: u64,
     sleep: Pin<Box<tokio::time::Sleep>>,
     write_stall_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
@@ -741,6 +761,7 @@ impl<IO> IdleTimeoutIo<IO> {
             write_stall_timeout,
             DEFAULT_MIN_WRITE_STALL_PROGRESS_BYTES,
             tracker,
+            ConnectionSocketControl::detached(),
         )
     }
 
@@ -750,6 +771,7 @@ impl<IO> IdleTimeoutIo<IO> {
         write_stall_timeout: Duration,
         min_write_stall_progress_bytes: usize,
         tracker: Arc<ConnectionIdleTracker>,
+        socket_control: Arc<ConnectionSocketControl>,
     ) -> Self {
         Self {
             io,
@@ -757,6 +779,7 @@ impl<IO> IdleTimeoutIo<IO> {
             write_stall_timeout,
             min_write_stall_progress_bytes: min_write_stall_progress_bytes.max(1),
             tracker,
+            socket_control,
             observed_epoch: 0,
             sleep: Box::pin(tokio::time::sleep(idle_timeout)),
             write_stall_sleep: None,
@@ -792,9 +815,20 @@ impl<IO> IdleTimeoutIo<IO> {
             let _ = self.tracker.idle_epoch.fetch_add(1, Ordering::AcqRel);
         }
 
+        // API-01: Exempt SSE connections from the 64 KiB sustained bulk-write floor so a single
+        // transient backpressure event followed by 13-byte `: keepalive\n\n` heartbeats never
+        // kills a healthy idle SSE stream. Genuinely stalled SSE peers remain bounded by
+        // `SSE_TCP_SO_SNDBUF` (16 KiB) + `SSE_CHANNEL_DEPTH` (8) + `sse_send_stall_timeout` (30s)
+        // + `TCP_USER_TIMEOUT` (30s) + `poll_write_stall` on `Poll::Pending`.
+        if self.socket_control.is_sse() {
+            if written > 0 {
+                self.reset_write_stall();
+            }
+            return Ok(written);
+        }
+
         // Only engage or retain the rolling write-stall throughput floor when the socket has
         // experienced backpressure (`write_stall_sleep.is_some()` or a partial write `n < attempted`).
-        // Healthy idle SSE heartbeats complete immediately (`n == attempted`) with `write_stall_sleep == None`.
         let partial = attempted > 0 && written < attempted;
         if self.write_stall_sleep.is_none() && !partial {
             return Ok(written);
@@ -989,6 +1023,7 @@ async fn serve_http1_stream<IO>(
         write_stall_timeout,
         min_write_stall_progress_bytes,
         Arc::clone(&tracker),
+        Arc::clone(&socket_control),
     );
     let service = TrackedRouterService {
         router,
@@ -1260,6 +1295,7 @@ mod tests {
             Duration::from_millis(70),
             64,
             Arc::clone(&tracker),
+            ConnectionSocketControl::detached(),
         );
         let payload = vec![0x5a_u8; 4096];
         let err = slow_io.write_all(&payload).await.unwrap_err();
@@ -1282,6 +1318,7 @@ mod tests {
             Duration::from_millis(80),
             64,
             Arc::clone(&tracker),
+            ConnectionSocketControl::detached(),
         );
         let small = vec![0x33_u8; 512];
         healthy_io
@@ -1289,6 +1326,109 @@ mod tests {
             .await
             .expect("writes meeting throughput floor must succeed");
         drop(req_guard2);
+    }
+
+    #[tokio::test]
+    async fn api01_sse_socket_survives_transient_backpressure_and_idle_heartbeats() {
+        struct TransientBackpressureIo {
+            pending_once: bool,
+            partial_once: bool,
+            permanently_stalled: bool,
+            waker_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+        }
+
+        impl AsyncRead for TransientBackpressureIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+
+        impl AsyncWrite for TransientBackpressureIo {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.permanently_stalled {
+                    return Poll::Pending;
+                }
+                if self.pending_once {
+                    let sleep = self.waker_sleep.get_or_insert_with(|| {
+                        Box::pin(tokio::time::sleep(Duration::from_millis(10)))
+                    });
+                    match sleep.as_mut().poll(cx) {
+                        Poll::Ready(()) => {
+                            self.pending_once = false;
+                            self.waker_sleep = None;
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                if self.partial_once && buf.len() > 1 {
+                    self.partial_once = false;
+                    return Poll::Ready(Ok(buf.len() / 2));
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let tracker = ConnectionIdleTracker::new();
+        let _req_guard = ActiveRequestGuard::acquire(Arc::clone(&tracker));
+        let socket_control = ConnectionSocketControl::detached();
+        socket_control.shrink_sndbuf_for_sse();
+
+        let mut sse_io = IdleTimeoutIo::with_min_progress(
+            TransientBackpressureIo {
+                pending_once: true,
+                partial_once: true,
+                permanently_stalled: false,
+                waker_sleep: None,
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            DEFAULT_MIN_WRITE_STALL_PROGRESS_BYTES,
+            Arc::clone(&tracker),
+            Arc::clone(&socket_control),
+        );
+
+        // 1. Transient Pending + partial write recovers cleanly and disarms stall timer.
+        sse_io
+            .write_all(b"event: snapshot\ndata: {}\n\n")
+            .await
+            .expect("initial SSE write after transient backpressure must succeed");
+
+        // 2. Idle gap exceeding write_stall_timeout followed by 13-byte keepalive heartbeats
+        //    MUST NOT trip the 64 KiB bulk-write floor.
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_millis(70)).await;
+            sse_io
+                .write_all(b": keepalive\n\n")
+                .await
+                .expect("healthy idle SSE heartbeat must not be killed by 64 KiB floor");
+        }
+
+        // 3. Permanent TCP stall on SSE socket MUST still time out via `poll_write_stall`.
+        sse_io.io.permanently_stalled = true;
+        let err = sse_io.write_all(b": keepalive\n\n").await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[cfg(target_os = "linux")]

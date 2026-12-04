@@ -2988,12 +2988,14 @@ impl GatewayBackend for ProductionGatewayBackend {
                             return Err(map_storage_error(storage_err));
                         }
                     };
-                // API-09: Immediately abort active artifact downloads once capture owns microSD I/O.
+                // API-09: Immediately abort active artifact downloads once capture owns microSD I/O
+                // (without falsely latching `true` on a late idempotent replay after returning to Idle).
+                let active_now = coordinator.phase().is_ok_and(CapturePhase::is_busy);
                 let _ = capture_active_tx.send_if_modified(|cur| {
-                    if *cur {
+                    if *cur == active_now {
                         false
                     } else {
-                        *cur = true;
+                        *cur = active_now;
                         true
                     }
                 });

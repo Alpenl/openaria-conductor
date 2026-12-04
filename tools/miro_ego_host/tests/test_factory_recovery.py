@@ -1060,7 +1060,12 @@ class FactoryRecoveryTests(unittest.TestCase):
         self.assertIn("\nCapabilityBoundingSet=\n", main_svc)
         self.assertIn("TimeoutStopSec=120s", main_svc)
         self.assertIn("ProtectSystem=full", main_svc)
-        self.assertIn("ReadOnlyPaths=/sys", main_svc)
+        self.assertNotIn("\nReadOnlyPaths=/sys\n", main_svc)
+        self.assertIn(
+            "ReadOnlyPaths=-/sys/kernel -/sys/module -/sys/firmware -/sys/power "
+            "-/sys/fs -/sys/bus -/sys/block -/sys/hypervisor",
+            main_svc,
+        )
         self.assertIn("ReadOnlyPaths=/var", main_svc)
         self.assertIn("ReadWritePaths=/run/miro-ego", main_svc)
         self.assertIn("RestrictNamespaces=yes", main_svc)
@@ -1077,6 +1082,8 @@ class FactoryRecoveryTests(unittest.TestCase):
         btn_svc = (deploy_dir / "miro-ego-button.service").read_text(encoding="utf-8")
         self.assertIn("TimeoutStopSec=30s", btn_svc)
         self.assertIn("CapabilityBoundingSet=CAP_DAC_READ_SEARCH", btn_svc)
+        self.assertIn("ReadOnlyPaths=/sys", btn_svc)
+        self.assertNotIn("ReadWritePaths=-/sys/class/leds", btn_svc)
         self.assertIn("DevicePolicy=closed", btn_svc)
         self.assertIn("DeviceAllow=char-gpiochip rw", btn_svc)
 
@@ -1679,7 +1686,8 @@ exit 0
 
         btn_svc = (deploy_dir / "miro-ego-button.service").read_text(encoding="utf-8")
         self.assertIn("ProtectSystem=strict", btn_svc)
-        self.assertIn("ReadWritePaths=-/sys/class/leds", btn_svc)
+        self.assertIn("ReadOnlyPaths=/sys", btn_svc)
+        self.assertNotIn("ReadWritePaths=-/sys/class/leds", btn_svc)
 
         data_vol_svc = (deploy_dir / "miro-ego-data-volume.service").read_text(encoding="utf-8")
         for line in (

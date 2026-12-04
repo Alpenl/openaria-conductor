@@ -387,8 +387,10 @@ def compile_encoder_binary(
 
     if zig_bin := shutil.which("zig"):
         cc_prefix = [zig_bin, "cc", "-target", AARCH64_ZIG_CC_TARGET]
+        mcpu_flag = "-mcpu=cortex_a55"
     elif aarch64_gcc := shutil.which("aarch64-linux-gnu-gcc"):
         cc_prefix = [aarch64_gcc]
+        mcpu_flag = "-mcpu=cortex-a55"
     else:
         raise ValueError(
             "zig or aarch64-linux-gnu-gcc is required to cross-compile miro-ego-encoder"
@@ -397,7 +399,7 @@ def compile_encoder_binary(
     output_bin.parent.mkdir(parents=True, exist_ok=True)
     common_flags = [
         "-O2",
-        "-mcpu=cortex-a55",
+        mcpu_flag,
         "-fPIE",
         "-fstack-protector-strong",
         "-U_FORTIFY_SOURCE",

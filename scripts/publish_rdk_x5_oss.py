@@ -2590,11 +2590,13 @@ def _acquire_append_cas_lock(
         raise NotImplementedError("append_object not available")
     now = int(time.time())
     status, raw = _read_lock_raw(bucket, lock_key, public_lock_url, oss2_mod)
-    if status == "access_denied":
-        raise PublishError(
-            f"OSS CAS publish lock {lock_key} is unreadable (403); refusing fail-open acquire"
-        )
-    if status == "missing" or not raw:
+    unreadable_probe = status == "access_denied"
+    if unreadable_probe or status == "missing" or not raw:
+        # On private Aliyun OSS buckets where RAM denies GetObject/ListObjects, both SDK and
+        # anonymous public HTTPS return 403 AccessDenied for non-existent keys. Probing
+        # AppendObject at position=0 is server-side atomic: it creates a brand-new key with
+        # public-read ACL and fails closed with 409 (PositionNotEqualToLength/ObjectNotAppendable)
+        # if any unreadable non-empty or non-appendable lock object already exists.
         position = 0
     else:
         position = len(raw)
@@ -2630,6 +2632,14 @@ def _acquire_append_cas_lock(
     try:
         bucket.append_object(lock_key, position, line, headers=headers)
     except Exception as exc:
+        err_code = str(getattr(exc, "code", "") or "")
+        if unreadable_probe and (
+            err_code == "ObjectNotAppendable" or _is_oss_position_conflict(exc, oss2_mod)
+        ):
+            raise PublishError(
+                f"OSS CAS publish lock {lock_key} is unreadable (403) and already exists "
+                f"({err_code or getattr(exc, 'status', 409)}); refusing fail-open acquire"
+            ) from exc
         if _is_oss_append_unsupported(exc):
             raise NotImplementedError("append_object unsupported by OSS bucket") from exc
         if _is_oss_position_conflict(exc, oss2_mod):
