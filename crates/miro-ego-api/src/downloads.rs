@@ -1643,13 +1643,13 @@ pub fn open_safe_log_file_with_cache(
         .with_content_disposition(format!("attachment; filename=\"{safe_filename}\"")))
 }
 
-struct GlobalSlabGuard {
-    pool: &'static GlobalDownloadSlabPool,
+struct GlobalSlabGuard<'a> {
+    pool: &'a GlobalDownloadSlabPool,
     buf: Option<Vec<MaybeUninit<u8>>>,
 }
 
-impl GlobalSlabGuard {
-    fn checkout(pool: &'static GlobalDownloadSlabPool, min_cap: usize) -> Self {
+impl<'a> GlobalSlabGuard<'a> {
+    fn checkout(pool: &'a GlobalDownloadSlabPool, min_cap: usize) -> Self {
         Self {
             pool,
             buf: Some(pool.checkout(min_cap)),
@@ -1661,7 +1661,7 @@ impl GlobalSlabGuard {
     }
 }
 
-impl Drop for GlobalSlabGuard {
+impl Drop for GlobalSlabGuard<'_> {
     fn drop(&mut self) {
         if let Some(buf) = self.buf.take() {
             self.pool.checkin_batch(vec![buf]);
@@ -2268,6 +2268,7 @@ mod tests {
         let content: Vec<u8> = (0..(1024 * 1024)).map(|i| (i % 251) as u8).collect();
         std::fs::write(&log_path, &content).unwrap();
 
+        let (hits_before, allocs_before, _) = global_download_slab_pool().stats();
         let cache = Arc::new(LogEtagCache::new(16));
         let barrier = Arc::new(Barrier::new(6));
         let mut handles = Vec::new();
@@ -2292,11 +2293,23 @@ mod tests {
             "6 concurrent cache misses on identical log inode must run exactly 1 SHA-256 hash"
         );
         assert_eq!(cache.coalesced() + cache.hits(), 5);
-        let (_hits, _misses, idle_slabs) = global_download_slab_pool().stats();
+        let (hits_after, allocs_after, _) = global_download_slab_pool().stats();
         assert!(
-            idle_slabs >= 1,
-            "sha256_fd must return its 256 KiB slab back into GlobalDownloadSlabPool"
+            hits_after + allocs_after > hits_before + allocs_before,
+            "sha256_fd must check out its 256 KiB slab from GlobalDownloadSlabPool"
         );
+
+        // Deterministically verify GlobalSlabGuard returns and reuses its 256 KiB slab
+        // without racing against parallel download tests using the process-global pool.
+        let local_pool = GlobalDownloadSlabPool::new(2, DOWNLOAD_SLAB_BYTES);
+        {
+            let _guard = GlobalSlabGuard::checkout(&local_pool, DOWNLOAD_SLAB_BYTES);
+        }
+        assert_eq!(local_pool.stats(), (0, 1, 1));
+        {
+            let _guard = GlobalSlabGuard::checkout(&local_pool, DOWNLOAD_SLAB_BYTES);
+        }
+        assert_eq!(local_pool.stats(), (1, 1, 1));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

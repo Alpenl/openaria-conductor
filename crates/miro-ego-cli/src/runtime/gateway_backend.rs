@@ -28,7 +28,9 @@ use miro_ego_core::ids::hex_encode;
 use miro_ego_deploy::{
     CurlOtaTransport, DEFAULT_MANIFEST_TIMEOUT, DefaultOfflinePackageHook, DeployError,
     DeployRpcClient, OfflinePackageHook, OtaTransport, ReleaseManager, ReleaseManagerPaths,
-    fetch_remote_release_manifest, is_newer_version, parse_semver_tuple, validate_commit_sha,
+    configured_release_channel, fetch_remote_release_manifest,
+    fetch_remote_release_manifest_with_key_and_channel, is_newer_version, parse_semver_tuple,
+    validate_commit_sha,
 };
 use miro_ego_hw::{SysfsLedController, VoiceController, VoiceCue, VoiceFeedback};
 use miro_ego_network::{
@@ -917,6 +919,9 @@ pub struct ProductionBackendConfig {
     pub indicator: Option<Arc<SysfsLedController>>,
     pub ota_manifest_url: Option<String>,
     pub ota_transport: Arc<dyn OtaTransport>,
+    /// Optional explicit trusted Ed25519 public key for hermetic OTA integration tests.
+    /// Production configurations always leave this `None` so `DEP-07` dev-key rejection applies.
+    pub ota_trusted_pubkey: Option<[u8; 32]>,
     /// Minimum cooldown between forced firmware update checks (`?force=true`, `API-05`).
     pub firmware_force_check_cooldown: Duration,
 }
@@ -941,6 +946,7 @@ impl ProductionBackendConfig {
             indicator: None,
             ota_manifest_url: None,
             ota_transport: Arc::new(CurlOtaTransport::default()),
+            ota_trusted_pubkey: None,
             firmware_force_check_cooldown: DEFAULT_FIRMWARE_FORCE_CHECK_COOLDOWN,
         }
     }
@@ -2498,6 +2504,7 @@ fn run_firmware_check_blocking(
     fallback_commit: String,
     ota_manifest_url: Option<String>,
     ota_transport: Arc<dyn OtaTransport>,
+    ota_trusted_pubkey: Option<[u8; 32]>,
     firmware: Arc<Mutex<FirmwareRuntimeState>>,
 ) -> ApiResult<Value> {
     let volume_unavailable = volume.is_volume_released() || !volume.is_mounted_and_writable();
@@ -2581,26 +2588,35 @@ fn run_firmware_check_blocking(
         })
         .max_by_key(|pkg| parse_semver_tuple(&pkg.version));
 
-    let remote_pkg =
-        ota_manifest_url.as_deref().and_then(|url| {
-            match fetch_remote_release_manifest(
-                ota_transport.as_ref(),
-                url,
-                DEFAULT_MANIFEST_TIMEOUT,
-            ) {
-                Ok(remote)
-                    if remote.commit != current_commit
-                        && is_newer_version(&remote.version, &current_version) =>
-                {
-                    Some(remote)
-                }
-                Ok(_) => None,
-                Err(err) => {
-                    eprintln!("miro-ego: warning: online firmware check failed ({url}): {err}");
-                    None
-                }
+    let remote_pkg = ota_manifest_url.as_deref().and_then(|url| {
+        let fetch_result = match ota_trusted_pubkey {
+            Some(pubkey) => configured_release_channel().and_then(|channel| {
+                fetch_remote_release_manifest_with_key_and_channel(
+                    ota_transport.as_ref(),
+                    url,
+                    DEFAULT_MANIFEST_TIMEOUT,
+                    &pubkey,
+                    &channel,
+                )
+            }),
+            None => {
+                fetch_remote_release_manifest(ota_transport.as_ref(), url, DEFAULT_MANIFEST_TIMEOUT)
             }
-        });
+        };
+        match fetch_result {
+            Ok(remote)
+                if remote.commit != current_commit
+                    && is_newer_version(&remote.version, &current_version) =>
+            {
+                Some(remote)
+            }
+            Ok(_) => None,
+            Err(err) => {
+                eprintln!("miro-ego: warning: online firmware check failed ({url}): {err}");
+                None
+            }
+        }
+    });
 
     let format_remote = |remote: miro_ego_deploy::RemoteReleaseManifest| {
         let mut obj = serde_json::Map::new();
@@ -2683,11 +2699,15 @@ impl ProductionGatewayBackend {
             BACKEND_SEMAPHORE_WAIT,
             firmware_busy_error,
             move || {
+                let mut fallback_mirror = None;
                 if let Some(mirror) = release_manager.read_public_firmware_status()
                     && let Some(t) = mirror.latest_task
                     && t.id == expected_id
                 {
-                    return Ok(serde_json::to_value(t).ok());
+                    if t.status.is_terminal() {
+                        return Ok(serde_json::to_value(t).ok());
+                    }
+                    fallback_mirror = serde_json::to_value(t).ok();
                 }
                 if let Some(client) = deploy_status_client
                     && let Ok(ctrl) = client.status()
@@ -2696,7 +2716,7 @@ impl ProductionGatewayBackend {
                 {
                     return Ok(serde_json::to_value(t).ok());
                 }
-                Ok(None)
+                Ok(fallback_mirror)
             },
         )
         .await
@@ -4536,6 +4556,7 @@ impl GatewayBackend for ProductionGatewayBackend {
             let fallback_commit = self.config.software_commit.clone();
             let ota_manifest_url = self.config.ota_manifest_url.clone();
             let ota_transport = Arc::clone(&self.config.ota_transport);
+            let ota_trusted_pubkey = self.config.ota_trusted_pubkey;
             let firmware = Arc::clone(&self.firmware);
             let cooldown = self.config.firmware_force_check_cooldown;
             return run_blocking_with_permit(
@@ -4554,6 +4575,7 @@ impl GatewayBackend for ProductionGatewayBackend {
                         fallback_commit,
                         ota_manifest_url,
                         ota_transport,
+                        ota_trusted_pubkey,
                         firmware,
                     )
                 },
@@ -4592,6 +4614,7 @@ impl GatewayBackend for ProductionGatewayBackend {
             let fallback_commit = self.config.software_commit.clone();
             let ota_manifest_url = self.config.ota_manifest_url.clone();
             let ota_transport = Arc::clone(&self.config.ota_transport);
+            let ota_trusted_pubkey = self.config.ota_trusted_pubkey;
             let firmware = Arc::clone(&self.firmware);
             let cooldown = self.config.firmware_force_check_cooldown;
             let sem = Arc::clone(&self.firmware_check_blocking_sem);
@@ -4615,6 +4638,7 @@ impl GatewayBackend for ProductionGatewayBackend {
                             fallback_commit,
                             ota_manifest_url,
                             ota_transport,
+                            ota_trusted_pubkey,
                             firmware,
                         )
                     },
@@ -7467,15 +7491,19 @@ mod tests {
             fetches: AtomicUsize,
             delay: Duration,
             manifest_bytes: Vec<u8>,
+            sig_bytes: Vec<u8>,
         }
 
         impl OtaTransport for SlowCountingOta {
             fn fetch_bytes(
                 &self,
-                _url: &str,
+                url: &str,
                 _max_bytes: usize,
                 _timeout: Duration,
             ) -> miro_ego_deploy::DeployResult<Vec<u8>> {
+                if url.ends_with(".sig") {
+                    return Ok(self.sig_bytes.clone());
+                }
                 self.fetches.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(self.delay);
                 Ok(self.manifest_bytes.clone())
@@ -7507,10 +7535,16 @@ mod tests {
             }
         }))
         .unwrap();
+        let sig_hex = miro_ego_deploy::sign_remote_release_manifest_with_seed(
+            &manifest_bytes,
+            miro_ego_deploy::DEFAULT_RELEASE_CHANNEL,
+            &miro_ego_deploy::default_release_signing_seed(),
+        );
         let transport = Arc::new(SlowCountingOta {
             fetches: AtomicUsize::new(0),
             delay: Duration::from_millis(120),
             manifest_bytes,
+            sig_bytes: format!("{sig_hex}\n").into_bytes(),
         });
 
         let (root, _probe, volume, coordinator, audit, mut backend) = make_r2_test_fixture(
@@ -7520,6 +7554,7 @@ mod tests {
             Some("https://releases.example.invalid/latest.json".to_owned()),
         );
         backend.config.ota_transport = Arc::clone(&transport) as Arc<dyn OtaTransport>;
+        backend.config.ota_trusted_pubkey = Some(miro_ego_deploy::default_release_public_key());
         backend.config.firmware_force_check_cooldown = Duration::from_millis(220);
         let backend = Arc::new(backend);
 

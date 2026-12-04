@@ -193,6 +193,7 @@ pub struct DaemonServeOptions {
     pub indicator: Option<Arc<SysfsLedController>>,
     pub ota_manifest_url: Option<String>,
     pub ota_transport: Option<Arc<dyn OtaTransport>>,
+    pub ota_trusted_pubkey: Option<[u8; 32]>,
     pub reserve_poll_interval: Duration,
     pub timer_poll_interval: Duration,
     pub allowed_hosts: Vec<String>,
@@ -246,6 +247,7 @@ impl DaemonServeOptions {
                 configured_manifest_url()
             },
             ota_transport: None,
+            ota_trusted_pubkey: None,
             reserve_poll_interval: DEFAULT_RESERVE_POLL_INTERVAL,
             timer_poll_interval: DEFAULT_TIMER_POLL_INTERVAL,
             allowed_hosts: Vec::new(),
@@ -588,6 +590,7 @@ pub async fn bind_daemon(options: DaemonServeOptions) -> Result<BoundDaemon, Str
     backend_cfg.ota_transport = options
         .ota_transport
         .unwrap_or_else(|| Arc::new(CurlOtaTransport::default()));
+    backend_cfg.ota_trusted_pubkey = options.ota_trusted_pubkey;
 
     let backend = Arc::new(
         ProductionGatewayBackend::new_with_clock(
