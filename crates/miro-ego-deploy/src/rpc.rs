@@ -372,6 +372,7 @@ impl DeployTaskCoordinator {
                 true,
             )
         {
+            sweep_stale_ota_staging_dirs(&manager.paths().releases_dir());
             sweep_stale_ota_staging_dirs(&manager.paths().deploy_state_root);
             if verify_updates_root_mounted(&allowed_updates_root).is_ok() {
                 sweep_stale_ota_staging_dirs(&allowed_updates_root);
@@ -421,7 +422,7 @@ impl DeployTaskCoordinator {
                 idempotency: guard.idempotency.clone(),
             }
         };
-        let _ = self.persist_task_state(&persisted);
+        let _ = self.persist_task_state_with_sync(&persisted, false);
         self.bump_activity();
     }
 
@@ -430,6 +431,14 @@ impl DeployTaskCoordinator {
     }
 
     fn persist_task_state(&self, state: &PersistedFirmwareTaskState) -> DeployResult<()> {
+        self.persist_task_state_with_sync(state, true)
+    }
+
+    fn persist_task_state_with_sync(
+        &self,
+        state: &PersistedFirmwareTaskState,
+        sync: bool,
+    ) -> DeployResult<()> {
         let path = self.task_state_path();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -440,11 +449,11 @@ impl DeployTaskCoordinator {
         }
         let mut bounded = state.clone();
         let raw = serialize_bounded_task_state(&mut bounded)?;
-        write_bytes_atomic(&path, &raw, 0o600, true).map_err(|err| DeployError::Failed {
+        write_bytes_atomic(&path, &raw, 0o600, sync).map_err(|err| DeployError::Failed {
             message: format!("failed writing {}: {err}", path.display()),
         })?;
         self.manager
-            .sync_public_firmware_status(Some(bounded.latest_task.clone()));
+            .sync_public_firmware_status_with_sync(Some(bounded.latest_task.clone()), sync);
         Ok(())
     }
 
@@ -688,7 +697,13 @@ impl DeployTaskCoordinator {
         let cancel = Arc::clone(&self.cancel);
         let (started, replayed) =
             self.spawn_worker(task, idem_meta, locks, move |mgr, held_locks| {
-                // Sweep any stale `.ota-*` directories while holding `deployment.lock`.
+                // Ensure `/opt/miro-ego/releases` exists and sweep any stale `.ota-*` dirs while
+                // holding `deployment.lock`. Online OTA stages strictly on the rootfs under
+                // `releases_dir` (never `/data/updates`), enabling same-FS atomic moves without
+                // 2x copy/SHA-256 and eliminating SafeSwap `/data` races (`R2-DEP-05`, `R2-API-03`).
+                mgr.ensure_layout()?;
+                let releases_dir = mgr.paths().releases_dir();
+                sweep_stale_ota_staging_dirs(&releases_dir);
                 sweep_stale_ota_staging_dirs(&mgr.paths().deploy_state_root);
                 if verify_updates_root_mounted(&updates_root).is_ok() {
                     sweep_stale_ota_staging_dirs(&updates_root);
@@ -711,12 +726,12 @@ impl DeployTaskCoordinator {
                 }
                 mgr.check_anti_downgrade(&manifest.version, &expected_commit, false)?;
                 let pubkey = default_release_public_key();
-                let (verified, _cleanup_guard) = download_and_verify_ota_bundle_with_extract_root(
+                let (verified, cleanup_guard) = download_and_verify_ota_bundle_with_extract_root(
                     transport.as_ref(),
                     &manifest,
                     &expected_commit,
-                    &updates_root,
-                    &mgr.paths().deploy_state_root,
+                    &releases_dir,
+                    &releases_dir,
                     &pubkey,
                     DEFAULT_DOWNLOAD_TIMEOUT,
                     Some(cancel.as_ref()),
@@ -727,7 +742,12 @@ impl DeployTaskCoordinator {
                     &task_id,
                     &format!("正在安装固件 v{} 并重启服务…", verified.version()),
                 );
-                mgr.install_verified_with_locks(&verified, activate, held_locks)
+                mgr.install_verified_with_locks_consuming(
+                    &verified,
+                    Some(cleanup_guard),
+                    activate,
+                    held_locks,
+                )
             })?;
         Ok(DeployMutationOutcome {
             task: started,
@@ -916,7 +936,7 @@ impl DeployTaskCoordinator {
                         idempotency: guard.idempotency.clone(),
                     }
                 };
-                let _ = coord.persist_task_state(&running_persisted);
+                let _ = coord.persist_task_state_with_sync(&running_persisted, false);
 
                 let outcome = op(&coord.manager, &mut held_locks);
                 drop(held_locks);
@@ -1172,6 +1192,7 @@ fn collect_strict_absolute_components<'a>(
 pub struct DeployRpcServer {
     socket_path: Option<PathBuf>,
     stop: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
     idle_exited: Arc<AtomicBool>,
     wake_fd: Arc<WakeEventFd>,
     accept_thread: Option<JoinHandle<()>>,
@@ -1283,6 +1304,10 @@ impl DeployRpcServer {
             })?;
 
         let stop = Arc::new(AtomicBool::new(false));
+        // Keep explicit shutdown/SIGTERM cancellation separate from `idle_timeout` accept-loop
+        // stop so a `202 Accepted` `ota_update` drained from the kernel backlog during idle-exit
+        // is never killed with `ota_cancelled` (`R2-DEP-13`).
+        let cancel = Arc::new(AtomicBool::new(false));
         let idle_exited = Arc::new(AtomicBool::new(false));
         let wake_fd = Arc::new(WakeEventFd::new()?);
         let active_workers = Arc::new(AtomicUsize::new(0));
@@ -1291,7 +1316,7 @@ impl DeployRpcServer {
             config.allowed_updates_root.clone(),
             config.ota_manifest_url.clone(),
             Arc::clone(&config.ota_transport),
-            Arc::clone(&stop),
+            Arc::clone(&cancel),
             Arc::clone(&wake_fd),
         );
         let mutation_lock = Arc::new(Mutex::new(()));
@@ -1446,6 +1471,7 @@ impl DeployRpcServer {
         Ok(Self {
             socket_path,
             stop,
+            cancel,
             idle_exited,
             wake_fd,
             accept_thread: Some(accept_thread),
@@ -1512,6 +1538,11 @@ impl DeployRpcServer {
                 .unwrap_or_else(PoisonError::into_inner);
             let _ = self.coordinator.idle_cv.wait_timeout(guard, wait_for);
         }
+        if stop.load(Ordering::Acquire) {
+            self.cancel.store(true, Ordering::Release);
+            self.stop.store(true, Ordering::Release);
+            self.wake_fd.wake();
+        }
         Ok(())
     }
 
@@ -1526,13 +1557,16 @@ impl DeployRpcServer {
     }
 
     fn shutdown_inner(&mut self) {
+        if !self.idle_exited.load(Ordering::Acquire) {
+            self.cancel.store(true, Ordering::Release);
+        }
         self.stop.store(true, Ordering::Release);
         self.wake_fd.wake();
         self.coordinator.idle_cv.notify_all();
-        self.coordinator.notify_response_flushed();
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
+        self.coordinator.notify_response_flushed();
         let task_handle = self
             .coordinator
             .state
@@ -2967,5 +3001,327 @@ mod tests {
         assert!(!reloaded.idempotency.is_empty());
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn r2_dep05_and_dep13_ota_rootfs_zero_copy_move_and_idle_exit_no_cancel() {
+        use crate::bundle::{default_release_public_key, verify_bundle_dir};
+        use crate::ota::{
+            RELEASE_MANIFEST_SCHEMA, RemoteBundleAsset, RemoteReleaseManifest, StagingCleanupGuard,
+        };
+        use std::os::unix::fs::MetadataExt;
+        use std::process::Command;
+
+        struct DelayedOtaTransport {
+            manifest_bytes: Vec<u8>,
+            archive_bytes: Vec<u8>,
+            delay: Duration,
+            entered_fetch: Arc<(Mutex<bool>, Condvar)>,
+            release_fetch: Arc<(Mutex<bool>, Condvar)>,
+            gate_fetch: bool,
+        }
+        impl OtaTransport for DelayedOtaTransport {
+            fn fetch_bytes(
+                &self,
+                _url: &str,
+                _max_bytes: usize,
+                _timeout: Duration,
+            ) -> DeployResult<Vec<u8>> {
+                Ok(self.manifest_bytes.clone())
+            }
+            fn download_to_file(
+                &self,
+                _url: &str,
+                dest: &Path,
+                _max_bytes: u64,
+                _timeout: Duration,
+            ) -> DeployResult<()> {
+                fs::write(dest, &self.archive_bytes).map_err(|err| DeployError::Failed {
+                    message: err.to_string(),
+                })
+            }
+            fn fetch_bytes_cancellable(
+                &self,
+                _url: &str,
+                _max_bytes: usize,
+                _timeout: Duration,
+                cancel: Option<&AtomicBool>,
+            ) -> DeployResult<Vec<u8>> {
+                if self.gate_fetch {
+                    {
+                        let (lock, cv) = &*self.entered_fetch;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (lock, cv) = &*self.release_fetch;
+                    let mut go = lock.lock().unwrap();
+                    while !*go {
+                        let (next, _) = cv.wait_timeout(go, Duration::from_millis(10)).unwrap();
+                        go = next;
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            return Err(DeployError::Blocked {
+                                message: "ota_cancelled: manifest fetch cancelled during shutdown"
+                                    .to_owned(),
+                            });
+                        }
+                    }
+                } else if !self.delay.is_zero() {
+                    thread::sleep(self.delay);
+                }
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(DeployError::Blocked {
+                        message: "ota_cancelled: manifest fetch cancelled during shutdown"
+                            .to_owned(),
+                    });
+                }
+                Ok(self.manifest_bytes.clone())
+            }
+        }
+
+        let (root, paths) = temp_env("r2-dep05-dep13");
+        let commit_v1 = "1".repeat(40);
+        let commit_v2 = "2".repeat(40);
+        let src_v1 = root.join("src-v1");
+        build_valid_bundle(&src_v1, "0.3.1", &commit_v1, &[]);
+        let archive_v1 = root.join("v1.tar.gz");
+        let tar_st = Command::new("tar")
+            .args(["-czf"])
+            .arg(&archive_v1)
+            .arg("-C")
+            .arg(&src_v1)
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(tar_st.success());
+        let archive_v1_bytes = fs::read(&archive_v1).unwrap();
+        let archive_v1_sha = hex_encode(Sha256::digest(&archive_v1_bytes).as_slice());
+        let manifest_v1_sha =
+            hex_encode(Sha256::digest(fs::read(src_v1.join("bundle.json")).unwrap()).as_slice());
+        let pubkey_hex = hex_encode(&default_release_public_key());
+        let manifest_url = "https://example.invalid/rdk-x5/latest.json";
+        let manifest_v1_doc = serde_json::to_vec(&RemoteReleaseManifest {
+            schema: RELEASE_MANIFEST_SCHEMA.to_owned(),
+            platform: crate::bundle::TARGET_PLATFORM.to_owned(),
+            version: "0.3.1".to_owned(),
+            commit: commit_v1.clone(),
+            release_notes: None,
+            published_at: None,
+            bundle: RemoteBundleAsset {
+                url: "https://example.invalid/rdk-x5/v1.tar.gz".to_owned(),
+                bytes: archive_v1_bytes.len() as u64,
+                sha256: archive_v1_sha,
+            },
+            manifest_sha256: Some(manifest_v1_sha),
+            public_key_hex: Some(pubkey_hex),
+        })
+        .unwrap();
+
+        // Point `allowed_updates_root` to a path that does NOT even exist: online OTA must stage
+        // strictly on rootfs (`releases_dir`) and NEVER create or touch `allowed_updates_root`!
+        let untouched_updates_root = root.join("never-touched-data-updates");
+        let sock = paths.run_dir.join("dep05.sock");
+        let mgr = Arc::new(ReleaseManager::new(
+            paths.clone(),
+            Arc::new(NoopSystemctl),
+            Arc::new(OkHealth),
+        ));
+        let transport = Arc::new(DelayedOtaTransport {
+            manifest_bytes: manifest_v1_doc.clone(),
+            archive_bytes: archive_v1_bytes.clone(),
+            delay: Duration::ZERO,
+            entered_fetch: Arc::new((Mutex::new(false), Condvar::new())),
+            release_fetch: Arc::new((Mutex::new(true), Condvar::new())),
+            gate_fetch: false,
+        });
+        let cfg = DeployRpcServerConfig::default()
+            .with_allowed_updates_root(&untouched_updates_root)
+            .with_ota_manifest_url(Some(manifest_url.to_owned()))
+            .with_ota_transport(transport);
+        let server = DeployRpcServer::bind(&sock, Arc::clone(&mgr), cfg).unwrap();
+        let client = DeployRpcClient::new(&sock);
+        let accepted = client
+            .ota_update_idempotent(&commit_v1, true, Some("op"), Some("idem-ota-1"), None)
+            .unwrap();
+        assert_eq!(accepted.task.status, FirmwareTaskStatus::Accepted);
+        let settled = server
+            .wait_for_idle(Duration::from_secs(30))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            settled.status,
+            FirmwareTaskStatus::Succeeded,
+            "OTA install failed: {}",
+            settled.message
+        );
+        assert!(
+            !untouched_updates_root.exists(),
+            "R2-DEP-05/R2-API-03: online OTA must NOT touch /data/updates"
+        );
+        // Zero leftover `.ota-*` directories under releases_dir or deploy_state_root.
+        for dir in [paths.releases_dir(), paths.deploy_state_root.clone()] {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for ent in entries.filter_map(Result::ok) {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    assert!(
+                        !name.starts_with(".ota-"),
+                        "leftover OTA dir {name} in {}",
+                        dir.display()
+                    );
+                }
+            }
+        }
+        server.shutdown();
+
+        // Direct inode proof of R2-DEP-05 zero-copy move: extract verified bundle inside
+        // `releases_dir/.ota-move-test/bundle`, record `bin/miro-ego` inode, install via
+        // `install_verified_with_locks_consuming`, and assert installed binary has the EXACT SAME
+        // inode AND `.ota-move-test` is removed!
+        let ota_dir = paths.releases_dir().join(".ota-move-test");
+        let ota_bundle = ota_dir.join("bundle");
+        build_valid_bundle(&ota_bundle, "0.3.2", &commit_v2, &[]);
+        let pre_ino = fs::symlink_metadata(ota_bundle.join("bin/miro-ego"))
+            .unwrap()
+            .ino();
+        let verified_v2 = verify_bundle_dir(&ota_bundle).unwrap();
+        assert!(verified_v2.payloads_verified());
+        let deploy_lock =
+            acquire_flock(paths.deployment_lock_file(), LockMode::Exclusive, true).unwrap();
+        let maint_lock =
+            acquire_maintenance_lock(&paths.run_dir, LockMode::Exclusive, true).unwrap();
+        let mut locks = HeldDeployLocks::new(deploy_lock, maint_lock);
+        mgr.install_verified_with_locks_consuming(
+            &verified_v2,
+            Some(StagingCleanupGuard::new(ota_dir.clone())),
+            true,
+            &mut locks,
+        )
+        .unwrap();
+        drop(locks);
+        let post_ino =
+            fs::symlink_metadata(paths.releases_dir().join(&commit_v2).join("bin/miro-ego"))
+                .unwrap()
+                .ino();
+        assert_eq!(
+            pre_ino, post_ino,
+            "R2-DEP-05: same-FS verified OTA install must atomically rename without 2nd copy"
+        );
+        assert!(
+            !ota_dir.exists(),
+            "R2-DEP-05: temporary .ota-* dir must be cleaned up before syncfs"
+        );
+
+        // R2-DEP-13: Idle-exit (`idle_exited = true`, `stop = true`) must NOT cancel an accepted
+        // in-flight `ota_update`, whereas explicit `shutdown()` without idle-exit MUST cancel it!
+        let (root_idle, paths_idle) = temp_env("r2-dep13-idle");
+        let mgr_idle = Arc::new(ReleaseManager::new(
+            paths_idle.clone(),
+            Arc::new(NoopSystemctl),
+            Arc::new(OkHealth),
+        ));
+        let entered_idle = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_idle = Arc::new((Mutex::new(false), Condvar::new()));
+        let transport_idle = Arc::new(DelayedOtaTransport {
+            manifest_bytes: manifest_v1_doc.clone(),
+            archive_bytes: archive_v1_bytes.clone(),
+            delay: Duration::ZERO,
+            entered_fetch: Arc::clone(&entered_idle),
+            release_fetch: Arc::clone(&release_idle),
+            gate_fetch: true,
+        });
+        let sock_idle = paths_idle.run_dir.join("idle.sock");
+        let server_idle = DeployRpcServer::bind(
+            &sock_idle,
+            Arc::clone(&mgr_idle),
+            DeployRpcServerConfig::default()
+                .with_ota_manifest_url(Some(manifest_url.to_owned()))
+                .with_ota_transport(transport_idle),
+        )
+        .unwrap();
+        let client_idle = DeployRpcClient::new(&sock_idle);
+        let acc = client_idle
+            .ota_update_idempotent(&commit_v1, true, Some("op"), Some("idem-idle"), None)
+            .unwrap();
+        assert_eq!(acc.task.status, FirmwareTaskStatus::Accepted);
+        {
+            let (lock, cv) = &*entered_idle;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        // Simulate idle-exit having fired (sets `idle_exited` + `stop`, NOT `cancel`), then release fetch
+        // and shut down server: accepted OTA must complete with Succeeded, NEVER `ota_cancelled`!
+        server_idle.idle_exited.store(true, Ordering::Release);
+        server_idle.stop.store(true, Ordering::Release);
+        server_idle.wake_fd.wake();
+        {
+            let (lock, cv) = &*release_idle;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        server_idle.shutdown();
+        let persisted_idle = load_initial_task_state(&mgr_idle);
+        assert_eq!(
+            persisted_idle.latest_task.as_ref().map(|t| t.status),
+            Some(FirmwareTaskStatus::Succeeded),
+            "R2-DEP-13: idle-exit must NOT cancel accepted 202 ota_update, got {:?}",
+            persisted_idle.latest_task
+        );
+
+        // Conversely, explicit `shutdown()` without idle-exit MUST set `cancel` -> `ota_cancelled`.
+        let (root_sig, paths_sig) = temp_env("r2-dep13-sig");
+        let mgr_sig = Arc::new(ReleaseManager::new(
+            paths_sig.clone(),
+            Arc::new(NoopSystemctl),
+            Arc::new(OkHealth),
+        ));
+        let entered_sig = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_sig = Arc::new((Mutex::new(false), Condvar::new()));
+        let transport_sig = Arc::new(DelayedOtaTransport {
+            manifest_bytes: manifest_v1_doc,
+            archive_bytes: archive_v1_bytes,
+            delay: Duration::ZERO,
+            entered_fetch: Arc::clone(&entered_sig),
+            release_fetch: Arc::clone(&release_sig),
+            gate_fetch: true,
+        });
+        let sock_sig = paths_sig.run_dir.join("sig.sock");
+        let server_sig = DeployRpcServer::bind(
+            &sock_sig,
+            Arc::clone(&mgr_sig),
+            DeployRpcServerConfig::default()
+                .with_ota_manifest_url(Some(manifest_url.to_owned()))
+                .with_ota_transport(transport_sig),
+        )
+        .unwrap();
+        let client_sig = DeployRpcClient::new(&sock_sig);
+        let _ = client_sig
+            .ota_update_idempotent(&commit_v1, true, Some("op"), Some("idem-sig"), None)
+            .unwrap();
+        {
+            let (lock, cv) = &*entered_sig;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        server_sig.shutdown();
+        let persisted_sig = load_initial_task_state(&mgr_sig);
+        assert_eq!(
+            persisted_sig.latest_task.as_ref().map(|t| t.status),
+            Some(FirmwareTaskStatus::Failed)
+        );
+        assert!(
+            persisted_sig
+                .latest_task
+                .as_ref()
+                .is_some_and(|t| t.message.contains("ota_cancelled")),
+            "explicit shutdown must cancel in-flight OTA, got {:?}",
+            persisted_sig.latest_task
+        );
+
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(root_idle);
+        let _ = fs::remove_dir_all(root_sig);
     }
 }

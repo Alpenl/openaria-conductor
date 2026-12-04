@@ -186,11 +186,18 @@ maybe_reconnect_idle_rescue_ap()
     log "rescue AP idle with 0 stations for >=${RESCUE_AP_IDLE_RECONNECT}s; attempting Wi-Fi reconnect"
     if reconnect_out=$("$MIRO_EGO_COMMAND" network-control rescue-reconnect 2>&1); then
         log "rescue-reconnect: $reconnect_out"
-        post_mode=$("$MIRO_EGO_COMMAND" network-control watchdog-mode 2>/dev/null || printf 'unknown')
-        if [ "$post_mode" = wifi-client ]; then
-            rm -f "$RESCUE_IDLE_SINCE_FILE"
-            log "reconnected from idle rescue AP to desired Wi-Fi client"
-        fi
+        case "$reconnect_out" in
+            *'"action":"accepted"'*|*'"action": "accepted"'*)
+                log "rescue-reconnect accepted asynchronously; deferring mode check until next tick"
+                ;;
+            *)
+                post_mode=$("$MIRO_EGO_COMMAND" network-control watchdog-mode 2>/dev/null || printf 'unknown')
+                if [ "$post_mode" = wifi-client ]; then
+                    rm -f "$RESCUE_IDLE_SINCE_FILE"
+                    log "reconnected from idle rescue AP to desired Wi-Fi client"
+                fi
+                ;;
+        esac
     else
         log "rescue-reconnect failed: $reconnect_out"
     fi

@@ -22,7 +22,11 @@ PrivateTmp=yes
 # Do not enable ProtectSystem=strict, ProtectHome=yes, or ReadWritePaths=-/data/updates:
 # boot recovery restores OS assets under /etc and /usr, supports opt-in lab device-login
 # under /home, and must keep clean host /data mount propagation for SafeSwap.
-ProtectKernelTunables=yes
+# Keep ProtectKernelTunables=no so boot recovery can run
+# `udevadm trigger --subsystem-match=leds` and write `/sys/module/uvcvideo/parameters/hwtimestamps`
+# without EROFS; protect /proc kernel tunables explicitly via ReadOnlyPaths.
+ProtectKernelTunables=no
+ReadOnlyPaths=/proc/sys -/proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/proc/timer_stats -/proc/fs -/proc/irq
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 ProtectClock=yes

@@ -43,6 +43,8 @@ const MAX_STDERR_DIAG_BYTES: usize = 4 * 1024;
 const MAX_DECOMPRESSED_TAR_BYTES: u64 =
     MAX_TOTAL_BUNDLE_BYTES + (MAX_ARCHIVE_ENTRIES as u64) * 8192 + 2 * 1024 * 1024;
 const DEFAULT_EXTRACT_TIMEOUT: Duration = Duration::from_secs(180);
+/// Minimum free-space reserve kept on target filesystems during OTA download/extract/staging.
+pub(crate) const MIN_OTA_FREE_SPACE_MARGIN_BYTES: u64 = 64 * 1024 * 1024;
 
 const CURL_MARKER_HTTP_CODE: &str = "__MIRO_EGO_HTTP_CODE__=";
 const CURL_MARKER_REDIRECT_URL: &str = "__MIRO_EGO_REDIRECT_URL__=";
@@ -1067,6 +1069,71 @@ fn verify_separate_mountpoint(mount_root: &Path, parent_root: &Path) -> DeployRe
     Ok(())
 }
 
+/// Compute required free bytes on `(download_root, extract_root)` before downloading an OTA
+/// archive of `archive_bytes`.
+pub(crate) fn required_ota_free_bytes(archive_bytes: u64, same_fs: bool) -> (u64, u64) {
+    let unpacked_est = archive_bytes
+        .saturating_mul(3)
+        .max(archive_bytes)
+        .min(MAX_TOTAL_BUNDLE_BYTES);
+    if same_fs {
+        let combined = archive_bytes
+            .saturating_add(unpacked_est)
+            .saturating_add(MIN_OTA_FREE_SPACE_MARGIN_BYTES);
+        (combined, combined)
+    } else {
+        (
+            archive_bytes.saturating_add(MIN_OTA_FREE_SPACE_MARGIN_BYTES),
+            unpacked_est.saturating_add(MIN_OTA_FREE_SPACE_MARGIN_BYTES),
+        )
+    }
+}
+
+/// Preflight filesystem free space via `fstatvfs` on a safely opened directory descriptor.
+pub(crate) fn check_filesystem_free_space(
+    dir: &Path,
+    required_bytes: u64,
+    label: &str,
+) -> DeployResult<()> {
+    let dir_file = open_directory_safe(dir).map_err(|err| DeployError::Failed {
+        message: format!(
+            "failed opening {label} {} for space preflight: {err}",
+            dir.display()
+        ),
+    })?;
+    let mut vfs = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `dir_file` is an open directory fd and `vfs` is a valid out-pointer.
+    let rc = unsafe { libc::fstatvfs(dir_file.as_raw_fd(), vfs.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(DeployError::Failed {
+            message: format!(
+                "fstatvfs failed on {label} {}: {}",
+                dir.display(),
+                std::io::Error::last_os_error()
+            ),
+        });
+    }
+    // SAFETY: `fstatvfs` succeeded and initialized `vfs`.
+    let st = unsafe { vfs.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let unit = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
+    #[allow(clippy::unnecessary_cast)]
+    let available = (st.f_bavail as u64).saturating_mul(unit);
+    if available < required_bytes {
+        return Err(DeployError::Failed {
+            message: format!(
+                "insufficient_disk_space: {label} {} has {available} bytes available, require at least {required_bytes} bytes",
+                dir.display()
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Verify that when `updates_root` targets `/data` (e.g. `/data/updates`), `/data` is genuinely
 /// mounted on a separate filesystem (`st_dev != root st_dev`) so OTA staging never writes onto
 /// the 20 GiB system rootfs beneath an unmounted `/data` directory.
@@ -1598,6 +1665,7 @@ fn parse_and_extract_tar_stream(
     let dest_root = ensure_dir_with_mode_nofollow(dest_dir, 0o700)?;
     let root_fd = dest_root.as_raw_fd();
 
+    let mut header_count = 0usize;
     let mut entry_count = 0usize;
     let mut cumulative_file_bytes: u64 = 0;
     let mut seen_paths = HashSet::<String>::new();
@@ -1632,6 +1700,14 @@ fn parse_and_extract_tar_stream(
         };
 
         if typeflag == b'x' || typeflag == b'g' {
+            header_count += 1;
+            if header_count > MAX_ARCHIVE_ENTRIES {
+                return Err(DeployError::InvalidBundle {
+                    message: format!(
+                        "bundle archive exceeds max entry cap ({MAX_ARCHIVE_ENTRIES})"
+                    ),
+                });
+            }
             if header_size > MAX_PAX_HEADER_BYTES as u64 {
                 return Err(DeployError::InvalidBundle {
                     message: format!("PAX header exceeds {MAX_PAX_HEADER_BYTES} byte cap"),
@@ -1651,6 +1727,14 @@ fn parse_and_extract_tar_stream(
             continue;
         }
         if typeflag == b'L' {
+            header_count += 1;
+            if header_count > MAX_ARCHIVE_ENTRIES {
+                return Err(DeployError::InvalidBundle {
+                    message: format!(
+                        "bundle archive exceeds max entry cap ({MAX_ARCHIVE_ENTRIES})"
+                    ),
+                });
+            }
             if header_size == 0 || header_size > MAX_GNU_LONGNAME_BYTES as u64 {
                 return Err(DeployError::InvalidBundle {
                     message: format!(
@@ -1690,7 +1774,9 @@ fn parse_and_extract_tar_stream(
         } else {
             let name_part = cstr_slice_utf8(&header[0..100])?;
             let magic = &header[257..263];
-            let prefix_part = if magic == b"ustar\0" || magic == b"ustar " {
+            // Only POSIX ustar (`"ustar\0"`) defines `prefix` at bytes 345..500; GNU `oldgnu`
+            // (`"ustar "`) stores `atime`/`ctime`/`offset`/sparse metadata in those bytes.
+            let prefix_part = if magic == b"ustar\0" {
                 cstr_slice_utf8(&header[345..500])?
             } else {
                 ""
@@ -1702,8 +1788,9 @@ fn parse_and_extract_tar_stream(
             }
         };
 
+        header_count += 1;
         entry_count += 1;
-        if entry_count > MAX_ARCHIVE_ENTRIES {
+        if header_count > MAX_ARCHIVE_ENTRIES {
             return Err(DeployError::InvalidBundle {
                 message: format!("bundle archive exceeds max entry cap ({MAX_ARCHIVE_ENTRIES})"),
             });
@@ -2310,6 +2397,22 @@ fn verify_extracted_report_against_key(
                 })?;
     }
 
+    // Reject any undeclared extra file present in the archive outside signed manifest entries
+    // and top-level bundle metadata (`bundle.json`, `bundle.json.sig`, `SHA256SUMS`).
+    for extracted_path in report.digests.keys() {
+        let allowed_meta = matches!(
+            extracted_path.as_str(),
+            "bundle.json" | BUNDLE_SIGNATURE_FILENAME | "SHA256SUMS"
+        );
+        if !allowed_meta && !seen_paths.contains(extracted_path.as_str()) {
+            return Err(DeployError::InvalidBundle {
+                message: format!(
+                    "bundle archive contains undeclared extra file: {extracted_path:?}"
+                ),
+            });
+        }
+    }
+
     if total_bytes > MAX_TOTAL_BUNDLE_BYTES {
         return Err(DeployError::InvalidBundle {
             message: format!(
@@ -2408,6 +2511,20 @@ pub(crate) fn download_and_verify_ota_bundle_with_extract_root(
         })?;
     }
 
+    // Preflight available filesystem space before downloading or extracting onto rootfs/storage.
+    let same_fs = match (
+        fs::symlink_metadata(download_root),
+        fs::symlink_metadata(extract_root),
+    ) {
+        (Ok(dl_meta), Ok(ex_meta)) => dl_meta.dev() == ex_meta.dev(),
+        _ => extract_root == download_root,
+    };
+    let (dl_required, ex_required) = required_ota_free_bytes(manifest.bundle.bytes, same_fs);
+    check_filesystem_free_space(download_root, dl_required, "OTA download root")?;
+    if !same_fs {
+        check_filesystem_free_space(extract_root, ex_required, "OTA extract root")?;
+    }
+
     let suffix = format!(".ota-{}-{}", expected_commit, new_uuid_v4());
     let download_work_dir = download_root.join(&suffix);
     let _ = ensure_dir_with_mode_nofollow(&download_work_dir, 0o700)?;
@@ -2468,6 +2585,26 @@ pub(crate) fn download_and_verify_ota_bundle_with_extract_root(
                 manifest.version
             ),
         });
+    }
+    if let Some(ref expected_manifest_sha256) = manifest.manifest_sha256
+        && verified.manifest_sha256 != *expected_manifest_sha256
+    {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "manifest_sha256_mismatch: verified bundle manifest sha256 {} != channel manifest {expected_manifest_sha256}",
+                verified.manifest_sha256
+            ),
+        });
+    }
+    if let Some(ref expected_pubkey_hex) = manifest.public_key_hex {
+        let trusted_pubkey_hex = hex_encode(trusted_pubkey);
+        if trusted_pubkey_hex != *expected_pubkey_hex {
+            return Err(DeployError::InvalidBundle {
+                message: format!(
+                    "public_key_mismatch: channel manifest public_key_hex {expected_pubkey_hex} does not match trusted key {trusted_pubkey_hex}"
+                ),
+            });
+        }
     }
     Ok((verified, cleanup))
 }
@@ -2928,6 +3065,278 @@ esac
             err_overflow.to_string().contains("exceeded 256 byte cap"),
             "got: {err_overflow}"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_dep05_dep07_dep12_ustar_hardening_oldgnu_prefix_and_space_preflight() {
+        let root = std::env::temp_dir().join(format!("miro-ego-r2-ota-{}", new_uuid_v4()));
+        fs::create_dir_all(&root).unwrap();
+
+        // R2-DEP-05: statvfs free-space preflight rejects impossible requirements and accepts small ones.
+        let err_space = check_filesystem_free_space(&root, u64::MAX / 2, "test root").unwrap_err();
+        assert!(
+            err_space.to_string().contains("insufficient_disk_space"),
+            "got: {err_space}"
+        );
+        check_filesystem_free_space(&root, 1024, "test root").unwrap();
+
+        // R2-DEP-07(a): PAX `x`/`g` and GNU `L` headers count toward `MAX_ARCHIVE_ENTRIES`.
+        let mut pax_flood = Vec::new();
+        let pax_rec = b"13 comment=1\n";
+        let mut pax_body = [0u8; 512];
+        pax_body[..pax_rec.len()].copy_from_slice(pax_rec);
+        for _ in 0..(MAX_ARCHIVE_ENTRIES + 2) {
+            pax_flood.extend_from_slice(&make_raw_ustar_header(
+                "PaxHeader",
+                b'x',
+                pax_rec.len() as u64,
+            ));
+            pax_flood.extend_from_slice(&pax_body);
+        }
+        pax_flood.extend_from_slice(&[0u8; 1024]);
+        let pax_flood_path = root.join("pax-flood.tar");
+        fs::write(&pax_flood_path, &pax_flood).unwrap();
+        let err_pax =
+            extract_bundle_archive_safe(&pax_flood_path, &root.join("out-pax")).unwrap_err();
+        assert!(
+            err_pax.to_string().contains("max entry cap"),
+            "R2-DEP-07(a): PAX header flood must hit max entry cap, got: {err_pax}"
+        );
+
+        let mut gnu_flood = Vec::new();
+        let long_name = b"bin/file\0";
+        let mut long_body = [0u8; 512];
+        long_body[..long_name.len()].copy_from_slice(long_name);
+        for _ in 0..(MAX_ARCHIVE_ENTRIES + 2) {
+            gnu_flood.extend_from_slice(&make_raw_ustar_header(
+                "././@LongLink",
+                b'L',
+                long_name.len() as u64,
+            ));
+            gnu_flood.extend_from_slice(&long_body);
+        }
+        gnu_flood.extend_from_slice(&[0u8; 1024]);
+        let gnu_flood_path = root.join("gnu-flood.tar");
+        fs::write(&gnu_flood_path, &gnu_flood).unwrap();
+        let err_gnu =
+            extract_bundle_archive_safe(&gnu_flood_path, &root.join("out-gnu")).unwrap_err();
+        assert!(
+            err_gnu.to_string().contains("max entry cap"),
+            "R2-DEP-07(a): GNU LongName flood must hit max entry cap, got: {err_gnu}"
+        );
+
+        // Metadata-only archive (single global PAX header, zero real files) rejected as empty.
+        let mut meta_only = Vec::new();
+        meta_only.extend_from_slice(&make_raw_ustar_header(
+            "GlobalPax",
+            b'g',
+            pax_rec.len() as u64,
+        ));
+        meta_only.extend_from_slice(&pax_body);
+        meta_only.extend_from_slice(&[0u8; 1024]);
+        let meta_only_path = root.join("meta-only.tar");
+        fs::write(&meta_only_path, &meta_only).unwrap();
+        let err_empty =
+            extract_bundle_archive_safe(&meta_only_path, &root.join("out-empty")).unwrap_err();
+        assert!(err_empty.to_string().contains("empty"), "got: {err_empty}");
+
+        // R2-DEP-12: GNU `oldgnu` (`"ustar "`) `atime` bytes at 345..357 must NOT be treated as
+        // POSIX `prefix`, whereas POSIX `"ustar\0"` `prefix` IS interpreted.
+        let make_header_with_magic_and_345 = |name: &str,
+                                              magic: &[u8; 6],
+                                              version: &[u8; 2],
+                                              field345: &[u8],
+                                              size: u64|
+         -> [u8; 512] {
+            let mut h = [0u8; 512];
+            h[..name.len()].copy_from_slice(name.as_bytes());
+            h[100..108].copy_from_slice(b"0000644\0");
+            h[108..116].copy_from_slice(b"0000000\0");
+            h[116..124].copy_from_slice(b"0000000\0");
+            let sz = format!("{size:011o}\0");
+            h[124..136].copy_from_slice(sz.as_bytes());
+            h[136..148].copy_from_slice(b"00000000000\0");
+            h[148..156].copy_from_slice(b"        ");
+            h[156] = b'0';
+            h[257..263].copy_from_slice(magic);
+            h[263..265].copy_from_slice(version);
+            h[345..345 + field345.len()].copy_from_slice(field345);
+            let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
+            let chk = format!("{sum:06o}\0 ");
+            h[148..156].copy_from_slice(chk.as_bytes());
+            h
+        };
+
+        let mut payload = [0u8; 512];
+        payload[..5].copy_from_slice(b"hello");
+        let mut oldgnu_tar = Vec::new();
+        oldgnu_tar.extend_from_slice(&make_header_with_magic_and_345(
+            "bin/oldgnu-ok",
+            b"ustar ",
+            b" \0",
+            b"14567012345\0",
+            5,
+        ));
+        oldgnu_tar.extend_from_slice(&payload);
+        oldgnu_tar.extend_from_slice(&make_header_with_magic_and_345(
+            "posix-ok",
+            b"ustar\0",
+            b"00",
+            b"sub/prefix\0",
+            5,
+        ));
+        oldgnu_tar.extend_from_slice(&payload);
+        oldgnu_tar.extend_from_slice(&[0u8; 1024]);
+
+        let oldgnu_path = root.join("oldgnu.tar");
+        fs::write(&oldgnu_path, &oldgnu_tar).unwrap();
+        let oldgnu_out = root.join("out-oldgnu");
+        extract_bundle_archive_safe(&oldgnu_path, &oldgnu_out).unwrap();
+        assert_eq!(
+            fs::read(oldgnu_out.join("bin/oldgnu-ok")).unwrap(),
+            b"hello"
+        );
+        assert!(
+            !oldgnu_out.join("14567012345").exists(),
+            "R2-DEP-12: oldgnu atime must never be interpreted as prefix directory"
+        );
+        assert_eq!(
+            fs::read(oldgnu_out.join("sub/prefix/posix-ok")).unwrap(),
+            b"hello"
+        );
+
+        // R2-DEP-07(b): Reject undeclared extra files packed alongside a validly signed bundle.
+        let commit = "2".repeat(40);
+        let extra_work = root.join("extra-bundle");
+        fs::create_dir_all(&extra_work).unwrap();
+        let (_clean_archive, _, _) = build_signed_bundle_tar_gz(&extra_work, "0.3.2", &commit);
+        let src_dir = extra_work.join("src-bundle");
+        fs::write(src_dir.join("undeclared-junk.bin"), b"junk-payload").unwrap();
+        let extra_archive = extra_work.join("extra.tar.gz");
+        let st = Command::new("tar")
+            .args(["-czf"])
+            .arg(&extra_archive)
+            .arg("-C")
+            .arg(&src_dir)
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let extra_bytes = fs::read(&extra_archive).unwrap();
+        let extra_sha = hex_encode(Sha256::digest(&extra_bytes).as_slice());
+        let extra_manifest = RemoteReleaseManifest {
+            schema: RELEASE_MANIFEST_SCHEMA.to_owned(),
+            platform: TARGET_PLATFORM.to_owned(),
+            version: "0.3.2".to_owned(),
+            commit: commit.clone(),
+            release_notes: None,
+            published_at: None,
+            bundle: RemoteBundleAsset {
+                url: "https://example.invalid/rdk-x5/extra.tar.gz".to_owned(),
+                bytes: extra_bytes.len() as u64,
+                sha256: extra_sha,
+            },
+            manifest_sha256: None,
+            public_key_hex: None,
+        };
+        let extra_transport = MockOtaTransport {
+            manifest_bytes: Vec::new(),
+            archive_bytes: extra_bytes,
+            fetched_urls: Mutex::new(Vec::new()),
+        };
+        let err_extra = download_and_verify_ota_bundle(
+            &extra_transport,
+            &extra_manifest,
+            &commit,
+            &root.join("stage-extra"),
+            &default_release_public_key(),
+            DEFAULT_DOWNLOAD_TIMEOUT,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err_extra.to_string().contains("undeclared extra file"),
+            "R2-DEP-07(b): undeclared extra file must be rejected, got: {err_extra}"
+        );
+
+        // R2-DEP-07(c): Cross-verify `manifest_sha256` and `public_key_hex` against verified bundle & key.
+        let clean_work = root.join("clean-bundle");
+        fs::create_dir_all(&clean_work).unwrap();
+        let (clean_path, clean_len, clean_sha) =
+            build_signed_bundle_tar_gz(&clean_work, "0.3.2", &commit);
+        let clean_bytes = fs::read(&clean_path).unwrap();
+        let actual_manifest_sha = hex_encode(
+            Sha256::digest(fs::read(clean_work.join("src-bundle/bundle.json")).unwrap()).as_slice(),
+        );
+        let actual_pubkey_hex = hex_encode(&default_release_public_key());
+        let clean_transport = MockOtaTransport {
+            manifest_bytes: Vec::new(),
+            archive_bytes: clean_bytes,
+            fetched_urls: Mutex::new(Vec::new()),
+        };
+
+        let mut bad_msha_manifest = RemoteReleaseManifest {
+            schema: RELEASE_MANIFEST_SCHEMA.to_owned(),
+            platform: TARGET_PLATFORM.to_owned(),
+            version: "0.3.2".to_owned(),
+            commit: commit.clone(),
+            release_notes: None,
+            published_at: None,
+            bundle: RemoteBundleAsset {
+                url: "https://example.invalid/rdk-x5/clean.tar.gz".to_owned(),
+                bytes: clean_len,
+                sha256: clean_sha.clone(),
+            },
+            manifest_sha256: Some("0".repeat(64)),
+            public_key_hex: Some(actual_pubkey_hex.clone()),
+        };
+        let err_msha = download_and_verify_ota_bundle(
+            &clean_transport,
+            &bad_msha_manifest,
+            &commit,
+            &root.join("stage-msha"),
+            &default_release_public_key(),
+            DEFAULT_DOWNLOAD_TIMEOUT,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err_msha.to_string().contains("manifest_sha256_mismatch"),
+            "got: {err_msha}"
+        );
+
+        bad_msha_manifest.manifest_sha256 = Some(actual_manifest_sha.clone());
+        bad_msha_manifest.public_key_hex = Some("f".repeat(64));
+        let err_pk = download_and_verify_ota_bundle(
+            &clean_transport,
+            &bad_msha_manifest,
+            &commit,
+            &root.join("stage-pk"),
+            &default_release_public_key(),
+            DEFAULT_DOWNLOAD_TIMEOUT,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err_pk.to_string().contains("public_key_mismatch"),
+            "got: {err_pk}"
+        );
+
+        // Matching `manifest_sha256` and `public_key_hex` succeed.
+        bad_msha_manifest.public_key_hex = Some(actual_pubkey_hex);
+        let (ok_verified, _ok_guard) = download_and_verify_ota_bundle(
+            &clean_transport,
+            &bad_msha_manifest,
+            &commit,
+            &root.join("stage-ok"),
+            &default_release_public_key(),
+            DEFAULT_DOWNLOAD_TIMEOUT,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(ok_verified.manifest_sha256, actual_manifest_sha);
 
         let _ = fs::remove_dir_all(&root);
     }

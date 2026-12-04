@@ -1024,6 +1024,7 @@ fn render_nmconnection_with_autoconnect(
 struct ExistingHotspotProfile {
     existing_psk: Option<String>,
     existing_ssid: Option<String>,
+    has_wifi_security_key_mgmt: bool,
     autoconnect_false: bool,
     wifi_band_present: bool,
     wifi_powersave_disabled: bool,
@@ -1083,6 +1084,9 @@ fn inspect_existing_hotspot_profile(content: &str, expected_ssid: &str) -> Exist
         }
     }
 
+    let has_wifi_security_key_mgmt = key_mgmt
+        .as_deref()
+        .is_some_and(|km| matches!(km, "wpa-psk" | "sae"));
     let customized_outside_psk = has_timestamp_or_perms
         || wifi_band.as_deref().is_some_and(|b| b != "bg")
         || key_mgmt.as_deref().unwrap_or("wpa-psk") != "wpa-psk"
@@ -1092,6 +1096,7 @@ fn inspect_existing_hotspot_profile(content: &str, expected_ssid: &str) -> Exist
     ExistingHotspotProfile {
         existing_psk,
         existing_ssid,
+        has_wifi_security_key_mgmt,
         autoconnect_false,
         wifi_band_present: wifi_band.is_some(),
         wifi_powersave_disabled,
@@ -1113,10 +1118,13 @@ fn push_key_before_section_gap(out: &mut String, key: &str, value: &str) {
 }
 
 /// Rewrite or insert `<key>=<value>` inside `<section_header>` while preserving all other fields.
+/// If `<section_header>` does not exist, appends the section with `<key>=<value>`.
 fn rewrite_section_key(content: &str, section_header: &str, key: &str, value: &str) -> String {
     let mut in_section = false;
+    let mut section_found = false;
     let mut replaced = false;
-    let mut out = String::with_capacity(content.len() + key.len() + value.len() + 8);
+    let mut out =
+        String::with_capacity(content.len() + section_header.len() + key.len() + value.len() + 12);
 
     for line in content.split_inclusive('\n') {
         let trimmed = line.trim();
@@ -1126,6 +1134,9 @@ fn rewrite_section_key(content: &str, section_header: &str, key: &str, value: &s
                 replaced = true;
             }
             in_section = trimmed == section_header;
+            if in_section {
+                section_found = true;
+            }
             out.push_str(line);
             continue;
         }
@@ -1146,6 +1157,16 @@ fn rewrite_section_key(content: &str, section_header: &str, key: &str, value: &s
     }
     if in_section && !replaced {
         push_key_before_section_gap(&mut out, key, value);
+    } else if !section_found {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(section_header);
+        out.push('\n');
+        out.push_str(&format!("{key}={value}\n"));
     }
     out
 }
@@ -1793,10 +1814,11 @@ impl NmcliBackend {
                 message: format!("cannot read Wi-Fi profile {}: {err}", path.display()),
             })?;
             let updated = rewrite_autoconnect(&previous, true);
-            if updated != previous {
-                self.atomic_update_with_rollback(&path, &previous, &updated)?;
-                rollback_prev = Some(previous);
+            if updated == previous {
+                return Ok(());
             }
+            self.atomic_update_with_rollback(&path, &previous, &updated)?;
+            rollback_prev = Some(previous);
         }
         let modify_res = self.runner.run(
             "nmcli",
@@ -1853,14 +1875,40 @@ impl NmcliBackend {
             ),
         })?;
         let path = self.profile_path(profile_name);
+        let prior_bytes = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                Some(fs::read(&path).map_err(|err| NetworkError::Backend {
+                    message: format!(
+                        "failed to snapshot existing profile {}: {err}",
+                        path.display()
+                    ),
+                })?)
+            }
+            Ok(_) => {
+                return Err(NetworkError::Invalid {
+                    message: format!("profile path {} must be a regular file", path.display()),
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(NetworkError::Backend {
+                    message: format!("failed to inspect profile {}: {err}", path.display()),
+                });
+            }
+        };
         write_bytes_atomic(&path, rendered.as_bytes(), 0o600, true).map_err(|err| {
             NetworkError::Backend {
                 message: format!("failed to write profile {}: {err}", path.display()),
             }
         })?;
         if let Err(err) = self.reload_connections() {
-            let _ = fs::remove_file(&path);
-            let _ = fsync_directory(&self.profile_dir);
+            if let Some(prev) = prior_bytes {
+                let _ = write_bytes_atomic(&path, &prev, 0o600, true);
+                let _ = self.reload_connections();
+            } else {
+                let _ = fs::remove_file(&path);
+                let _ = fsync_directory(&self.profile_dir);
+            }
             return Err(err);
         }
         Ok(path)
@@ -1902,17 +1950,25 @@ impl NmcliBackend {
             let has_preserved_psk = preserve_existing_psk && existing_psk_acceptable;
 
             if inspected.customized_outside_psk || has_preserved_psk {
-                // Preserve acceptable existing PSK and custom fields; rotate weak legacy PSK,
+                // Preserve acceptable existing PSK and custom fields; rotate weak/missing PSK,
+                // ensure `[wifi-security]` has `key-mgmt=wpa-psk` (never leaving an open AP),
                 // and enforce autoconnect=false, band=bg, and powersave=2.
                 let mut updated = previous.clone();
                 if !has_preserved_psk {
                     let fresh_psk = self.load_or_generate_rescue_psk()?;
+                    if !inspected.has_wifi_security_key_mgmt {
+                        updated =
+                            rewrite_section_key(&updated, "[wifi-security]", "key-mgmt", "wpa-psk");
+                    }
                     updated = rewrite_section_key(
                         &updated,
                         "[wifi-security]",
                         "psk",
                         &keyfile_escape(&fresh_psk),
                     );
+                } else if !inspected.has_wifi_security_key_mgmt {
+                    updated =
+                        rewrite_section_key(&updated, "[wifi-security]", "key-mgmt", "wpa-psk");
                 }
                 if !inspected.autoconnect_false {
                     updated = rewrite_autoconnect_false(&updated);
@@ -4247,6 +4303,192 @@ mod tests {
             !check_runner
                 .wifi_list_seen
                 .load(std::sync::atomic::Ordering::SeqCst)
+        );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r2_dep09_rescue_hotspot_rotation_populates_missing_wifi_security() {
+        struct NoopRunner;
+        impl CommandRunner for NoopRunner {
+            fn run(
+                &self,
+                _program: &str,
+                _args: &[&str],
+                _timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-r2-dep09-{}",
+            miro_ego_core::ids::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut backend = NmcliBackend::new(Arc::new(NoopRunner), &dir, "wlan0", "eth0");
+        backend.set_rescue_psk_path_if_unset(dir.join("rescue-psk"));
+
+        let (ssid, profile_name) = derive_rescue_identity("rdk-x5-open").unwrap();
+        let profile_path = backend.profile_path(&profile_name);
+        // Customized profile with NO `[wifi-security]` section (previously silently left open!).
+        let open_custom = format!(
+            "[connection]\nid={profile_name}\ntype=wifi\ninterface-name=wlan0\nautoconnect=false\ntimestamp=1700000000\n\n[wifi]\nmode=ap\nband=bg\npowersave=2\nssid={ssid}\n\n[ipv4]\nmethod=shared\naddress1=10.42.0.1/24\n"
+        );
+        fs::write(&profile_path, &open_custom).unwrap();
+
+        let info = backend.ensure_rescue_hotspot("rdk-x5-open", true).unwrap();
+        assert!(!info.preserved_existing_psk);
+        let updated = fs::read_to_string(&profile_path).unwrap();
+        assert!(
+            updated.contains("[wifi-security]"),
+            "R2-DEP-09: missing [wifi-security] section must be created:\n{updated}"
+        );
+        assert!(
+            updated.contains("key-mgmt=wpa-psk"),
+            "R2-DEP-09: key-mgmt=wpa-psk must be populated:\n{updated}"
+        );
+        assert!(
+            updated.lines().any(|l| {
+                l.strip_prefix("psk=")
+                    .is_some_and(|v| validate_wifi_psk(v).is_ok() && !is_weak_rescue_psk(v))
+            }),
+            "R2-DEP-09: strong CSPRNG psk must be populated:\n{updated}"
+        );
+
+        // Also test `[wifi-security]` present with `key-mgmt=none` + valid PSK -> forces wpa-psk.
+        let bad_km = format!(
+            "[connection]\nid={profile_name}\ntype=wifi\ninterface-name=wlan0\nautoconnect=false\ntimestamp=1700000000\n\n[wifi]\nmode=ap\nband=bg\npowersave=2\nssid={ssid}\n\n[wifi-security]\nkey-mgmt=none\npsk=StrongOperatorKey99!\n\n[ipv4]\nmethod=shared\naddress1=10.42.0.1/24\n"
+        );
+        fs::write(&profile_path, &bad_km).unwrap();
+        let _ = backend.ensure_rescue_hotspot("rdk-x5-open", true).unwrap();
+        let fixed_km = fs::read_to_string(&profile_path).unwrap();
+        assert!(fixed_km.contains("key-mgmt=wpa-psk"), "got:\n{fixed_km}");
+        assert!(!fixed_km.contains("key-mgmt=none"), "got:\n{fixed_km}");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r2_dep15_and_dep16_reload_failure_restores_existing_profile_and_skips_noop_modify() {
+        use std::sync::atomic::AtomicBool;
+        struct TrackingRunner {
+            fail_reload: AtomicBool,
+            calls: Mutex<Vec<Vec<String>>>,
+        }
+        impl CommandRunner for TrackingRunner {
+            fn run(
+                &self,
+                _program: &str,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| (*s).to_owned()).collect());
+                if args == ["connection", "reload"]
+                    && self.fail_reload.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Ok(CommandOutput {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: "transient reload failure".to_owned(),
+                    });
+                }
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-r2-dep15-16-{}",
+            miro_ego_core::ids::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let runner = Arc::new(TrackingRunner {
+            fail_reload: AtomicBool::new(false),
+            calls: Mutex::new(Vec::new()),
+        });
+        let backend = NmcliBackend::new(runner.clone(), &dir, "wlan0", "eth0");
+
+        // R2-DEP-15: Write staged Ethernet profile (`autoconnect=false`), then fail `nmcli reload`
+        // during `promote_profile_autoconnect` -> existing file MUST be restored, NOT deleted!
+        let eth_path = backend
+            .write_profile_staged("miro-ego-eth-test", &ProfileSpec::EthernetDhcp)
+            .unwrap();
+        let original_bytes = fs::read(&eth_path).unwrap();
+        assert!(String::from_utf8_lossy(&original_bytes).contains("autoconnect=false"));
+
+        runner
+            .fail_reload
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            backend
+                .promote_profile_autoconnect("miro-ego-eth-test", &ProfileSpec::EthernetDhcp)
+                .is_err()
+        );
+        assert!(
+            eth_path.is_file(),
+            "R2-DEP-15: existing Ethernet profile must NOT be deleted on reload failure"
+        );
+        assert_eq!(fs::read(&eth_path).unwrap(), original_bytes);
+
+        // Brand-new profile failing reload IS still unlinked cleanly.
+        assert!(
+            backend
+                .write_profile_staged("miro-ego-eth-new-fail", &ProfileSpec::EthernetDhcp)
+                .is_err()
+        );
+        assert!(!backend.profile_path("miro-ego-eth-new-fail").exists());
+
+        // R2-DEP-16(a): `promote_wifi_client_autoconnect` skips `nmcli connection modify` when
+        // profile already has `autoconnect=true`, and runs it when `autoconnect=false`.
+        runner
+            .fail_reload
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let wifi_spec = ProfileSpec::WifiClient {
+            ssid: "OfficeWiFi".to_owned(),
+            security: WifiSecurity::Open,
+            psk: None,
+        };
+        backend
+            .write_profile_inner("miro-ego-wifi-noop", &wifi_spec, Some(true))
+            .unwrap();
+        runner.calls.lock().unwrap().clear();
+        backend
+            .promote_wifi_client_autoconnect("miro-ego-wifi-noop")
+            .unwrap();
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "R2-DEP-16: no-op promote must skip nmcli modify, got {:?}",
+            runner.calls.lock().unwrap()
+        );
+
+        // When profile has `autoconnect=false`, promote MUST update disk and call `nmcli modify`.
+        backend
+            .write_profile_inner("miro-ego-wifi-noop", &wifi_spec, Some(false))
+            .unwrap();
+        runner.calls.lock().unwrap().clear();
+        backend
+            .promote_wifi_client_autoconnect("miro-ego-wifi-noop")
+            .unwrap();
+        assert!(
+            runner
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.iter().any(|a| a == "modify")),
+            "promote from autoconnect=false must invoke nmcli connection modify"
         );
 
         fs::remove_dir_all(dir).unwrap();
