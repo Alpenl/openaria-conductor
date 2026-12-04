@@ -681,14 +681,25 @@ class TestPublishRdkX5Oss(unittest.TestCase):
         self.assertTrue(any(k.endswith("/install.sh") for k in uploaded))
         self.assertEqual(lock_store, {})
 
-        # 4. Least-privilege RAM key (oss:DeleteObject denied -> HTTP 403 AccessDenied):
-        #    reclaims stale lock via overwrite + readback, marks lock released on finish,
-        #    and allows an immediate subsequent publish without DeleteObject!
+        # 4. Least-privilege RAM key (oss:DeleteObject denied + private GetObject denied -> 403):
+        #    reclaims legacy private lock via public-read overwrite + readback, marks lock released
+        #    with public-read ACL on finish, and allows immediate subsequent publishes!
         class AccessDenied(Exception):
             status = 403
             code = "AccessDenied"
 
-        class NoDeleteBucket(BootstrapBucket):
+        lock_acl = {"rdk-x5/.publish.lock": "private"}
+
+        class NoDeletePrivateDeniedBucket(BootstrapBucket):
+            def get_object(self, key: str) -> FakeObj:
+                if key.endswith(".publish.lock") and lock_acl.get(key) != "public-read":
+                    raise AccessDenied("private object GetObject denied by RAM policy")
+                return super().get_object(key)
+
+            def put_object(self, key: str, data: bytes, headers: dict[str, str]) -> None:
+                super().put_object(key, data, headers)
+                lock_acl[key] = headers.get("x-oss-object-acl", "private")
+
             def delete_object(self, _key: str) -> None:
                 raise AccessDenied("DeleteObject denied by RAM policy")
 
@@ -697,7 +708,7 @@ class TestPublishRdkX5Oss(unittest.TestCase):
             NoSuchKey=NoSuchKey, ObjectAlreadyExists=ObjectAlreadyExists
         )
         fake_oss2_nodelete.ProviderAuthV4 = lambda p: p  # type: ignore[attr-defined]
-        fake_oss2_nodelete.Bucket = NoDeleteBucket  # type: ignore[attr-defined]
+        fake_oss2_nodelete.Bucket = NoDeletePrivateDeniedBucket  # type: ignore[attr-defined]
 
         uploaded.clear()
         latest_attempts[0] = 0
@@ -709,9 +720,13 @@ class TestPublishRdkX5Oss(unittest.TestCase):
             patch.dict(os.environ, {"OSS_ACCESS_KEY_ID": "id", "OSS_ACCESS_KEY_SECRET": "sec"}),
             patch.object(pub, "verify_anonymous_download"),
             patch.object(pub.time, "sleep"),
+            patch.object(
+                pub.urllib.request, "urlopen", side_effect=AccessDenied("private anonymous")
+            ),
         ):
             pub.publish_to_oss(prepared, self.config, aliyun_profile=None)
         self.assertTrue(any(k.endswith("/install.sh") for k in uploaded))
+        self.assertEqual(lock_acl["rdk-x5/.publish.lock"], "public-read")
         released_doc = json.loads(lock_store["rdk-x5/.publish.lock"].decode("utf-8"))
         self.assertTrue(released_doc["released"])
         self.assertEqual(released_doc["expires_at"], 0)
