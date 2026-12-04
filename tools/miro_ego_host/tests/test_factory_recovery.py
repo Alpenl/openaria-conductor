@@ -1046,6 +1046,8 @@ class FactoryRecoveryTests(unittest.TestCase):
         self.assertNotIn("Requires=miro-ego-recover.service", deploy_svc)
 
         main_svc = (deploy_dir / "miro-ego.service").read_text(encoding="utf-8")
+        self.assertIn("LimitCORE=0\nLimitRTPRIO=20\n", main_svc)
+        self.assertIn("\nCapabilityBoundingSet=\n", main_svc)
         self.assertIn("TimeoutStopSec=60s", main_svc)
         self.assertIn("ProtectSystem=full", main_svc)
         self.assertIn("ReadOnlyPaths=/var", main_svc)

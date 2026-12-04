@@ -1528,10 +1528,18 @@ pub struct SyncedAudioSummary {
     pub effective_rate_hz: f64,
 }
 
-const SYNC_AUDIO_PERIOD_FRAMES: u64 = 512;
+/// 5 × 48 frames = exact 5.000 ms USB High-Speed isochronous audio packet multiple at 48 kHz.
+const SYNC_AUDIO_PERIOD_FRAMES: u64 = 240;
+/// Pre-roll anchor count (~20 ms PCM at 5 ms/period) required before signaling start readiness,
+/// guaranteeing continuous rolling PCM and an initialized 4-point OLS bridge before Frame 0.
+const SYNC_AUDIO_WARMUP_ANCHORS: usize = 4;
 const SYNC_AUDIO_WAIT_TIMEOUT_MS: u32 = 25;
-const SYNC_CLOCK_WINDOW: usize = 64;
+/// ~1.0 s sliding clock window at 5 ms ALSA periods.
+const SYNC_CLOCK_WINDOW: usize = 200;
 const SYNC_PCM_MAX_SECONDS: u64 = 12;
+const SYNC_ROBUST_MIN_POINTS: usize = 8;
+const SYNC_ROBUST_MAD_SCALE: f64 = 3.5 * 1.4826;
+const SYNC_ROBUST_MIN_THRESHOLD_NS: f64 = 150_000.0;
 
 struct SyncedAudioBridge {
     sample_rate_hz: u32,
@@ -1611,6 +1619,50 @@ impl SyncedAudioBridge {
         }
     }
 
+    fn fit_ols_subset(
+        points: &std::collections::VecDeque<(u64, u64)>,
+        indices: &[usize],
+        t0: u64,
+        y0: u64,
+        nominal: f64,
+    ) -> (f64, f64, f64) {
+        let m_f = indices.len() as f64;
+        let mut sum_x = 0.0_f64;
+        let mut sum_y = 0.0_f64;
+        for &idx in indices {
+            let (ti, yi) = points[idx];
+            sum_x += (ti.saturating_sub(t0)) as f64;
+            sum_y += (yi.saturating_sub(y0)) as f64;
+        }
+        let mx = sum_x / m_f;
+        let my = sum_y / m_f;
+        let mut sxx = 0.0_f64;
+        let mut sxy = 0.0_f64;
+        for &idx in indices {
+            let (ti, yi) = points[idx];
+            let dx = (ti.saturating_sub(t0)) as f64 - mx;
+            let dy = (yi.saturating_sub(y0)) as f64 - my;
+            sxx += dx * dx;
+            sxy += dx * dy;
+        }
+        let slope = if sxx > 0.0 && sxx.is_finite() {
+            let est = sxy / sxx;
+            if est.is_finite() && (est / nominal - 1.0).abs() <= 0.01 {
+                est
+            } else {
+                nominal
+            }
+        } else {
+            nominal
+        };
+        (mx, my, slope)
+    }
+
+    #[inline]
+    fn is_warmed_up(&self) -> bool {
+        self.clock_points.len() >= SYNC_AUDIO_WARMUP_ANCHORS
+    }
+
     fn observe_anchor(&mut self, raw_ns: u64, hw_sample_pos: u64) {
         if raw_ns == 0 || hw_sample_pos == 0 {
             return;
@@ -1627,53 +1679,84 @@ impl SyncedAudioBridge {
         self.has_anchor = true;
 
         let n = self.clock_points.len();
+        let nominal = f64::from(self.sample_rate_hz) / 1_000_000_000.0;
         if n < 4 {
             self.ref_raw_ns = raw_ns;
             self.ref_sample = hw_sample_pos as f64;
-            self.slope_samples_per_ns = f64::from(self.sample_rate_hz) / 1_000_000_000.0;
+            self.slope_samples_per_ns = nominal;
             return;
         }
 
         let (t0, y0) = self.clock_points[0];
-        let mut sum_x = 0.0_f64;
-        let mut sum_y = 0.0_f64;
-        for &(ti, yi) in &self.clock_points {
-            sum_x += (ti.saturating_sub(t0)) as f64;
-            sum_y += (yi.saturating_sub(y0)) as f64;
+        let mut all_indices = [0_usize; SYNC_CLOCK_WINDOW];
+        for (i, slot) in all_indices[..n].iter_mut().enumerate() {
+            *slot = i;
         }
-        let n_f = n as f64;
-        let mx = sum_x / n_f;
-        let my = sum_y / n_f;
-        let mut sxx = 0.0_f64;
-        let mut sxy = 0.0_f64;
-        for &(ti, yi) in &self.clock_points {
-            let dx = (ti.saturating_sub(t0)) as f64 - mx;
-            let dy = (yi.saturating_sub(y0)) as f64 - my;
-            sxx += dx * dx;
-            sxy += dx * dy;
+        let (mx1, my1, slope1) =
+            Self::fit_ols_subset(&self.clock_points, &all_indices[..n], t0, y0, nominal);
+
+        let mut ranked = [(0_usize, 0.0_f64); SYNC_CLOCK_WINDOW];
+        for (i, slot) in ranked[..n].iter_mut().enumerate() {
+            let (ti, yi) = self.clock_points[i];
+            let pred_s = my1 + slope1 * ((ti.saturating_sub(t0)) as f64 - mx1);
+            let err_s = ((yi.saturating_sub(y0)) as f64 - pred_s).abs();
+            *slot = (i, err_s / slope1);
         }
-        let nominal = f64::from(self.sample_rate_hz) / 1_000_000_000.0;
-        let slope = if sxx > 0.0 {
-            let est = sxy / sxx;
-            if (est / nominal - 1.0).abs() <= 0.01 {
-                est
-            } else {
-                nominal
+
+        if n < SYNC_ROBUST_MIN_POINTS {
+            let mut worst_ns = 0_u64;
+            for &(_, res_ns) in &ranked[..n] {
+                worst_ns = worst_ns.max(res_ns as u64);
             }
+            self.max_residual_ns = self.max_residual_ns.max(worst_ns);
+            self.ref_raw_ns = t0.saturating_add(mx1.round() as u64);
+            self.ref_sample = y0 as f64 + my1;
+            self.slope_samples_per_ns = slope1;
+            return;
+        }
+
+        // Pass 2: MAD-filtered robust OLS rejecting isolated USB scheduling spikes while
+        // keeping at least 60% of window points so sustained clock instability stays visible.
+        ranked[..n].sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        let mad_ns = if n % 2 == 1 {
+            ranked[n / 2].1
         } else {
-            nominal
+            0.5 * (ranked[n / 2 - 1].1 + ranked[n / 2].1)
         };
+        let threshold_ns = (SYNC_ROBUST_MAD_SCALE * mad_ns).max(SYNC_ROBUST_MIN_THRESHOLD_NS);
+        let min_inliers = (n * 3).div_ceil(5).max(4);
+        let within_threshold = ranked[..n]
+            .iter()
+            .take_while(|&&(_, res_ns)| res_ns <= threshold_ns)
+            .count();
+        let inlier_count = within_threshold.max(min_inliers).min(n);
+
+        let mut inlier_indices = [0_usize; SYNC_CLOCK_WINDOW];
+        for (slot, &(idx, _)) in inlier_indices[..inlier_count]
+            .iter_mut()
+            .zip(&ranked[..inlier_count])
+        {
+            *slot = idx;
+        }
+        let (mx2, my2, slope2) = Self::fit_ols_subset(
+            &self.clock_points,
+            &inlier_indices[..inlier_count],
+            t0,
+            y0,
+            nominal,
+        );
         let mut worst_ns = 0_u64;
-        for &(ti, yi) in &self.clock_points {
-            let pred_s = y0 as f64 + my + slope * ((ti.saturating_sub(t0)) as f64 - mx);
-            let err_s = (yi as f64 - pred_s).abs();
-            let err_ns = (err_s / slope) as u64;
+        for &idx in &inlier_indices[..inlier_count] {
+            let (ti, yi) = self.clock_points[idx];
+            let pred_s = my2 + slope2 * ((ti.saturating_sub(t0)) as f64 - mx2);
+            let err_s = ((yi.saturating_sub(y0)) as f64 - pred_s).abs();
+            let err_ns = (err_s / slope2) as u64;
             worst_ns = worst_ns.max(err_ns);
         }
         self.max_residual_ns = self.max_residual_ns.max(worst_ns);
-        self.ref_raw_ns = t0 + mx.round() as u64;
-        self.ref_sample = y0 as f64 + my;
-        self.slope_samples_per_ns = slope;
+        self.ref_raw_ns = t0.saturating_add(mx2.round() as u64);
+        self.ref_sample = y0 as f64 + my2;
+        self.slope_samples_per_ns = slope2;
     }
 
     fn map_raw_ns_to_sample(&self, raw_ns: u64) -> Option<u64> {
@@ -1810,6 +1893,29 @@ impl Drop for DoneSignal {
     }
 }
 
+fn ingest_synced_period(
+    state: &Mutex<SyncedAudioBridge>,
+    changed: &Condvar,
+    pcm_bytes: &[u8],
+    frames: u64,
+    anchor: (u64, u64),
+    ready_sent: &mut bool,
+    ready_tx: &mpsc::SyncSender<Result<(), AudioError>>,
+) -> Result<(), AudioError> {
+    let mut guard = state
+        .lock()
+        .map_err(|_| AudioError::new("native_audio_poisoned", "synced audio mutex poisoned"))?;
+    guard.push_pcm_bytes(pcm_bytes, frames);
+    guard.observe_anchor(anchor.1, anchor.0);
+    let warmed_up = guard.is_warmed_up();
+    changed.notify_all();
+    if !*ready_sent && warmed_up {
+        *ready_sent = true;
+        let _ = ready_tx.send(Ok(()));
+    }
+    Ok(())
+}
+
 /// Live ALSA capture maintaining a continuous rolling PCM sample ring +
 /// `CLOCK_MONOTONIC_RAW` OLS clock bridge for zero-boundary-gap video/audio pairing.
 pub struct SyncedAudioCapture {
@@ -1861,6 +1967,7 @@ impl SyncedAudioCapture {
             START_TIMEOUT,
             START_TIMEOUT_JOIN_WAIT,
             move |stop, state, changed, ready_tx| {
+                let _ = sys_clock::try_enable_realtime_priority(15);
                 let mut pcm = match Pcm::open_with_period(&config, SYNC_AUDIO_PERIOD_FRAMES) {
                     Ok(pcm) => pcm,
                     Err(error) => {
@@ -1888,19 +1995,15 @@ impl SyncedAudioCapture {
                                 read_samples = read_samples.saturating_add(frames);
                                 let byte_len = frames as usize * bytes_per_frame;
                                 let anchor = pcm.clock_anchor(read_samples)?;
-                                let mut guard = state.lock().map_err(|_| {
-                                    AudioError::new(
-                                        "native_audio_poisoned",
-                                        "synced audio mutex poisoned",
-                                    )
-                                })?;
-                                guard.push_pcm_bytes(&period_buf[..byte_len], frames);
-                                guard.observe_anchor(anchor.1, anchor.0);
-                                changed.notify_all();
-                                if !ready_sent {
-                                    ready_sent = true;
-                                    let _ = ready_tx.send(Ok(()));
-                                }
+                                ingest_synced_period(
+                                    &state,
+                                    &changed,
+                                    &period_buf[..byte_len],
+                                    frames,
+                                    anchor,
+                                    &mut ready_sent,
+                                    &ready_tx,
+                                )?;
                             }
                             ReadOutcome::Frames(_) | ReadOutcome::Again => {
                                 if stop.load(Ordering::Acquire) {
@@ -2047,7 +2150,7 @@ impl SyncedAudioCapture {
                 finish_bounded_cleanup(handle, done_rx);
                 Err(AudioError::new(
                     "audio_start_timeout",
-                    "timed out waiting for first ALSA DMA clock anchor",
+                    "timed out waiting for ALSA DMA warmup clock anchors",
                 ))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -2143,6 +2246,13 @@ impl SyncedAudioCapture {
             guard.set_error(error);
             guard.stopped = true;
             self.changed.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_observe_anchor(&self, raw_ns: u64, hw_sample_pos: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.observe_anchor(raw_ns, hw_sample_pos);
         }
     }
 
@@ -2329,5 +2439,195 @@ mod synced_bridge_tests {
         let err = capture.check_health().unwrap_err();
         assert_eq!(err.code, "alsa_read_failed");
         assert_eq!(err.message, "device disconnected");
+    }
+
+    #[test]
+    fn synced_audio_warmup_gates_ready_until_four_valid_anchors_and_preroll_pcm() {
+        assert_eq!(SYNC_AUDIO_PERIOD_FRAMES, 240);
+        assert_eq!(SYNC_AUDIO_WARMUP_ANCHORS, 4);
+        assert_eq!(SYNC_CLOCK_WINDOW, 200);
+
+        // 1. Feed 3 valid anchors + invalid/duplicate anchors -> must NOT signal ready until the 4th!
+        let (step_tx, step_rx) = mpsc::channel::<(u64, u64)>();
+        let capture = Arc::new(SyncedAudioCapture::new("hw:0,0", 48_000, 2).unwrap());
+        let cap_for_starter = Arc::clone(&capture);
+        let (started_tx, started_rx) = mpsc::channel();
+        let starter = thread::spawn(move || {
+            let res = cap_for_starter.start_with_worker(
+                Duration::from_secs(2),
+                Duration::from_millis(50),
+                move |stop, state, changed, ready_tx| {
+                    let pcm = vec![0x11_u8; SYNC_AUDIO_PERIOD_FRAMES as usize * 4];
+                    let mut ready_sent = false;
+                    let mut read_samples = 0_u64;
+                    while !stop.load(Ordering::Acquire) {
+                        match step_rx.recv_timeout(Duration::from_millis(5)) {
+                            Ok((hw_sample, raw_ns)) => {
+                                read_samples =
+                                    read_samples.saturating_add(SYNC_AUDIO_PERIOD_FRAMES);
+                                ingest_synced_period(
+                                    &state,
+                                    &changed,
+                                    &pcm,
+                                    SYNC_AUDIO_PERIOD_FRAMES,
+                                    (hw_sample, raw_ns),
+                                    &mut ready_sent,
+                                    &ready_tx,
+                                )?;
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    if !ready_sent {
+                        let _ = ready_tx.send(Err(AudioError::new(
+                            "audio_empty",
+                            "synced audio stopped before ready",
+                        )));
+                    }
+                    Ok(SyncedAudioSummary {
+                        device: "hw:0,0".to_owned(),
+                        sample_rate_hz: 48_000,
+                        channels: 2,
+                        sample_count: read_samples,
+                        period_frames: SYNC_AUDIO_PERIOD_FRAMES,
+                        buffer_frames: 48_000,
+                        started_monotonic_ns: 0,
+                        stopped_monotonic_ns: 0,
+                        max_residual_ns: 0,
+                        effective_rate_hz: 48_000.0,
+                    })
+                },
+            );
+            let _ = started_tx.send(res);
+        });
+
+        let base_ns = 10_000_000_000_u64;
+        // Invalid zero anchor + first 3 valid anchors must keep start() waiting.
+        step_tx.send((240, 0)).unwrap();
+        step_tx.send((240, base_ns + 5_000_000)).unwrap();
+        step_tx.send((240, base_ns + 5_000_000)).unwrap(); // duplicate ignored
+        step_tx.send((480, base_ns + 10_000_000)).unwrap();
+        step_tx.send((720, base_ns + 15_000_000)).unwrap();
+        assert!(
+            started_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "start() must wait for SYNC_AUDIO_WARMUP_ANCHORS=4 valid anchors"
+        );
+
+        // 4th valid anchor unlocks start() immediately with 4-point OLS + >=960 pre-roll frames.
+        step_tx.send((960, base_ns + 20_000_000)).unwrap();
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        starter.join().unwrap();
+
+        {
+            let guard = capture.state.lock().unwrap();
+            assert_eq!(guard.clock_points.len(), SYNC_AUDIO_WARMUP_ANCHORS);
+            assert!(guard.total_samples >= SYNC_AUDIO_PERIOD_FRAMES * 4);
+        }
+        // Frame 0 arriving right after warmup maps cleanly inside pre-rolled PCM without s0=0 clamping!
+        let s_frame0 = capture
+            .map_raw_ns_to_sample(base_ns + 15_000_000)
+            .expect("warmed-up bridge maps Frame 0");
+        assert_eq!(s_frame0, 720);
+        capture.stop().unwrap();
+
+        // 2. Stopping before 4 warmup anchors fails start() cleanly without hanging.
+        let incomplete = SyncedAudioCapture::new("hw:0,0", 48_000, 2).unwrap();
+        let err = incomplete
+            .start_with_worker(
+                Duration::from_millis(200),
+                Duration::from_millis(50),
+                move |stop, state, changed, ready_tx| {
+                    let pcm = vec![0_u8; SYNC_AUDIO_PERIOD_FRAMES as usize * 4];
+                    let mut ready_sent = false;
+                    for step in 1..=2_u64 {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        ingest_synced_period(
+                            &state,
+                            &changed,
+                            &pcm,
+                            SYNC_AUDIO_PERIOD_FRAMES,
+                            (step * 240, base_ns + step * 5_000_000),
+                            &mut ready_sent,
+                            &ready_tx,
+                        )?;
+                    }
+                    if !ready_sent {
+                        let _ = ready_tx.send(Err(AudioError::new(
+                            "audio_empty",
+                            "synced audio stopped before ready",
+                        )));
+                    }
+                    Err(AudioError::new(
+                        "audio_empty",
+                        "synced audio stopped before ready",
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "audio_empty");
+    }
+
+    #[test]
+    fn synced_audio_bridge_mad_robust_ols_rejects_isolated_spikes_and_detects_sustained_jitter() {
+        // 1. Isolated +3 ms USB scheduling spikes in a 200-anchor window must neither bias slope/mapping
+        //    nor explode max_residual_ns.
+        let mut bridge = SyncedAudioBridge::new(48_000, 2);
+        let base_ns = 50_000_000_000_u64;
+        let true_rate = 48_004.8_f64; // +100 ppm real crystal
+        for step in 1..=200_u64 {
+            let hw_sample = step * SYNC_AUDIO_PERIOD_FRAMES;
+            let ideal_ns = base_ns + ((hw_sample as f64 / true_rate) * 1e9).round() as u64;
+            // Inject isolated scheduling spikes at steps 40, 110, 180 (+2.5 ms .. +3.5 ms).
+            let raw_ns = match step {
+                40 => ideal_ns + 2_500_000,
+                110 => ideal_ns + 3_500_000,
+                180 => ideal_ns + 3_000_000,
+                _ => ideal_ns,
+            };
+            bridge.observe_anchor(raw_ns, hw_sample);
+        }
+        assert_eq!(bridge.clock_points.len(), SYNC_CLOCK_WINDOW);
+        assert!(
+            (bridge.effective_rate_hz() - true_rate).abs() < 1.0,
+            "isolated spikes biased rate: {}",
+            bridge.effective_rate_hz()
+        );
+        assert!(
+            bridge.max_residual_ns < 50_000,
+            "isolated spikes exploded max_residual_ns: {} ns",
+            bridge.max_residual_ns
+        );
+        let probe_sample = 200 * SYNC_AUDIO_PERIOD_FRAMES;
+        let probe_ns = base_ns + ((probe_sample as f64 / true_rate) * 1e9).round() as u64;
+        let mapped = bridge.map_raw_ns_to_sample(probe_ns).unwrap();
+        assert!(
+            (mapped as i64 - probe_sample as i64).abs() <= 1,
+            "isolated spikes biased mapping: mapped={mapped}, expected={probe_sample}"
+        );
+
+        // 2. Genuine sustained instability across the whole window (>=50% points jittered by ±1.5 ms)
+        //    MUST still be detected via max_residual_ns because >=60% inliers are retained.
+        let mut unstable = SyncedAudioBridge::new(48_000, 2);
+        for step in 1..=40_u64 {
+            let hw_sample = step * SYNC_AUDIO_PERIOD_FRAMES;
+            let ideal_ns = base_ns + (hw_sample * 1_000_000_000) / 48_000;
+            let jittered_ns = if step % 2 == 0 {
+                ideal_ns + 1_500_000
+            } else {
+                ideal_ns.saturating_sub(1_500_000)
+            };
+            unstable.observe_anchor(jittered_ns, hw_sample);
+        }
+        assert!(
+            unstable.max_residual_ns >= 1_000_000,
+            "sustained instability must still report large max_residual_ns, got {} ns",
+            unstable.max_residual_ns
+        );
     }
 }

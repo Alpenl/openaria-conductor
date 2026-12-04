@@ -1,6 +1,6 @@
 [project]
 name = "miro-ego-host"
-version = "0.3.2"
+version = "0.3.3"
 description = "Miro-Ego 0.3.0 host-PC utilities (factory recovery, exFAT card exporter, Spectacular calibration check) and repository verification scripts"
 readme = "README.md"
 requires-python = ">=3.11"

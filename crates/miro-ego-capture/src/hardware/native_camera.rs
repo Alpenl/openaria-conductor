@@ -475,6 +475,7 @@ impl Stream {
         let worker = thread::Builder::new()
             .name("native-camera".to_owned())
             .spawn(move || {
+                let _ = miro_ego_core::sys::clock::try_enable_realtime_priority(12);
                 let mut resources = match worker_slot
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())

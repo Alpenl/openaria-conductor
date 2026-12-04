@@ -145,6 +145,8 @@ fn make_lab_device_config(data_dir: &Path, state_dir: &Path) -> DeviceConfig {
             frame_decimation: 2,
             exposure_time_absolute: Some(ExposureSetting::default()),
             calibration_file: None,
+            camera_audio_offset_ns: 0,
+            camera_imu_offset_ns: 0,
         },
         storage: StorageConfig {
             mountpoint: data_dir.to_path_buf(),
