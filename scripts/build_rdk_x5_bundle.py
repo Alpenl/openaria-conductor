@@ -307,8 +307,6 @@ def compile_miro_ego_binary(
     env = dict(os.environ)
     env["MIRO_EGO_GIT_COMMIT"] = commit
     env.pop("MIRO_EGO_RELEASE_SIGNING_SEED_HEX", None)
-    env.setdefault("CARGO_PROFILE_RELEASE_STRIP", "symbols")
-    env.setdefault("CARGO_PROFILE_RELEASE_LTO", "thin")
     if public_key_hex:
         env["MIRO_EGO_RELEASE_PUBLIC_KEY_HEX"] = public_key_hex
 
@@ -474,11 +472,11 @@ def _write_deterministic_archive(bundle_dir: Path, archive_path: Path) -> None:
             with (
                 tmp_path.open("wb") as raw,
                 gzip.GzipFile(fileobj=raw, mode="wb", mtime=0, filename="") as gz,
-                tarfile.open(fileobj=gz, mode="w") as tar,
+                tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tar,
             ):
                 _populate(tar)
         else:
-            with tarfile.open(tmp_path, "w") as tar:
+            with tarfile.open(tmp_path, "w", format=tarfile.USTAR_FORMAT) as tar:
                 _populate(tar)
         os.replace(tmp_path, archive_path)
     except BaseException:

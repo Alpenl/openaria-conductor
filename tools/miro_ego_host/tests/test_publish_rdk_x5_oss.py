@@ -493,6 +493,7 @@ class TestPublishRdkX5Oss(unittest.TestCase):
 
         uploaded_keys: list[str] = []
         head_etag = ["etag-v2-raced"]
+        lock_store: dict[str, bytes] = {}
 
         class NoSuchKey(Exception):
             status = 404
@@ -512,12 +513,24 @@ class TestPublishRdkX5Oss(unittest.TestCase):
             def __init__(self, *_a: object, **_kw: object) -> None:
                 pass
 
-            def get_object(self, _key: str) -> FakeObj:
+            def get_object(self, key: str) -> FakeObj:
+                if key.endswith(".publish.lock"):
+                    if key not in lock_store:
+                        raise NoSuchKey(key)
+                    return FakeObj(lock_store[key], "lock-etag")
                 prior = json.dumps({"version": "0.2.16"}).encode("utf-8")
                 return FakeObj(prior, "etag-v1")
 
             def head_object(self, _key: str) -> FakeObj:
                 return FakeObj(b"", head_etag[0])
+
+            def put_object(self, key: str, data: bytes, headers: dict[str, str]) -> None:
+                if headers.get("x-oss-forbid-overwrite") == "true" and key in lock_store:
+                    raise ObjectAlreadyExists(key)
+                lock_store[key] = data
+
+            def delete_object(self, key: str) -> None:
+                lock_store.pop(key, None)
 
             def put_object_from_file(self, key: str, _local: str, headers: dict[str, str]) -> None:
                 uploaded_keys.append(key)
@@ -545,7 +558,7 @@ class TestPublishRdkX5Oss(unittest.TestCase):
             any(k.endswith("latest.json") or k.endswith("install.sh") for k in uploaded_keys)
         )
 
-        # When ETag matches, latest.json is uploaded BEFORE install.sh!
+        # When ETag matches, latest.json is uploaded BEFORE install.sh and lock is released!
         uploaded_keys.clear()
         head_etag[0] = "etag-v1"
         with (
@@ -555,6 +568,309 @@ class TestPublishRdkX5Oss(unittest.TestCase):
         ):
             pub.publish_to_oss(prepared, self.config, aliyun_profile=None)
         self.assertEqual(uploaded_keys[-2:], ["rdk-x5/latest.json", "rdk-x5/install.sh"])
+        self.assertEqual(lock_store, {})
+
+    def test_publish_to_oss_initial_latest_409_retry_and_lock_contention(self) -> None:
+        # R2-REL-10: initial latest.json bootstrap 409 on retry succeeds via readback verification,
+        # while active .publish.lock blocks concurrent publishes and stale lock is reclaimed.
+        bundle_dir, pub_key = self._build_sample_bundle(
+            mock_encoder=False, signing_seed_hex="67" * 32, name="bundle-r2-rel-10"
+        )
+        out = self.tmp / "oss-r2-rel-10"
+        prepared = pub.prepare(bundle_dir, out, self.config, public_key_hex=pub_key)
+
+        class NoSuchKey(Exception):
+            status = 404
+
+        class ObjectAlreadyExists(Exception):
+            status = 409
+
+        class RequestError(Exception):
+            status = 0
+
+        class FakeObj:
+            def __init__(self, body: bytes, etag: str = "e1") -> None:
+                self._body = body
+                self.etag = etag
+
+            def read(self, n: int = -1) -> bytes:
+                return self._body if n < 0 else self._body[:n]
+
+        lock_store: dict[str, bytes] = {}
+        uploaded: list[str] = []
+        latest_attempts = [0]
+
+        class BootstrapBucket:
+            def __init__(self, *_a: object, **_kw: object) -> None:
+                pass
+
+            def get_object(self, key: str) -> FakeObj:
+                if key.endswith(".publish.lock"):
+                    if key not in lock_store:
+                        raise NoSuchKey(key)
+                    return FakeObj(lock_store[key])
+                raise NoSuchKey(key)
+
+            def put_object(self, key: str, data: bytes, headers: dict[str, str]) -> None:
+                if headers.get("x-oss-forbid-overwrite") == "true" and key in lock_store:
+                    raise ObjectAlreadyExists(key)
+                lock_store[key] = data
+
+            def delete_object(self, key: str) -> None:
+                lock_store.pop(key, None)
+
+            def put_object_from_file(self, key: str, _local: str, headers: dict[str, str]) -> None:
+                if key.endswith("/latest.json"):
+                    latest_attempts[0] += 1
+                    self.assert_forbid = headers.get("x-oss-forbid-overwrite")
+                    if latest_attempts[0] == 1:
+                        raise RequestError("simulated timeout after server commit")
+                    if latest_attempts[0] == 2:
+                        raise ObjectAlreadyExists("FileAlreadyExists on retry")
+                uploaded.append(key)
+
+        fake_oss2 = types.ModuleType("oss2")
+        fake_oss2.exceptions = types.SimpleNamespace(
+            NoSuchKey=NoSuchKey, ObjectAlreadyExists=ObjectAlreadyExists
+        )
+        fake_oss2.ProviderAuthV4 = lambda p: p  # type: ignore[attr-defined]
+        fake_oss2.Bucket = BootstrapBucket  # type: ignore[attr-defined]
+        fake_creds = types.ModuleType("oss2.credentials")
+        fake_creds.EnvironmentVariableCredentialsProvider = lambda: "env"  # type: ignore[attr-defined]
+        fake_creds.StaticCredentialsProvider = lambda *a: a  # type: ignore[attr-defined]
+
+        # 1. Retry after timed-out attempt 0 hits 409 -> verifies readback & uploads install.sh.
+        with (
+            patch.dict(sys.modules, {"oss2": fake_oss2, "oss2.credentials": fake_creds}),
+            patch.dict(os.environ, {"OSS_ACCESS_KEY_ID": "id", "OSS_ACCESS_KEY_SECRET": "sec"}),
+            patch.object(pub, "verify_anonymous_download") as verify_mock,
+            patch.object(pub.time, "sleep"),
+        ):
+            pub.publish_to_oss(prepared, self.config, aliyun_profile=None)
+        self.assertEqual(latest_attempts[0], 2)
+        self.assertTrue(any(k.endswith("/install.sh") for k in uploaded))
+        self.assertEqual(verify_mock.call_count, 4)
+        self.assertEqual(lock_store, {})
+
+        # 2. Active lock held by another publisher blocks immediately before any upload!
+        uploaded.clear()
+        lock_store["rdk-x5/.publish.lock"] = json.dumps(
+            {"lock_id": "other", "acquired_at": 10**10, "expires_at": 10**12}
+        ).encode("utf-8")
+        with (
+            patch.dict(sys.modules, {"oss2": fake_oss2, "oss2.credentials": fake_creds}),
+            patch.dict(os.environ, {"OSS_ACCESS_KEY_ID": "id", "OSS_ACCESS_KEY_SECRET": "sec"}),
+            patch.object(pub, "verify_anonymous_download"),
+            self.assertRaisesRegex(RuntimeError, "publish lock is active"),
+        ):
+            pub.publish_to_oss(prepared, self.config, aliyun_profile=None)
+        self.assertEqual(uploaded, [])
+
+        # 3. Expired stale lock is reclaimed atomically and publish succeeds!
+        latest_attempts[0] = 0
+        lock_store["rdk-x5/.publish.lock"] = json.dumps(
+            {"lock_id": "stale", "acquired_at": 1, "expires_at": 2}
+        ).encode("utf-8")
+        with (
+            patch.dict(sys.modules, {"oss2": fake_oss2, "oss2.credentials": fake_creds}),
+            patch.dict(os.environ, {"OSS_ACCESS_KEY_ID": "id", "OSS_ACCESS_KEY_SECRET": "sec"}),
+            patch.object(pub, "verify_anonymous_download"),
+            patch.object(pub.time, "sleep"),
+        ):
+            pub.publish_to_oss(prepared, self.config, aliyun_profile=None)
+        self.assertTrue(any(k.endswith("/install.sh") for k in uploaded))
+        self.assertEqual(lock_store, {})
+
+    @unittest.skipUnless(os.name == "posix" and Path("/bin/sh").exists(), "POSIX /bin/sh required")
+    def test_install_sh_r2_cache_dir_ustar_pax_origin_and_dash_signal_traps(self) -> None:
+        # Regression tests for R2-REL-03, R2-REL-06, and R2-REL-09.
+        import signal
+        import time as _time
+
+        prod_seed = "88" * 32
+        bundle_dir, pub_key = self._build_sample_bundle(
+            mock_encoder=False, signing_seed_hex=prod_seed, name="bundle-r2-inst"
+        )
+        out = self.tmp / "oss-r2-inst"
+        prepared = pub.prepare(bundle_dir, out, self.config, public_key_hex=pub_key)
+        install_sh = out / "install.sh"
+        manifest_url = self.config["public_base_url"].rstrip("/") + "/latest.json"
+        bundle_url = prepared["manifest"]["bundle"]["url"]
+        valid_manifest_bytes = (out / "latest.json").read_bytes()
+        valid_archive_bytes = (out / "bundle.tar.gz").read_bytes()
+
+        # R2-REL-06: Produced bundle.tar.gz must use pure USTAR_FORMAT (no PAX/GNU headers).
+        with gzip.open(out / "bundle.tar.gz", "rb") as gz:
+            first_hdr = gz.read(512)
+            self.assertEqual(first_hdr[257:263], b"ustar\x00")
+            self.assertNotIn(first_hdr[156:157], (b"x", b"g", b"L", b"K"))
+
+        def run_install(
+            routes: dict[str, tuple[int, dict[str, str], bytes]],
+            extra_args: list[str],
+            *,
+            url_arg: str = manifest_url,
+            script_path: Path = install_sh,
+        ) -> subprocess.CompletedProcess[str]:
+            bin_dir = self.tmp / f"r2-bin-{hashlib.sha256(os.urandom(8)).hexdigest()[:8]}"
+            bin_dir.mkdir()
+            _install_mock_curl(bin_dir, routes)
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+            return subprocess.run(
+                ["/bin/sh", str(script_path), *extra_args, url_arg],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # R2-REL-03(1): Symlink --cache-dir must be rejected.
+        real_dir = self.tmp / "real-cache"
+        real_dir.mkdir(mode=0o700)
+        sym_cache = self.tmp / "sym-cache"
+        sym_cache.symlink_to(real_dir)
+        proc_sym = run_install({}, ["--download-only", "--cache-dir", str(sym_cache)])
+        self.assertNotEqual(proc_sym.returncode, 0)
+        self.assertIn("symlink", proc_sym.stderr.lower())
+
+        # R2-REL-03(2): World-writable --cache-dir (e.g. /tmp or 0777) must be rejected.
+        ww_cache = self.tmp / "world-writable-cache"
+        ww_cache.mkdir()
+        ww_cache.chmod(0o777)
+        proc_ww = run_install({}, ["--download-only", "--cache-dir", str(ww_cache)])
+        self.assertNotEqual(proc_ww.returncode, 0)
+        self.assertIn("unsafe permissions", proc_ww.stderr.lower())
+
+        # R2-REL-03(3): Pre-planted .verified-bundle-dir symlink in --cache-dir is NEVER followed!
+        safe_cache = self.tmp / "safe-cache-r2"
+        safe_cache.mkdir(mode=0o700)
+        victim = self.tmp / "victim-file"
+        victim.write_text("untouched", encoding="utf-8")
+        (safe_cache / ".verified-bundle-dir").symlink_to(victim)
+        proc_safe = run_install(
+            {
+                manifest_url: (200, {}, valid_manifest_bytes),
+                bundle_url: (200, {}, valid_archive_bytes),
+            },
+            ["--download-only", "--cache-dir", str(safe_cache)],
+        )
+        self.assertEqual(proc_safe.returncode, 0, proc_safe.stderr)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "untouched")
+
+        # R2-REL-06(1): Malicious .tar.gz with 50 MiB PAX 'x' header rejected pre-signature!
+        def _make_raw_ustar_header(name: bytes, size: int, typeflag: bytes) -> bytes:
+            hdr = bytearray(512)
+            hdr[0 : len(name)] = name
+            hdr[100:108] = b"0000644\x00"
+            hdr[108:116] = b"0000000\x00"
+            hdr[116:124] = b"0000000\x00"
+            hdr[124:136] = f"{size:011o}\x00".encode("ascii")
+            hdr[136:148] = b"00000000000\x00"
+            hdr[148:156] = b"        "
+            hdr[156:157] = typeflag
+            hdr[257:263] = b"ustar\x00"
+            hdr[263:265] = b"00"
+            chksum = sum(hdr)
+            hdr[148:156] = f"{chksum:06o}\x00 ".encode("ascii")
+            return bytes(hdr)
+
+        pax_x_tar = gzip.compress(
+            _make_raw_ustar_header(b"PaxHeader", 50 * 1024 * 1024, b"x") + b"\x00" * 1024,
+            mtime=0,
+        )
+        pax_manifest = dict(prepared["manifest"])
+        pax_manifest["bundle"] = {
+            "url": bundle_url,
+            "bytes": len(pax_x_tar),
+            "sha256": hashlib.sha256(pax_x_tar).hexdigest(),
+        }
+        proc_pax_x = run_install(
+            {
+                manifest_url: (200, {}, json.dumps(pax_manifest).encode("utf-8")),
+                bundle_url: (200, {}, pax_x_tar),
+            },
+            ["--download-only"],
+        )
+        self.assertNotEqual(proc_pax_x.returncode, 0)
+        self.assertIn("PAX/GNU", proc_pax_x.stderr)
+
+        # R2-REL-06(2): 5000 stacked PAX 'g' headers rejected immediately (zero RecursionError!).
+        stacked_g = gzip.compress(
+            _make_raw_ustar_header(b"pax_global_header", 0, b"g") * 5000 + b"\x00" * 1024,
+            mtime=0,
+        )
+        g_manifest = dict(prepared["manifest"])
+        g_manifest["bundle"] = {
+            "url": bundle_url,
+            "bytes": len(stacked_g),
+            "sha256": hashlib.sha256(stacked_g).hexdigest(),
+        }
+        proc_pax_g = run_install(
+            {
+                manifest_url: (200, {}, json.dumps(g_manifest).encode("utf-8")),
+                bundle_url: (200, {}, stacked_g),
+            },
+            ["--download-only"],
+        )
+        self.assertNotEqual(proc_pax_g.returncode, 0)
+        self.assertIn("PAX/GNU", proc_pax_g.stderr)
+        self.assertNotIn("RecursionError", proc_pax_g.stderr)
+
+        # R2-REL-09(1): Same-origin :443 redirect succeeds; userinfo@ rejected!
+        import urllib.parse
+
+        parsed_b = urllib.parse.urlparse(bundle_url)
+        redir_443_url = f"https://{parsed_b.hostname}:443{parsed_b.path}"
+        proc_443 = run_install(
+            {
+                manifest_url: (200, {}, valid_manifest_bytes),
+                bundle_url: (302, {"Location": redir_443_url}, b""),
+                redir_443_url: (200, {}, valid_archive_bytes),
+            },
+            ["--download-only"],
+        )
+        self.assertEqual(proc_443.returncode, 0, proc_443.stderr)
+
+        userinfo_url = manifest_url.replace("https://", "https://attacker:pw@", 1)
+        proc_ui = run_install({}, ["--download-only"], url_arg=userinfo_url)
+        self.assertNotEqual(proc_ui.returncode, 0)
+        self.assertIn("userinfo", proc_ui.stderr.lower())
+
+        # R2-REL-09(2): /bin/sh (dash) SIGTERM trap actually exits 143 & cleans STAGE_DIR!
+        install_text = install_sh.read_text(encoding="utf-8")
+        self.assertIn("trap 'exit 143' TERM", install_text)
+        self.assertIn("trap 'exit 130' INT", install_text)
+        self.assertIn("trap 'exit 129' HUP", install_text)
+        marker_file = self.tmp / "continued-after-term"
+        ready_file = self.tmp / "trap-ready"
+        probe_sh = self.tmp / "dash-trap-probe.sh"
+        probe_sh.write_text(
+            f"""#!/bin/sh
+set -eu
+STAGE_DIR="$(mktemp -d)"
+printf '%s\\n' "$STAGE_DIR" > {str(ready_file)!r}
+trap 'rm -rf "$STAGE_DIR"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+sleep 10 &
+wait $!
+echo "CONTINUED" > {str(marker_file)!r}
+""",
+            encoding="utf-8",
+        )
+        proc_sig = subprocess.Popen(["/bin/sh", str(probe_sh)])
+        for _ in range(50):
+            if ready_file.is_file() and ready_file.read_text(encoding="utf-8").strip():
+                break
+            _time.sleep(0.05)
+        stage_created = Path(ready_file.read_text(encoding="utf-8").strip())
+        self.assertTrue(stage_created.is_dir())
+        proc_sig.send_signal(signal.SIGTERM)
+        rc = proc_sig.wait(timeout=5)
+        self.assertEqual(rc, 143)
+        self.assertFalse(marker_file.exists())
+        self.assertFalse(stage_created.exists())
 
     def test_build_bundle_deterministic_targz_and_refuses_cli_signing_seed_argv(self) -> None:
         # REL-19: .tar.gz archives built by build_rdk_x5_bundle must be byte-for-byte identical.
@@ -602,7 +918,7 @@ class TestPublishRdkX5Oss(unittest.TestCase):
             )
 
     def test_ci_workflows_and_release_profile_hardening_invariants(self) -> None:
-        # Verify REL-04, REL-05, REL-11, REL-20, REL-23 invariants in workflows and Cargo.toml.
+        # Verify R2-REL-01, R2-REL-02, R2-REL-14, R2-REL-15, and Round-1 workflow invariants.
         ci_raw = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         bundle_raw = (ROOT / ".github" / "workflows" / "rdk-x5-bundle.yml").read_text(
             encoding="utf-8"
@@ -610,7 +926,7 @@ class TestPublishRdkX5Oss(unittest.TestCase):
         ci_doc = yaml.safe_load(ci_raw)
         bundle_doc = yaml.safe_load(bundle_raw)
 
-        # REL-05: Workflow permissions are read-only; contents:write ONLY on publish-github-release.
+        # Workflow permissions are read-only; contents:write ONLY on publish-github-release.
         self.assertEqual(ci_doc["permissions"], {"contents": "read"})
         self.assertEqual(bundle_doc["permissions"], {"contents": "read"})
         for job_name, job_cfg in bundle_doc["jobs"].items():
@@ -620,35 +936,86 @@ class TestPublishRdkX5Oss(unittest.TestCase):
             else:
                 self.assertNotEqual(perms, {"contents": "write"})
 
-        # REL-04: Never pass --signing-seed-hex on argv; build-smoke never receives prod secrets.
+        # Never pass --signing-seed-hex on argv; non-release jobs never receive prod secrets.
         self.assertNotIn("--signing-seed-hex", bundle_raw)
-        smoke_yaml = json.dumps(bundle_doc["jobs"]["build-smoke"])
-        self.assertNotIn("secrets.MIRO_EGO_RELEASE_SIGNING_SEED_HEX", smoke_yaml)
-        self.assertNotIn("secrets.OSS_ACCESS_KEY_ID", smoke_yaml)
+        for non_release_job in ("prepare", "verify", "build-encoder-aarch64", "build-smoke"):
+            job_json = json.dumps(bundle_doc["jobs"][non_release_job])
+            self.assertNotIn("secrets.MIRO_EGO_RELEASE_SIGNING_SEED_HEX", job_json)
+            self.assertNotIn("secrets.OSS_ACCESS_KEY_ID", job_json)
+            self.assertNotIn("secrets.OSS_ACCESS_KEY_SECRET", job_json)
+            self.assertNotIn("secrets.HOBOT_SDK_SYSROOT_URL", job_json)
+            self.assertNotIn("secrets.HOBOT_SDK_SYSROOT_SHA256", job_json)
 
-        # REL-05: Sysroot curl enforces HTTPS + timeouts; oss2 pre-installed before credentials.
+        # R2-REL-01 & R2-REL-02: Production release is split into zero-cache build-release-unsigned
+        # and zero-cache compiler-free sign-and-publish-release, both under environment: release.
+        self.assertNotIn("release", bundle_doc["jobs"])
+        build_rel = bundle_doc["jobs"]["build-release-unsigned"]
+        sign_pub = bundle_doc["jobs"]["sign-and-publish-release"]
+        self.assertEqual(build_rel["environment"], "release")
+        self.assertEqual(sign_pub["environment"], "release")
+        self.assertEqual(sign_pub["concurrency"]["group"], "miro-ego-oss-publish")
+
+        # R2-REL-01: Neither production job restores ANY cache (actions/cache, rust/uv cache).
+        for prod_name, prod_job in (
+            ("build-release-unsigned", build_rel),
+            ("sign-and-publish-release", sign_pub),
+        ):
+            prod_dump = json.dumps(prod_job)
+            self.assertNotIn("actions/cache@", prod_dump, prod_name)
+            self.assertNotIn("Swatinem/rust-cache@", prod_dump, prod_name)
+            self.assertNotIn('"enable-cache": true', prod_dump, prod_name)
+            self.assertIn("--require-hashes --no-deps --no-cache", prod_dump, prod_name)
+
+        # build-release-unsigned never receives signing seed or OSS keys, and compiles real encoder.
+        build_rel_dump = json.dumps(build_rel)
+        self.assertNotIn("MIRO_EGO_RELEASE_SIGNING_SEED_HEX", build_rel_dump)
+        self.assertNotIn("OSS_ACCESS_KEY_", build_rel_dump)
+        self.assertIn("HOBOT_SDK_SYSROOT_URL", build_rel_dump)
+        self.assertIn("HOBOT_SDK_SYSROOT_SHA256", build_rel_dump)
         self.assertIn(
             "--proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180",
-            bundle_raw,
+            build_rel_dump,
         )
-        release_steps = bundle_doc["jobs"]["release"]["steps"]
-        publish_step = next(s for s in release_steps if "--publish" in s.get("run", ""))
+        self.assertNotIn("CARGO_PROFILE_RELEASE_LTO", build_rel_dump)
+
+        # sign-and-publish-release has NO compilers (cargo/zig/rustup/uv sync) and checks digests.
+        sign_pub_dump = json.dumps(sign_pub)
+        self.assertNotIn("cargo ", sign_pub_dump)
+        self.assertNotIn("rustup ", sign_pub_dump)
+        self.assertNotIn("zig ", sign_pub_dump)
+        self.assertNotIn("uv sync", sign_pub_dump)
+        self.assertIn("sha256sum --check --strict", sign_pub_dump)
+        self.assertIn("MIRO_EGO_RELEASE_SIGNING_SEED_HEX", sign_pub_dump)
+        for oss_secret in (
+            "OSS_ACCESS_KEY_ID",
+            "OSS_ACCESS_KEY_SECRET",
+            "OSS_ENDPOINT",
+            "OSS_BUCKET",
+            "OSS_PUBLIC_BASE_URL",
+        ):
+            self.assertIn(oss_secret, sign_pub_dump)
+
+        # Single-pass OSS prepare + validate + publish (no duplicate dist-oss-dryrun; R2-REL-15).
+        self.assertNotIn("dist-oss-dryrun", bundle_raw)
+        publish_step = next(s for s in sign_pub["steps"] if "--publish" in s.get("run", ""))
         self.assertNotIn("uv run", publish_step["run"])
         self.assertIn("/tmp/miro-ego-oss-venv/bin/python", publish_step["run"])
+        self.assertIn("--require-shellcheck", publish_step["run"])
 
-        # REL-11: Concurrency group serializes OSS publish; sh -n runs before --publish;
-        # workflow_dispatch with publish_oss=false does NOT set publish_release=true.
-        self.assertEqual(
-            bundle_doc["jobs"]["release"]["concurrency"]["group"], "miro-ego-oss-publish"
-        )
-        self.assertEqual(bundle_doc["jobs"]["release"]["environment"], "release")
-        dryrun_idx = next(
-            i
-            for i, s in enumerate(release_steps)
-            if "sh -n dist-oss-dryrun/install.sh" in s.get("run", "")
-        )
-        pub_idx = next(i for i, s in enumerate(release_steps) if "--publish" in s.get("run", ""))
-        self.assertLess(dryrun_idx, pub_idx)
+        # R2-REL-02: build-encoder-aarch64 is non-release mock-only and skips uv.lock cache.
+        enc_job = bundle_doc["jobs"]["build-encoder-aarch64"]
+        self.assertIn("publish_release != 'true'", enc_job["if"])
+        self.assertNotIn('"enable-cache": true', json.dumps(enc_job))
+
+        # R2-REL-15: Parallel CI jobs, parallel release build vs verify, pinned rust-toolchain.toml.
+        self.assertGreaterEqual(len(ci_doc["jobs"]), 4)
+        self.assertEqual(build_rel["needs"], "prepare")
+        self.assertEqual(sign_pub["needs"], ["prepare", "verify", "build-release-unsigned"])
+        self.assertNotIn("rustup toolchain install stable", ci_raw)
+        self.assertNotIn("rustup toolchain install stable", bundle_raw)
+        toolchain_doc = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))
+        self.assertRegex(toolchain_doc["toolchain"]["channel"], r"^\d+\.\d+\.\d+\Z")
+
         prepare_run = next(
             s["run"]
             for s in bundle_doc["jobs"]["prepare"]["steps"]
@@ -662,12 +1029,10 @@ class TestPublishRdkX5Oss(unittest.TestCase):
             prepare_run,
         )
 
-        # REL-05 & REL-20: immutable 40-char Action SHA pinning, hashed pip lockfiles & CI caches.
+        # Immutable 40-char Action SHA pinning & hashed pip lockfiles.
         self.assertIn("enable-cache: true", ci_raw)
         self.assertRegex(ci_raw, r"Swatinem/rust-cache@[0-9a-f]{40}")
-        self.assertIn("enable-cache: true", bundle_raw)
         self.assertRegex(bundle_raw, r"Swatinem/rust-cache@[0-9a-f]{40}")
-        self.assertIn("/tmp/miro-ego-cross", bundle_raw)
         self.assertIn("command -v shellcheck", ci_raw)
         self.assertIn("--require-hashes --no-deps", bundle_raw)
         self.assertIn("requirements-cross.txt", bundle_raw)
@@ -680,10 +1045,16 @@ class TestPublishRdkX5Oss(unittest.TestCase):
                     f"{wf_name} action not pinned to 40-char SHA: {match.group(1)}",
                 )
 
-        # REL-23: Cargo.toml sets strip="symbols" + lto="thin"; C cross-compile strips & GCs.
+        # R2-REL-14: Cargo.toml release profile tuned for size + crypto -O3; C binary strips & GCs.
         cargo_doc = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
-        self.assertEqual(cargo_doc["profile"]["release"]["strip"], "symbols")
-        self.assertEqual(cargo_doc["profile"]["release"]["lto"], "thin")
+        rel_prof = cargo_doc["profile"]["release"]
+        self.assertEqual(rel_prof["opt-level"], "s")
+        self.assertEqual(rel_prof["lto"], "fat")
+        self.assertEqual(rel_prof["codegen-units"], 1)
+        self.assertEqual(rel_prof["panic"], "abort")
+        self.assertEqual(rel_prof["strip"], "symbols")
+        self.assertEqual(rel_prof["package"]["ring"]["opt-level"], 3)
+        self.assertEqual(rel_prof["package"]["sha2"]["opt-level"], 3)
         self.assertIn("-ffunction-sections -fdata-sections", bundle_raw)
         self.assertIn("-Wl,--gc-sections -Wl,-s", bundle_raw)
 

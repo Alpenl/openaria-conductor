@@ -122,8 +122,7 @@ def _verify_bundle_signature(
 
 
 HOOK = """#!/bin/bash -e
-# Miro-Ego offline factory recovery; the vendor hobot-rc mounts this CONFIG partition.
-mount -o remount,umask=0077 /boot/config 2>/dev/null || true
+# Miro-Ego offline recovery; firstboot --register evacuates profile.bin off FAT32 before SSH.
 /usr/bin/python3 -B /boot/config/miro-ego/firstboot.py --register
 exit 0
 """
@@ -346,6 +345,104 @@ def _parse_sha256sums(raw_text: str) -> dict[str, str]:
     return sums_map
 
 
+_FORBIDDEN_TAR_TYPES = frozenset(
+    {
+        tarfile.XHDTYPE,
+        tarfile.XGLTYPE,
+        tarfile.GNUTYPE_LONGNAME,
+        tarfile.GNUTYPE_LONGLINK,
+        tarfile.GNUTYPE_SPARSE,
+    }
+)
+_ALLOWED_TAR_TYPES = frozenset({b"0", b"\x00", b"5"})
+
+
+class _StrictUstarTarInfo(tarfile.TarInfo):
+    """Reject PAX and GNU extended headers before ``tarfile`` can buffer or recurse."""
+
+    @classmethod
+    def frombuf(cls, buf: bytes | bytearray, encoding: str, errors: str) -> tarfile.TarInfo:
+        obj = super().frombuf(buf, encoding, errors)
+        if obj.type in _FORBIDDEN_TAR_TYPES:
+            raise RuntimeError("PAX/GNU extended tar headers are forbidden in firmware bundle")
+        return obj
+
+
+def _parse_ustar_octal(field: bytes, label: str) -> int:
+    if not field or (field[0] & 0x80):
+        raise RuntimeError(f"Non-USTAR binary numeric field in tar header ({label})")
+    trimmed = field.split(b"\x00", 1)[0].strip()
+    if not trimmed:
+        return 0
+    if any(b < ord("0") or b > ord("7") for b in trimmed):
+        raise tarfile.ReadError(f"Malformed octal field in tar header ({label})")
+    return int(trimmed, 8)
+
+
+def _read_exact_stream(stream: Any, count: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = count
+    while remaining > 0:
+        piece = stream.read(min(65536, remaining))
+        if not piece:
+            break
+        chunks.append(piece)
+        remaining -= len(piece)
+    return b"".join(chunks)
+
+
+def prevalidate_ustar_stream(
+    stream: Any,
+    *,
+    max_members: int = MAX_BUNDLE_MEMBERS,
+    max_total_bytes: int = MAX_BUNDLE_TOTAL_BYTES,
+) -> None:
+    """Validate pure 512-byte USTAR headers with strict caps before calling ``tarfile.open()``."""
+    stream.seek(0)
+    member_count = 0
+    total_bytes = 0
+    saw_header = False
+    while True:
+        hdr = _read_exact_stream(stream, 512)
+        if not hdr:
+            if not saw_header:
+                raise tarfile.ReadError("Empty tar archive")
+            break
+        if len(hdr) != 512:
+            raise tarfile.ReadError("Truncated USTAR tar header")
+        if hdr == b"\x00" * 512:
+            break
+        expected_sum = _parse_ustar_octal(hdr[148:156], "chksum")
+        actual_sum = sum(hdr[:148]) + (8 * 32) + sum(hdr[156:])
+        if actual_sum != expected_sum:
+            raise tarfile.ReadError("Invalid USTAR tar header checksum")
+        saw_header = True
+        typeflag = hdr[156:157]
+        if typeflag in _FORBIDDEN_TAR_TYPES:
+            raise RuntimeError("PAX/GNU extended tar headers are forbidden in firmware bundle")
+        if typeflag not in _ALLOWED_TAR_TYPES:
+            raise RuntimeError("Unsafe bundle member type (symlink/link/special)")
+        magic = hdr[257:263]
+        if magic != b"ustar\x00" and any(hdr[345:500]):
+            raise RuntimeError("Non-USTAR header prefix bytes are forbidden in firmware bundle")
+        member_size = _parse_ustar_octal(hdr[124:136], "size")
+        member_count += 1
+        if member_count > max_members:
+            raise RuntimeError("Oversized firmware bundle")
+        if member_size < 0 or member_size > max_total_bytes:
+            raise RuntimeError("Oversized firmware bundle")
+        total_bytes += member_size
+        if total_bytes > max_total_bytes:
+            raise RuntimeError("Oversized firmware bundle")
+        padded = ((member_size + 511) // 512) * 512
+        if padded > 0:
+            cur_pos = stream.tell()
+            end_pos = stream.seek(0, os.SEEK_END)
+            if cur_pos + padded > end_pos:
+                raise tarfile.ReadError("Truncated USTAR tar member payload")
+            stream.seek(cur_pos + padded)
+
+
 def require_native_bundle(
     bundle: str | Path,
     *,
@@ -365,174 +462,196 @@ def require_native_bundle(
         trusted_public_key_hex,
         allow_dev_signing_key=allow_dev_signing_key,
     )
-    with tarfile.open(bundle, mode="r:") as archive:
-        by_path: dict[str, tarfile.TarInfo] = {}
-        member_count = 0
-        total_bytes = 0
-        for member in archive:
-            member_count += 1
-            if member.size < 0:
-                raise RuntimeError("Invalid negative member size in firmware bundle")
-            total_bytes += member.size
-            if member_count > MAX_BUNDLE_MEMBERS or total_bytes > MAX_BUNDLE_TOTAL_BYTES:
-                raise RuntimeError("Oversized firmware bundle")
-            rel = _normalize_tar_path(member.name)
-            if rel is None:
-                if not member.isdir():
-                    raise RuntimeError("Unsafe archive root member")
-                continue
-            if not (member.isfile() or member.isdir()):
-                raise RuntimeError(f"Unsafe bundle member type: {member.name!r}")
-            key = rel.as_posix()
-            if key in by_path:
-                raise RuntimeError(f"Duplicate bundle member: {key!r}")
-            filename = rel.name
-            lower_key = key.lower()
+    bundle_path = Path(bundle)
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    fd = os.open(bundle_path, open_flags)
+    with os.fdopen(fd, "rb") as raw_stream:
+        prevalidate_ustar_stream(
+            raw_stream,
+            max_members=MAX_BUNDLE_MEMBERS,
+            max_total_bytes=MAX_BUNDLE_TOTAL_BYTES,
+        )
+        raw_stream.seek(0)
+        with tarfile.open(fileobj=raw_stream, mode="r:", tarinfo=_StrictUstarTarInfo) as archive:
+            by_path: dict[str, tarfile.TarInfo] = {}
+            member_count = 0
+            total_bytes = 0
+            for member in archive:
+                member_count += 1
+                if member.size < 0:
+                    raise RuntimeError("Invalid negative member size in firmware bundle")
+                total_bytes += member.size
+                if member_count > MAX_BUNDLE_MEMBERS or total_bytes > MAX_BUNDLE_TOTAL_BYTES:
+                    raise RuntimeError("Oversized firmware bundle")
+                rel = _normalize_tar_path(member.name)
+                if rel is None:
+                    if not member.isdir():
+                        raise RuntimeError("Unsafe archive root member")
+                    continue
+                if not (member.isfile() or member.isdir()):
+                    raise RuntimeError(f"Unsafe bundle member type: {member.name!r}")
+                key = rel.as_posix()
+                if key in by_path:
+                    raise RuntimeError(f"Duplicate bundle member: {key!r}")
+                filename = rel.name
+                lower_key = key.lower()
+                if (
+                    filename.endswith(".whl")
+                    or (filename.startswith("cpython-") and filename.endswith(".tar.gz"))
+                    or lower_key.startswith("runtime/")
+                    or "/site-packages/" in lower_key
+                    or lower_key.endswith("/python3")
+                ):
+                    raise RuntimeError(
+                        "Legacy Python runtime/wheel bundles are unsupported; "
+                        "supply a native Miro-Ego bundle"
+                    )
+                by_path[key] = member
+
+            for binary_rel in REQUIRED_NATIVE_BINARIES:
+                bin_member = by_path.get(binary_rel)
+                if (
+                    bin_member is None
+                    or not bin_member.isfile()
+                    or not 64 <= bin_member.size <= MAX_BINARY_BYTES
+                ):
+                    raise RuntimeError(f"Missing native AArch64 {binary_rel} executable in bundle")
+                extracted_bin = archive.extractfile(bin_member)
+                if extracted_bin is None:
+                    raise RuntimeError(f"Unable to read {binary_rel} from bundle")
+                with extracted_bin as src:
+                    validate_aarch64_elf(src.read(64), name=binary_rel)
+
+            bundle_meta = by_path.get("bundle.json")
             if (
-                filename.endswith(".whl")
-                or (filename.startswith("cpython-") and filename.endswith(".tar.gz"))
-                or lower_key.startswith("runtime/")
-                or "/site-packages/" in lower_key
-                or lower_key.endswith("/python3")
+                bundle_meta is None
+                or not bundle_meta.isfile()
+                or bundle_meta.size == 0
+                or bundle_meta.size > MAX_BUNDLE_MANIFEST_BYTES
+            ):
+                raise RuntimeError("Missing or invalid bundle.json in native bundle")
+            extracted_meta = archive.extractfile(bundle_meta)
+            if extracted_meta is None:
+                raise RuntimeError("Unable to read bundle.json")
+            with extracted_meta as src:
+                manifest_bytes = src.read(MAX_BUNDLE_MANIFEST_BYTES + 1)
+            if len(manifest_bytes) != bundle_meta.size:
+                raise RuntimeError("Short read on bundle.json")
+
+            sig_member = by_path.get("bundle.json.sig")
+            if (
+                sig_member is None
+                or not sig_member.isfile()
+                or sig_member.size == 0
+                or sig_member.size > MAX_BUNDLE_SIG_BYTES
+            ):
+                raise RuntimeError("Missing or invalid bundle.json.sig signature in native bundle")
+            extracted_sig = archive.extractfile(sig_member)
+            if extracted_sig is None:
+                raise RuntimeError("Unable to read bundle.json.sig")
+            with extracted_sig as src:
+                sig_bytes = src.read(MAX_BUNDLE_SIG_BYTES + 1)
+            if len(sig_bytes) != sig_member.size:
+                raise RuntimeError("Short read on bundle.json.sig")
+            _verify_bundle_signature(manifest_bytes, sig_bytes, trusted_pubkey_bytes)
+
+            try:
+                metadata = json.loads(manifest_bytes)
+            except ValueError as exc:
+                raise RuntimeError("bundle.json is not valid JSON") from exc
+            declared_entries = _validate_bundle_manifest(metadata, by_path)
+
+            sums = by_path.get("SHA256SUMS")
+            if (
+                sums is None
+                or not sums.isfile()
+                or sums.size == 0
+                or sums.size > MAX_SHA256SUMS_BYTES
+            ):
+                raise RuntimeError("Missing SHA256SUMS manifest in native bundle")
+            extracted_sums = archive.extractfile(sums)
+            if extracted_sums is None:
+                raise RuntimeError("Unable to read SHA256SUMS")
+            with extracted_sums as src:
+                sums_bytes = src.read(MAX_SHA256SUMS_BYTES + 1)
+            if len(sums_bytes) != sums.size:
+                raise RuntimeError("Short read on SHA256SUMS")
+            try:
+                sums_map = _parse_sha256sums(sums_bytes.decode("utf-8"))
+            except UnicodeDecodeError as exc:
+                raise RuntimeError("SHA256SUMS is not valid UTF-8") from exc
+
+            expected_sums = {rel: digest for rel, (_sz, digest) in declared_entries.items()}
+            expected_sums["bundle.json"] = hashlib.sha256(manifest_bytes).hexdigest()
+            if sums_map != expected_sums:
+                raise RuntimeError("SHA256SUMS does not match signed bundle.json manifest")
+
+            regular_files = {key for key, m in by_path.items() if m.isfile()}
+            allowed_files = set(declared_entries) | {"bundle.json", "bundle.json.sig", "SHA256SUMS"}
+            undeclared = sorted(regular_files - allowed_files)
+            if undeclared:
+                raise RuntimeError(
+                    f"Bundle archive contains undeclared file(s): {', '.join(undeclared)}"
+                )
+
+            for rel, (expected_size, expected_sha) in sorted(declared_entries.items()):
+                member = by_path[rel]
+                extracted = archive.extractfile(member)
+                if extracted is None:
+                    raise RuntimeError(f"Unable to read {rel} from bundle")
+                with extracted as src:
+                    actual_sha, actual_size = disks.sha256_stream(src, expected_size)
+                    extra = src.read(1)
+                if extra or actual_size != expected_size or actual_sha != expected_sha:
+                    raise RuntimeError(f"Digest or byte-length mismatch for bundle member {rel}")
+                if rel.startswith("bin/"):
+                    extracted_hdr = archive.extractfile(member)
+                    if extracted_hdr is None:
+                        raise RuntimeError(f"Unable to inspect ELF header of {rel}")
+                    with extracted_hdr as src:
+                        validate_aarch64_elf(src.read(64), name=rel)
+
+            helper_member = by_path.get("deploy/miro-ego/miro-ego-data-volume")
+            unit_member = by_path.get("deploy/miro-ego/miro-ego-data-volume.service")
+            if (
+                helper_member is None
+                or unit_member is None
+                or not helper_member.isfile()
+                or not unit_member.isfile()
+                or helper_member.size > MAX_DEPLOY_ASSET_BYTES
+                or unit_member.size > MAX_DEPLOY_ASSET_BYTES
+            ):
+                raise RuntimeError("Missing Miro-Ego exFAT data-volume deployment assets in bundle")
+
+            extracted_helper = archive.extractfile(helper_member)
+            extracted_unit = archive.extractfile(unit_member)
+            if extracted_helper is None or extracted_unit is None:
+                raise RuntimeError("Unable to read data-volume assets from bundle")
+            with extracted_helper as src:
+                helper = src.read()
+            with extracted_unit as src:
+                unit = src.read()
+            if (
+                b"MIRO_EGO_DATA_VOLUME_PARTUUID" not in helper
+                or b"MIRO_EGO_DATA_VOLUME_UUID" not in helper
+                or b"exfat" not in helper
             ):
                 raise RuntimeError(
-                    "Legacy Python runtime/wheel bundles are unsupported; "
-                    "supply a native Miro-Ego bundle"
+                    "Firmware bundle does not support MIRO-EGO exFAT recording volumes"
                 )
-            by_path[key] = member
-
-        for binary_rel in REQUIRED_NATIVE_BINARIES:
-            bin_member = by_path.get(binary_rel)
+            if b"losetup" in helper or b"data-volume.img" in helper:
+                raise RuntimeError("Firmware bundle contains unsupported loop-volume fallback")
             if (
-                bin_member is None
-                or not bin_member.isfile()
-                or not 64 <= bin_member.size <= MAX_BINARY_BYTES
+                b"EnvironmentFile=" not in unit
+                or b"/etc/default/miro-ego-data-volume" not in unit
+                or b"miro-ego-data-volume" not in unit
             ):
-                raise RuntimeError(f"Missing native AArch64 {binary_rel} executable in bundle")
-            extracted_bin = archive.extractfile(bin_member)
-            if extracted_bin is None:
-                raise RuntimeError(f"Unable to read {binary_rel} from bundle")
-            with extracted_bin as src:
-                validate_aarch64_elf(src.read(64), name=binary_rel)
-
-        bundle_meta = by_path.get("bundle.json")
-        if (
-            bundle_meta is None
-            or not bundle_meta.isfile()
-            or bundle_meta.size == 0
-            or bundle_meta.size > MAX_BUNDLE_MANIFEST_BYTES
-        ):
-            raise RuntimeError("Missing or invalid bundle.json in native bundle")
-        extracted_meta = archive.extractfile(bundle_meta)
-        if extracted_meta is None:
-            raise RuntimeError("Unable to read bundle.json")
-        with extracted_meta as src:
-            manifest_bytes = src.read(MAX_BUNDLE_MANIFEST_BYTES + 1)
-        if len(manifest_bytes) != bundle_meta.size:
-            raise RuntimeError("Short read on bundle.json")
-
-        sig_member = by_path.get("bundle.json.sig")
-        if (
-            sig_member is None
-            or not sig_member.isfile()
-            or sig_member.size == 0
-            or sig_member.size > MAX_BUNDLE_SIG_BYTES
-        ):
-            raise RuntimeError("Missing or invalid bundle.json.sig signature in native bundle")
-        extracted_sig = archive.extractfile(sig_member)
-        if extracted_sig is None:
-            raise RuntimeError("Unable to read bundle.json.sig")
-        with extracted_sig as src:
-            sig_bytes = src.read(MAX_BUNDLE_SIG_BYTES + 1)
-        if len(sig_bytes) != sig_member.size:
-            raise RuntimeError("Short read on bundle.json.sig")
-        _verify_bundle_signature(manifest_bytes, sig_bytes, trusted_pubkey_bytes)
-
-        try:
-            metadata = json.loads(manifest_bytes)
-        except ValueError as exc:
-            raise RuntimeError("bundle.json is not valid JSON") from exc
-        declared_entries = _validate_bundle_manifest(metadata, by_path)
-
-        sums = by_path.get("SHA256SUMS")
-        if sums is None or not sums.isfile() or sums.size == 0 or sums.size > MAX_SHA256SUMS_BYTES:
-            raise RuntimeError("Missing SHA256SUMS manifest in native bundle")
-        extracted_sums = archive.extractfile(sums)
-        if extracted_sums is None:
-            raise RuntimeError("Unable to read SHA256SUMS")
-        with extracted_sums as src:
-            sums_bytes = src.read(MAX_SHA256SUMS_BYTES + 1)
-        if len(sums_bytes) != sums.size:
-            raise RuntimeError("Short read on SHA256SUMS")
-        try:
-            sums_map = _parse_sha256sums(sums_bytes.decode("utf-8"))
-        except UnicodeDecodeError as exc:
-            raise RuntimeError("SHA256SUMS is not valid UTF-8") from exc
-
-        expected_sums = {rel: digest for rel, (_sz, digest) in declared_entries.items()}
-        expected_sums["bundle.json"] = hashlib.sha256(manifest_bytes).hexdigest()
-        if sums_map != expected_sums:
-            raise RuntimeError("SHA256SUMS does not match signed bundle.json manifest")
-
-        regular_files = {key for key, m in by_path.items() if m.isfile()}
-        allowed_files = set(declared_entries) | {"bundle.json", "bundle.json.sig", "SHA256SUMS"}
-        undeclared = sorted(regular_files - allowed_files)
-        if undeclared:
-            raise RuntimeError(
-                f"Bundle archive contains undeclared file(s): {', '.join(undeclared)}"
-            )
-
-        for rel, (expected_size, expected_sha) in sorted(declared_entries.items()):
-            member = by_path[rel]
-            extracted = archive.extractfile(member)
-            if extracted is None:
-                raise RuntimeError(f"Unable to read {rel} from bundle")
-            with extracted as src:
-                actual_sha, actual_size = disks.sha256_stream(src, expected_size)
-                extra = src.read(1)
-            if extra or actual_size != expected_size or actual_sha != expected_sha:
-                raise RuntimeError(f"Digest or byte-length mismatch for bundle member {rel}")
-            if rel.startswith("bin/"):
-                extracted_hdr = archive.extractfile(member)
-                if extracted_hdr is None:
-                    raise RuntimeError(f"Unable to inspect ELF header of {rel}")
-                with extracted_hdr as src:
-                    validate_aarch64_elf(src.read(64), name=rel)
-
-        helper_member = by_path.get("deploy/miro-ego/miro-ego-data-volume")
-        unit_member = by_path.get("deploy/miro-ego/miro-ego-data-volume.service")
-        if (
-            helper_member is None
-            or unit_member is None
-            or not helper_member.isfile()
-            or not unit_member.isfile()
-            or helper_member.size > MAX_DEPLOY_ASSET_BYTES
-            or unit_member.size > MAX_DEPLOY_ASSET_BYTES
-        ):
-            raise RuntimeError("Missing Miro-Ego exFAT data-volume deployment assets in bundle")
-
-        extracted_helper = archive.extractfile(helper_member)
-        extracted_unit = archive.extractfile(unit_member)
-        if extracted_helper is None or extracted_unit is None:
-            raise RuntimeError("Unable to read data-volume assets from bundle")
-        with extracted_helper as src:
-            helper = src.read()
-        with extracted_unit as src:
-            unit = src.read()
-        if (
-            b"MIRO_EGO_DATA_VOLUME_PARTUUID" not in helper
-            or b"MIRO_EGO_DATA_VOLUME_UUID" not in helper
-            or b"exfat" not in helper
-        ):
-            raise RuntimeError("Firmware bundle does not support MIRO-EGO exFAT recording volumes")
-        if b"losetup" in helper or b"data-volume.img" in helper:
-            raise RuntimeError("Firmware bundle contains unsupported loop-volume fallback")
-        if (
-            b"EnvironmentFile=" not in unit
-            or b"/etc/default/miro-ego-data-volume" not in unit
-            or b"miro-ego-data-volume" not in unit
-        ):
-            raise RuntimeError("Data-volume systemd unit does not configure exFAT environment")
+                raise RuntimeError("Data-volume systemd unit does not configure exFAT environment")
 
 
 def copy_budget(base: Path) -> int:
@@ -552,28 +671,44 @@ def copy_budget(base: Path) -> int:
     return required
 
 
-def copy_image(src: Any, dst: Any, *, hasher: Any | None = None) -> None:
+def copy_image(
+    src: Any,
+    dst: Any,
+    *,
+    hasher: Any | None = None,
+    extra_hasher: Any | None = None,
+    max_bytes: int | None = None,
+) -> int:
     """Preserve exact raw image bytes while skipping zero-only extents on POSIX."""
     total = 0
-    if os.name != "posix":
-        for block in iter(lambda: src.read(_COPY_BLOCK), b""):
-            if hasher is not None:
-                hasher.update(block)
-            dst.write(block)
-            total += len(block)
-        return
-    for block in iter(lambda: src.read(_COPY_BLOCK), b""):
+    remaining = max_bytes
+    while remaining is None or remaining > 0:
+        to_read = _COPY_BLOCK if remaining is None else min(_COPY_BLOCK, remaining)
+        block = src.read(to_read)
+        if not block:
+            break
         if hasher is not None:
             hasher.update(block)
-        is_zero = (
-            block == _ZERO_BLOCK if len(block) == _COPY_BLOCK else block == _ZERO_VIEW[: len(block)]
-        )
-        if is_zero:
-            dst.seek(len(block), os.SEEK_CUR)
-        else:
+        if extra_hasher is not None:
+            extra_hasher.update(block)
+        if os.name != "posix":
             dst.write(block)
+        else:
+            is_zero = (
+                block == _ZERO_BLOCK
+                if len(block) == _COPY_BLOCK
+                else block == _ZERO_VIEW[: len(block)]
+            )
+            if is_zero:
+                dst.seek(len(block), os.SEEK_CUR)
+            else:
+                dst.write(block)
         total += len(block)
-    dst.truncate(total)
+        if remaining is not None:
+            remaining -= len(block)
+    if os.name == "posix":
+        dst.truncate(dst.tell())
+    return total
 
 
 def _disks_module_path(source_dir: Path) -> Path:
@@ -630,7 +765,10 @@ def compose(
     )
     offset = boot_offset(base_path)
     with base_path.open("rb") as src:
-        mbr, layout = partition_layout.plan(src.read(512), card_bytes, system_gib)
+        orig_mbr = src.read(512)
+        mbr, layout = partition_layout.plan(orig_mbr, card_bytes, system_gib)
+    boot_start_lba, boot_sectors = struct.unpack_from("<II", orig_mbr, 454)
+    head_end = (boot_start_lba + boot_sectors) * 512
 
     tools = Path(tools_directory) if tools_directory is not None else output_path.parent / "tools"
     exfatprogs_deb = partition_layout.prepare_tools(
@@ -664,18 +802,18 @@ def compose(
     # Exclusive creation: never replace a prior image, block device, or symlink.
     fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
+        # 1. Copy only the MBR + FAT32 boot partition prefix (260 MiB) first, updating base_hasher.
         base_hasher = hashlib.sha256()
         with os.fdopen(fd, "wb") as dst, base_path.open("rb") as src:
-            copy_image(src, dst, hasher=base_hasher)
-            if base_hasher.hexdigest() != base_sha.lower():
-                raise RuntimeError("Input image or bundle digest mismatch")
+            copied_head = copy_image(src, dst, hasher=base_hasher, max_bytes=head_end)
+            if copied_head != head_end:
+                raise RuntimeError("Truncated base image boot partition")
             dst.flush()
-            os.fsync(dst.fileno())
 
+        # 2. Patch MBR (512 B) and FAT32 CONFIG partition inside the 260 MiB head prefix.
         with output_path.open("r+b") as dst:
             dst.write(mbr)
             dst.flush()
-            os.fsync(dst.fileno())
 
         source_dir = Path(__file__).resolve().parent
         disks_path = _disks_module_path(source_dir)
@@ -715,12 +853,28 @@ def compose(
             )
             fat.writetext("/hobot_config.sh", HOOK)
 
-        with output_path.open("r+b") as handle:
-            os.fsync(handle.fileno())
+        # 3. Hash the modified 260 MiB head once, then stream the untouched ~10 GiB ext4 tail
+        #    ONCE while simultaneously computing both base_hasher and output_hasher.
+        output_hasher = hashlib.sha256()
+        with output_path.open("r+b") as dst, base_path.open("rb") as src:
+            rem_head = head_end
+            while rem_head > 0:
+                chunk = dst.read(min(_COPY_BLOCK, rem_head))
+                if not chunk:
+                    raise RuntimeError("Truncated composed boot partition")
+                output_hasher.update(chunk)
+                rem_head -= len(chunk)
+            dst.seek(head_end)
+            src.seek(head_end)
+            copy_image(src, dst, hasher=base_hasher, extra_hasher=output_hasher)
+            if base_hasher.hexdigest() != base_sha.lower():
+                raise RuntimeError("Input image or bundle digest mismatch")
+            dst.flush()
+            os.fsync(dst.fileno())
 
         result = {
             "image": str(output_path.resolve()),
-            "sha256": disks.sha256_file(output_path),
+            "sha256": output_hasher.hexdigest(),
             "bytes": output_path.stat().st_size,
             "mode": "offline-firstboot",
             "storage": layout,

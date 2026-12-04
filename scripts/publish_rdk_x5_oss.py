@@ -22,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -563,7 +564,7 @@ def write_deterministic_targz(
     with (
         archive_path.open("wb") as raw,
         gzip.GzipFile(fileobj=raw, mode="wb", mtime=0, filename="") as gz,
-        tarfile.open(fileobj=gz, mode="w") as tar,
+        tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tar,
     ):
         for item in files:
             rel = item.relative_to(bundle_dir).as_posix()
@@ -646,28 +647,37 @@ for tool in curl python3; do
     fi
 done
 
+STAGE_DIR="$(mktemp -d)"
+chmod 0700 "$STAGE_DIR"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 if [ -n "$CACHE_DIR" ]; then
-    mkdir -p "$CACHE_DIR"
-    WORK="$CACHE_DIR"
-    CLEANUP=0
-else
-    WORK="$(mktemp -d)"
-    chmod 0700 "$WORK"
-    CLEANUP=1
-    trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+    if [ -L "$CACHE_DIR" ]; then
+        echo "Refusing symlink --cache-dir: $CACHE_DIR" >&2
+        exit 1
+    fi
+    if [ ! -e "$CACHE_DIR" ]; then
+        mkdir -p "$CACHE_DIR"
+        chmod 0700 "$CACHE_DIR"
+    fi
 fi
 
-BUNDLE_DIR_FILE="$WORK/.verified-bundle-dir"
-rm -f "$BUNDLE_DIR_FILE"
+BUNDLE_DIR_FILE="$STAGE_DIR/.verified-bundle-dir"
 
 python3 - "$MANIFEST_URL" "$PINNED_PUBLIC_KEY_HEX" \
-    "$WORK" "$DOWNLOAD_ONLY" "$BUNDLE_DIR_FILE" <<'PY'
+    "$STAGE_DIR" "$CACHE_DIR" "$DOWNLOAD_ONLY" "$BUNDLE_DIR_FILE" <<'PY'
+import gzip
 import hashlib
+import io
 import json
 import os
 import platform
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -679,6 +689,7 @@ from pathlib import Path, PurePosixPath
 BUNDLE_SIG_DOMAIN = b"miro-ego.rdk-x5-bundle-sig.v1\\n"
 MAX_MANIFEST_BYTES = 128 * 1024
 MAX_BUNDLE_BYTES = 512 * 1024 * 1024
+MAX_USTAR_STREAM_BYTES = MAX_BUNDLE_BYTES + 2 * 1024 * 1024
 MAX_BUNDLE_MEMBERS = 264
 MAX_BINARY_BYTES = 256 * 1024 * 1024
 MAX_SIG_BYTES = 256
@@ -691,6 +702,16 @@ SUMS_LINE_RE = re.compile(r"^([0-9a-f]{{64}})  (.+)\\Z")
 MANIFEST_KEYS = frozenset({{"schema", "platform", "version", "commit", "binaries", "assets"}})
 ENTRY_KEYS = frozenset({{"path", "bytes", "sha256", "executable"}})
 REQUIRED_BINS = ("bin/miro-ego", "bin/miro-ego-encoder")
+FORBIDDEN_TAR_TYPES = frozenset(
+    {{
+        tarfile.XHDTYPE,
+        tarfile.XGLTYPE,
+        tarfile.GNUTYPE_LONGNAME,
+        tarfile.GNUTYPE_LONGLINK,
+        tarfile.GNUTYPE_SPARSE,
+    }}
+)
+ALLOWED_TAR_TYPES = frozenset({{b"0", b"\\x00", b"5"}})
 
 
 def fail(msg, code=1):
@@ -790,12 +811,23 @@ def verify_ed25519(pub_hex, sig_hex, msg):
 def parse_https_origin(url, label):
     if not isinstance(url, str) or not url.startswith("https://"):
         fail(f"{{label}} must use https://")
-    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+    if "\\\\" in url or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
         fail(f"{{label}} contains invalid characters")
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme.lower() != "https" or not parsed.netloc:
         fail(f"{{label}} must be a valid https:// URL")
-    return parsed.netloc.lower()
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        fail(f"{{label}} must not contain userinfo")
+    host = parsed.hostname
+    if not host:
+        fail(f"{{label}} must include a valid hostname")
+    try:
+        port = parsed.port
+    except ValueError:
+        fail(f"{{label}} has an invalid port")
+    if port is not None and not (1 <= port <= 65535):
+        fail(f"{{label}} has an invalid port")
+    return (host.lower(), port or 443)
 
 
 def parse_http_headers(hdr_path):
@@ -899,8 +931,9 @@ def fetch_https_same_origin(url, expected_origin, dest_path, max_bytes, max_time
                 next_origin = parse_https_origin(next_url, "Redirect target")
                 if next_origin != expected_origin:
                     fail(
-                        f"Refusing cross-origin redirect from {{expected_origin}} "
-                        f"to {{next_origin}}"
+                        f"Refusing cross-origin redirect from "
+                        f"{{expected_origin[0]}}:{{expected_origin[1]}} "
+                        f"to {{next_origin[0]}}:{{next_origin[1]}}"
                     )
                 redirect_to = next_url
                 break
@@ -965,9 +998,192 @@ def read_bounded_member(tar, member, max_len, label):
     return data
 
 
+class _BoundedReader:
+    def __init__(self, stream, max_bytes):
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._read_bytes = 0
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            to_read = self._max_bytes - self._read_bytes + 1
+        else:
+            to_read = min(size, self._max_bytes - self._read_bytes + 1)
+        if to_read <= 0:
+            fail("Release archive decompressed stream exceeds 512 MiB cap")
+        chunk = self._stream.read(to_read)
+        self._read_bytes += len(chunk)
+        if self._read_bytes > self._max_bytes:
+            fail("Release archive decompressed stream exceeds 512 MiB cap")
+        return chunk
+
+
+class _StrictUstarTarInfo(tarfile.TarInfo):
+    @classmethod
+    def frombuf(cls, buf, encoding, errors):
+        obj = super().frombuf(buf, encoding, errors)
+        if obj.type in FORBIDDEN_TAR_TYPES:
+            fail("PAX/GNU extended tar headers are forbidden in release archive")
+        return obj
+
+
+def _parse_ustar_octal(field, label):
+    if not field or (field[0] & 0x80):
+        fail(f"Non-USTAR binary numeric field in tar header ({{label}})")
+    trimmed = field.split(b"\\x00", 1)[0].strip()
+    if not trimmed:
+        return 0
+    if any(b < ord("0") or b > ord("7") for b in trimmed):
+        fail(f"Malformed octal field in tar header ({{label}})")
+    return int(trimmed, 8)
+
+
+def _read_exact(stream, count):
+    chunks = []
+    remaining = count
+    while remaining > 0:
+        piece = stream.read(min(65536, remaining))
+        if not piece:
+            break
+        chunks.append(piece)
+        remaining -= len(piece)
+    return b"".join(chunks)
+
+
+def prevalidate_ustar_gzip_fd(archive_fd):
+    os.lseek(archive_fd, 0, os.SEEK_SET)
+    raw = io.FileIO(archive_fd, mode="rb", closefd=False)
+    try:
+        with gzip.GzipFile(fileobj=raw, mode="rb") as gz:
+            bounded = _BoundedReader(gz, MAX_USTAR_STREAM_BYTES)
+            member_count = 0
+            total_bytes = 0
+            while True:
+                hdr = _read_exact(bounded, 512)
+                if not hdr:
+                    break
+                if len(hdr) != 512:
+                    fail("Truncated tar header in release archive")
+                if hdr == b"\\x00" * 512:
+                    break
+                expected_sum = _parse_ustar_octal(hdr[148:156], "chksum")
+                actual_sum = sum(hdr[:148]) + (8 * 32) + sum(hdr[156:])
+                if actual_sum != expected_sum:
+                    fail("Invalid USTAR tar header checksum in release archive")
+                typeflag = hdr[156:157]
+                if typeflag in FORBIDDEN_TAR_TYPES:
+                    fail("PAX/GNU extended tar headers are forbidden in release archive")
+                if typeflag not in ALLOWED_TAR_TYPES:
+                    fail("Refusing non-regular archive member (symlink/link/special)")
+                magic = hdr[257:263]
+                if magic != b"ustar\\x00" and any(hdr[345:500]):
+                    fail("Non-USTAR header prefix bytes are forbidden in release archive")
+                member_size = _parse_ustar_octal(hdr[124:136], "size")
+                member_count += 1
+                if member_count > MAX_BUNDLE_MEMBERS:
+                    fail("Release archive exceeds maximum member count")
+                if member_size < 0 or member_size > MAX_BUNDLE_BYTES:
+                    fail("Release archive member size out of bounds")
+                total_bytes += member_size
+                if total_bytes > MAX_BUNDLE_BYTES:
+                    fail("Release archive decompressed size exceeds 512 MiB cap")
+                padded = ((member_size + 511) // 512) * 512
+                rem = padded
+                while rem > 0:
+                    skipped = bounded.read(min(65536, rem))
+                    if not skipped:
+                        fail("Truncated tar member payload in release archive")
+                    rem -= len(skipped)
+    except (OSError, EOFError, tarfile.TarError) as exc:
+        fail(f"Invalid gzip/USTAR release archive: {{exc}}")
+    finally:
+        raw.close()
+
+
+def _open_ustar_gzip_fd(archive_fd):
+    os.lseek(archive_fd, 0, os.SEEK_SET)
+    raw = io.FileIO(archive_fd, mode="rb", closefd=False)
+    gz = gzip.GzipFile(fileobj=raw, mode="rb")
+    bounded = _BoundedReader(gz, MAX_USTAR_STREAM_BYTES)
+    tar = tarfile.open(fileobj=bounded, mode="r|", tarinfo=_StrictUstarTarInfo)
+    return raw, gz, tar
+
+
+def _read_regular_nofollow(path, max_len, label):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_len:
+            fail(f"Unsafe or oversized staged file: {{label}}")
+        with os.fdopen(fd, "rb") as src:
+            fd = -1
+            data = src.read(max_len + 1)
+        if len(data) != st.st_size:
+            fail(f"Short read verifying staged file: {{label}}")
+        return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _validate_private_dir(path, label, *, require_0700):
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        dfd = os.open(path, flags)
+    except OSError as exc:
+        fail(f"Unsafe {{label}} directory {{path}}: {{exc}}")
+    try:
+        st = os.fstat(dfd)
+        if not stat.S_ISDIR(st.st_mode):
+            fail(f"{{label}} is not a directory: {{path}}")
+        if st.st_uid != os.geteuid():
+            fail(
+                f"{{label}} directory {{path}} must be owned by current user (uid={{os.geteuid()}})"
+            )
+        forbidden_bits = 0o077 if require_0700 else 0o022
+        if stat.S_IMODE(st.st_mode) & forbidden_bits:
+            fail(
+                f"{{label}} directory {{path}} has unsafe permissions "
+                f"{{oct(stat.S_IMODE(st.st_mode))}}"
+            )
+    finally:
+        os.close(dfd)
+
+
+def _write_file_exclusive_nofollow(path, data, mode=0o600):
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(path, flags, mode)
+    try:
+        with os.fdopen(fd, "wb") as dst:
+            fd = -1
+            dst.write(data)
+            dst.flush()
+            if hasattr(os, "fchmod"):
+                os.fchmod(dst.fileno(), mode)
+            os.fsync(dst.fileno())
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def verify_and_extract_archive(
-    archive_path, bundle_dir, expected_version, expected_commit, pinned_pub_hex, extract_files
+    archive_fd, bundle_dir, expected_version, expected_commit, pinned_pub_hex, extract_files
 ):
+    # Pre-validate pure USTAR headers with hard byte/count caps BEFORE tarfile.open().
+    prevalidate_ustar_gzip_fd(archive_fd)
+
     # Pass 1: stream-inspect archive headers and verify metadata, Ed25519 signature, and SHA256SUMS.
     regular_members = {{}}
     manifest_raw = None
@@ -976,8 +1192,9 @@ def verify_and_extract_archive(
     member_count = 0
     total_bytes = 0
 
-    with tarfile.open(archive_path, mode="r:gz") as tar:
-        for member in tar:
+    raw1, gz1, tar1 = _open_ustar_gzip_fd(archive_fd)
+    try:
+        for member in tar1:
             member_count += 1
             if member_count > MAX_BUNDLE_MEMBERS:
                 fail("Release archive exceeds maximum member count")
@@ -999,14 +1216,21 @@ def verify_and_extract_archive(
                 fail(f"Duplicate archive member: {{rel}}")
             regular_members[rel] = member.size
             if rel == "bundle.json":
-                manifest_raw = read_bounded_member(tar, member, MAX_MANIFEST_BYTES, rel)
+                manifest_raw = read_bounded_member(tar1, member, MAX_MANIFEST_BYTES, rel)
             elif rel == "bundle.json.sig":
-                sig_raw = read_bounded_member(tar, member, MAX_SIG_BYTES, rel)
+                sig_raw = read_bounded_member(tar1, member, MAX_SIG_BYTES, rel)
             elif rel == "SHA256SUMS":
-                sums_raw = read_bounded_member(tar, member, MAX_SUMS_BYTES, rel)
+                sums_raw = read_bounded_member(tar1, member, MAX_SUMS_BYTES, rel)
+    finally:
+        tar1.close()
+        gz1.close()
+        raw1.close()
 
     if manifest_raw is None or sig_raw is None or sums_raw is None:
         fail("Release archive missing bundle.json, bundle.json.sig, or SHA256SUMS")
+
+    sig_pass1_sha = hashlib.sha256(sig_raw).hexdigest()
+    sums_pass1_sha = hashlib.sha256(sums_raw).hexdigest()
 
     try:
         sig_text = sig_raw.decode("ascii").strip()
@@ -1094,22 +1318,21 @@ def verify_and_extract_archive(
 
     if extract_files:
         if bundle_dir.exists() or bundle_dir.is_symlink():
-            if bundle_dir.is_symlink():
-                fail("Refusing symlink bundle staging path")
-            shutil.rmtree(bundle_dir)
+            fail("Refusing pre-existing bundle staging path")
         bundle_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
 
-    # Pass 2: stream-verify every member's SHA-256 (and ELF64 for bin/*), extracting safely.
+    # Pass 2: re-stream SAME archive fd, re-verify every member AND bundle.json.sig + SHA256SUMS.
     verified_files = set()
     try:
-        with tarfile.open(archive_path, mode="r:gz") as tar:
-            for member in tar:
+        raw2, gz2, tar2 = _open_ustar_gzip_fd(archive_fd)
+        try:
+            for member in tar2:
                 if member.isdir():
                     continue
                 rel = normalize_tar_rel(member.name)
                 if rel is None or rel not in allowed:
                     fail(f"Unexpected archive entry during extraction: {{member.name!r}}")
-                extracted = tar.extractfile(member)
+                extracted = tar2.extractfile(member)
                 if extracted is None:
                     fail(f"Unable to read archive entry: {{rel}}")
                 expected_sz = regular_members[rel]
@@ -1157,6 +1380,10 @@ def verify_and_extract_archive(
                     else:
                         if rel == "bundle.json" and digest != expected_sums["bundle.json"]:
                             fail("bundle.json digest changed between passes")
+                        elif rel == "bundle.json.sig" and digest != sig_pass1_sha:
+                            fail("bundle.json.sig digest changed between passes")
+                        elif rel == "SHA256SUMS" and digest != sums_pass1_sha:
+                            fail("SHA256SUMS digest changed between passes")
                         mode = 0o644
                     if out_stream is not None:
                         out_stream.flush()
@@ -1168,23 +1395,90 @@ def verify_and_extract_archive(
                     elif out_fd is not None:
                         os.close(out_fd)
                 verified_files.add(rel)
+        finally:
+            tar2.close()
+            gz2.close()
+            raw2.close()
 
         if verified_files != allowed:
             fail("Archive extraction incomplete")
+
+        if extract_files:
+            # Re-verify extracted bundle.json.sig + SHA256SUMS on disk before returning.
+            disk_manifest = _read_regular_nofollow(
+                bundle_dir / "bundle.json", MAX_MANIFEST_BYTES, "bundle.json"
+            )
+            disk_sig = _read_regular_nofollow(
+                bundle_dir / "bundle.json.sig", MAX_SIG_BYTES, "bundle.json.sig"
+            )
+            disk_sums = _read_regular_nofollow(
+                bundle_dir / "SHA256SUMS", MAX_SUMS_BYTES, "SHA256SUMS"
+            )
+            if (
+                hashlib.sha256(disk_manifest).hexdigest() != expected_sums["bundle.json"]
+                or hashlib.sha256(disk_sig).hexdigest() != sig_pass1_sha
+                or hashlib.sha256(disk_sums).hexdigest() != sums_pass1_sha
+            ):
+                fail("Staged bundle metadata digest verification failed")
+            verify_ed25519(
+                pinned_pub_hex,
+                disk_sig.decode("ascii").strip(),
+                BUNDLE_SIG_DOMAIN + disk_manifest,
+            )
     except BaseException:
         if extract_files and bundle_dir.exists() and not bundle_dir.is_symlink():
             shutil.rmtree(bundle_dir, ignore_errors=True)
         raise
 
 
+def _atomic_copy_fd_to_dir(src_fd, dest_dir, filename):
+    tmp_name = f".{{filename}}.{{os.getpid()}}.{{time.time_ns()}}.part"
+    tmp_path = dest_dir / tmp_name
+    final_path = dest_dir / filename
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    os.lseek(src_fd, 0, os.SEEK_SET)
+    dfd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(dfd, "wb") as out:
+            dfd = -1
+            while True:
+                chunk = os.read(src_fd, 65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+            out.flush()
+            if hasattr(os, "fchmod"):
+                os.fchmod(out.fileno(), 0o644)
+            os.fsync(out.fileno())
+        os.replace(tmp_path, final_path)
+    except BaseException:
+        if dfd >= 0:
+            os.close(dfd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return final_path
+
+
 manifest_url = sys.argv[1]
 pinned_pub_hex = sys.argv[2]
-work_dir = Path(sys.argv[3])
-download_only = sys.argv[4] == "1"
-bundle_dir_file = Path(sys.argv[5])
+stage_dir = Path(sys.argv[3])
+cache_dir_raw = sys.argv[4]
+download_only = sys.argv[5] == "1"
+bundle_dir_file = Path(sys.argv[6])
+
+_validate_private_dir(stage_dir, "staging", require_0700=True)
+cache_dir = Path(cache_dir_raw) if cache_dir_raw else None
+if cache_dir is not None:
+    _validate_private_dir(cache_dir, "--cache-dir", require_0700=False)
 
 manifest_origin = parse_https_origin(manifest_url, "Manifest URL")
-manifest_file = work_dir / "latest.json"
+manifest_file = stage_dir / "latest.json"
 fetch_https_same_origin(manifest_url, manifest_origin, manifest_file, MAX_MANIFEST_BYTES, 30, 3)
 
 try:
@@ -1225,7 +1519,8 @@ if type(b_bytes) is not int or not (1 <= b_bytes <= MAX_BUNDLE_BYTES):
 if not isinstance(b_sha256, str) or not SHA256_RE.fullmatch(b_sha256):
     fail("Invalid bundle sha256 in manifest: " + repr(b_sha256))
 
-archive_file = work_dir / f"miro-ego-{{rel_version}}-{{rel_commit}}.tar.gz"
+archive_name = f"miro-ego-{{rel_version}}-{{rel_commit}}.tar.gz"
+archive_file = stage_dir / archive_name
 actual_bytes, actual_sha = fetch_https_same_origin(
     b_url, manifest_origin, archive_file, b_bytes, 600, 4
 )
@@ -1234,52 +1529,85 @@ if actual_bytes != b_bytes:
 if actual_sha != b_sha256:
     fail(f"Downloaded bundle SHA-256 mismatch: {{actual_sha}} != {{b_sha256}}")
 
-if download_only:
+open_rd_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+archive_fd = os.open(archive_file, open_rd_flags)
+try:
+    if download_only:
+        verify_and_extract_archive(
+            archive_fd,
+            stage_dir / f"bundle-{{rel_commit}}",
+            rel_version,
+            rel_commit,
+            pinned_pub_hex,
+            extract_files=False,
+        )
+        reported_archive = archive_file
+        if cache_dir is not None:
+            mfd = os.open(manifest_file, open_rd_flags)
+            try:
+                _atomic_copy_fd_to_dir(mfd, cache_dir, "latest.json")
+            finally:
+                os.close(mfd)
+            reported_archive = _atomic_copy_fd_to_dir(archive_fd, cache_dir, archive_name)
+        print(
+            json.dumps(
+                {{
+                    "verified": True,
+                    "version": rel_version,
+                    "commit": rel_commit,
+                    "archive": str(reported_archive),
+                }}
+            )
+        )
+        raise SystemExit(0)
+
+    if platform.machine() != "aarch64":
+        fail(
+            "Refusing to install aarch64 RDK X5 bundle on host architecture "
+            f"{{platform.machine()}}",
+            code=2,
+        )
+
+    bundle_dir = stage_dir / f"bundle-{{rel_commit}}"
     verify_and_extract_archive(
-        archive_file,
-        work_dir / f"bundle-{{rel_commit}}",
+        archive_fd,
+        bundle_dir,
         rel_version,
         rel_commit,
         pinned_pub_hex,
-        extract_files=False,
+        extract_files=True,
     )
-    print(
-        json.dumps(
-            {{
-                "verified": True,
-                "version": rel_version,
-                "commit": rel_commit,
-                "archive": str(archive_file),
-            }}
-        )
-    )
-    raise SystemExit(0)
+    if cache_dir is not None:
+        mfd = os.open(manifest_file, open_rd_flags)
+        try:
+            _atomic_copy_fd_to_dir(mfd, cache_dir, "latest.json")
+        finally:
+            os.close(mfd)
+        _atomic_copy_fd_to_dir(archive_fd, cache_dir, archive_name)
+finally:
+    os.close(archive_fd)
 
-if platform.machine() != "aarch64":
-    fail(
-        f"Refusing to install aarch64 RDK X5 bundle on host architecture {{platform.machine()}}",
-        code=2,
-    )
-
-bundle_dir = work_dir / f"bundle-{{rel_commit}}"
-verify_and_extract_archive(
-    archive_file,
-    bundle_dir,
-    rel_version,
-    rel_commit,
-    pinned_pub_hex,
-    extract_files=True,
-)
-bundle_dir_file.write_text(str(bundle_dir) + "\\n", encoding="utf-8")
+_write_file_exclusive_nofollow(bundle_dir_file, (str(bundle_dir) + "\\n").encode("utf-8"), 0o600)
 PY
 
 if [ "$DOWNLOAD_ONLY" -eq 1 ]; then
     exit 0
 fi
 
+if [ -L "$BUNDLE_DIR_FILE" ] || [ ! -f "$BUNDLE_DIR_FILE" ]; then
+    echo "Verified bundle pointer file missing or unsafe" >&2
+    exit 1
+fi
 IFS= read -r BUNDLE_DIR < "$BUNDLE_DIR_FILE"
 rm -f "$BUNDLE_DIR_FILE"
-if [ -z "$BUNDLE_DIR" ] || [ ! -d "$BUNDLE_DIR" ]; then
+case "$BUNDLE_DIR" in
+    "$STAGE_DIR"/bundle-*) ;;
+    *)
+        echo "Verified bundle staging directory outside private stage dir" >&2
+        exit 1
+        ;;
+esac
+if [ -z "$BUNDLE_DIR" ] || [ -L "$BUNDLE_DIR" ] || [ ! -d "$BUNDLE_DIR" ]; then
     echo "Verified bundle staging directory missing" >&2
     exit 1
 fi
@@ -1294,19 +1622,17 @@ if [ "$(id -u)" -eq 0 ]; then
 else
     sudo "$INSTALLER_BIN" deploy install "$BUNDLE_DIR"
 fi
-
-if [ "$CLEANUP" -eq 0 ]; then
-    rm -rf "$BUNDLE_DIR"
-fi
 """
 
 
-def validate_install_script(install_path: Path) -> None:
-    """Validate POSIX shell syntax (and shellcheck when available) before publishing."""
+def validate_install_script(install_path: Path, *, require_shellcheck: bool = False) -> None:
+    """Validate POSIX shell syntax (and shellcheck when available or required) before publishing."""
     if os.name == "posix" and Path("/bin/sh").exists():
         subprocess.run(["/bin/sh", "-n", str(install_path)], check=True)
     if shellcheck_bin := shutil.which("shellcheck"):
         subprocess.run([shellcheck_bin, str(install_path)], check=True)
+    elif require_shellcheck:
+        raise RuntimeError("shellcheck is required (--require-shellcheck) but not found on PATH")
 
 
 def prepare(
@@ -1318,6 +1644,7 @@ def prepare(
     public_key_hex: str | None = None,
     allow_mock_encoder: bool = False,
     allow_dev_signing_key: bool = False,
+    require_shellcheck: bool = False,
 ) -> dict[str, Any]:
     info = load_and_verify_native_bundle(
         bundle_dir,
@@ -1372,7 +1699,7 @@ def prepare(
     install_path = output / "install.sh"
     install_path.write_bytes(install_bytes)
     install_path.chmod(0o755)
-    validate_install_script(install_path)
+    validate_install_script(install_path, require_shellcheck=require_shellcheck)
 
     return {
         "output": output,
@@ -1410,8 +1737,68 @@ def load_oss_credentials(aliyun_profile: str | None) -> tuple[str, str, str | No
     return ak, sk, st
 
 
+_PUBLISH_LOCK_TTL_SECONDS = 900
+
+
+def _is_oss_already_exists(exc: Exception, oss2_mod: Any) -> bool:
+    if isinstance(exc, oss2_mod.exceptions.ObjectAlreadyExists):
+        return True
+    return getattr(exc, "status", 0) == 409 and getattr(exc, "code", "") == "FileAlreadyExists"
+
+
+def _acquire_oss_publish_lock(bucket: Any, lock_key: str, oss2_mod: Any) -> str:
+    """Acquire an atomic OSS publish lock using ``x-oss-forbid-overwrite: true``."""
+    lock_id = uuid.uuid4().hex
+    now = int(time.time())
+    payload = json.dumps(
+        {"lock_id": lock_id, "acquired_at": now, "expires_at": now + _PUBLISH_LOCK_TTL_SECONDS}
+    ).encode("utf-8")
+    lock_headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "x-oss-object-acl": "private",
+        "x-oss-forbid-overwrite": "true",
+    }
+    for _attempt in range(2):
+        try:
+            bucket.put_object(lock_key, payload, headers=lock_headers)
+            return lock_id
+        except Exception as exc:
+            if not _is_oss_already_exists(exc, oss2_mod):
+                raise
+            # Inspect existing lock to see if it is expired (stale after crash) or active.
+            try:
+                existing = bucket.get_object(lock_key)
+                raw = existing.read(16 * 1024 + 1)
+                doc = json.loads(raw.decode("utf-8"))
+                expires_at = int(doc.get("expires_at", 0))
+            except Exception:
+                expires_at = 0
+            if expires_at > int(time.time()):
+                raise RuntimeError(
+                    "Concurrent OSS publish lock is active; aborting to prevent race"
+                ) from exc
+            # Stale lock expired: remove and retry atomic acquisition once.
+            bucket.delete_object(lock_key)
+    raise RuntimeError("Failed to acquire OSS publish lock after reclaiming stale lock")
+
+
+def _release_oss_publish_lock(bucket: Any, lock_key: str, lock_id: str) -> None:
+    """Release the OSS publish lock only if we still own *lock_id*."""
+    try:
+        existing = bucket.get_object(lock_key)
+        doc = json.loads(existing.read(16 * 1024 + 1).decode("utf-8"))
+        if doc.get("lock_id") == lock_id:
+            bucket.delete_object(lock_key)
+    except Exception:
+        pass
+
+
 def publish_to_oss(
-    prepared: dict[str, Any], config: dict[str, Any], *, aliyun_profile: str | None
+    prepared: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    aliyun_profile: str | None,
+    require_shellcheck: bool = False,
 ) -> None:
     import oss2  # type: ignore[import-untyped]
     from oss2.credentials import (  # type: ignore[import-untyped]
@@ -1420,7 +1807,7 @@ def publish_to_oss(
     )
 
     output_dir: Path = prepared["output"]
-    validate_install_script(output_dir / "install.sh")
+    validate_install_script(output_dir / "install.sh", require_shellcheck=require_shellcheck)
 
     if aliyun_profile:
         ak, sk, token = load_oss_credentials(aliyun_profile)
@@ -1445,123 +1832,133 @@ def publish_to_oss(
     def full_key(rel: str) -> str:
         return f"{prefix}/{rel.lstrip('/')}" if prefix else rel.lstrip("/")
 
-    # Read authoritative current latest.json directly from OSS (with ETag) to close TOCTOU window.
-    latest_full_key = full_key("latest.json")
-    current_manifest: dict[str, Any] | None = None
-    current_etag: str | None = None
+    lock_key = full_key(".publish.lock")
+    lock_id = _acquire_oss_publish_lock(bucket, lock_key, oss2)
     try:
-        existing_obj = bucket.get_object(latest_full_key)
-        raw_latest = existing_obj.read(128 * 1024 + 1)
-        if len(raw_latest) > 128 * 1024:
-            raise ValueError("Current OSS latest.json exceeds 128 KiB limit")
-        current_manifest = json.loads(raw_latest.decode("utf-8"))
-        current_etag = getattr(existing_obj, "etag", None) or (
-            existing_obj.headers.get("ETag") if hasattr(existing_obj, "headers") else None
-        )
-    except oss2.exceptions.NoSuchKey:
-        current_manifest = None
-        current_etag = None
-    except Exception as exc:
-        if getattr(exc, "status", 0) == 404:
+        # Read authoritative current latest.json directly from OSS (with ETag).
+        latest_full_key = full_key("latest.json")
+        current_manifest: dict[str, Any] | None = None
+        current_etag: str | None = None
+        try:
+            existing_obj = bucket.get_object(latest_full_key)
+            raw_latest = existing_obj.read(128 * 1024 + 1)
+            if len(raw_latest) > 128 * 1024:
+                raise ValueError("Current OSS latest.json exceeds 128 KiB limit")
+            current_manifest = json.loads(raw_latest.decode("utf-8"))
+            current_etag = getattr(existing_obj, "etag", None) or (
+                existing_obj.headers.get("ETag") if hasattr(existing_obj, "headers") else None
+            )
+        except oss2.exceptions.NoSuchKey:
             current_manifest = None
             current_etag = None
-        else:
-            raise
+        except Exception as exc:
+            if getattr(exc, "status", 0) == 404:
+                current_manifest = None
+                current_etag = None
+            else:
+                raise
 
-    if current_manifest is not None:
-        check_channel_promotion(prepared["manifest"], config, current_manifest=current_manifest)
+        if current_manifest is not None:
+            check_channel_promotion(prepared["manifest"], config, current_manifest=current_manifest)
 
-    def upload_file(
-        local: Path,
-        rel: str,
-        content_type: str,
-        *,
-        immutable: bool,
-        expected_sha: str,
-        expected_len: int,
-        forbid_overwrite: bool | None = None,
-    ) -> None:
-        key = full_key(rel)
-        headers = {
-            "Content-Type": content_type,
-            "x-oss-object-acl": "public-read",
-            "Cache-Control": "public, max-age=31536000, immutable" if immutable else "no-cache",
-            "x-oss-meta-sha256": expected_sha,
-        }
-        if immutable if forbid_overwrite is None else forbid_overwrite:
-            headers["x-oss-forbid-overwrite"] = "true"
-        print(f"Uploading {rel} ({expected_len} bytes)", file=sys.stderr, flush=True)
-        for attempt in range(3):
-            try:
-                bucket.put_object_from_file(key, str(local), headers=headers)
-                break
-            except oss2.exceptions.ObjectAlreadyExists:
-                if not immutable:
-                    raise
-                break
-            except Exception as exc:
-                status = getattr(exc, "status", 0)
-                if immutable and status == 409 and getattr(exc, "code", "") == "FileAlreadyExists":
+        def upload_file(
+            local: Path,
+            rel: str,
+            content_type: str,
+            *,
+            immutable: bool,
+            expected_sha: str,
+            expected_len: int,
+            forbid_overwrite: bool | None = None,
+        ) -> None:
+            key = full_key(rel)
+            forbid = immutable if forbid_overwrite is None else forbid_overwrite
+            headers = {
+                "Content-Type": content_type,
+                "x-oss-object-acl": "public-read",
+                "Cache-Control": "public, max-age=31536000, immutable" if immutable else "no-cache",
+                "x-oss-meta-sha256": expected_sha,
+            }
+            if forbid:
+                headers["x-oss-forbid-overwrite"] = "true"
+            print(f"Uploading {rel} ({expected_len} bytes)", file=sys.stderr, flush=True)
+            for attempt in range(3):
+                try:
+                    bucket.put_object_from_file(key, str(local), headers=headers)
                     break
-                retryable = status == 429 or status >= 500 or type(exc).__name__ == "RequestError"
-                if not retryable or attempt == 2:
-                    raise
-                print(
-                    f"Transient OSS upload error HTTP {status}; retrying...",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                time.sleep(2 ** (attempt + 1))
-        verify_anonymous_download(f"{base_url}/{rel}", expected_sha, expected_len)
+                except Exception as exc:
+                    if _is_oss_already_exists(exc, oss2):
+                        # Immutable objects or retried initial-create (attempt > 0) may have landed
+                        # on a prior timed-out attempt; verify_anonymous_download below confirms
+                        # exact SHA-256 + byte-length before proceeding.
+                        if immutable or (forbid and attempt > 0):
+                            break
+                        raise
+                    status = getattr(exc, "status", 0)
+                    retryable = (
+                        status == 429 or status >= 500 or type(exc).__name__ == "RequestError"
+                    )
+                    if not retryable or attempt == 2:
+                        raise
+                    print(
+                        f"Transient OSS upload error HTTP {status}; retrying...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    time.sleep(2 ** (attempt + 1))
+            verify_anonymous_download(f"{base_url}/{rel}", expected_sha, expected_len)
 
-    # 1. Upload immutable content-addressed archive + release manifest & verify anonymous download.
-    upload_file(
-        prepared["bundle_path"],
-        prepared["bundle_key"],
-        "application/gzip",
-        immutable=True,
-        expected_sha=prepared["bundle_sha256"],
-        expected_len=prepared["bundle_bytes"],
-    )
-    upload_file(
-        output_dir / "latest.json",
-        prepared["manifest_key"],
-        "application/json; charset=utf-8",
-        immutable=True,
-        expected_sha=prepared["manifest_sha256"],
-        expected_len=len(prepared["manifest_bytes"]),
-    )
-
-    # 2. Re-verify latest.json ETag hasn't raced with another publisher before flipping pointers.
-    if current_etag is not None:
-        head_resp = bucket.head_object(latest_full_key)
-        observed_etag = getattr(head_resp, "etag", None) or (
-            head_resp.headers.get("ETag") if hasattr(head_resp, "headers") else None
+        # 1. Upload immutable content-addressed archive + manifest & verify download.
+        upload_file(
+            prepared["bundle_path"],
+            prepared["bundle_key"],
+            "application/gzip",
+            immutable=True,
+            expected_sha=prepared["bundle_sha256"],
+            expected_len=prepared["bundle_bytes"],
         )
-        if observed_etag != current_etag:
-            raise RuntimeError(
-                "Concurrent OSS release modification detected (latest.json ETag changed); aborting"
-            )
+        upload_file(
+            output_dir / "latest.json",
+            prepared["manifest_key"],
+            "application/json; charset=utf-8",
+            immutable=True,
+            expected_sha=prepared["manifest_sha256"],
+            expected_len=len(prepared["manifest_bytes"]),
+        )
 
-    # 3. Flip latest.json first (forbidding overwrite when empty), then install.sh.
-    upload_file(
-        output_dir / "latest.json",
-        "latest.json",
-        "application/json; charset=utf-8",
-        immutable=False,
-        expected_sha=prepared["manifest_sha256"],
-        expected_len=len(prepared["manifest_bytes"]),
-        forbid_overwrite=(current_etag is None),
-    )
-    upload_file(
-        output_dir / "install.sh",
-        "install.sh",
-        "text/x-shellscript; charset=utf-8",
-        immutable=False,
-        expected_sha=prepared["install_sha256"],
-        expected_len=len(prepared["install_bytes"]),
-        forbid_overwrite=False,
-    )
+        # 2. Re-verify latest.json ETag did not race before flipping pointers.
+        if current_etag is not None:
+            head_resp = bucket.head_object(latest_full_key)
+            observed_etag = getattr(head_resp, "etag", None) or (
+                head_resp.headers.get("ETag") if hasattr(head_resp, "headers") else None
+            )
+            if observed_etag != current_etag:
+                raise RuntimeError(
+                    "Concurrent OSS release modification detected "
+                    "(latest.json ETag changed); aborting"
+                )
+
+        # 3. Flip latest.json first (forbidding overwrite when empty), then install.sh.
+        upload_file(
+            output_dir / "latest.json",
+            "latest.json",
+            "application/json; charset=utf-8",
+            immutable=False,
+            expected_sha=prepared["manifest_sha256"],
+            expected_len=len(prepared["manifest_bytes"]),
+            forbid_overwrite=(current_etag is None),
+        )
+        upload_file(
+            output_dir / "install.sh",
+            "install.sh",
+            "text/x-shellscript; charset=utf-8",
+            immutable=False,
+            expected_sha=prepared["install_sha256"],
+            expected_len=len(prepared["install_bytes"]),
+            forbid_overwrite=False,
+        )
+    finally:
+        _release_oss_publish_lock(bucket, lock_key, lock_id)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1582,9 +1979,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Explicitly permit dry-run preparation with the built-in dev signing key",
     )
+    parser.add_argument(
+        "--require-shellcheck",
+        action="store_true",
+        help="Fail if shellcheck binary is unavailable when validating install.sh",
+    )
     args = parser.parse_args(argv)
 
     config = json.loads(args.config.read_text(encoding="utf-8"))
+    for env_key, cfg_key in (
+        ("OSS_ENDPOINT", "endpoint"),
+        ("OSS_BUCKET", "bucket"),
+        ("OSS_PUBLIC_BASE_URL", "public_base_url"),
+    ):
+        override = os.environ.get(env_key, "").strip()
+        if override:
+            config[cfg_key] = override
     release_notes: str | None = None
     if args.tag:
         tag_version, tag_notes = release_tag(args.tag)
@@ -1622,11 +2032,17 @@ def main(argv: list[str] | None = None) -> int:
         public_key_hex=args.public_key_hex,
         allow_mock_encoder=args.allow_mock_encoder,
         allow_dev_signing_key=args.allow_dev_signing_key,
+        require_shellcheck=args.require_shellcheck,
     )
 
     if args.publish:
         try:
-            publish_to_oss(prepared, config, aliyun_profile=args.aliyun_profile)
+            publish_to_oss(
+                prepared,
+                config,
+                aliyun_profile=args.aliyun_profile,
+                require_shellcheck=args.require_shellcheck,
+            )
         except Exception as exc:
             # Never emit raw OSS SDK exception bodies (may include signed request headers).
             print(

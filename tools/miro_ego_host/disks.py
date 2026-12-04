@@ -32,6 +32,17 @@ _WINDOWS_PROBE_DISK_SCRIPT = (
     "$p = $env:MIRO_EGO_PROBE_PATH; "
     "$d = $env:MIRO_EGO_PROBE_DRIVE; "
     "$item = Get-Item -LiteralPath $p -Force; "
+    "$cur = $item; "
+    "while ($null -ne $cur) { "
+    "if ($cur.LinkType -in @('Junction', 'SymbolicLink') "
+    "-or (($cur.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 "
+    "-and $cur.LinkType)) { "
+    "throw 'Refusing NTFS junction or symlink in target path'; "
+    "} "
+    "$parent = Split-Path -Path $cur.FullName -Parent; "
+    "if (-not $parent -or $parent -eq $cur.FullName) { break }; "
+    "$cur = Get-Item -LiteralPath $parent -Force; "
+    "} "
     "$full = $item.FullName.TrimEnd('\\') + '\\'; "
     "$matches_ap = @(Get-Partition -ErrorAction SilentlyContinue "
     "| Where-Object { $_.AccessPaths } "
@@ -375,8 +386,9 @@ def unmount(disk: Disk) -> None:
         def visit(node: dict[str, Any]) -> None:
             for child in node.get("children", []) or []:
                 visit(child)
-            if _node_mountpoints(node):
-                run("umount", node["path"])
+            mounts = list(dict.fromkeys(_node_mountpoints(node)))
+            for mountpoint in reversed(mounts):
+                run("umount", mountpoint)
 
         visit(tree["blockdevices"][0])
     elif system == "Darwin":
@@ -554,12 +566,55 @@ def _parse_windows_disk_numbers(raw: bytes) -> list[int]:
     return []
 
 
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+_IO_REPARSE_TAG_SYMLINK = 0xA000000C
+
+
+def _is_ntfs_junction_or_symlink(path: Path) -> bool:
+    is_junction = getattr(os.path, "isjunction", None)
+    if callable(is_junction):
+        with suppress(OSError):
+            if is_junction(path):
+                return True
+    with suppress(OSError):
+        if path.is_symlink():
+            return True
+        st = path.lstat()
+        reparse_tag = getattr(st, "st_reparse_tag", 0)
+        if reparse_tag in (_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK):
+            return True
+    return False
+
+
 def check_path_not_on_disk(disk_path: str, target_path: Path, *, message: str) -> None:
     """Reject *target_path* if its backing filesystem resides on *disk_path*."""
-    probe = target_path
-    while not probe.exists() and probe.parent != probe:
-        probe = probe.parent
     system = platform.system()
+    if isinstance(target_path, Path):
+        abs_target = Path(os.path.abspath(target_path))
+        probe = abs_target
+        while not probe.exists() and not probe.is_symlink() and probe.parent != probe:
+            probe = probe.parent
+        if system == "Windows":
+            # Refuse NTFS junctions and symlinks along the destination path so reparse points
+            # cannot redirect output onto the target SD card behind a different drive letter.
+            cursor = probe
+            while True:
+                if _is_ntfs_junction_or_symlink(cursor):
+                    raise RuntimeError("Refusing NTFS junction or symlink in target path")
+                if cursor.parent == cursor:
+                    break
+                cursor = cursor.parent
+        try:
+            probe = probe.resolve(strict=False)
+        except OSError:
+            probe = Path(os.path.realpath(probe))
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+    else:
+        probe = target_path
+        while not probe.exists() and probe.parent is not None and probe.parent != probe:
+            probe = probe.parent
+
     if system == "Linux":
         source = run("findmnt", "-n", "-o", "SOURCE", "--target", str(probe)).decode().strip()
         if linux_source_on_disk(source, disk_path):

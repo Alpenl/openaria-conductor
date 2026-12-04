@@ -284,16 +284,16 @@ class CardExportExfatTests(unittest.TestCase):
                 }
             )
         )
-        orig_open = Path.open
+        orig_os_open = os.open
 
-        def fail_report_open(self_path: Path, *args: object, **kwargs: object):
-            if self_path.name == "export-report.json":
+        def fail_report_open(path: object, *args: object, **kwargs: object) -> int:
+            if os.fspath(path) == "export-report.json" or str(path).endswith("export-report.json"):
                 raise OSError("ENOSPC writing export-report.json")
-            return orig_open(self_path, *args, **kwargs)  # type: ignore[arg-type]
+            return orig_os_open(path, *args, **kwargs)  # type: ignore[arg-type]
 
         with (
             tool.volumes(fail_img) as found,
-            patch.object(Path, "open", fail_report_open),
+            patch.object(os, "open", side_effect=fail_report_open),
             self.assertRaisesRegex(RuntimeError, "Manifest SHA-256 mismatch"),
         ):
             tool.export_selected(tool.recordings(found), dest)
@@ -393,20 +393,42 @@ class CardExportExfatTests(unittest.TestCase):
         observed_root_mode_during_write: list[int] = []
         orig_replace = os.replace
 
-        def tracking_replace(src: Path, dst: Path) -> None:
-            for parent in Path(dst).parents:
+        def _fd_path(fd: int) -> Path:
+            return Path(os.readlink(f"/proc/self/fd/{fd}"))
+
+        def tracking_replace(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            *,
+            src_dir_fd: int | None = None,
+            dst_dir_fd: int | None = None,
+        ) -> None:
+            parent_dir = _fd_path(dst_dir_fd) if dst_dir_fd is not None else Path(dst).parent
+            for parent in (parent_dir, *parent_dir.parents):
                 if parent.name.startswith("Miro-Ego-export-"):
                     observed_root_mode_during_write.append(parent.stat().st_mode & 0o777)
                     break
-            orig_replace(src, dst)
+            orig_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
-        def fake_chown(path: Path, uid: int, gid: int, *, follow_symlinks: bool = True) -> None:
-            chowned.append((Path(path), uid, gid, follow_symlinks))
+        def fake_chown(
+            path: str | os.PathLike[str],
+            uid: int,
+            gid: int,
+            *,
+            dir_fd: int | None = None,
+            follow_symlinks: bool = True,
+        ) -> None:
+            resolved = (_fd_path(dir_fd) / str(path)) if dir_fd is not None else Path(path)
+            chowned.append((resolved.resolve(), uid, gid, follow_symlinks))
+
+        def fake_fchown(fd: int, uid: int, gid: int) -> None:
+            chowned.append((_fd_path(fd).resolve(), uid, gid, False))
 
         with (
             patch.object(os, "geteuid", return_value=0),
             patch.dict(os.environ, {"SUDO_UID": "1000", "SUDO_GID": "1000"}),
             patch.object(os, "chown", side_effect=fake_chown),
+            patch.object(os, "fchown", side_effect=fake_fchown),
             patch.object(os, "replace", side_effect=tracking_replace),
             tool.volumes(self.card) as found,
         ):
@@ -415,16 +437,17 @@ class CardExportExfatTests(unittest.TestCase):
         # Export root must remain 0700 while root writes files, preventing user symlink races.
         self.assertTrue(observed_root_mode_during_write)
         self.assertTrue(all(mode == 0o700 for mode in observed_root_mode_during_write))
-        # Every chown must pass follow_symlinks=False, and output root must be handed off last.
+        # Every chown passes follow_symlinks=False (or fchown on pinned fd); root last.
         self.assertTrue(all(not follow for _, _, _, follow in chowned))
-        self.assertEqual(chowned[-1][0], output)
+        self.assertEqual(chowned[-1][0], output.resolve())
         self.assertEqual(output.stat().st_mode & 0o777, 0o755)
 
         chowned_paths = {p for p, uid, gid, _ in chowned if (uid, gid) == (1000, 1000)}
-        self.assertIn(output, chowned_paths)
-        self.assertIn(output / "export-report.json", chowned_paths)
+        self.assertIn(output.resolve(), chowned_paths)
+        self.assertIn((output / "export-report.json").resolve(), chowned_paths)
         self.assertIn(
-            output / "partition-3/recordings/2026-11-26/14-30-05/manifest.json", chowned_paths
+            (output / "partition-3/recordings/2026-11-26/14-30-05/manifest.json").resolve(),
+            chowned_paths,
         )
 
     def test_portable_names_and_linux_destination_check(self) -> None:
@@ -680,6 +703,125 @@ class CardExportExfatTests(unittest.TestCase):
             ):
                 output = tool.export_selected(tool.recordings(found)[:1], dest)
             self.assertTrue((output / "export-report.json").is_file())
+
+    @unittest.skipUnless(os.name == "posix", "dir_fd symlink/rename race test requires POSIX")
+    def test_r2_pinned_dirfd_resists_rename_race_fsync_before_replace_and_fat_cache(self) -> None:
+        # R2-REL-04: Mid-export dir rename + symlink swap at output path cannot escape root_fd.
+        dest = self.root / "race-out"
+        dest.mkdir()
+        outside_victim = self.root / "outside-victim"
+        outside_victim.mkdir()
+        moved_holder: list[Path] = []
+        chowned_targets: list[Path] = []
+        event_log: list[str] = []
+        orig_replace = os.replace
+        orig_fsync = os.fsync
+
+        def _fd_path(fd: int) -> Path:
+            return Path(os.readlink(f"/proc/self/fd/{fd}"))
+
+        def spy_fsync(fd: int) -> None:
+            event_log.append(f"fsync:{_fd_path(fd).name}")
+            orig_fsync(fd)
+
+        def racing_replace(
+            src: str | os.PathLike[str],
+            dst: str | os.PathLike[str],
+            *,
+            src_dir_fd: int | None = None,
+            dst_dir_fd: int | None = None,
+        ) -> None:
+            event_log.append(f"replace:{dst}")
+            if not moved_holder:
+                # Attacker renames the export directory out of dest and plants a symlink to outside!
+                export_dirs = [p for p in dest.iterdir() if p.name.startswith("Miro-Ego-export-")]
+                self.assertEqual(len(export_dirs), 1)
+                orig_export = export_dirs[0]
+                moved = self.root / "attacker-moved-export"
+                os.rename(orig_export, moved)
+                orig_export.symlink_to(outside_victim)
+                moved_holder.append(moved)
+            orig_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        def fake_chown(
+            path: str | os.PathLike[str],
+            uid: int,
+            gid: int,
+            *,
+            dir_fd: int | None = None,
+            follow_symlinks: bool = True,
+        ) -> None:
+            resolved = (_fd_path(dir_fd) / str(path)) if dir_fd is not None else Path(path)
+            chowned_targets.append(resolved.resolve())
+
+        def fake_fchown(fd: int, uid: int, gid: int) -> None:
+            chowned_targets.append(_fd_path(fd).resolve())
+
+        with (
+            patch.object(os, "geteuid", return_value=0),
+            patch.dict(os.environ, {"SUDO_UID": "1000", "SUDO_GID": "1000"}),
+            patch.object(os, "chown", side_effect=fake_chown),
+            patch.object(os, "fchown", side_effect=fake_fchown),
+            patch.object(os, "replace", side_effect=racing_replace),
+            patch.object(os, "fsync", side_effect=spy_fsync),
+            tool.volumes(self.card) as found,
+        ):
+            tool.export_selected(tool.recordings(found)[:1], dest)
+
+        self.assertEqual(len(moved_holder), 1)
+        moved = moved_holder[0]
+        # Outside victim directory was NEVER touched or chowned!
+        self.assertEqual(list(outside_victim.iterdir()), [])
+        self.assertFalse(
+            any(
+                p == outside_victim.resolve() or outside_victim.resolve() in p.parents
+                for p in chowned_targets
+            )
+        )
+        # All exported artifacts and report stayed safely inside the pinned inode (moved).
+        self.assertTrue((moved / "export-report.json").is_file())
+        self.assertTrue(
+            (moved / "partition-3/recordings/2026-11-26/14-30-05/manifest.json").is_file()
+        )
+        self.assertTrue(
+            all(p == moved.resolve() or moved.resolve() in p.parents for p in chowned_targets)
+        )
+
+        # R2-REL-11: fsync happens on the open writable temp file BEFORE os.replace,
+        # and no O_RDONLY _fsync_regular_file helper remains.
+        self.assertFalse(hasattr(tool, "_fsync_regular_file"))
+        first_replace_idx = next(i for i, e in enumerate(event_log) if e.startswith("replace:"))
+        self.assertTrue(
+            any(e.startswith("fsync:") for e in event_log[:first_replace_idx]),
+            f"expected fsync before first replace, got {event_log[:6]}",
+        )
+
+        # R2-REL-16: _ExfatFS caches FAT windows without evicting _AlignedSliceStream data cache.
+        with tool.volumes(self.card) as found:
+            _label, fs, _dirty, _vol = found[0]
+            mp4_node = fs.get("/recordings/2026-11-26/14-30-05/video/left_00000.mp4")
+            fs._fat_cache.clear()
+            raw_reads = [0]
+            orig_uncached = fs._stream.read_at_uncached
+            orig_cache_state = (fs._stream._cache_start, len(fs._stream._cache))
+
+            def counting_uncached(offset: int, size: int) -> bytes:
+                raw_reads[0] += 1
+                return orig_uncached(offset, size)
+
+            with patch.object(fs._stream, "read_at_uncached", side_effect=counting_uncached):
+                first_extents = fs._cluster_extents(
+                    mp4_node._first_cluster, mp4_node._valid_size, False
+                )
+                reads_after_first = raw_reads[0]
+                second_extents = fs._cluster_extents(
+                    mp4_node._first_cluster, mp4_node._valid_size, False
+                )
+            self.assertEqual(first_extents, second_extents)
+            self.assertEqual(reads_after_first, 1)
+            self.assertEqual(raw_reads[0], 1)
+            self.assertEqual((fs._stream._cache_start, len(fs._stream._cache)), orig_cache_state)
+            self.assertTrue(len(fs._fat_cache) >= 1)
 
 
 if __name__ == "__main__":

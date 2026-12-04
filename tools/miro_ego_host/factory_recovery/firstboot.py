@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -51,11 +52,11 @@ UNIT = """[Unit]
 Description=Miro-Ego offline factory recovery
 Requires=hobot-resizefs.service
 After=local-fs.target hobot-resizefs.service
+Before=ssh.service sshd.service
 
 [Service]
 Type=oneshot
 UMask=0077
-ExecStartPre=-/bin/mount -o remount,umask=0077 /boot/config
 ExecStart=/usr/bin/python3 -B /boot/config/miro-ego/firstboot.py
 TimeoutStartSec=30min
 StandardOutput=append:/var/lib/miro-ego-factory/firstboot/install.log
@@ -144,62 +145,78 @@ def atomic_json(
 
 def extract_bundle(archive: str | Path, destination: Path) -> None:
     """Validate every tar member incrementally before extraction; refuse links or traversal."""
-    with tarfile.open(archive, mode="r:") as tar:
-        members: list[tarfile.TarInfo] = []
-        seen: set[PurePosixPath] = set()
-        total_bytes = 0
-        for member in tar:
-            if member.size < 0:
-                raise RuntimeError("Invalid negative member size")
-            total_bytes += member.size
-            if (
-                len(members) + 1 > provision.MAX_BUNDLE_MEMBERS
-                or total_bytes > provision.MAX_BUNDLE_TOTAL_BYTES
-            ):
-                raise RuntimeError("Oversized bundle")
-            if member.name in (".", "./") and member.isdir():
-                continue
-            rel = PurePosixPath(member.name[2:] if member.name.startswith("./") else member.name)
-            if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel in seen:
-                raise RuntimeError("Unsafe bundle path")
-            if not (member.isfile() or member.isdir()):
-                raise RuntimeError("Unsafe bundle member")
-            seen.add(rel)
-            members.append(member)
-
-        destination.mkdir(mode=0o700)
-        for member in members:
-            rel = PurePosixPath(member.name[2:] if member.name.startswith("./") else member.name)
-            target = destination / rel
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                extracted = tar.extractfile(member)
-                if extracted is None:
-                    raise RuntimeError(f"Failed to read bundle file: {rel}")
-                flags = (
-                    os.O_WRONLY
-                    | os.O_CREAT
-                    | os.O_EXCL
-                    | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_CLOEXEC", 0)
+    archive_path = Path(archive)
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(archive_path, open_flags)
+    with os.fdopen(fd, "rb") as raw_stream:
+        provision.prevalidate_ustar_stream(
+            raw_stream,
+            max_members=provision.MAX_BUNDLE_MEMBERS,
+            max_total_bytes=provision.MAX_BUNDLE_TOTAL_BYTES,
+        )
+        raw_stream.seek(0)
+        with tarfile.open(
+            fileobj=raw_stream, mode="r:", tarinfo=provision._StrictUstarTarInfo
+        ) as tar:
+            members: list[tarfile.TarInfo] = []
+            seen: set[PurePosixPath] = set()
+            total_bytes = 0
+            for member in tar:
+                if member.size < 0:
+                    raise RuntimeError("Invalid negative member size")
+                total_bytes += member.size
+                if (
+                    len(members) + 1 > provision.MAX_BUNDLE_MEMBERS
+                    or total_bytes > provision.MAX_BUNDLE_TOTAL_BYTES
+                ):
+                    raise RuntimeError("Oversized bundle")
+                if member.name in (".", "./") and member.isdir():
+                    continue
+                rel = PurePosixPath(
+                    member.name[2:] if member.name.startswith("./") else member.name
                 )
-                mode = 0o700 if member.mode & 0o111 else 0o600
-                fd = os.open(target, flags, 0o600)
-                with extracted as src, os.fdopen(fd, "wb") as dst:
-                    remaining = member.size
-                    while remaining > 0:
-                        chunk = src.read(min(64 * 1024, remaining))
-                        if not chunk:
-                            raise RuntimeError(f"Short read extracting bundle file: {rel}")
-                        dst.write(chunk)
-                        remaining -= len(chunk)
-                    dst.flush()
-                    if hasattr(os, "fchmod"):
-                        os.fchmod(dst.fileno(), mode)
-                if not hasattr(os, "fchmod"):
-                    target.chmod(mode)
+                if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel in seen:
+                    raise RuntimeError("Unsafe bundle path")
+                if not (member.isfile() or member.isdir()):
+                    raise RuntimeError("Unsafe bundle member")
+                seen.add(rel)
+                members.append(member)
+
+            destination.mkdir(mode=0o700)
+            for member in members:
+                rel = PurePosixPath(
+                    member.name[2:] if member.name.startswith("./") else member.name
+                )
+                target = destination / rel
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    extracted = tar.extractfile(member)
+                    if extracted is None:
+                        raise RuntimeError(f"Failed to read bundle file: {rel}")
+                    flags = (
+                        os.O_WRONLY
+                        | os.O_CREAT
+                        | os.O_EXCL
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_CLOEXEC", 0)
+                    )
+                    mode = 0o700 if member.mode & 0o111 else 0o600
+                    out_fd = os.open(target, flags, 0o600)
+                    with extracted as src, os.fdopen(out_fd, "wb") as dst:
+                        remaining = member.size
+                        while remaining > 0:
+                            chunk = src.read(min(64 * 1024, remaining))
+                            if not chunk:
+                                raise RuntimeError(f"Short read extracting bundle file: {rel}")
+                            dst.write(chunk)
+                            remaining -= len(chunk)
+                        dst.flush()
+                        if hasattr(os, "fchmod"):
+                            os.fchmod(dst.fileno(), mode)
+                    if not hasattr(os, "fchmod"):
+                        target.chmod(mode)
 
 
 def run(*args: str, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
@@ -223,16 +240,101 @@ def complete() -> bool:
     return path.exists() and json.loads(path.read_bytes()).get("phase") == "complete"
 
 
+def _mount_boot_vfat_private(boot_mount: Path = Path("/boot/config")) -> bool:
+    """Perform a full ``umount`` + ``mount -t vfat -o rw,umask=0077`` (vfat ignores remount)."""
+    if os.name != "posix" or not boot_mount.is_dir():
+        return False
+    source_proc = subprocess.run(
+        ("findmnt", "-n", "-o", "SOURCE", "--target", str(boot_mount)),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    source = source_proc.stdout.strip()
+    if source_proc.returncode != 0 or not source:
+        return False
+    umount_proc = subprocess.run(("umount", str(boot_mount)), check=False)
+    if umount_proc.returncode != 0:
+        return False
+    run("mount", "-t", "vfat", "-o", "rw,umask=0077", source, str(boot_mount))
+    mode = stat.S_IMODE(boot_mount.stat().st_mode)
+    if mode & 0o077:
+        raise RuntimeError(
+            f"Private vfat mount {boot_mount} failed to apply umask=0077 (mode={oct(mode)})"
+        )
+    return True
+
+
+def _evacuate_boot_profile() -> Path:
+    """Copy ``BOOT/profile.bin`` into 0700 ``ROOT/profile.bin`` (0600) and wipe the FAT32 copy."""
+    ROOT.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if os.name == "posix":
+        ROOT.chmod(0o700)
+    boot_profile = BOOT / "profile.bin"
+    private_profile = ROOT / "profile.bin"
+    if boot_profile.exists() or boot_profile.is_symlink():
+        if not private_profile.exists():
+            if boot_profile.is_symlink() or not boot_profile.is_file():
+                raise RuntimeError("Unsafe boot profile.bin")
+            data = boot_profile.read_bytes()
+            tmp = ROOT / f".profile.bin.{uuid.uuid4().hex}.tmp"
+            flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            fd = os.open(tmp, flags, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as dst:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(dst.fileno(), 0o600)
+                    dst.write(data)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                os.replace(tmp, private_profile)
+                if os.name == "posix":
+                    dfd = os.open(ROOT, os.O_RDONLY)
+                    try:
+                        os.fsync(dfd)
+                    finally:
+                        os.close(dfd)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+        _secure_wipe_and_unlink(boot_profile)
+        if os.name == "posix" and BOOT.is_dir():
+            with suppress(OSError):
+                bdfd = os.open(BOOT, os.O_RDONLY)
+                try:
+                    os.fsync(bdfd)
+                finally:
+                    os.close(bdfd)
+    return private_profile
+
+
+def _wipe_all_profiles() -> None:
+    """Zero-overwrite and unlink ``profile.bin`` from both FAT32 ``BOOT`` and private ``ROOT``."""
+    for candidate in (BOOT / "profile.bin", ROOT / "profile.bin"):
+        if candidate.exists() or candidate.is_symlink():
+            with suppress(OSError):
+                _secure_wipe_and_unlink(candidate)
+
+
 def register() -> None:
-    """Register and enqueue the oneshot systemd first-boot unit from ``hobot_config.sh``."""
+    """Evacuate secrets from FAT32 and run/start the first-boot unit before SSH starts."""
     ROOT.mkdir(parents=True, mode=0o700, exist_ok=True)
     ROOT.chmod(0o700)
     if complete():
+        _wipe_all_profiles()
         return
+    # Immediately move profile.bin off world-readable FAT32 before returning or starting SSH.
+    _evacuate_boot_profile()
     _atomic_write_text(FIRSTBOOT_UNIT, UNIT, mode=0o644)
     run("systemctl", "daemon-reload")
-    # Never block vendor boot scripts waiting on resizefs or package install.
-    run("systemctl", "start", "--no-block", FIRSTBOOT_UNIT.name)
+    # Run synchronously (no --no-block) so SSH cannot start while recovery secrets exist.
+    run("systemctl", "start", FIRSTBOOT_UNIT.name)
 
 
 def _resolve_service_owner(user: str = SERVICE_USER) -> tuple[int, int] | None:
@@ -247,13 +349,25 @@ def _resolve_service_owner(user: str = SERVICE_USER) -> tuple[int, int] | None:
     return (entry.pw_uid, entry.pw_gid)
 
 
-def restore_voice(profile: dict[str, Any]) -> None:
+def restore_voice(
+    profile: dict[str, Any] | None = None,
+    *,
+    voice_payload: dict[str, Any] | None = None,
+    has_alsa_state: bool | None = None,
+) -> None:
     """Persist ``miro-ego.voice-settings.v1`` owned by ``miro-ego`` and restore ALSA state."""
-    payload = device.voice_settings_payload(profile)
+    if voice_payload is not None:
+        payload = voice_payload
+        restore_alsa = bool(has_alsa_state)
+    else:
+        if profile is None:
+            raise RuntimeError("Missing voice settings profile")
+        payload = device.voice_settings_payload(profile)
+        restore_alsa = "var/lib/alsa/asound.state" in profile.get("files", {})
     owner = _resolve_service_owner(SERVICE_USER)
     run("systemctl", "stop", "miro-ego.service")
     atomic_json(VOICE_STATE, payload, mode=0o640, owner=owner)
-    if "var/lib/alsa/asound.state" in profile.get("files", {}):
+    if restore_alsa:
         run("alsactl", "restore")
     run("systemctl", "start", "miro-ego.service")
     run("systemctl", "is-active", "--quiet", "miro-ego.service")
@@ -359,135 +473,179 @@ def cleanup_boot_partition(
 def execute() -> None:
     """Run the idempotent first-boot provisioning transaction and clean up p1 ``CONFIG``."""
     if complete():
+        _wipe_all_profiles()
         return
-    state_path = ROOT / "state.json"
-    if state_path.exists():
-        existing_state = json.loads(state_path.read_bytes())
-        if existing_state.get("phase") == "cleaning":
+    try:
+        state_path = ROOT / "state.json"
+        if state_path.exists():
+            existing_state = json.loads(state_path.read_bytes())
+            if existing_state.get("phase") == "cleaning":
+                _wipe_all_profiles()
+                cleanup_boot_partition(BOOT, hook_path=HOBOT_HOOK, unit_path=FIRSTBOOT_UNIT)
+                shutil.rmtree(ROOT / "bundle", ignore_errors=True)
+                existing_state["phase"] = "complete"
+                atomic_json(state_path, existing_state)
+                if hasattr(os, "sync"):
+                    os.sync()
+                run("systemctl", "reboot", "--no-block")
+                return
+
+        # Immediately evacuate profile.bin from world-readable FAT32 into 0700 ROOT.
+        private_profile = _evacuate_boot_profile()
+
+        manifest = json.loads((BOOT / "manifest.json").read_bytes())
+        if manifest.get("schema") != provision.AUTOINSTALL_SCHEMA:
+            raise RuntimeError("Invalid autoinstall manifest")
+        if "storage" not in manifest or not isinstance(manifest["storage"], dict):
+            raise RuntimeError("Missing MIRO-EGO exFAT storage layout in manifest")
+
+        profile_sha = manifest.get("profile_sha256")
+        bundle_sha = manifest.get("bundle_sha256")
+        if not isinstance(profile_sha, str) or not isinstance(bundle_sha, str):
+            raise RuntimeError("Invalid autoinstall manifest digests")
+
+        job = hashlib.sha256(f"{profile_sha}:{bundle_sha}".encode()).hexdigest()
+        profile: dict[str, Any] | None = None
+
+        if state_path.exists():
+            state = json.loads(state_path.read_bytes())
+            if state.get("job") != job or state.get("phase") not in PHASES:
+                raise RuntimeError("Unrelated or invalid recovery transaction")
+        else:
+            if not private_profile.is_file() or private_profile.is_symlink():
+                raise RuntimeError("Profile missing")
+            sealed = private_profile.read_bytes()
+            if hashlib.sha256(sealed).hexdigest() != profile_sha:
+                raise RuntimeError("Profile digest mismatch")
+            profile = provision.open_profile(sealed, device.hardware())
+            archive = BOOT / "bundle.tar"
+            if disks.sha256_file(archive) != bundle_sha:
+                raise RuntimeError("Bundle digest mismatch")
+            device.require_fresh()
+            state = {
+                "job": job,
+                "phase": "restoring",
+                "voice_payload": device.voice_settings_payload(profile),
+                "has_alsa_state": "var/lib/alsa/asound.state" in profile.get("files", {}),
+            }
+            atomic_json(state_path, state)
+
+        archive = BOOT / "bundle.tar"
+        if disks.sha256_file(archive) != bundle_sha:
+            raise RuntimeError("Bundle digest mismatch")
+
+        def advance(phase: str) -> None:
+            state["phase"] = phase
+            atomic_json(state_path, state)
+            atomic_json(
+                BOOT / "status.json",
+                {"schema": STATUS_SCHEMA, "phase": phase},
+                mode=0o644,
+                strict_mode=False,
+            )
+
+        if state["phase"] == "restoring":
+            if profile is None:
+                if not private_profile.is_file() or private_profile.is_symlink():
+                    raise RuntimeError("Profile missing")
+                sealed = private_profile.read_bytes()
+                if hashlib.sha256(sealed).hexdigest() != profile_sha:
+                    raise RuntimeError("Profile digest mismatch")
+                profile = provision.open_profile(sealed, device.hardware())
+                state["voice_payload"] = device.voice_settings_payload(profile)
+                state["has_alsa_state"] = "var/lib/alsa/asound.state" in profile.get("files", {})
+            device.write_files(device.validate(profile))
+            advance("configured")
+            # Secrets are now written to root-protected paths; immediately zero-wipe profile.bin.
+            _wipe_all_profiles()
+
+        if state["phase"] == "configured":
+            storage_layout = manifest["storage"]
+            data_device, _ = storage_firstboot.prepare(storage_layout, BOOT, ROOT, atomic_json)
+            if not shutil.which("logrotate"):
+                logrotate_pkg = BOOT / partition_layout.LOGROTATE_PACKAGE
+                expected_logrotate = storage_layout.get(
+                    "logrotate_sha256", partition_layout.LOGROTATE_SHA256
+                )
+                if expected_logrotate != partition_layout.LOGROTATE_SHA256:
+                    raise RuntimeError("Offline logrotate manifest digest mismatch")
+                partition_layout.verify_deb(logrotate_pkg, partition_layout.LOGROTATE_SHA256)
+                run(
+                    "dpkg",
+                    "-i",
+                    "--force-confdef",
+                    "--force-confold",
+                    str(logrotate_pkg),
+                    env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
+                )
+
+            bundle = ROOT / "bundle"
+            if bundle.is_symlink():
+                raise RuntimeError("Unsafe staging directory")
+            if bundle.exists():
+                shutil.rmtree(bundle)
+            bundle_section = manifest.get("bundle")
+            env_trusted_key = (
+                os.environ.get("MIRO_EGO_RELEASE_PUBLIC_KEY_HEX") or ""
+            ).strip() or None
+            manifest_trusted_key = (
+                bundle_section.get("trusted_public_key_hex").strip()
+                if isinstance(bundle_section, dict)
+                and isinstance(bundle_section.get("trusted_public_key_hex"), str)
+                and bundle_section.get("trusted_public_key_hex").strip()
+                else None
+            )
+            if (
+                env_trusted_key is not None
+                and manifest_trusted_key is not None
+                and env_trusted_key.lower() != manifest_trusted_key.lower()
+            ):
+                raise RuntimeError(
+                    "Unsigned manifest trusted_public_key_hex conflicts with "
+                    "MIRO_EGO_RELEASE_PUBLIC_KEY_HEX"
+                )
+            trusted_public_key_hex = env_trusted_key or manifest_trusted_key
+            allow_dev_signing_key = bool(
+                env_trusted_key is None
+                and isinstance(bundle_section, dict)
+                and bundle_section.get("allow_dev_signing_key") is True
+            )
+            provision.require_native_bundle(
+                archive,
+                trusted_public_key_hex=trusted_public_key_hex,
+                allow_dev_signing_key=allow_dev_signing_key,
+            )
+            extract_bundle(archive, bundle)
+            run("sha256sum", "-c", "SHA256SUMS", cwd=bundle)
+            install_bundle(bundle)
+            storage_firstboot.mount_and_initialize(data_device)
+            run("systemctl", "is-active", "--quiet", "miro-ego.service")
+            advance("installed")
+
+        if state["phase"] == "installed":
+            ensure_device_login()
+            device.apply_service_permissions()
+            if "voice_payload" in state:
+                restore_voice(
+                    voice_payload=state["voice_payload"],
+                    has_alsa_state=bool(state.get("has_alsa_state", False)),
+                )
+            else:
+                restore_voice(profile)
+            state["phase"] = "cleaning"
+            atomic_json(state_path, state)
+
+        if state["phase"] == "cleaning":
             cleanup_boot_partition(BOOT, hook_path=HOBOT_HOOK, unit_path=FIRSTBOOT_UNIT)
             shutil.rmtree(ROOT / "bundle", ignore_errors=True)
-            existing_state["phase"] = "complete"
-            atomic_json(state_path, existing_state)
+            state["phase"] = "complete"
+            atomic_json(state_path, state)
             if hasattr(os, "sync"):
                 os.sync()
             run("systemctl", "reboot", "--no-block")
-            return
-
-    manifest = json.loads((BOOT / "manifest.json").read_bytes())
-    if manifest.get("schema") != provision.AUTOINSTALL_SCHEMA:
-        raise RuntimeError("Invalid autoinstall manifest")
-    if "storage" not in manifest or not isinstance(manifest["storage"], dict):
-        raise RuntimeError("Missing MIRO-EGO exFAT storage layout in manifest")
-
-    sealed = (BOOT / "profile.bin").read_bytes()
-    if hashlib.sha256(sealed).hexdigest() != manifest["profile_sha256"]:
-        raise RuntimeError("Profile digest mismatch")
-    profile = provision.open_profile(sealed, device.hardware())
-
-    archive = BOOT / "bundle.tar"
-    if disks.sha256_file(archive) != manifest["bundle_sha256"]:
-        raise RuntimeError("Bundle digest mismatch")
-
-    job = hashlib.sha256(sealed + manifest["bundle_sha256"].encode("utf-8")).hexdigest()
-    if state_path.exists():
-        state = json.loads(state_path.read_bytes())
-        if state.get("job") != job or state.get("phase") not in PHASES:
-            raise RuntimeError("Unrelated or invalid recovery transaction")
-    else:
-        device.require_fresh()
-        state = {"job": job, "phase": "restoring"}
-        atomic_json(state_path, state)
-
-    def advance(phase: str) -> None:
-        state["phase"] = phase
-        atomic_json(state_path, state)
-        atomic_json(
-            BOOT / "status.json",
-            {"schema": STATUS_SCHEMA, "phase": phase},
-            mode=0o644,
-            strict_mode=False,
-        )
-
-    if state["phase"] == "restoring":
-        device.write_files(device.validate(profile))
-        advance("configured")
-
-    if state["phase"] == "configured":
-        storage_layout = manifest["storage"]
-        data_device, _ = storage_firstboot.prepare(storage_layout, BOOT, ROOT, atomic_json)
-        if not shutil.which("logrotate"):
-            logrotate_pkg = BOOT / partition_layout.LOGROTATE_PACKAGE
-            expected_logrotate = storage_layout.get(
-                "logrotate_sha256", partition_layout.LOGROTATE_SHA256
-            )
-            if expected_logrotate != partition_layout.LOGROTATE_SHA256:
-                raise RuntimeError("Offline logrotate manifest digest mismatch")
-            partition_layout.verify_deb(logrotate_pkg, partition_layout.LOGROTATE_SHA256)
-            run(
-                "dpkg",
-                "-i",
-                "--force-confdef",
-                "--force-confold",
-                str(logrotate_pkg),
-                env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"},
-            )
-
-        bundle = ROOT / "bundle"
-        if bundle.is_symlink():
-            raise RuntimeError("Unsafe staging directory")
-        if bundle.exists():
-            shutil.rmtree(bundle)
-        bundle_section = manifest.get("bundle")
-        env_trusted_key = (os.environ.get("MIRO_EGO_RELEASE_PUBLIC_KEY_HEX") or "").strip() or None
-        manifest_trusted_key = (
-            bundle_section.get("trusted_public_key_hex").strip()
-            if isinstance(bundle_section, dict)
-            and isinstance(bundle_section.get("trusted_public_key_hex"), str)
-            and bundle_section.get("trusted_public_key_hex").strip()
-            else None
-        )
-        if (
-            env_trusted_key is not None
-            and manifest_trusted_key is not None
-            and env_trusted_key.lower() != manifest_trusted_key.lower()
-        ):
-            raise RuntimeError(
-                "Unsigned manifest trusted_public_key_hex conflicts with "
-                "MIRO_EGO_RELEASE_PUBLIC_KEY_HEX"
-            )
-        trusted_public_key_hex = env_trusted_key or manifest_trusted_key
-        allow_dev_signing_key = bool(
-            env_trusted_key is None
-            and isinstance(bundle_section, dict)
-            and bundle_section.get("allow_dev_signing_key") is True
-        )
-        provision.require_native_bundle(
-            archive,
-            trusted_public_key_hex=trusted_public_key_hex,
-            allow_dev_signing_key=allow_dev_signing_key,
-        )
-        extract_bundle(archive, bundle)
-        run("sha256sum", "-c", "SHA256SUMS", cwd=bundle)
-        install_bundle(bundle)
-        storage_firstboot.mount_and_initialize(data_device)
-        run("systemctl", "is-active", "--quiet", "miro-ego.service")
-        advance("installed")
-
-    if state["phase"] == "installed":
-        ensure_device_login()
-        device.apply_service_permissions()
-        restore_voice(profile)
-        state["phase"] = "cleaning"
-        atomic_json(state_path, state)
-
-    if state["phase"] == "cleaning":
-        cleanup_boot_partition(BOOT, hook_path=HOBOT_HOOK, unit_path=FIRSTBOOT_UNIT)
-        shutil.rmtree(ROOT / "bundle", ignore_errors=True)
-        state["phase"] = "complete"
-        atomic_json(state_path, state)
-        if hasattr(os, "sync"):
-            os.sync()
-        run("systemctl", "reboot", "--no-block")
+    finally:
+        # Always zero-wipe and unlink profile.bin from FAT32 and private staging even on failure.
+        _wipe_all_profiles()
 
 
 def main() -> None:

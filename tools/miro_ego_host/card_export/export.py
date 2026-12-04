@@ -225,6 +225,25 @@ class _AlignedSliceStream:
             return b""
         return raw[delta : delta + want]
 
+    def read_at_uncached(self, rel_offset: int, want: int) -> bytes:
+        """Read sector-aligned bytes without disturbing the sequential data prefetch cache."""
+        if want <= 0:
+            return b""
+        if self._length is not None:
+            if rel_offset >= self._length:
+                return b""
+            want = min(want, self._length - rel_offset)
+        abs_offset = self._base + rel_offset
+        aligned_start = (abs_offset // self._align) * self._align
+        end_needed = abs_offset + want
+        aligned_end = ((end_needed + self._align - 1) // self._align) * self._align
+        self._handle.seek(aligned_start)
+        raw = self._handle.read(aligned_end - aligned_start)
+        delta = abs_offset - aligned_start
+        if delta >= len(raw):
+            return b""
+        return raw[delta : delta + want]
+
     def read(self, count: int = -1) -> bytes:
         if self._length is not None:
             if self._pos >= self._length:
@@ -368,11 +387,19 @@ def _probe_stream_length(stream: Any) -> int | None:
         return None
 
 
+_FAT_WINDOW_SHIFT = 18  # 262,144 uint32 entries = 1 MiB per cached FAT window
+_FAT_WINDOW_ENTRIES = 1 << _FAT_WINDOW_SHIFT
+_FAT_WINDOW_MASK = _FAT_WINDOW_ENTRIES - 1
+_FAT_WINDOW_BYTES = _FAT_WINDOW_ENTRIES * 4
+_FAT_CACHE_MAX_WINDOWS = 8
+
+
 class _ExfatFS:
     """Minimal read-only pure-Python exFAT reader for Miro-Ego card export."""
 
     def __init__(self, stream: Any) -> None:
         self._stream = stream
+        self._fat_cache: dict[int, tuple[bytes, memoryview | None]] = {}
         stream_len = _probe_stream_length(stream)
         stream.seek(0)
         vbr = stream.read(512)
@@ -432,6 +459,36 @@ class _ExfatFS:
             (cluster - 2) * self._cluster_size
         )
 
+    def _get_fat_window(self, window_idx: int) -> tuple[bytes, memoryview | None]:
+        cached = self._fat_cache.get(window_idx)
+        if cached is not None:
+            return cached
+        fat_base = self._active_fat_offset * self._sector_size
+        fat_bytes = self._fat_length * self._sector_size
+        win_offset = window_idx * _FAT_WINDOW_BYTES
+        if win_offset >= fat_bytes:
+            raise RuntimeError("exFAT FAT lookup out of bounds")
+        read_len = min(_FAT_WINDOW_BYTES, fat_bytes - win_offset)
+        if hasattr(self._stream, "read_at_uncached"):
+            raw = self._stream.read_at_uncached(fat_base + win_offset, read_len)
+        else:
+            saved = self._stream.tell()
+            self._stream.seek(fat_base + win_offset)
+            raw = self._stream.read(read_len)
+            self._stream.seek(saved)
+        usable = (len(raw) // 4) * 4
+        if usable == 0:
+            raise RuntimeError("Truncated exFAT FAT entry")
+        if usable != len(raw):
+            raw = raw[:usable]
+        view = memoryview(raw).cast("I") if sys.byteorder == "little" else None
+        if len(self._fat_cache) >= _FAT_CACHE_MAX_WINDOWS:
+            oldest = next(iter(self._fat_cache))
+            del self._fat_cache[oldest]
+        entry = (raw, view)
+        self._fat_cache[window_idx] = entry
+        return entry
+
     def _cluster_extents(
         self,
         first_cluster: int,
@@ -464,12 +521,14 @@ class _ExfatFS:
                 raise RuntimeError("exFAT directory exceeds memory limit")
             return [(self._cluster_offset(first_cluster), span_bytes)]
 
-        fat_base = self._active_fat_offset * self._sector_size
         fat_bytes = self._fat_length * self._sector_size
         extents: list[tuple[int, int]] = []
         seen: set[int] = set()
         cluster = first_cluster
         total_clusters = 0
+        cached_win_idx = -1
+        cached_raw = b""
+        cached_view: memoryview | None = None
         while 2 <= cluster < 0xFFFFFFF8 and total_clusters < max_clusters:
             if cluster in seen:
                 raise RuntimeError("Cyclic exFAT cluster chain")
@@ -486,11 +545,20 @@ class _ExfatFS:
             fat_pos = cluster * 4
             if fat_pos + 4 > fat_bytes:
                 raise RuntimeError("exFAT FAT lookup out of bounds")
-            self._stream.seek(fat_base + fat_pos)
-            entry_raw = self._stream.read(4)
-            if len(entry_raw) != 4:
-                raise RuntimeError("Truncated exFAT FAT entry")
-            cluster = struct.unpack_from("<I", entry_raw, 0)[0]
+            win_idx = cluster >> _FAT_WINDOW_SHIFT
+            if win_idx != cached_win_idx:
+                cached_raw, cached_view = self._get_fat_window(win_idx)
+                cached_win_idx = win_idx
+            entry_idx = cluster & _FAT_WINDOW_MASK
+            if cached_view is not None:
+                if entry_idx >= len(cached_view):
+                    raise RuntimeError("Truncated exFAT FAT entry")
+                cluster = int(cached_view[entry_idx])
+            else:
+                byte_off = entry_idx * 4
+                if byte_off + 4 > len(cached_raw):
+                    raise RuntimeError("Truncated exFAT FAT entry")
+                cluster = struct.unpack_from("<I", cached_raw, byte_off)[0]
         return extents
 
     def _read_directory(
@@ -934,86 +1002,160 @@ def _invoking_sudo_ids() -> tuple[int, int] | None:
     return (uid, gid) if uid >= 0 and gid >= 0 else None
 
 
-def _fsync_directory(directory: Path) -> None:
+_SUPPORTS_DIR_FD = (
+    os.name == "posix"
+    and os.open in os.supports_dir_fd
+    and os.mkdir in os.supports_dir_fd
+    and os.rename in os.supports_dir_fd
+    and os.unlink in os.supports_dir_fd
+    and os.chown in os.supports_dir_fd
+)
+
+
+def _open_dir_nofollow(path: str | Path, *, dir_fd: int | None = None) -> int:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    if dir_fd is None:
+        return os.open(path, flags)
+    return os.open(path, flags, dir_fd=dir_fd)
+
+
+def _fsync_dir_fd(dfd: int) -> None:
     if os.name != "posix":
         return
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     with suppress(OSError):
-        dfd = os.open(directory, flags)
+        os.fsync(dfd)
+
+
+class _PinnedExportRoot:
+    """Pin export operations to a root ``dir_fd`` so ``SUDO_UID`` cannot swap parent directories."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.use_dir_fd = _SUPPORTS_DIR_FD
+        self.root_fd: int | None = None
+        if self.use_dir_fd:
+            fd = _open_dir_nofollow(root)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISDIR(st.st_mode):
+                    raise RuntimeError("Export root is not a directory")
+                if (
+                    os.name == "posix"
+                    and hasattr(os, "geteuid")
+                    and st.st_uid not in (os.geteuid(), os.getuid())
+                ):
+                    raise RuntimeError("Export root is not owned by the current process")
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o700)
+            except BaseException:
+                os.close(fd)
+                raise
+            self.root_fd = fd
+
+    def close(self) -> None:
+        if self.root_fd is not None:
+            fd = self.root_fd
+            self.root_fd = None
+            os.close(fd)
+
+    @contextmanager
+    def open_subdir_fd(
+        self,
+        rel_dir: Path,
+        *,
+        create: bool,
+        created_dirs: list[Path] | None = None,
+        seen_dirs: set[Path] | None = None,
+    ):
+        if not self.use_dir_fd:
+            full = self.root / rel_dir
+            if create:
+                full.mkdir(parents=True, exist_ok=True)
+                if created_dirs is not None and seen_dirs is not None:
+                    cur = Path()
+                    for part in rel_dir.parts:
+                        cur = cur / part
+                        if cur not in seen_dirs:
+                            seen_dirs.add(cur)
+                            created_dirs.append(cur)
+            yield None
+            return
+
+        assert self.root_fd is not None
+        parts = rel_dir.parts
+        if not parts:
+            yield self.root_fd
+            return
+        cur_fd = self.root_fd
+        cur_owned = False
+        cur_rel = Path()
         try:
-            os.fsync(dfd)
+            for part in parts:
+                cur_rel = cur_rel / part
+                if create:
+                    with suppress(FileExistsError):
+                        os.mkdir(part, 0o700, dir_fd=cur_fd)
+                next_fd = _open_dir_nofollow(part, dir_fd=cur_fd)
+                if cur_owned:
+                    os.close(cur_fd)
+                cur_fd = next_fd
+                cur_owned = True
+                if create:
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(cur_fd, 0o700)
+                    if (
+                        created_dirs is not None
+                        and seen_dirs is not None
+                        and cur_rel not in seen_dirs
+                    ):
+                        seen_dirs.add(cur_rel)
+                        created_dirs.append(cur_rel)
+            yield cur_fd
         finally:
-            os.close(dfd)
+            if cur_owned:
+                os.close(cur_fd)
 
+    def fsync_rel_dir(self, rel_dir: Path) -> None:
+        if not self.use_dir_fd:
+            return
+        with suppress(OSError), self.open_subdir_fd(rel_dir, create=False) as dfd:
+            if dfd is not None:
+                _fsync_dir_fd(dfd)
 
-def _fsync_regular_file(path: Path) -> None:
-    if os.name != "posix":
-        return
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(path, flags)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _fchmod_dir_nofollow(directory: Path, mode: int) -> None:
-    if os.name != "posix":
-        return
-    if hasattr(os, "fchmod"):
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        dfd = os.open(directory, flags)
-        try:
-            os.fchmod(dfd, mode)
-        finally:
-            os.close(dfd)
-    else:
-        directory.chmod(mode)
-
-
-def _ensure_private_export_dir(
-    directory: Path,
-    root: Path,
-    created_dirs: list[Path],
-    seen_dirs: set[Path],
-) -> None:
-    missing: list[Path] = []
-    cursor = directory
-    while cursor != root and not cursor.exists():
-        missing.append(cursor)
-        cursor = cursor.parent
-    directory.mkdir(parents=True, exist_ok=True)
-    for created in reversed(missing):
-        if os.name == "posix":
-            _fchmod_dir_nofollow(created, 0o700)
-        if created not in seen_dirs:
-            seen_dirs.add(created)
-            created_dirs.append(created)
-
-
-def _finalize_export_permissions(
-    output: Path,
-    created_dirs: list[Path],
-    created_files: list[Path],
-    sudo_ids: tuple[int, int] | None,
-) -> None:
-    """Release private 0700 root-owned export tree bottom-up so no symlink race is possible."""
-    if os.name != "posix":
-        return
-    if sudo_ids is not None:
-        uid, gid = sudo_ids
-        for file_path in created_files:
-            if file_path.exists() and not file_path.is_symlink():
-                os.chown(file_path, uid, gid, follow_symlinks=False)
-    for subdir in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
-        if subdir.exists() and not subdir.is_symlink():
-            _fchmod_dir_nofollow(subdir, 0o755)
-            if sudo_ids is not None:
-                os.chown(subdir, sudo_ids[0], sudo_ids[1], follow_symlinks=False)
-    if output.exists() and not output.is_symlink():
-        _fchmod_dir_nofollow(output, 0o755)
+    def finalize_permissions(
+        self,
+        created_dirs: list[Path],
+        created_files: list[Path],
+        sudo_ids: tuple[int, int] | None,
+    ) -> None:
+        """Hand off private 0700 export tree bottom-up strictly via pinned ``dir_fd``s."""
+        if os.name != "posix":
+            return
+        if not self.use_dir_fd:
+            return
+        assert self.root_fd is not None
         if sudo_ids is not None:
-            os.chown(output, sudo_ids[0], sudo_ids[1], follow_symlinks=False)
+            uid, gid = sudo_ids
+            for rel_file in created_files:
+                with suppress(OSError), self.open_subdir_fd(rel_file.parent, create=False) as pfd:
+                    assert pfd is not None
+                    os.chown(rel_file.name, uid, gid, dir_fd=pfd, follow_symlinks=False)
+        for rel_dir in sorted(created_dirs, key=lambda p: len(p.parts), reverse=True):
+            with suppress(OSError), self.open_subdir_fd(rel_dir, create=False) as dfd:
+                assert dfd is not None
+                if hasattr(os, "fchmod"):
+                    os.fchmod(dfd, 0o755)
+                if sudo_ids is not None and hasattr(os, "fchown"):
+                    os.fchown(dfd, sudo_ids[0], sudo_ids[1])
+        if hasattr(os, "fchmod"):
+            os.fchmod(self.root_fd, 0o755)
+        if sudo_ids is not None and hasattr(os, "fchown"):
+            os.fchown(self.root_fd, sudo_ids[0], sudo_ids[1])
 
 
 def export_selected(
@@ -1110,22 +1252,18 @@ def export_selected(
         "Miro-Ego-export-" + datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8]
     )
     sudo_ids = _invoking_sudo_ids()
-    # Keep root export tree 0700 root:root throughout export; hand off bottom-up only at completion.
+    # Keep root export tree 0700 root:root and pinned to output_fd throughout export;
+    # unprivileged SUDO_UID renaming dest_path/output cannot redirect any kernel dir_fd op.
     output.mkdir(mode=0o700)
-    if os.name == "posix":
-        _fchmod_dir_nofollow(output, 0o700)
+    pinned = _PinnedExportRoot(output)
     created_dirs: list[Path] = []
     seen_dirs: set[Path] = set()
     created_files: list[Path] = []
-    pending_sync_files: list[Path] = []
     pending_sync_dirs: set[Path] = set()
 
-    def _flush_pending_sync() -> None:
-        for path_to_sync in pending_sync_files:
-            _fsync_regular_file(path_to_sync)
-        pending_sync_files.clear()
-        for dir_to_sync in sorted(pending_sync_dirs):
-            _fsync_directory(dir_to_sync)
+    def _flush_pending_dir_syncs() -> None:
+        for rel_dir in sorted(pending_sync_dirs):
+            pinned.fsync_rel_dir(rel_dir)
         pending_sync_dirs.clear()
 
     report: dict[str, Any] = {
@@ -1152,59 +1290,76 @@ def export_selected(
         for index, (out_path, node, record, rel_posix) in enumerate(files, 1):
             group_key = record["id"] if record is not None else "__logs__"
             if current_group is not None and group_key != current_group:
-                _flush_pending_sync()
+                _flush_pending_dir_syncs()
             current_group = group_key
 
-            target = output / out_path
-            _ensure_private_export_dir(target.parent, output, created_dirs, seen_dirs)
-            temporary = target.with_name(target.name + ".export-partial")
-            try:
-                src_digest = hashlib.sha256()
-                remaining = node.size
-                fd = os.open(temporary, open_flags, 0o600)
-                with node.open() as src, os.fdopen(fd, "wb") as dst:
-                    while remaining:
-                        chunk = src.read(min(BLOCK, remaining))
-                        if not chunk:
-                            raise RuntimeError("Short source read: " + str(out_path))
-                        dst.write(chunk)
-                        src_digest.update(chunk)
-                        remaining -= len(chunk)
-                    dst.flush()
-                    if os.name == "posix" and hasattr(os, "fchmod"):
-                        os.fchmod(dst.fileno(), 0o644)
-                if os.name == "posix" and not hasattr(os, "fchmod"):
-                    temporary.chmod(0o644)
-                source_sha = src_digest.hexdigest()
+            tmp_name = out_path.name + ".export-partial"
+            with pinned.open_subdir_fd(
+                out_path.parent,
+                create=True,
+                created_dirs=created_dirs,
+                seen_dirs=seen_dirs,
+            ) as parent_fd:
+                try:
+                    src_digest = hashlib.sha256()
+                    remaining = node.size
+                    if parent_fd is not None:
+                        fd = os.open(tmp_name, open_flags, 0o600, dir_fd=parent_fd)
+                    else:
+                        fd = os.open(output / out_path.parent / tmp_name, open_flags, 0o600)
+                    with node.open() as src, os.fdopen(fd, "wb") as dst:
+                        while remaining:
+                            chunk = src.read(min(BLOCK, remaining))
+                            if not chunk:
+                                raise RuntimeError("Short source read: " + str(out_path))
+                            dst.write(chunk)
+                            src_digest.update(chunk)
+                            remaining -= len(chunk)
+                        dst.flush()
+                        if os.name == "posix" and hasattr(os, "fchmod"):
+                            os.fchmod(dst.fileno(), 0o644)
+                        # Sync on the writable fd BEFORE atomic rename (crash-safe & FUSE-safe).
+                        os.fsync(dst.fileno())
+                    source_sha = src_digest.hexdigest()
 
-                manifest_verified = False
-                if (
-                    record is not None
-                    and record["sealed"]
-                    and rel_posix in record["expected_artifacts"]
-                ):
-                    expected_bytes, expected_sha = record["expected_artifacts"][rel_posix]
-                    if node.size != expected_bytes:
-                        raise RuntimeError(
-                            f"Manifest byte count mismatch for {record['id']}/{rel_posix}: "
-                            f"expected {expected_bytes}, got {node.size}"
-                        )
-                    if source_sha != expected_sha:
-                        raise RuntimeError(
-                            f"Manifest SHA-256 mismatch for {record['id']}/{rel_posix}: "
-                            f"expected {expected_sha}, got {source_sha}"
-                        )
-                    manifest_verified = True
-                    verified_count += 1
+                    manifest_verified = False
+                    if (
+                        record is not None
+                        and record["sealed"]
+                        and rel_posix in record["expected_artifacts"]
+                    ):
+                        expected_bytes, expected_sha = record["expected_artifacts"][rel_posix]
+                        if node.size != expected_bytes:
+                            raise RuntimeError(
+                                f"Manifest byte count mismatch for {record['id']}/{rel_posix}: "
+                                f"expected {expected_bytes}, got {node.size}"
+                            )
+                        if source_sha != expected_sha:
+                            raise RuntimeError(
+                                f"Manifest SHA-256 mismatch for {record['id']}/{rel_posix}: "
+                                f"expected {expected_sha}, got {source_sha}"
+                            )
+                        manifest_verified = True
+                        verified_count += 1
 
-                os.replace(temporary, target)
-            except BaseException:
-                with suppress(OSError):
-                    temporary.unlink(missing_ok=True)
-                raise
-            created_files.append(target)
-            pending_sync_files.append(target)
-            pending_sync_dirs.add(target.parent)
+                    if parent_fd is not None:
+                        os.replace(
+                            tmp_name,
+                            out_path.name,
+                            src_dir_fd=parent_fd,
+                            dst_dir_fd=parent_fd,
+                        )
+                    else:
+                        os.replace(output / out_path.parent / tmp_name, output / out_path)
+                except BaseException:
+                    with suppress(OSError):
+                        if parent_fd is not None:
+                            os.unlink(tmp_name, dir_fd=parent_fd)
+                        else:
+                            (output / out_path.parent / tmp_name).unlink(missing_ok=True)
+                    raise
+            created_files.append(out_path)
+            pending_sync_dirs.add(out_path.parent)
             report["files"].append(
                 {
                     "path": out_path.as_posix(),
@@ -1219,26 +1374,31 @@ def export_selected(
                 flush=True,
             )
 
-        _flush_pending_sync()
+        _flush_pending_dir_syncs()
         report["verified_artifacts"] = verified_count
         report["status"] = "complete"
     except BaseException as exc:
         report["error"] = str(exc)
         raise
     finally:
-        report_path = output / "export-report.json"
         with suppress(OSError):
-            with report_path.open("x", encoding="utf-8") as dst:
+            if pinned.root_fd is not None:
+                rfd = os.open("export-report.json", open_flags, 0o600, dir_fd=pinned.root_fd)
+            else:
+                rfd = os.open(output / "export-report.json", open_flags, 0o600)
+            with os.fdopen(rfd, "w", encoding="utf-8") as dst:
                 json.dump(report, dst, ensure_ascii=True, indent=2)
                 dst.write("\n")
                 dst.flush()
                 if os.name == "posix" and hasattr(os, "fchmod"):
                     os.fchmod(dst.fileno(), 0o644)
                 os.fsync(dst.fileno())
-            created_files.append(report_path)
-            _fsync_directory(output)
+            created_files.append(Path("export-report.json"))
+            if pinned.root_fd is not None:
+                _fsync_dir_fd(pinned.root_fd)
         with suppress(OSError):
-            _finalize_export_permissions(output, created_dirs, created_files, sudo_ids)
+            pinned.finalize_permissions(created_dirs, created_files, sudo_ids)
+        pinned.close()
         print("Export directory: " + str(output), flush=True)
     return output
 

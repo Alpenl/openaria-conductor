@@ -14,9 +14,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  host-and-static:
+    name: Static Analysis, C Encoder, and Host Tools
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -25,10 +26,9 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
 
-      - name: Install Rust toolchain and missing host build tools
+      - name: Activate pinned Rust toolchain and install missing host tools
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
-          rustup default stable
+          rustup show active-toolchain
           missing_pkgs=()
           if ! command -v gcc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
             missing_pkgs+=(build-essential)
@@ -41,28 +41,72 @@ jobs:
             sudo apt-get install -y "${missing_pkgs[@]}"
           fi
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
       - name: Sync host tooling and verification environment
         run: uv sync --frozen --extra dev
 
-      - name: Run full hardware-free verification suite
-        run: |
-          expected_version="$(uv run --extra dev python scripts/release_version.py)"
-          echo "MIRO_EGO_EXPECTED_VERSION=${expected_version}" >> "$GITHUB_ENV"
-          CI=true uv run --extra dev python scripts/check.py --require-shellcheck
+      - name: Run static analysis, contracts, C encoder, and Python test suite
+        run: CI=true uv run --extra dev python scripts/check.py --require-shellcheck --stage host
+
+  rust-clippy:
+    name: Rust Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Activate pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ci-clippy
+
+      - name: Run cargo clippy across workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  rust-test:
+    name: Rust Workspace Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Activate pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ci-test
+
+      - name: Run cargo test across workspace
+        run: cargo test --locked --workspace
+
+  build-release:
+    name: Build Release Binary (x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Activate pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ci-release-x86_64
 
       - name: Build release miro-ego binary and verify version
         run: |
+          expected_version="$(python3 scripts/release_version.py)"
           MIRO_EGO_GIT_COMMIT="$(git rev-parse HEAD)"
           export MIRO_EGO_GIT_COMMIT
           cargo build --locked --release -p miro-ego-cli
           build_info="$(./target/release/miro-ego --version)"
           echo "$build_info"
           case "$build_info" in
-            *"$MIRO_EGO_EXPECTED_VERSION"*) ;;
+            *"$expected_version"*) ;;
             *)
-              echo "Unexpected miro-ego --version output: $build_info (expected $MIRO_EGO_EXPECTED_VERSION)" >&2
+              echo "Unexpected miro-ego --version output: $build_info (expected $expected_version)" >&2
               exit 1
               ;;
           esac

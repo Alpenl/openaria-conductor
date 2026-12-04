@@ -242,6 +242,7 @@ class FactoryRecoveryTests(unittest.TestCase):
                 "etc/miro-ego/settings.json": b'{"ok":true}\n',
                 "etc/miro-ego/button.json": b'{"enabled":true}\n',
                 "etc/miro-ego/bearer.token": b"secret-bearer-token\n",
+                "etc/miro-ego/device-login.env": b"MIRO_EGO_PASSWORD=secret\n",
                 "etc/default/miro-ego-data-volume": (
                     b"MIRO_EGO_DATA_VOLUME_MODE=exfat\n"
                     b"MIRO_EGO_DATA_VOLUME_PARTUUID=db2e7205-03\n"
@@ -261,13 +262,20 @@ class FactoryRecoveryTests(unittest.TestCase):
             def rooted(*parts: str) -> Path:
                 return root / Path(*parts).relative_to("/")
 
-            def fake_chown(path: Path, uid: int, gid: int, **_kwargs: object) -> None:
-                rel = Path(path).relative_to(root).as_posix()
+            def fake_fchown(fd: int, uid: int, gid: int) -> None:
+                resolved = Path(os.readlink(f"/proc/self/fd/{fd}")).resolve()
+                rel = resolved.relative_to(root.resolve()).as_posix()
                 chowned[rel] = (uid, gid)
 
             with (
                 patch.object(device, "Path", side_effect=rooted),
-                patch.object(device.os, "chown", side_effect=fake_chown, create=True),
+                patch.object(
+                    device.os,
+                    "chown",
+                    side_effect=AssertionError("path-based os.chown must not be used"),
+                    create=True,
+                ),
+                patch.object(device.os, "fchown", side_effect=fake_fchown, create=True),
             ):
                 device.write_files(device.validate(profile), service_ids=(997, 998))
 
@@ -275,6 +283,7 @@ class FactoryRecoveryTests(unittest.TestCase):
             self.assertEqual(chowned["etc/miro-ego/device.json"], (0, 998))
             self.assertEqual(chowned["etc/miro-ego/settings.json"], (0, 998))
             self.assertEqual(chowned["etc/miro-ego/bearer.token"], (0, 998))
+            self.assertEqual(chowned["etc/miro-ego/device-login.env"], (0, 0))
             self.assertEqual(chowned["etc/miro-ego/button.json"], (0, 0))
             self.assertEqual(chowned["var/lib/miro-ego"], (997, 998))
             self.assertEqual(chowned["var/lib/miro-ego/voice.json"], (997, 998))
@@ -286,6 +295,9 @@ class FactoryRecoveryTests(unittest.TestCase):
                 self.assertEqual((root / "etc/miro-ego").stat().st_mode & 0o777, 0o750)
                 self.assertEqual((root / "etc/miro-ego/device.json").stat().st_mode & 0o777, 0o640)
                 self.assertEqual((root / "etc/miro-ego/bearer.token").stat().st_mode & 0o777, 0o640)
+                self.assertEqual(
+                    (root / "etc/miro-ego/device-login.env").stat().st_mode & 0o777, 0o600
+                )
                 self.assertEqual((root / "etc/miro-ego/button.json").stat().st_mode & 0o777, 0o644)
                 self.assertEqual(
                     (root / "etc/default/miro-ego-data-volume").stat().st_mode & 0o777, 0o644
@@ -828,13 +840,14 @@ class FactoryRecoveryTests(unittest.TestCase):
             def rooted(*parts: str) -> Path:
                 return root / Path(*parts).relative_to("/")
 
-            def fake_chown(path: Path, uid: int, gid: int, **_kwargs: object) -> None:
-                rel = Path(path).relative_to(root).as_posix()
+            def fake_fchown(fd: int, uid: int, gid: int) -> None:
+                resolved = Path(os.readlink(f"/proc/self/fd/{fd}")).resolve()
+                rel = resolved.relative_to(root.resolve()).as_posix()
                 chowned[rel] = (uid, gid)
 
             with (
                 patch.object(device, "Path", side_effect=rooted),
-                patch.object(device.os, "chown", side_effect=fake_chown, create=True),
+                patch.object(device.os, "fchown", side_effect=fake_fchown, create=True),
             ):
                 device.write_files(decoded, service_ids=(997, 998))
 
@@ -860,7 +873,7 @@ class FactoryRecoveryTests(unittest.TestCase):
                     def read(self, _n: int = -1) -> bytes:
                         return b'{"snapshot":{"device_state":"idle"}}'
 
-                def fake_urlopen(req: object, timeout: float = 1.0, context: object = None):
+                def fake_open_probe(req: object, *, timeout: float = 1.0, context: object = None):
                     url = getattr(req, "full_url", "")
                     auth = req.get_header("Authorization")  # type: ignore[attr-defined]
                     seen_req.append((url, auth, context))
@@ -868,7 +881,7 @@ class FactoryRecoveryTests(unittest.TestCase):
 
                 with (
                     patch.object(device, "hardware", return_value="c" * 64),
-                    patch.object(device.urllib.request, "urlopen", side_effect=fake_urlopen),
+                    patch.object(device, "_open_local_probe", side_effect=fake_open_probe),
                 ):
                     backed_up = device.backup_locked()
 
@@ -1803,7 +1816,14 @@ exit 0
 
     @unittest.skipUnless(os.name == "posix", "POSIX file/dir modes required")
     def test_device_network_conf_and_miro_ego_conf_permissions_are_strict(self) -> None:
-        # REL-14: NM/netplan .conf files must be 0600 inside 0700 dirs; etc/miro-ego/*.conf 0640.
+        # R2-REL-08: NM/netplan .conf files must be 0600 inside 0700 dirs; non-allowlisted
+        # etc/miro-ego/* files (credentials.conf, device-login.env) stay 0600 root:root,
+        # while only explicitly allowlisted service files get 0640 root:miro-ego; local probe
+        # bypasses env HTTP(S) proxies and refuses redirects.
+        import http.server
+        import socketserver
+        import threading
+
         profile = factory_profile(
             board="a" * 64,
             extra_files={
@@ -1812,16 +1832,25 @@ exit 0
                 ),
                 "etc/netplan/01-wifi.conf": b"network:\n  version: 2\n",
                 "etc/miro-ego/credentials.conf": b"secret=1\n",
+                "etc/miro-ego/device-login.env": b"SECRET_ENV=1\n",
             },
         )
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
+            chowned: dict[str, tuple[int, int]] = {}
 
             def rooted(*parts: str) -> Path:
                 return root / Path(*parts).relative_to("/")
 
-            with patch.object(device, "Path", side_effect=rooted):
-                device.write_files(device.validate(profile))
+            def fake_fchown(fd: int, uid: int, gid: int) -> None:
+                resolved = Path(os.readlink(f"/proc/self/fd/{fd}")).resolve()
+                chowned[resolved.relative_to(root.resolve()).as_posix()] = (uid, gid)
+
+            with (
+                patch.object(device, "Path", side_effect=rooted),
+                patch.object(device.os, "fchown", side_effect=fake_fchown, create=True),
+            ):
+                device.write_files(device.validate(profile), service_ids=(997, 998))
 
             self.assertEqual(
                 (root / "etc/NetworkManager/system-connections").stat().st_mode & 0o777, 0o700
@@ -1832,7 +1861,82 @@ exit 0
             )
             self.assertEqual((root / "etc/netplan").stat().st_mode & 0o777, 0o700)
             self.assertEqual((root / "etc/netplan/01-wifi.conf").stat().st_mode & 0o777, 0o600)
-            self.assertEqual((root / "etc/miro-ego/credentials.conf").stat().st_mode & 0o777, 0o640)
+            self.assertEqual((root / "etc/miro-ego/credentials.conf").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((root / "etc/miro-ego/device-login.env").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((root / "etc/miro-ego/device.json").stat().st_mode & 0o777, 0o640)
+            self.assertEqual(chowned["etc/miro-ego/credentials.conf"], (0, 0))
+            self.assertEqual(chowned["etc/miro-ego/device-login.env"], (0, 0))
+            self.assertEqual(chowned["etc/miro-ego/device.json"], (0, 998))
+
+            # Verify _probe_live_capture_idle bypasses http_proxy and refuses 302 redirects.
+            proxy_hits: list[str] = []
+
+            class ProxyTrap(http.server.BaseHTTPRequestHandler):
+                def do_GET(self) -> None:  # noqa: N802
+                    proxy_hits.append(self.path)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"snapshot":{"device_state":"idle"}}')
+
+                def log_message(self, *_a: object) -> None:
+                    return None
+
+            class LocalRecordingHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self) -> None:  # noqa: N802
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"snapshot":{"device_state":"recording"}}')
+
+                def log_message(self, *_a: object) -> None:
+                    return None
+
+            with (
+                socketserver.TCPServer(("127.0.0.1", 0), ProxyTrap) as proxy_srv,
+                socketserver.TCPServer(("127.0.0.1", 0), LocalRecordingHandler) as local_srv,
+            ):
+                p_port = proxy_srv.server_address[1]
+                l_port = local_srv.server_address[1]
+                t_proxy = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+                t_local = threading.Thread(target=local_srv.handle_request, daemon=True)
+                t_proxy.start()
+                t_local.start()
+                try:
+                    with (
+                        patch.dict(
+                            os.environ,
+                            {
+                                "http_proxy": f"http://127.0.0.1:{p_port}",
+                                "HTTP_PROXY": f"http://127.0.0.1:{p_port}",
+                            },
+                        ),
+                        self.assertRaisesRegex(RuntimeError, "idle without active capture"),
+                    ):
+                        device._probe_live_capture_idle(
+                            {
+                                "storage": {"mountpoint": str(root / "data")},
+                                "listen": {"host": "127.0.0.1", "port": l_port},
+                            }
+                        )
+                finally:
+                    proxy_srv.shutdown()
+                    t_local.join(timeout=2.0)
+                    t_proxy.join(timeout=2.0)
+            self.assertEqual(proxy_hits, [])
+
+            # Redirect handler must refuse 302 redirects cleanly.
+            import urllib.error
+            import urllib.request
+
+            redir_handler = device._NoRedirectHandler()
+            with self.assertRaisesRegex(urllib.error.URLError, "Refusing redirect"):
+                redir_handler.redirect_request(
+                    urllib.request.Request("http://127.0.0.1:8080/api/v1/capture/status"),
+                    None,
+                    302,
+                    "Found",
+                    {},
+                    "http://evil.example/steal",
+                )
 
     @unittest.skipUnless(os.name == "posix", "POSIX symlink/mode checks for remote INSTALL")
     def test_remote_install_script_verifies_helper_sha256_and_rejects_symlinks(self) -> None:
@@ -1933,9 +2037,11 @@ exit 0
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             base_img = root / "vendor.img"
+            tail_payload = b"EXT4-TAIL-DATA!" * 16384  # 240 KiB beyond p1 head_end
             with base_img.open("wb") as dst:
                 dst.write(vendor_mbr())
-                dst.truncate(532480 * 512)
+                dst.seek(532480 * 512)
+                dst.write(tail_payload)
             base_sha = disks.sha256_file(base_img)
             bundle = make_native_bundle(root / "bundle.tar")
             bundle_sha = disks.sha256_file(bundle)
@@ -2005,7 +2111,7 @@ exit 0
                 ),
                 patch.object(disks, "sha256_file", side_effect=spy_sha256),
             ):
-                provision.compose(
+                receipt = provision.compose(
                     base_img,
                     base_sha,
                     bundle,
@@ -2015,7 +2121,10 @@ exit 0
                     card_bytes=64 * 1024**3,
                     allow_dev_signing_key=True,
                 )
+            # R2-REL-17: Neither base_img nor output_ok is re-read via disks.sha256_file!
             self.assertNotIn(base_img, hashed_paths)
+            self.assertNotIn(output_ok, hashed_paths)
+            self.assertEqual(receipt["sha256"], orig_sha256(output_ok))
 
             # Bad base_sha still fails closed and cleans up output file.
             output_bad = root / "composed-bad.img"
@@ -2040,6 +2149,311 @@ exit 0
                     allow_dev_signing_key=True,
                 )
             self.assertFalse(output_bad.exists())
+
+    def test_r2_ustar_prevalidation_rejects_pax_and_gnu_in_provision_and_remote_install(
+        self,
+    ) -> None:
+        # R2-REL-06 & R2-REL-12: Both provision.require_native_bundle and recover.INSTALL reject
+        # PAX x/g & GNU L/K headers before tarfile.open, and recover.INSTALL removes persistent
+        # target dir on any failure!
+        def _ustar_hdr(name: bytes, size: int, typeflag: bytes) -> bytes:
+            hdr = bytearray(512)
+            hdr[0 : len(name)] = name
+            hdr[100:108] = b"0000644\x00"
+            hdr[108:116] = b"0000000\x00"
+            hdr[116:124] = b"0000000\x00"
+            hdr[124:136] = f"{size:011o}\x00".encode("ascii")
+            hdr[136:148] = b"00000000000\x00"
+            hdr[148:156] = b"        "
+            hdr[156:157] = typeflag
+            hdr[257:263] = b"ustar\x00"
+            hdr[263:265] = b"00"
+            chksum = sum(hdr)
+            hdr[148:156] = f"{chksum:06o}\x00 ".encode("ascii")
+            return bytes(hdr)
+
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            cases = (
+                ("pax-x", _ustar_hdr(b"PaxHeader", 50 * 1024 * 1024, b"x") + b"\x00" * 1024),
+                ("pax-g-stack", _ustar_hdr(b"pax_global_header", 0, b"g") * 5000 + b"\x00" * 1024),
+                ("gnu-L", _ustar_hdr(b"././@LongLink", 512, b"L") + b"a" * 512 + b"\x00" * 1024),
+                ("gnu-K", _ustar_hdr(b"././@LongLink", 512, b"K") + b"b" * 512 + b"\x00" * 1024),
+            )
+            for label, payload in cases:
+                tar_path = tmp / f"{label}.tar"
+                tar_path.write_bytes(payload)
+                with self.assertRaisesRegex(RuntimeError, "PAX/GNU", msg=label):
+                    provision.require_native_bundle(tar_path, allow_dev_signing_key=True)
+
+            # recover.INSTALL rejects PAX bundle and cleans up persistent target dir (R2-REL-12).
+            persistent = tmp / "var_lib_miro_ego_factory"
+            patched_install = recover.INSTALL.replace(
+                "pathlib.Path('/var/lib/miro-ego-factory')",
+                f"pathlib.Path({str(persistent)!r})",
+            )
+            stage_pax = tmp / "miro-ego-factory-paxbad"
+            stage_pax.mkdir(mode=0o700)
+            pax_bundle = stage_pax / "bundle.tar"
+            pax_bundle.write_bytes(cases[0][1])
+            pax_sha = disks.sha256_file(pax_bundle)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    patched_install,
+                    str(stage_pax),
+                    pax_sha,
+                    json.dumps({"bundle.tar": pax_sha}),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("PAX/GNU", proc.stderr)
+            self.assertFalse((persistent / "miro-ego-factory-paxbad").exists())
+
+    def test_r2_recover_wizard_public_key_and_ssh_concurrent_drain_no_deadlock(self) -> None:
+        # R2-REL-07: Interactive wizard options 4 & 5 populate --trusted-public-key-hex from
+        # firmware.json, MIRO_EGO_RELEASE_PUBLIC_KEY_HEX, or user prompt!
+        pub_from_json = "11" * 32
+        pub_from_env = "22" * 32
+        pub_from_prompt = "33" * 32
+
+        with tempfile.TemporaryDirectory() as folder:
+            fake_mod_dir = Path(folder)
+            fake_recover_file = fake_mod_dir / "recover.py"
+            fake_recover_file.write_text("", encoding="utf-8")
+
+            # (a) Option 4 with firmware.json containing public_key_hex
+            (fake_mod_dir / "bundle.tar").write_bytes(b"tar")
+            (fake_mod_dir / "firmware.json").write_text(
+                json.dumps({"sha256": "a" * 64, "public_key_hex": pub_from_json}),
+                encoding="utf-8",
+            )
+            cleaned_env = dict(os.environ)
+            cleaned_env.pop("MIRO_EGO_RELEASE_PUBLIC_KEY_HEX", None)
+            with (
+                patch.object(recover, "__file__", str(fake_recover_file)),
+                patch.dict(os.environ, cleaned_env, clear=True),
+                patch("builtins.input", side_effect=["4", "192.168.1.10", "", "/tmp/p.mer"]),
+            ):
+                args4 = recover.wizard()
+            parsed4 = recover.parser().parse_args(args4)
+            self.assertEqual(parsed4.action, "restore")
+            self.assertEqual(parsed4.trusted_public_key_hex, pub_from_json)
+
+            # (b) Option 5 with firmware.json lacking public_key_hex -> falls back to env var
+            (fake_mod_dir / "firmware.json").write_text(
+                json.dumps({"sha256": "b" * 64}), encoding="utf-8"
+            )
+            with (
+                patch.object(recover, "__file__", str(fake_recover_file)),
+                patch.dict(os.environ, {"MIRO_EGO_RELEASE_PUBLIC_KEY_HEX": pub_from_env}),
+                patch.object(disks, "discover", return_value=[]),
+                patch(
+                    "builtins.input",
+                    side_effect=[
+                        "5",
+                        "/dev/sdb",
+                        "/tmp/p.mer",
+                        "/tmp/out.img",
+                        "/tmp/base.img",
+                        "c" * 64,
+                    ],
+                ),
+            ):
+                args5_env = recover.wizard()
+            parsed5_env = recover.parser().parse_args(args5_env)
+            self.assertEqual(parsed5_env.action, "auto-flash")
+            self.assertEqual(parsed5_env.trusted_public_key_hex, pub_from_env)
+
+            # (c) Option 5 without firmware.json or env var -> prompts interactively for pubkey!
+            (fake_mod_dir / "firmware.json").unlink()
+            with (
+                patch.object(recover, "__file__", str(fake_recover_file)),
+                patch.dict(os.environ, cleaned_env, clear=True),
+                patch.object(disks, "discover", return_value=[]),
+                patch(
+                    "builtins.input",
+                    side_effect=[
+                        "5",
+                        "/dev/sdb",
+                        "/tmp/p.mer",
+                        "/tmp/out.img",
+                        "/tmp/base.img",
+                        "c" * 64,
+                        "/tmp/bundle.tar",
+                        "d" * 64,
+                        pub_from_prompt,
+                    ],
+                ),
+            ):
+                args5_prompt = recover.wizard()
+            parsed5_prompt = recover.parser().parse_args(args5_prompt)
+            self.assertEqual(parsed5_prompt.trusted_public_key_hex, pub_from_prompt)
+
+        # R2-REL-12: _drain_ssh_channel concurrently drains stdout + stderr without deadlock
+        # and enforces incremental byte limits.
+        class MockParamikoChannel:
+            def __init__(self, out_chunks: list[bytes], err_chunks: list[bytes], rc: int = 0):
+                self._out = list(out_chunks)
+                self._err = list(err_chunks)
+                self._rc = rc
+                self._stdout_blocked_until_stderr_drained = True
+
+            def recv_ready(self) -> bool:
+                # Simulates a remote child blocked writing stderr before it can write more stdout!
+                if self._stdout_blocked_until_stderr_drained and self._err:
+                    return False
+                return bool(self._out)
+
+            def recv_stderr_ready(self) -> bool:
+                return bool(self._err)
+
+            def recv(self, _n: int) -> bytes:
+                return self._out.pop(0) if self._out else b""
+
+            def recv_stderr(self, _n: int) -> bytes:
+                chunk = self._err.pop(0) if self._err else b""
+                if not self._err:
+                    self._stdout_blocked_until_stderr_drained = False
+                return chunk
+
+            def exit_status_ready(self) -> bool:
+                return not self._out and not self._err
+
+            def recv_exit_status(self) -> int:
+                return self._rc
+
+        class MockStream:
+            def __init__(self, ch: MockParamikoChannel) -> None:
+                self.channel = ch
+
+        ch_ok = MockParamikoChannel([b"OUT1", b"OUT2"], [b"ERR" * 10000, b"ERR2"], rc=0)
+        out_b, err_b, rc = recover._drain_ssh_channel(
+            MockStream(ch_ok), MockStream(ch_ok), max_stdout=1024, max_stderr=65536, timeout=5.0
+        )
+        self.assertEqual(out_b, b"OUT1OUT2")
+        self.assertEqual(err_b, b"ERR" * 10000 + b"ERR2")
+        self.assertEqual(rc, 0)
+
+        ch_oversize = MockParamikoChannel([b"x" * 200], [], rc=0)
+        with self.assertRaisesRegex(RuntimeError, "Unexpected remote response size"):
+            recover._drain_ssh_channel(
+                MockStream(ch_oversize),
+                MockStream(ch_oversize),
+                max_stdout=100,
+                max_stderr=100,
+                timeout=5.0,
+            )
+
+    def test_r2_prepare_image_chunk_retries_and_single_pass_extraction(self) -> None:
+        # R2-REL-17: Chunk download retries transient URLError/503; single-pass verify+extract
+        # works with both xz (if available) and stdlib lzma fallback, reading archive once and
+        # unlinking partial output on mismatch.
+        import lzma
+        import urllib.error
+
+        raw = b"RDK-OS-SINGLE-PASS-TEST!" * 4096
+        compressed = lzma.compress(raw)
+        comp_md5 = hashlib.md5(compressed).hexdigest()
+        comp_sha = hashlib.sha256(compressed).hexdigest()
+        raw_sha = hashlib.sha256(raw).hexdigest()
+
+        # 1. Chunked download retry recovers from transient 503 + URLError inside prepare().
+        attempts = [0]
+
+        class FakeChunkResp:
+            def __init__(self, body: bytes, content_range: str) -> None:
+                self._buf = io.BytesIO(body)
+                self.status = 206
+                self.headers = {"Content-Range": content_range}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                return None
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+        def flaky_urlopen(req: object, *, timeout: int = 120) -> FakeChunkResp:
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise urllib.error.HTTPError(
+                    getattr(req, "full_url", ""),
+                    503,
+                    "Busy",
+                    {},
+                    None,  # type: ignore[arg-type]
+                )
+            if attempts[0] == 2:
+                raise urllib.error.URLError("transient reset")
+            rng = req.get_header("Range")  # type: ignore[attr-defined]
+            start_s, end_s = rng.removeprefix("bytes=").split("-")
+            start_i, end_i = int(start_s), int(end_s)
+            return FakeChunkResp(
+                compressed[start_i : end_i + 1],
+                f"bytes {start_i}-{end_i}/{len(compressed)}",
+            )
+
+        with tempfile.TemporaryDirectory() as folder:
+            dl_root = Path(folder)
+            with (
+                patch.object(prepare_image, "ARCHIVE_BYTES", len(compressed)),
+                patch.object(prepare_image, "MD5", comp_md5),
+                patch.object(prepare_image, "_urlopen_https", side_effect=flaky_urlopen),
+                patch.object(prepare_image.time, "sleep"),
+            ):
+                prepare_image.prepare(dl_root, expected_sha256=comp_sha)
+            self.assertEqual((dl_root / prepare_image.NAME).read_bytes(), compressed)
+            self.assertGreaterEqual(attempts[0], 3)
+            dl_manifest = json.loads((dl_root / "image.json").read_bytes())
+            self.assertEqual(dl_manifest["sha256"], raw_sha)
+            self.assertEqual(dl_manifest["archive_sha256"], comp_sha)
+
+        # 2. Single-pass extraction succeeds under pure-Python lzma fallback AND cleans up on error.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive = root / prepare_image.NAME
+            archive.write_bytes(compressed)
+            open_counts = [0]
+            orig_path_open = Path.open
+
+            def counting_open(self_p: Path, *a: object, **kw: object):
+                if self_p == archive:
+                    open_counts[0] += 1
+                return orig_path_open(self_p, *a, **kw)  # type: ignore[arg-type]
+
+            with (
+                patch.object(prepare_image, "MD5", comp_md5),
+                patch.object(prepare_image.shutil, "which", return_value=None),
+                patch.object(Path, "open", counting_open),
+            ):
+                prepare_image.prepare(root, expected_sha256=comp_sha)
+
+            # Archive was read strictly ONCE (single-pass MD5 + SHA-256 + decompression).
+            self.assertEqual(open_counts[0], 1)
+            manifest = json.loads((root / "image.json").read_bytes())
+            self.assertEqual(manifest["sha256"], raw_sha)
+            self.assertEqual(manifest["archive_sha256"], comp_sha)
+
+        # 3. Mismatched archive SHA-256 unlinks .partial output cleanly.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / prepare_image.NAME).write_bytes(compressed)
+            with (
+                patch.object(prepare_image, "MD5", comp_md5),
+                patch.object(prepare_image.shutil, "which", return_value=None),
+                self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"),
+            ):
+                prepare_image.prepare(root, expected_sha256="f" * 64)
+            img_name = prepare_image.NAME.removesuffix(".xz")
+            self.assertFalse((root / img_name).exists())
+            self.assertFalse((root / (img_name + ".partial")).exists())
 
 
 if __name__ == "__main__":

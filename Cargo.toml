@@ -35,5 +35,14 @@ miro-ego-hw = { path = "crates/miro-ego-hw" }
 miro-ego-deploy = { path = "crates/miro-ego-deploy" }
 
 [profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = "symbols"
-lto = "thin"
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3

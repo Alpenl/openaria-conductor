@@ -252,7 +252,7 @@ def make_native_bundle(
             old_mode = files[name][1] if name in files else 0o644
             files[name] = (data, old_mode)
 
-    with tarfile.open(path, "w") as tar:
+    with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as tar:
         for name, (data, mode) in sorted(files.items()):
             info = tarfile.TarInfo(name)
             info.size = len(data)
