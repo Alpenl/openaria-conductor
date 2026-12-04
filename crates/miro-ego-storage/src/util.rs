@@ -2,10 +2,13 @@
 //! domain-separated SHA-256 digests, and base64url cursor encoding.
 
 use miro_ego_core::ids::hex_encode;
-use miro_ego_core::sys::fs::fsync_directory;
+use miro_ego_core::sys::fs::{
+    fstat, fstatat_nofollow, fsync_dir_fd, list_dir_names_pinned, open_directory_safe,
+    unlinkat_retry,
+};
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -337,38 +340,40 @@ pub fn readable_date_time_from_rfc3339(timestamp: &str) -> Option<(String, Strin
     ))
 }
 
-/// Remove orphaned atomic write temporary files (`.*.tmp`) inside `dir` left behind by crashes.
+/// Remove orphaned atomic write temporary files (`.*.tmp`) inside `dir` left behind by crashes,
+/// anchored strictly to a pinned `O_DIRECTORY | O_NOFOLLOW` descriptor (`STO-06`).
 pub fn sweep_stale_atomic_temps(dir: &Path) -> io::Result<usize> {
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(0),
+    let dir_file = match open_directory_safe(dir) {
+        Ok(file) => file,
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) =>
+        {
+            return Ok(0);
+        }
         Err(err) => return Err(err),
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Ok(0);
-    }
+    let dir_fd = dir_file.as_raw_fd();
+    let dir_dev = fstat(dir_fd)?.st_dev;
 
     let mut removed = 0_usize;
-    for entry in fs::read_dir(dir)? {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let Ok(name) = entry.file_name().into_string() else {
+    for c_name in list_dir_names_pinned(dir_fd)? {
+        let Ok(name) = c_name.to_str() else {
             continue;
         };
         if !name.starts_with('.') || !name.ends_with(".tmp") || name.len() <= 5 {
             continue;
         }
-        let path = entry.path();
-        if let Ok(st) = fs::symlink_metadata(&path) {
-            if st.file_type().is_file() && fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
+        if let Ok(st) = fstatat_nofollow(dir_fd, &c_name)
+            && st.st_dev == dir_dev
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && unlinkat_retry(dir_fd, &c_name, 0).is_ok()
+        {
+            removed += 1;
         }
     }
     if removed > 0 {
-        let _ = fsync_directory(dir);
+        let _ = fsync_dir_fd(&dir_file);
     }
     Ok(removed)
 }
@@ -456,7 +461,7 @@ pub fn is_safe_path_segment(segment: &str) -> bool {
         && segment != ".."
         && !segment.contains('/')
         && !segment.contains('\\')
-        && !segment.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && !segment.chars().any(char::is_control)
 }
 
 /// Validate `YYYY-MM-DD` date directory name.
@@ -600,5 +605,40 @@ mod tests {
             .map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xff) as u8)
             .collect();
         assert_eq!(crc32_ieee(&large), crc32_ieee_bitwise_reference(&large));
+    }
+
+    #[test]
+    fn sto_06_sweep_stale_atomic_temps_pins_dirfd_and_never_follows_symlinks() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-util-sto06-{}-{nanos}",
+            std::process::id()
+        ));
+        let real = root.join("real");
+        let link = root.join("link");
+        let keep = root.join("keep.txt");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(&keep, b"precious").unwrap();
+        fs::write(real.join(".stale.123.tmp"), b"trash").unwrap();
+        symlink(&keep, real.join(".sym.123.tmp")).unwrap();
+        symlink(&real, &link).unwrap();
+
+        // Symlinked directory must return Ok(0) without touching anything inside target.
+        assert_eq!(sweep_stale_atomic_temps(&link).unwrap(), 0);
+        assert!(real.join(".stale.123.tmp").is_file());
+
+        // Real directory unlinks regular `.tmp` only, leaving symlinks and target intact.
+        assert_eq!(sweep_stale_atomic_temps(&real).unwrap(), 1);
+        assert!(!real.join(".stale.123.tmp").exists());
+        assert!(real.join(".sym.123.tmp").symlink_metadata().is_ok());
+        assert!(keep.is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

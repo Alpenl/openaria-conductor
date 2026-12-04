@@ -109,58 +109,54 @@ pub fn acquire_flock(
     }
 }
 
+const MAX_LOCK_OPEN_ATTEMPTS: usize = 8;
+
 fn open_lock_file(target: &Path, common_flags: libc::c_int) -> io::Result<File> {
     // POSIX/Linux `flock(LOCK_EX | LOCK_SH)` operates on `O_RDONLY` descriptors too,
     // allowing unprivileged daemons to lock pre-existing root-created lockfiles without
-    // requiring write permission on the inode.
-    match OpenOptions::new()
-        .read(true)
-        .custom_flags(common_flags)
-        .open(target)
-    {
-        Ok(file) => return Ok(file),
-        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-        Err(_) => {}
-    }
-
-    match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(DEFAULT_LOCK_MODE)
-        .custom_flags(common_flags)
-        .open(target)
-    {
-        Ok(file) => {
-            // Ensure group-writable 0660 mode regardless of the caller's process umask.
-            // SAFETY: `file.as_raw_fd()` is a newly created owned descriptor.
-            let _ = unsafe { libc::fchmod(file.as_raw_fd(), DEFAULT_LOCK_MODE as libc::mode_t) };
-            Ok(file)
-        }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => OpenOptions::new()
+    // requiring write permission on the inode. Never use non-exclusive `O_CREAT`, and
+    // verify `S_IFREG` via `fstat` before applying `fchmod` (STO-11).
+    for _ in 0..MAX_LOCK_OPEN_ATTEMPTS {
+        match OpenOptions::new()
             .read(true)
             .custom_flags(common_flags)
             .open(target)
-            .or_else(|retry_err| {
-                if retry_err.kind() == io::ErrorKind::NotFound {
-                    let created = OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create(true)
-                        .mode(DEFAULT_LOCK_MODE)
-                        .custom_flags(common_flags)
-                        .open(target)?;
-                    // SAFETY: `created.as_raw_fd()` is an open owned descriptor.
-                    let _ = unsafe {
-                        libc::fchmod(created.as_raw_fd(), DEFAULT_LOCK_MODE as libc::mode_t)
-                    };
-                    Ok(created)
-                } else {
-                    Err(retry_err)
+        {
+            Ok(file) => return Ok(file),
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            Err(_) => {}
+        }
+
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(DEFAULT_LOCK_MODE)
+            .custom_flags(common_flags)
+            .open(target)
+        {
+            Ok(file) => {
+                let stat = fstat(file.as_raw_fd())?;
+                if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "lock path must be a regular file",
+                    ));
                 }
-            }),
-        Err(err) => Err(err),
+                // Ensure group-writable 0660 mode regardless of the caller's process umask.
+                // SAFETY: `file.as_raw_fd()` is a newly created verified regular file descriptor.
+                let _ =
+                    unsafe { libc::fchmod(file.as_raw_fd(), DEFAULT_LOCK_MODE as libc::mode_t) };
+                return Ok(file);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
     }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "lock file raced repeatedly during open",
+    ))
 }
 
 /// Acquire `/run/miro-ego/maintenance.lock` (honoring `MIRO_EGO_MAINTENANCE_LOCK` when
@@ -374,6 +370,52 @@ mod tests {
             .status()
             .unwrap();
         assert!(uncontended_status.success());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sto_11_rejects_fifo_without_modifying_permissions_and_handles_create_contention() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_run_dir("sto11-fifo");
+        let fifo_path = dir.join("race.lock");
+        let fifo_c = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo_c` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        // Explicitly set 0600 regardless of umask.
+        fs::set_permissions(&fifo_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = acquire_flock(&fifo_path, LockMode::Exclusive, true).unwrap_err();
+        assert_eq!(err.code(), "lock_invalid");
+        let mode_after = fs::symlink_metadata(&fifo_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode_after, 0o600,
+            "acquire_flock must never fchmod a non-regular file"
+        );
+
+        // Concurrent initial creation of a regular lock file must cleanly serialize.
+        let lock_path = dir.join("contended.lock");
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let p = lock_path.clone();
+                std::thread::spawn(move || {
+                    let guard = acquire_flock(&p, LockMode::Exclusive, false).unwrap();
+                    drop(guard);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let created_mode = fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(created_mode, DEFAULT_LOCK_MODE);
 
         fs::remove_dir_all(dir).unwrap();
     }

@@ -5,7 +5,10 @@
 use crate::util::{VolumeHandleLease, is_safe_path_segment, sha256_hex};
 use crate::volume::ExfatVolumeManager;
 use crate::{StorageError, StorageResult};
-use miro_ego_core::artifact_verify::{is_valid_media_type, validate_relative_artifact_path};
+use miro_ego_core::artifact_verify::{
+    is_allowed_artifact_media_type, validate_artifact_storage_encoding,
+    validate_relative_artifact_path,
+};
 use miro_ego_core::ids::is_valid_sha256;
 use miro_ego_core::sys::fs::{
     fadvise_dontneed, fadvise_sequential, fstat, is_exfat_or_msdos, open_directory_safe,
@@ -106,7 +109,11 @@ pub struct ByteRange {
 
 impl ByteRange {
     pub fn len(self) -> u64 {
-        self.end.saturating_sub(self.start).saturating_add(1)
+        if self.is_empty() {
+            0
+        } else {
+            self.end.saturating_sub(self.start).saturating_add(1)
+        }
     }
 
     pub fn is_empty(self) -> bool {
@@ -277,7 +284,10 @@ impl VerifiedArtifactFile {
     ) -> StorageResult<Vec<u8>> {
         let (start, to_read) = match range {
             Some(r) => {
-                if r.total_bytes != self.descriptor.bytes || r.end >= self.descriptor.bytes {
+                if r.is_empty()
+                    || r.total_bytes != self.descriptor.bytes
+                    || r.end >= self.descriptor.bytes
+                {
                     return Err(StorageError::RangeNotSatisfiable {
                         total_bytes: self.descriptor.bytes,
                     });
@@ -1011,18 +1021,15 @@ fn parse_artifact_descriptor(raw: &Value) -> StorageResult<ManifestArtifactDescr
             "artifact_id and sha256 must be matching 64-char lowercase SHA-256 digests",
         ));
     }
-    if !is_valid_media_type(media_type)
-        || matches!(
-            media_type,
-            "text/html" | "application/xhtml+xml" | "image/svg+xml"
-        )
-    {
+    if !is_allowed_artifact_media_type(media_type) {
         return Err(StorageError::integrity(
             "manifest_invalid",
             "invalid or disallowed artifact media_type",
         ));
     }
     validate_artifact_relative_path(path)?;
+    validate_artifact_storage_encoding(obj, media_type, path)
+        .map_err(|err| StorageError::integrity("manifest_invalid", err.message))?;
 
     Ok(ManifestArtifactDescriptor {
         artifact_id: artifact_id.to_owned(),
@@ -1129,5 +1136,130 @@ fn map_open_err(code: &'static str, err: io::Error) -> StorageError {
             format!("rejected symlink or invalid path component: {err}"),
         ),
         _ => StorageError::io(code, "open resource", err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-artifact-io-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn sto_09_inverted_and_empty_byte_ranges_report_zero_len_and_fail_range_not_satisfiable() {
+        let inverted = ByteRange {
+            start: 10,
+            end: 5,
+            total_bytes: 20,
+        };
+        assert!(inverted.is_empty());
+        assert_eq!(inverted.len(), 0);
+
+        let zero_total = ByteRange {
+            start: 0,
+            end: 0,
+            total_bytes: 0,
+        };
+        assert!(zero_total.is_empty());
+        assert_eq!(zero_total.len(), 0);
+
+        let valid = ByteRange {
+            start: 2,
+            end: 5,
+            total_bytes: 20,
+        };
+        assert!(!valid.is_empty());
+        assert_eq!(valid.len(), 4);
+
+        let root = temp_dir("sto09");
+        let session_dir = root.join("2026-12-04/12-00-00");
+        fs::create_dir_all(&session_dir).unwrap();
+        let payload = b"0123456789abcdefghij";
+        let sha = sha256_hex(payload);
+        fs::write(session_dir.join("session.mp4"), payload).unwrap();
+        let manifest = json!({
+            "schema": "miro-ego.device-session.v2",
+            "sealed": true,
+            "session_id": "01950000-0000-7000-8000-000000000001",
+            "media": {
+                "container": "fmp4",
+                "layout": "synced-fmp4",
+                "artifact": {
+                    "artifact_id": sha,
+                    "role": "media.session",
+                    "path": "session.mp4",
+                    "media_type": "video/mp4",
+                    "bytes": payload.len() as u64,
+                    "sha256": sha,
+                }
+            },
+            "logs": []
+        });
+        fs::write(
+            session_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let opened =
+            open_verified_artifact(&root, "2026-12-04/12-00-00", &sha, None, true).unwrap();
+        let err = opened
+            .read_range_bytes_bounded(Some(inverted), 1024)
+            .unwrap_err();
+        assert!(
+            matches!(err, StorageError::RangeNotSatisfiable { total_bytes: 20 }),
+            "expected RangeNotSatisfiable for inverted range, got {err:?}"
+        );
+        assert_eq!(
+            opened.read_range_bytes_bounded(Some(valid), 1024).unwrap(),
+            b"2345"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sto_10_artifact_io_parser_shares_xss_blocklist_and_storage_encoding_validation() {
+        let sha = "b".repeat(64);
+        for blocked in ["text/html", "application/xhtml+xml", "image/svg+xml"] {
+            let raw = json!({
+                "artifact_id": sha,
+                "role": "logs.device",
+                "path": "logs/doc.html",
+                "media_type": blocked,
+                "bytes": 10,
+                "sha256": sha,
+            });
+            assert_eq!(
+                parse_artifact_descriptor(&raw).unwrap_err().code(),
+                "manifest_invalid"
+            );
+        }
+        let bad_se = json!({
+            "artifact_id": sha,
+            "role": "imu.samples",
+            "path": "imu/imu.ndjson.zst",
+            "media_type": "application/zstd",
+            "bytes": 10,
+            "sha256": sha,
+            "storage_encoding": { "codec": "unknown" }
+        });
+        assert_eq!(
+            parse_artifact_descriptor(&bad_se).unwrap_err().code(),
+            "manifest_invalid"
+        );
     }
 }

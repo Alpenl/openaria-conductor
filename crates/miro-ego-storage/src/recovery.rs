@@ -12,10 +12,10 @@ use miro_ego_core::config::{RecordingEncoding, VideoCodec};
 use miro_ego_core::ids::{is_valid_uuid_v4, is_valid_uuid_v7, new_uuid_v4, new_uuid_v7};
 use miro_ego_core::paths::DataVolumePaths;
 use miro_ego_core::sys::fs::{
-    fstat, fstatat_nofollow, fsync_directory, is_exfat_or_msdos, list_dir_names_pinned,
-    open_directory_safe, open_readonly_safe, openat_retry, pread_retry, read_bounded_bytes,
-    read_bounded_json_value, remove_dir_tree_pinned, renameat2_noreplace, unlinkat_retry,
-    write_bytes_atomic,
+    create_unique_temp_file_at, fstat, fstatat_nofollow, fsync_dir_fd, fsync_directory,
+    is_exfat_or_msdos, list_dir_names_pinned, open_directory_safe, open_readonly_safe,
+    openat_retry, pread_retry, read_bounded_bytes, read_bounded_json_value, remove_dir_tree_pinned,
+    renameat_retry, renameat2_noreplace, unlinkat_retry, write_bytes_atomic,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -168,10 +168,10 @@ impl StagingRecoveryManager {
 
         let committed_terminal_unsuccessful = load_committed_terminal_session_ids(&self.paths);
 
-        let mut partial_names: Vec<String> = fs::read_dir(&staging_dir)
+        let mut partial_names: Vec<String> = list_dir_names_pinned(staging_fd.as_raw_fd())
             .map_err(|err| StorageError::io("staging_readdir_failed", "read staging dir", err))?
-            .flatten()
-            .filter_map(|entry| entry.file_name().into_string().ok())
+            .into_iter()
+            .filter_map(|c_name| c_name.into_string().ok())
             .filter(|name| name.ends_with(".partial") && !name.starts_with('.'))
             .collect();
         partial_names.sort();
@@ -184,13 +184,16 @@ impl StagingRecoveryManager {
         let mut items = Vec::new();
 
         for name in partial_names {
-            let partial_path = staging_dir.join(&name);
-            let Ok(meta) = fs::symlink_metadata(&partial_path) else {
+            let Ok(name_c) = CString::new(name.as_str()) else {
                 continue;
             };
-            if meta.file_type().is_symlink() || !meta.is_dir() || meta.dev() != staging_dev {
+            let Ok(st) = fstatat_nofollow(staging_fd.as_raw_fd(), &name_c) else {
+                continue;
+            };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_dev != staging_dev {
                 continue;
             }
+            let partial_path = staging_dir.join(&name);
             report.scanned += 1;
 
             // Never resurrect a session that was already durably committed as terminal failed/abandoned.
@@ -1113,11 +1116,14 @@ pub fn remove_control_markers_with_logs(
 }
 
 /// Best-effort variant of pinned control-marker cleanup used by catalog discovery/reconciliation.
-pub(crate) fn sweep_control_markers_best_effort_pinned(
-    session_root: &Path,
+/// Best-effort control-marker and stale-temp sweep anchored directly to an already-open
+/// pinned session directory descriptor (`STO-06`).
+pub(crate) fn sweep_control_markers_best_effort_in_pinned_dir(
+    session_dir: &File,
+    root_dev: u64,
     declared_log_paths: &[String],
 ) {
-    let _ = remove_control_markers_pinned(session_root, declared_log_paths, true);
+    let _ = remove_control_markers_in_pinned_dir(session_dir, root_dev, declared_log_paths, true);
 }
 
 fn remove_control_markers_pinned(
@@ -1157,7 +1163,15 @@ fn remove_control_markers_pinned(
             ));
         }
     };
+    remove_control_markers_in_pinned_dir(&session_dir, root_dev, declared_log_paths, best_effort)
+}
 
+fn remove_control_markers_in_pinned_dir(
+    session_dir: &File,
+    root_dev: u64,
+    declared_log_paths: &[String],
+    best_effort: bool,
+) -> StorageResult<()> {
     for marker in RECOVERY_CONTROL_FILES {
         let res =
             remove_pinned_control_entry(session_dir.as_raw_fd(), root_dev, marker, marker, false);
@@ -1215,11 +1229,7 @@ fn remove_control_markers_pinned(
                         res?;
                     }
                 }
-                sweep_stale_temps_in_pinned_dir(
-                    audio_dir.as_raw_fd(),
-                    root_dev,
-                    &session_root.join("audio"),
-                );
+                sweep_stale_temps_in_pinned_dir(&audio_dir, root_dev);
                 drop(audio_dir);
                 // Remove empty `audio/` directory via pinned `unlinkat(..., AT_REMOVEDIR)`.
                 let _ = unlinkat_retry(session_dir.as_raw_fd(), &audio_c, libc::AT_REMOVEDIR);
@@ -1245,7 +1255,7 @@ fn remove_control_markers_pinned(
         }
     }
 
-    sweep_stale_temps_in_pinned_dir(session_dir.as_raw_fd(), root_dev, session_root);
+    sweep_stale_temps_in_pinned_dir(session_dir, root_dev);
     Ok(())
 }
 
@@ -1292,21 +1302,19 @@ fn remove_pinned_control_entry(
     }
 }
 
-fn sweep_stale_temps_in_pinned_dir(dir_fd: libc::c_int, root_dev: u64, dir_path: &Path) {
-    let Ok(entries) = fs::read_dir(dir_path) else {
+fn sweep_stale_temps_in_pinned_dir(dir: &File, root_dev: u64) {
+    let dir_fd = dir.as_raw_fd();
+    let Ok(entries) = list_dir_names_pinned(dir_fd) else {
         return;
     };
     let mut removed = 0_usize;
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
+    for c_name in entries {
+        let Ok(name) = c_name.to_str() else {
             continue;
         };
         if !name.starts_with('.') || !name.ends_with(".tmp") || name.len() <= 5 {
             continue;
         }
-        let Ok(c_name) = CString::new(name.as_str()) else {
-            continue;
-        };
         if let Ok(st) = fstatat_nofollow(dir_fd, &c_name)
             && st.st_dev == root_dev
             && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
@@ -1316,7 +1324,7 @@ fn sweep_stale_temps_in_pinned_dir(dir_fd: libc::c_int, root_dev: u64, dir_path:
         }
     }
     if removed > 0 {
-        let _ = fsync_directory(dir_path);
+        let _ = fsync_dir_fd(dir);
     }
 }
 
@@ -2498,9 +2506,27 @@ fn sanitize_ndjson_with_filter(
     path: &Path,
     mut keep_record: impl FnMut(u64, &Value) -> bool,
 ) -> StorageResult<u64> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname_os = path
+        .file_name()
+        .ok_or_else(|| StorageError::invalid_input("invalid_path", "invalid ndjson filename"))?;
+    let target_name_c = CString::new(fname_os.as_bytes()).map_err(|_| {
+        StorageError::invalid_input("invalid_path", "ndjson filename contains NUL byte")
+    })?;
+    let parent_dir = open_directory_safe(parent).map_err(|err| {
+        StorageError::io("recovery_ndjson_open", "open ndjson parent directory", err)
+    })?;
+    let parent_fd = parent_dir.as_raw_fd();
+    let parent_dev = fstat(parent_fd)
+        .map_err(|err| StorageError::io("recovery_ndjson_stat", "fstat ndjson parent dir", err))?
+        .st_dev;
+
+    match fstatat_nofollow(parent_fd, &target_name_c) {
+        Ok(st) => {
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_dev != parent_dev {
                 return Err(StorageError::integrity(
                     "recovery_ndjson_invalid",
                     format!("ndjson target is not a regular file: {}", path.display()),
@@ -2522,15 +2548,15 @@ fn sanitize_ndjson_with_filter(
         }
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|err| StorageError::io("recovery_ndjson_open", "open partial ndjson file", err))?;
+    let file = openat_retry(
+        parent_fd,
+        &target_name_c,
+        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )
+    .map_err(|err| StorageError::io("recovery_ndjson_open", "open partial ndjson file", err))?;
     let st = fstat(file.as_raw_fd())
         .map_err(|err| StorageError::io("recovery_ndjson_stat", "fstat partial ndjson", err))?;
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_dev != parent_dev {
         return Err(StorageError::integrity(
             "recovery_ndjson_invalid",
             "ndjson descriptor is not a regular file",
@@ -2561,27 +2587,38 @@ fn sanitize_ndjson_with_filter(
     let mut valid_count = 0_u64;
     let mut needs_truncate = false;
     let mut saw_skip = false;
-    let mut tmp_writer: Option<(PathBuf, BufWriter<File>)> = None;
+    let mut tmp_writer: Option<(CString, BufWriter<File>)> = None;
 
-    let open_compaction_tmp = |prefix_bytes: u64| -> StorageResult<(PathBuf, BufWriter<File>)> {
-        let fname = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-            StorageError::invalid_input("invalid_path", "invalid ndjson filename")
-        })?;
-        let tmp_path = path.with_file_name(format!("{fname}.tmp"));
-        let tmp_file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o640)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&tmp_path)
+    let open_compaction_tmp = |prefix_bytes: u64| -> StorageResult<(CString, BufWriter<File>)> {
+        let (tmp_name_c, tmp_file) = create_unique_temp_file_at(parent_fd, fname_os, 0o640)
             .map_err(|err| {
                 StorageError::io(
                     "recovery_ndjson_compact",
-                    "create ndjson compaction tmp",
+                    "create unique ndjson compaction tmp",
                     err,
                 )
             })?;
+        let tmp_st = fstat(tmp_file.as_raw_fd()).map_err(|err| {
+            let _ = unlinkat_retry(parent_fd, &tmp_name_c, 0);
+            StorageError::io(
+                "recovery_ndjson_compact",
+                "fstat ndjson compaction tmp",
+                err,
+            )
+        })?;
+        #[allow(clippy::useless_conversion)]
+        let tmp_nlink = u64::from(tmp_st.st_nlink);
+        if (tmp_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+            || tmp_st.st_dev != parent_dev
+            || tmp_nlink != 1
+        {
+            drop(tmp_file);
+            let _ = unlinkat_retry(parent_fd, &tmp_name_c, 0);
+            return Err(StorageError::integrity(
+                "recovery_ndjson_compact",
+                "ndjson compaction tmp failed regular-file identity check",
+            ));
+        }
         let mut writer = BufWriter::with_capacity(CHUNK_BYTES, tmp_file);
         let mut copy_off = 0_u64;
         let mut copy_buf = vec![0_u8; CHUNK_BYTES];
@@ -2600,7 +2637,7 @@ fn sanitize_ndjson_with_filter(
             }
             if let Err(err) = writer.write_all(&copy_buf[..read]) {
                 drop(writer);
-                let _ = fs::remove_file(&tmp_path);
+                let _ = unlinkat_retry(parent_fd, &tmp_name_c, 0);
                 return Err(StorageError::io(
                     "recovery_ndjson_compact",
                     "write ndjson prefix to tmp",
@@ -2609,7 +2646,7 @@ fn sanitize_ndjson_with_filter(
             }
             copy_off += read as u64;
         }
-        Ok((tmp_path, writer))
+        Ok((tmp_name_c, writer))
     };
 
     'scan: while read_offset < file_size {
@@ -2659,12 +2696,12 @@ fn sanitize_ndjson_with_filter(
                         if tmp_writer.is_none() {
                             tmp_writer = Some(open_compaction_tmp(prefix_end)?);
                         }
-                        if let Some((ref tmp_path, ref mut writer)) = tmp_writer
+                        if let Some((ref tmp_name_c, ref mut writer)) = tmp_writer
                             && let Err(err) = writer.write_all(&line_buf)
                         {
-                            let cleanup_path = tmp_path.clone();
+                            let cleanup_name = tmp_name_c.clone();
                             drop(tmp_writer.take());
-                            let _ = fs::remove_file(&cleanup_path);
+                            let _ = unlinkat_retry(parent_fd, &cleanup_name, 0);
                             return Err(StorageError::io(
                                 "recovery_ndjson_compact",
                                 "write sanitized ndjson record to tmp",
@@ -2697,10 +2734,10 @@ fn sanitize_ndjson_with_filter(
         needs_truncate = true;
     }
 
-    if let Some((tmp_path, mut writer)) = tmp_writer {
+    if let Some((tmp_name_c, mut writer)) = tmp_writer {
         if let Err(err) = writer.flush() {
             drop(writer);
-            let _ = fs::remove_file(&tmp_path);
+            let _ = unlinkat_retry(parent_fd, &tmp_name_c, 0);
             return Err(StorageError::io(
                 "recovery_ndjson_compact",
                 "flush sanitized ndjson tmp",
@@ -2708,7 +2745,7 @@ fn sanitize_ndjson_with_filter(
             ));
         }
         let tmp_file = writer.into_inner().map_err(|err| {
-            let _ = fs::remove_file(&tmp_path);
+            let _ = unlinkat_retry(parent_fd, &tmp_name_c, 0);
             StorageError::io(
                 "recovery_ndjson_compact",
                 "unwrap sanitized ndjson tmp writer",
@@ -2717,7 +2754,7 @@ fn sanitize_ndjson_with_filter(
         })?;
         if let Err(err) = tmp_file.sync_all() {
             drop(tmp_file);
-            let _ = fs::remove_file(&tmp_path);
+            let _ = unlinkat_retry(parent_fd, &tmp_name_c, 0);
             return Err(StorageError::io(
                 "recovery_ndjson_sync",
                 "fsync sanitized ndjson tmp",
@@ -2726,17 +2763,15 @@ fn sanitize_ndjson_with_filter(
         }
         drop(tmp_file);
         drop(file);
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
+        if let Err(err) = renameat_retry(parent_fd, &tmp_name_c, parent_fd, &target_name_c) {
+            let _ = unlinkat_retry(parent_fd, &tmp_name_c, 0);
             return Err(StorageError::io(
                 "recovery_ndjson_compact",
                 "rename sanitized ndjson tmp over target",
                 err,
             ));
         }
-        if let Some(parent) = path.parent() {
-            let _ = fsync_directory(parent);
-        }
+        let _ = fsync_dir_fd(&parent_dir);
     } else if needs_truncate || prefix_end < file_size {
         ftruncate_ndjson_fd(file.as_raw_fd(), prefix_end).map_err(|err| {
             StorageError::io(
@@ -3155,6 +3190,10 @@ fn path_cstring(path: &Path) -> StorageResult<CString> {
 const MAX_FMP4_MOOV_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FMP4_MOOF_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FMP4_METT_SAMPLE_BYTES: usize = 1024 * 1024;
+/// Hard upper bound on fMP4 fragments scanned during crash recovery (STO-03 OOM protection).
+const MAX_FMP4_FRAGMENTS: u64 = 250_000;
+/// Hard upper bound on an existing trailing `mfra` box read into RAM during recovery.
+const MAX_FMP4_MFRA_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct PartialFmp4RecoveryScan {
@@ -3299,37 +3338,55 @@ fn parse_slice_box_header(buf: &[u8], off: usize) -> Option<(usize, [u8; 4], usi
     Some((hdr_len, tag, off + hdr_len, off + total_len))
 }
 
-fn find_child_box_ranges(
+fn find_child_box_ranges_strict(
     buf: &[u8],
     start: usize,
     end: usize,
     target_tag: [u8; 4],
-) -> Vec<(usize, usize)> {
+) -> Option<Vec<(usize, usize)>> {
+    let slice = buf.get(start..end)?;
     let mut out = Vec::new();
-    let mut cur = start;
-    while cur < end {
-        let Some((_hdr, tag, payload_start, box_end)) = parse_slice_box_header(buf, cur) else {
-            break;
-        };
-        if box_end > end {
-            break;
+    let mut cur = 0_usize;
+    while cur < slice.len() {
+        let (_hdr, tag, rel_ps, rel_end) = parse_slice_box_header(slice, cur)?;
+        if rel_end <= cur || rel_end > slice.len() {
+            return None;
         }
         if tag == target_tag {
-            out.push((payload_start, box_end));
+            out.push((start + rel_ps, start + rel_end));
         }
-        if box_end <= cur {
-            break;
-        }
-        cur = box_end;
+        cur = rel_end;
     }
-    out
+    Some(out)
+}
+
+fn parse_dfla_streaminfo(dfla: &[u8]) -> Option<(u32, u16)> {
+    // `dfLa`: 4B version/flags + 4B METADATA_BLOCK_HEADER + 34B STREAMINFO.
+    if dfla.len() < 42 || dfla[0..4] != [0, 0, 0, 0] {
+        return None;
+    }
+    let block_type = dfla[4] & 0x7F;
+    let block_len = u32::from_be_bytes([0, dfla[5], dfla[6], dfla[7]]);
+    if block_type != 0 || block_len != 34 {
+        return None;
+    }
+    // STREAMINFO bytes 10..18 (within `dfla[8..42]`, so `dfla[18..26]`):
+    // top 20 bits = sample_rate, next 3 bits = (channels - 1), next 5 bits = (bps - 1).
+    let packed = read_be_u64(&dfla[18..26])?;
+    let sample_rate = ((packed >> 44) & 0xF_FFFF) as u32;
+    let channels = (((packed >> 41) & 0x7) as u16) + 1;
+    Some((sample_rate, channels))
 }
 
 fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<MoovLayout> {
     let mut duration_fields = Vec::new();
     let mut timescale = 0_u32;
 
-    for (ps, pe) in find_child_box_ranges(moov_bytes, 0, moov_bytes.len(), *b"mvhd") {
+    let mvhds = find_child_box_ranges_strict(moov_bytes, 0, moov_bytes.len(), *b"mvhd")?;
+    if mvhds.len() != 1 {
+        return None;
+    }
+    for (ps, pe) in mvhds {
         let mvhd = moov_bytes.get(ps..pe)?;
         let version = *mvhd.first()?;
         if version == 0 && mvhd.len() >= 20 {
@@ -3344,14 +3401,20 @@ fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<Mo
                 file_offset: moov_payload_file_off + (ps as u64) + 24,
                 is_u64: true,
             });
+        } else {
+            return None;
         }
     }
     if timescale == 0 {
         return None;
     }
 
-    for (mvs, mve) in find_child_box_ranges(moov_bytes, 0, moov_bytes.len(), *b"mvex") {
-        for (mes, mee) in find_child_box_ranges(moov_bytes, mvs, mve, *b"mehd") {
+    for (mvs, mve) in find_child_box_ranges_strict(moov_bytes, 0, moov_bytes.len(), *b"mvex")? {
+        let mehds = find_child_box_ranges_strict(moov_bytes, mvs, mve, *b"mehd")?;
+        if mehds.len() > 1 {
+            return None;
+        }
+        for (mes, mee) in mehds {
             let mehd = moov_bytes.get(mes..mee)?;
             let version = *mehd.first()?;
             if version == 0 && mehd.len() >= 8 {
@@ -3364,6 +3427,8 @@ fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<Mo
                     file_offset: moov_payload_file_off + (mes as u64) + 4,
                     is_u64: true,
                 });
+            } else {
+                return None;
             }
         }
     }
@@ -3375,9 +3440,13 @@ fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<Mo
     let mut meta_track_id = 0_u32;
     let mut track_count = 0_usize;
 
-    for (ts, te) in find_child_box_ranges(moov_bytes, 0, moov_bytes.len(), *b"trak") {
+    for (ts, te) in find_child_box_ranges_strict(moov_bytes, 0, moov_bytes.len(), *b"trak")? {
         let mut track_id = 0_u32;
-        for (tks, tke) in find_child_box_ranges(moov_bytes, ts, te, *b"tkhd") {
+        let tkhds = find_child_box_ranges_strict(moov_bytes, ts, te, *b"tkhd")?;
+        if tkhds.len() != 1 {
+            return None;
+        }
+        for (tks, tke) in tkhds {
             let tkhd = moov_bytes.get(tks..tke)?;
             let version = *tkhd.first()?;
             if version == 0 && tkhd.len() >= 24 {
@@ -3392,6 +3461,8 @@ fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<Mo
                     file_offset: moov_payload_file_off + (tks as u64) + 28,
                     is_u64: true,
                 });
+            } else {
+                return None;
             }
         }
         if track_id == 0 {
@@ -3404,35 +3475,103 @@ fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<Mo
 
         let mut handler = [0_u8; 4];
         let mut found_sample_tag = [0_u8; 4];
-        for (mds, mde) in find_child_box_ranges(moov_bytes, ts, te, *b"mdia") {
-            for (hs, he) in find_child_box_ranges(moov_bytes, mds, mde, *b"hdlr") {
-                if let Some(h) = moov_bytes.get(hs..he).and_then(|s| s.get(8..12)) {
-                    handler.copy_from_slice(h);
-                }
+        let mut mdhd_timescale: Option<u32> = None;
+        let mut parsed_audio_meta: Option<(u32, u16)> = None;
+
+        let mdias = find_child_box_ranges_strict(moov_bytes, ts, te, *b"mdia")?;
+        if mdias.len() != 1 {
+            return None;
+        }
+        for (mds, mde) in mdias {
+            let mdhds = find_child_box_ranges_strict(moov_bytes, mds, mde, *b"mdhd")?;
+            if mdhds.len() > 1 {
+                return None;
             }
-            for (mis, mie) in find_child_box_ranges(moov_bytes, mds, mde, *b"minf") {
-                for (sts, ste) in find_child_box_ranges(moov_bytes, mis, mie, *b"stbl") {
-                    for (sds, sde) in find_child_box_ranges(moov_bytes, sts, ste, *b"stsd") {
+            for (mhs, mhe) in mdhds {
+                let mdhd = moov_bytes.get(mhs..mhe)?;
+                let version = *mdhd.first()?;
+                let ts_val = if version == 0 && mdhd.len() >= 20 {
+                    read_be_u32(&mdhd[12..16])?
+                } else if version == 1 && mdhd.len() >= 32 {
+                    read_be_u32(&mdhd[20..24])?
+                } else {
+                    return None;
+                };
+                mdhd_timescale = Some(ts_val);
+            }
+            let hdlrs = find_child_box_ranges_strict(moov_bytes, mds, mde, *b"hdlr")?;
+            if hdlrs.len() != 1 {
+                return None;
+            }
+            for (hs, he) in hdlrs {
+                let h = moov_bytes.get(hs..he)?.get(8..12)?;
+                handler.copy_from_slice(h);
+            }
+            let minfs = find_child_box_ranges_strict(moov_bytes, mds, mde, *b"minf")?;
+            if minfs.len() != 1 {
+                return None;
+            }
+            for (mis, mie) in minfs {
+                let stbls = find_child_box_ranges_strict(moov_bytes, mis, mie, *b"stbl")?;
+                if stbls.len() != 1 {
+                    return None;
+                }
+                for (sts, ste) in stbls {
+                    let stsds = find_child_box_ranges_strict(moov_bytes, sts, ste, *b"stsd")?;
+                    if stsds.len() != 1 {
+                        return None;
+                    }
+                    for (sds, sde) in stsds {
+                        // Bound sample-entry parsing strictly to `stsd = moov_bytes[sds..sde]` (STO-07).
                         let stsd = moov_bytes.get(sds..sde)?;
-                        if stsd.len() >= 16 {
-                            let entry_start = sds + 8;
-                            if let Some((_ehdr, etag, eps, epe)) =
-                                parse_slice_box_header(moov_bytes, entry_start)
-                            {
-                                found_sample_tag = etag;
-                                if etag == *b"fLaC" {
-                                    if let Some(flac) = moov_bytes.get(eps..epe) {
-                                        if flac.len() >= 28 {
-                                            audio_channels =
-                                                read_be_u16(&flac[16..18]).unwrap_or(2).max(1);
-                                            let sr_fixed = read_be_u32(&flac[24..28]).unwrap_or(0);
-                                            let sr = sr_fixed >> 16;
-                                            if (8_000..=384_000).contains(&sr) {
-                                                audio_sample_rate = sr;
-                                            }
-                                        }
-                                    }
+                        if stsd.len() < 16 || read_be_u32(&stsd[4..8])? == 0 {
+                            return None;
+                        }
+                        let (_ehdr, etag, eps, epe) = parse_slice_box_header(stsd, 8)?;
+                        found_sample_tag = etag;
+                        if etag == *b"fLaC" {
+                            let flac = stsd.get(eps..epe)?;
+                            if flac.len() < 28 {
+                                return None;
+                            }
+                            let stsd_channels = read_be_u16(&flac[16..18])?;
+                            let sr_fixed = read_be_u32(&flac[24..28])?;
+                            let dflas =
+                                find_child_box_ranges_strict(flac, 28, flac.len(), *b"dfLa")?;
+                            if !dflas.is_empty() {
+                                if dflas.len() != 1 {
+                                    return None;
                                 }
+                                let (ds, de) = dflas[0];
+                                let (dfla_sr, dfla_ch) = parse_dfla_streaminfo(flac.get(ds..de)?)?;
+                                if !(1..=8).contains(&dfla_ch)
+                                    || stsd_channels != dfla_ch
+                                    || !(8_000..=384_000).contains(&dfla_sr)
+                                {
+                                    return None;
+                                }
+                                parsed_audio_meta = Some((dfla_sr, dfla_ch));
+                            } else {
+                                if !(1..=8).contains(&stsd_channels) {
+                                    return None;
+                                }
+                                // Prefer 32-bit `mdhd.timescale` (avoids 16.16 fixed-point wrap > 65,535 Hz).
+                                let sr = if let Some(md_ts) = mdhd_timescale
+                                    && (8_000..=384_000).contains(&md_ts)
+                                {
+                                    let fixed_sr = sr_fixed >> 16;
+                                    if md_ts <= 65_535 && fixed_sr != 0 && fixed_sr != md_ts {
+                                        return None;
+                                    }
+                                    md_ts
+                                } else {
+                                    let fixed_sr = sr_fixed >> 16;
+                                    if !(8_000..=384_000).contains(&fixed_sr) {
+                                        return None;
+                                    }
+                                    fixed_sr
+                                };
+                                parsed_audio_meta = Some((sr, stsd_channels));
                             }
                         }
                     }
@@ -3459,6 +3598,9 @@ fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<Mo
                 if found_sample_tag != *b"fLaC" || track_id != 3 {
                     return None;
                 }
+                let (sr, ch) = parsed_audio_meta?;
+                audio_sample_rate = sr;
+                audio_channels = ch;
                 has_audio = true;
             }
             b"meta" => {
@@ -3488,9 +3630,17 @@ fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<Mo
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MfraEntry {
+    time: u64,
+    moof_offset: u64,
+    traf_number: u8,
+}
+
 #[derive(Debug)]
 struct ParsedTraf {
     track_id: u32,
+    traf_number: u8,
     base_dts: u64,
     sample_count: u64,
     total_duration: u64,
@@ -3498,162 +3648,358 @@ struct ParsedTraf {
     sample_sizes: Vec<u32>,
 }
 
-fn parse_traf_box(traf_bytes: &[u8]) -> Option<ParsedTraf> {
-    let mut track_id = None;
+fn parse_traf_box(traf_bytes: &[u8], traf_number: u8) -> Option<ParsedTraf> {
+    const TFHD_SAMPLE_DESC_INDEX_PRESENT: u32 = 0x00_0002;
+    const TFHD_DEFAULT_DURATION_PRESENT: u32 = 0x00_0008;
+    const TFHD_DEFAULT_SIZE_PRESENT: u32 = 0x00_0010;
+    const TFHD_DEFAULT_FLAGS_PRESENT: u32 = 0x00_0020;
+    const TFHD_DEFAULT_BASE_IS_MOOF: u32 = 0x02_0000;
+    const ALLOWED_TFHD_FLAGS: u32 = TFHD_SAMPLE_DESC_INDEX_PRESENT
+        | TFHD_DEFAULT_DURATION_PRESENT
+        | TFHD_DEFAULT_SIZE_PRESENT
+        | TFHD_DEFAULT_FLAGS_PRESENT
+        | TFHD_DEFAULT_BASE_IS_MOOF;
+
+    let tfhds = find_child_box_ranges_strict(traf_bytes, 0, traf_bytes.len(), *b"tfhd")?;
+    if tfhds.len() != 1 {
+        return None;
+    }
+    let (ts, te) = tfhds[0];
+    let tfhd = traf_bytes.get(ts..te)?;
+    if tfhd.len() < 8 || tfhd[0] != 0 {
+        return None;
+    }
+    let tfhd_flags = u32::from_be_bytes([0, tfhd[1], tfhd[2], tfhd[3]]);
+    // Require `default-base-is-moof` and reject `base-data-offset` / `duration-is-empty` /
+    // unknown flags because `trun.data_offset` is resolved strictly relative to `moof` (STO-07).
+    if (tfhd_flags & TFHD_DEFAULT_BASE_IS_MOOF) == 0 || (tfhd_flags & !ALLOWED_TFHD_FLAGS) != 0 {
+        return None;
+    }
+    let track_id = read_be_u32(&tfhd[4..8])?;
     let mut default_dur = 0_u32;
     let mut default_size = 0_u32;
-    for (ts, te) in find_child_box_ranges(traf_bytes, 0, traf_bytes.len(), *b"tfhd") {
-        let tfhd = traf_bytes.get(ts..te)?;
-        if tfhd.len() < 8 {
-            return None;
-        }
-        let flags = u32::from_be_bytes([0, tfhd[1], tfhd[2], tfhd[3]]);
-        track_id = Some(read_be_u32(&tfhd[4..8])?);
-        let mut off = 8_usize;
-        if flags & 0x01 != 0 {
-            off = off.checked_add(8)?;
-        }
-        if flags & 0x02 != 0 {
-            off = off.checked_add(4)?;
-        }
-        if flags & 0x08 != 0 {
-            default_dur = read_be_u32(tfhd.get(off..off + 4)?)?;
-            off += 4;
-        }
-        if flags & 0x10 != 0 {
-            default_size = read_be_u32(tfhd.get(off..off + 4)?)?;
-        }
+    let mut off = 8_usize;
+    if tfhd_flags & TFHD_SAMPLE_DESC_INDEX_PRESENT != 0 {
+        let _ = tfhd.get(off..off.checked_add(4)?)?;
+        off += 4;
+    }
+    if tfhd_flags & TFHD_DEFAULT_DURATION_PRESENT != 0 {
+        default_dur = read_be_u32(tfhd.get(off..off.checked_add(4)?)?)?;
+        off += 4;
+    }
+    if tfhd_flags & TFHD_DEFAULT_SIZE_PRESENT != 0 {
+        default_size = read_be_u32(tfhd.get(off..off.checked_add(4)?)?)?;
+        off += 4;
+    }
+    if tfhd_flags & TFHD_DEFAULT_FLAGS_PRESENT != 0 {
+        let _ = tfhd.get(off..off.checked_add(4)?)?;
+        off += 4;
+    }
+    if off != tfhd.len() {
+        return None;
     }
 
-    let mut base_dts = None;
-    for (ds, de) in find_child_box_ranges(traf_bytes, 0, traf_bytes.len(), *b"tfdt") {
-        let tfdt = traf_bytes.get(ds..de)?;
-        let version = *tfdt.first()?;
-        base_dts = if version == 0 && tfdt.len() >= 8 {
-            Some(u64::from(read_be_u32(&tfdt[4..8])?))
-        } else if version == 1 && tfdt.len() >= 12 {
-            read_be_u64(&tfdt[4..12])
-        } else {
-            None
-        };
+    let tfdts = find_child_box_ranges_strict(traf_bytes, 0, traf_bytes.len(), *b"tfdt")?;
+    if tfdts.len() != 1 {
+        return None;
     }
+    let (ds, de) = tfdts[0];
+    let tfdt = traf_bytes.get(ds..de)?;
+    if tfdt.len() < 4 || tfdt[1..4] != [0, 0, 0] {
+        return None;
+    }
+    let base_dts = match tfdt[0] {
+        0 if tfdt.len() == 8 => u64::from(read_be_u32(&tfdt[4..8])?),
+        1 if tfdt.len() == 12 => read_be_u64(&tfdt[4..12])?,
+        _ => return None,
+    };
 
     /// Hard upper bound on samples per fMP4 `trun` box (STO-01 OOM protection).
     const MAX_FMP4_TRUN_SAMPLES: u32 = 65_536;
+    const ALLOWED_TRUN_FLAGS: u32 = 0x01 | 0x04 | 0x100 | 0x200 | 0x400 | 0x800;
 
-    let mut trun_parsed = None;
-    for (rs, re) in find_child_box_ranges(traf_bytes, 0, traf_bytes.len(), *b"trun") {
-        let trun = traf_bytes.get(rs..re)?;
-        if trun.len() < 8 {
+    let truns = find_child_box_ranges_strict(traf_bytes, 0, traf_bytes.len(), *b"trun")?;
+    if truns.len() != 1 {
+        return None;
+    }
+    let (rs, re) = truns[0];
+    let trun = traf_bytes.get(rs..re)?;
+    if trun.len() < 8 || trun[0] > 1 {
+        return None;
+    }
+    let flags = u32::from_be_bytes([0, trun[1], trun[2], trun[3]]);
+    if (flags & 0x01) == 0 || (flags & !ALLOWED_TRUN_FLAGS) != 0 {
+        return None;
+    }
+    let sample_count = read_be_u32(&trun[4..8])?;
+    if sample_count > MAX_FMP4_TRUN_SAMPLES {
+        return None;
+    }
+    let mut off = 8_usize;
+    let data_offset = i64::from(read_be_i32(trun.get(off..off.checked_add(4)?)?)?);
+    off = off.checked_add(4)?;
+    if flags & 0x04 != 0 {
+        off = off.checked_add(4)?;
+        if off > trun.len() {
             return None;
         }
-        let flags = u32::from_be_bytes([0, trun[1], trun[2], trun[3]]);
-        let sample_count = read_be_u32(&trun[4..8])?;
-        if sample_count > MAX_FMP4_TRUN_SAMPLES {
-            return None;
-        }
-        let mut off = 8_usize;
-        let data_offset = if flags & 0x01 != 0 {
-            let d = read_be_i32(trun.get(off..off.checked_add(4)?)?)?;
-            off = off.checked_add(4)?;
-            i64::from(d)
+    }
+    let per_sample_bytes = usize::from(flags & 0x100 != 0) * 4
+        + usize::from(flags & 0x200 != 0) * 4
+        + usize::from(flags & 0x400 != 0) * 4
+        + usize::from(flags & 0x800 != 0) * 4;
+    let required_end = (sample_count as usize)
+        .checked_mul(per_sample_bytes)
+        .and_then(|bytes| off.checked_add(bytes))?;
+    if required_end != trun.len() {
+        return None;
+    }
+    let mut sample_sizes = Vec::with_capacity(sample_count as usize);
+    let mut total_duration = 0_u64;
+    for _ in 0..sample_count {
+        let dur = if flags & 0x100 != 0 {
+            let d = read_be_u32(trun.get(off..off + 4)?)?;
+            off += 4;
+            d
         } else {
-            0
+            default_dur
         };
-        if flags & 0x04 != 0 {
-            off = off.checked_add(4)?;
-            if off > trun.len() {
-                return None;
-            }
+        let sz = if flags & 0x200 != 0 {
+            let s = read_be_u32(trun.get(off..off + 4)?)?;
+            off += 4;
+            s
+        } else {
+            default_size
+        };
+        if flags & 0x400 != 0 {
+            off += 4;
         }
-        let per_sample_bytes = usize::from(flags & 0x100 != 0) * 4
-            + usize::from(flags & 0x200 != 0) * 4
-            + usize::from(flags & 0x400 != 0) * 4
-            + usize::from(flags & 0x800 != 0) * 4;
-        let required_end = (sample_count as usize)
-            .checked_mul(per_sample_bytes)
-            .and_then(|bytes| off.checked_add(bytes))?;
-        if required_end > trun.len() {
-            return None;
+        if flags & 0x800 != 0 {
+            off += 4;
         }
-        let mut sample_sizes = Vec::with_capacity(sample_count as usize);
-        let mut total_duration = 0_u64;
-        for _ in 0..sample_count {
-            let dur = if flags & 0x100 != 0 {
-                let d = read_be_u32(trun.get(off..off + 4)?)?;
-                off += 4;
-                d
-            } else {
-                default_dur
-            };
-            let sz = if flags & 0x200 != 0 {
-                let s = read_be_u32(trun.get(off..off + 4)?)?;
-                off += 4;
-                s
-            } else {
-                default_size
-            };
-            if flags & 0x400 != 0 {
-                off += 4;
-            }
-            if flags & 0x800 != 0 {
-                off += 4;
-            }
-            total_duration = total_duration.checked_add(u64::from(dur))?;
-            sample_sizes.push(sz);
-        }
-        trun_parsed = Some((
-            u64::from(sample_count),
-            total_duration,
-            data_offset,
-            sample_sizes,
-        ));
+        total_duration = total_duration.checked_add(u64::from(dur))?;
+        sample_sizes.push(sz);
     }
 
-    let (sample_count, total_duration, data_offset, sample_sizes) = trun_parsed?;
     Some(ParsedTraf {
-        track_id: track_id?,
-        base_dts: base_dts?,
-        sample_count,
+        track_id,
+        traf_number,
+        base_dts,
+        sample_count: u64::from(sample_count),
         total_duration,
         data_offset,
         sample_sizes,
     })
 }
 
-fn build_mfra_bytes(mfra_entries: [&[(u64, u64)]; 2]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mfra_pos = out.len();
-    out.extend_from_slice(&0_u32.to_be_bytes());
+fn compute_mfra_exact_size(mfra_entries: [&[MfraEntry]; 2]) -> Option<usize> {
+    // 8B `mfra` box header + 16B `mfro` trailer.
+    let mut total = 24_u64;
+    for entries in mfra_entries {
+        let count = u32::try_from(entries.len()).ok()?;
+        // Each `tfra` box: 24B header + 19B per entry (8 time + 8 moof_off + 1 traf + 1 trun + 1 sample).
+        let entries_bytes = u64::from(count).checked_mul(19)?;
+        let tfra_size = 24_u64.checked_add(entries_bytes)?;
+        let _ = u32::try_from(tfra_size).ok()?;
+        total = total.checked_add(tfra_size)?;
+    }
+    let _ = u32::try_from(total).ok()?;
+    usize::try_from(total).ok()
+}
+
+fn build_mfra_bytes(mfra_entries: [&[MfraEntry]; 2]) -> Option<Vec<u8>> {
+    let exact_len = compute_mfra_exact_size(mfra_entries)?;
+    let total_sz = u32::try_from(exact_len).ok()?;
+    let mut out = Vec::with_capacity(exact_len);
+    out.extend_from_slice(&total_sz.to_be_bytes());
     out.extend_from_slice(b"mfra");
 
     for (idx, entries) in mfra_entries.iter().enumerate() {
         let track_id = (idx as u32) + 1;
-        let tfra_pos = out.len();
-        out.extend_from_slice(&0_u32.to_be_bytes());
+        let entry_count = u32::try_from(entries.len()).ok()?;
+        let tfra_sz =
+            u32::try_from(24_u64.checked_add(u64::from(entry_count).checked_mul(19)?)?).ok()?;
+        out.extend_from_slice(&tfra_sz.to_be_bytes());
         out.extend_from_slice(b"tfra");
         out.extend_from_slice(&0x0100_0000_u32.to_be_bytes());
         out.extend_from_slice(&track_id.to_be_bytes());
         out.extend_from_slice(&0_u32.to_be_bytes());
-        out.extend_from_slice(&(u32::try_from(entries.len()).ok()?).to_be_bytes());
-        for &(time, moof_off) in *entries {
-            out.extend_from_slice(&time.to_be_bytes());
-            out.extend_from_slice(&moof_off.to_be_bytes());
-            out.push(1);
+        out.extend_from_slice(&entry_count.to_be_bytes());
+        for entry in *entries {
+            out.extend_from_slice(&entry.time.to_be_bytes());
+            out.extend_from_slice(&entry.moof_offset.to_be_bytes());
+            out.push(entry.traf_number);
             out.push(1);
             out.push(1);
         }
-        let tfra_sz = u32::try_from(out.len() - tfra_pos).ok()?;
-        out[tfra_pos..tfra_pos + 4].copy_from_slice(&tfra_sz.to_be_bytes());
     }
 
     out.extend_from_slice(&16_u32.to_be_bytes());
     out.extend_from_slice(b"mfro");
     out.extend_from_slice(&0_u32.to_be_bytes());
-    let total_sz = u32::try_from(out.len() + 4 - mfra_pos).ok()?;
     out.extend_from_slice(&total_sz.to_be_bytes());
-    out[mfra_pos..mfra_pos + 4].copy_from_slice(&total_sz.to_be_bytes());
+    if out.len() != exact_len {
+        return None;
+    }
     Some(out)
+}
+
+fn read_be_uint(bytes: &[u8]) -> Option<u32> {
+    match bytes.len() {
+        1 => Some(u32::from(bytes[0])),
+        2 => Some(u32::from(u16::from_be_bytes([bytes[0], bytes[1]]))),
+        3 => Some(u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]])),
+        4 => Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+        _ => None,
+    }
+}
+
+/// Validate whether `file[pos..file_len]` is already a complete, spec-valid `mfra` + `mfro`
+/// matching every scanned fragment's `(time, moof_offset, traf_number)` with zero trailing junk (STO-02).
+fn validate_existing_trailing_mfra(
+    file: &File,
+    pos: u64,
+    file_len: u64,
+    expected: [&[MfraEntry]; 2],
+) -> StorageResult<bool> {
+    let rem = file_len.saturating_sub(pos);
+    if !(24..=MAX_FMP4_MFRA_BYTES).contains(&rem) || rem > u64::from(u32::MAX) {
+        return Ok(false);
+    }
+    let Some(mfra_hdr) = read_box_header_at(file, pos, file_len)? else {
+        return Ok(false);
+    };
+    if &mfra_hdr.tag != b"mfra" || mfra_hdr.header_size != 8 || mfra_hdr.total_size != rem {
+        return Ok(false);
+    }
+    let Ok(rem_usize) = usize::try_from(rem) else {
+        return Ok(false);
+    };
+    let mut mfra_buf = vec![0_u8; rem_usize];
+    read_at_exact(file, &mut mfra_buf, pos, "read existing mfra box")?;
+
+    // Check trailing `mfro` box (16 bytes) matching exact `mfra` size.
+    let mfro_tail = &mfra_buf[rem_usize - 16..];
+    if read_be_u32(&mfro_tail[0..4]) != Some(16)
+        || &mfro_tail[4..8] != b"mfro"
+        || read_be_u32(&mfro_tail[8..12]) != Some(0)
+        || read_be_u32(&mfro_tail[12..16]) != Some(rem as u32)
+    {
+        return Ok(false);
+    }
+
+    let mut seen_tracks = [false; 2];
+    let mut saw_mfro = false;
+    let mut cur = 8_usize;
+    while cur < mfra_buf.len() {
+        let Some((_hdr, tag, ps, pe)) = parse_slice_box_header(&mfra_buf, cur) else {
+            return Ok(false);
+        };
+        if pe <= cur || pe > mfra_buf.len() {
+            return Ok(false);
+        }
+        if tag == *b"mfro" {
+            if saw_mfro || pe != mfra_buf.len() {
+                return Ok(false);
+            }
+            saw_mfro = true;
+        } else if tag == *b"tfra" {
+            if saw_mfro {
+                return Ok(false);
+            }
+            let tfra = &mfra_buf[ps..pe];
+            if tfra.len() < 16 || tfra[1..4] != [0, 0, 0] {
+                return Ok(false);
+            }
+            let version = tfra[0];
+            if version > 1 {
+                return Ok(false);
+            }
+            let Some(track_id) = read_be_u32(&tfra[4..8]) else {
+                return Ok(false);
+            };
+            if !(1..=2).contains(&track_id) {
+                return Ok(false);
+            }
+            let track_idx = (track_id - 1) as usize;
+            if seen_tracks[track_idx] {
+                return Ok(false);
+            }
+            let Some(len_fields) = read_be_u32(&tfra[8..12]) else {
+                return Ok(false);
+            };
+            if (len_fields & !0x3F) != 0 {
+                return Ok(false);
+            }
+            let traf_sz = (((len_fields >> 4) & 3) + 1) as usize;
+            let trun_sz = (((len_fields >> 2) & 3) + 1) as usize;
+            let sample_sz = ((len_fields & 3) + 1) as usize;
+            let Some(entry_count_u32) = read_be_u32(&tfra[12..16]) else {
+                return Ok(false);
+            };
+            let entry_count = entry_count_u32 as usize;
+            let exp_entries = expected[track_idx];
+            if entry_count != exp_entries.len() {
+                return Ok(false);
+            }
+            let time_off_sz = if version == 1 { 8_usize } else { 4_usize };
+            let entry_bytes = time_off_sz * 2 + traf_sz + trun_sz + sample_sz;
+            let Some(total_entries_bytes) = entry_count.checked_mul(entry_bytes) else {
+                return Ok(false);
+            };
+            if 16_usize.checked_add(total_entries_bytes) != Some(tfra.len()) {
+                return Ok(false);
+            }
+            let mut off = 16_usize;
+            for exp in exp_entries {
+                let (time, moof_off) = if version == 1 {
+                    let Some(t) = read_be_u64(&tfra[off..off + 8]) else {
+                        return Ok(false);
+                    };
+                    let Some(m) = read_be_u64(&tfra[off + 8..off + 16]) else {
+                        return Ok(false);
+                    };
+                    off += 16;
+                    (t, m)
+                } else {
+                    let Some(t) = read_be_u32(&tfra[off..off + 4]) else {
+                        return Ok(false);
+                    };
+                    let Some(m) = read_be_u32(&tfra[off + 4..off + 8]) else {
+                        return Ok(false);
+                    };
+                    off += 8;
+                    (u64::from(t), u64::from(m))
+                };
+                let Some(traf_num) = read_be_uint(&tfra[off..off + traf_sz]) else {
+                    return Ok(false);
+                };
+                off += traf_sz;
+                let Some(trun_num) = read_be_uint(&tfra[off..off + trun_sz]) else {
+                    return Ok(false);
+                };
+                off += trun_sz;
+                let Some(sample_num) = read_be_uint(&tfra[off..off + sample_sz]) else {
+                    return Ok(false);
+                };
+                off += sample_sz;
+                if time != exp.time
+                    || moof_off != exp.moof_offset
+                    || traf_num != u32::from(exp.traf_number)
+                    || trun_num != 1
+                    || sample_num != 1
+                {
+                    return Ok(false);
+                }
+            }
+            seen_tracks[track_idx] = true;
+        } else {
+            return Ok(false);
+        }
+        cur = pe;
+    }
+
+    Ok(saw_mfro && seen_tracks == [true, true])
 }
 
 /// Zero-DOM serde visitor counting elements of a JSON object's `"imu"` array
@@ -3731,7 +4077,7 @@ impl<'de> serde::Deserialize<'de> for MettImuCounter {
             type Value = MettImuCounter;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any JSON value")
+                f.write_str("a JSON object")
             }
 
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
@@ -3748,42 +4094,20 @@ impl<'de> serde::Deserialize<'de> for MettImuCounter {
                 }
                 Ok(MettImuCounter(imu_count))
             }
-
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(MettImuCounter(0))
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(MettImuCounter(0))
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(MettImuCounter(0))
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(MettImuCounter(0))
-            }
-            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(MettImuCounter(0))
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(MettImuCounter(0))
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(MettImuCounter(0))
-            }
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(MettImuCounter(0))
-            }
         }
-        deserializer.deserialize_any(RootVisitor)
+        deserializer.deserialize_map(RootVisitor)
     }
 }
 
 fn scan_and_repair_partial_fmp4(
     session_mp4_path: &Path,
+) -> StorageResult<Option<PartialFmp4RecoveryScan>> {
+    scan_and_repair_partial_fmp4_with_cap(session_mp4_path, MAX_FMP4_FRAGMENTS)
+}
+
+fn scan_and_repair_partial_fmp4_with_cap(
+    session_mp4_path: &Path,
+    max_fragments: u64,
 ) -> StorageResult<Option<PartialFmp4RecoveryScan>> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -3850,10 +4174,13 @@ fn scan_and_repair_partial_fmp4(
     let mut frame_count = 0_u64;
     let mut audio_sample_count = 0_u64;
     let mut imu_sample_count = 0_u64;
-    let mut track1_mfra: Vec<(u64, u64)> = Vec::new();
-    let mut track2_mfra: Vec<(u64, u64)> = Vec::new();
+    let mut last_mfhd_seq = 0_u32;
+    let mut expected_next_dts = 0_u64;
+    let mut track1_mfra: Vec<MfraEntry> = Vec::new();
+    let mut track2_mfra: Vec<MfraEntry> = Vec::new();
     let mut moof_bytes: Vec<u8> = Vec::new();
     let mut mett_batch_buf: Vec<u8> = Vec::new();
+    let meta_track_idx = layout.meta_track_id.checked_sub(1).map(|v| v as usize);
 
     while pos < file_len {
         let Some(moof_hdr) = read_box_header_at(&file, pos, file_len)? else {
@@ -3861,6 +4188,12 @@ fn scan_and_repair_partial_fmp4(
         };
         if &moof_hdr.tag == b"mfra" || &moof_hdr.tag != b"moof" {
             break;
+        }
+        if fragment_count >= max_fragments {
+            return Err(StorageError::integrity(
+                "recovery_fmp4_too_many_fragments",
+                format!("session.mp4 exceeds maximum fragment limit of {max_fragments}"),
+            ));
         }
         let Some(moof_end) = pos.checked_add(moof_hdr.total_size) else {
             break;
@@ -3894,14 +4227,44 @@ fn scan_and_repair_partial_fmp4(
             "read moof box",
         )?;
 
-        let traf_ranges = find_child_box_ranges(&moof_bytes, 0, moof_bytes.len(), *b"traf");
+        let Some(mfhd_ranges) =
+            find_child_box_ranges_strict(&moof_bytes, 0, moof_bytes.len(), *b"mfhd")
+        else {
+            break;
+        };
+        if mfhd_ranges.len() != 1 {
+            break;
+        }
+        let (mfs, mfe) = mfhd_ranges[0];
+        let Some(mfhd) = moof_bytes.get(mfs..mfe) else {
+            break;
+        };
+        if mfhd.len() != 8 || mfhd[0..4] != [0, 0, 0, 0] {
+            break;
+        }
+        let Some(mfhd_seq) = read_be_u32(&mfhd[4..8]) else {
+            break;
+        };
+        if mfhd_seq <= last_mfhd_seq {
+            break;
+        }
+
+        let Some(traf_ranges) =
+            find_child_box_ranges_strict(&moof_bytes, 0, moof_bytes.len(), *b"traf")
+        else {
+            break;
+        };
         if traf_ranges.len() != layout.num_tracks {
             break;
         }
         let mut trafs: Vec<Option<ParsedTraf>> = (0..layout.num_tracks).map(|_| None).collect();
         let mut parse_ok = true;
-        for (ts, te) in traf_ranges {
-            let Some(pt) = parse_traf_box(&moof_bytes[ts..te]) else {
+        for (traf_idx, (ts, te)) in traf_ranges.into_iter().enumerate() {
+            let Ok(traf_number) = u8::try_from(traf_idx.saturating_add(1)) else {
+                parse_ok = false;
+                break;
+            };
+            let Some(pt) = parse_traf_box(&moof_bytes[ts..te], traf_number) else {
                 parse_ok = false;
                 break;
             };
@@ -3925,17 +4288,33 @@ fn scan_and_repair_partial_fmp4(
         let Some(t1) = trafs[1].as_ref() else {
             break;
         };
+        let Some(t_meta) = meta_track_idx
+            .and_then(|i| trafs.get(i))
+            .and_then(Option::as_ref)
+        else {
+            break;
+        };
         let frag_dur = t0.total_duration;
-        if frag_dur == 0 || t0.sample_count == 0 || t1.sample_count != t0.sample_count {
+        if frag_dur == 0
+            || t0.sample_count == 0
+            || t1.sample_count != t0.sample_count
+            || t_meta.sample_count != t0.sample_count
+        {
             break;
         }
         if !trafs
             .iter()
             .flatten()
-            .all(|tr| tr.total_duration == frag_dur)
+            .all(|tr| tr.total_duration == frag_dur && tr.base_dts == expected_next_dts)
         {
             break;
         }
+        let Some(next_dts) = expected_next_dts.checked_add(frag_dur) else {
+            break;
+        };
+        let Some(next_total_dur) = total_duration_ticks.checked_add(frag_dur) else {
+            break;
+        };
 
         let mut payload_bounds_ok = true;
         let mut frag_imu_count = 0_u64;
@@ -4033,9 +4412,19 @@ fn scan_and_repair_partial_fmp4(
             break;
         }
 
-        track1_mfra.push((t0.base_dts, pos));
-        track2_mfra.push((t1.base_dts, pos));
-        total_duration_ticks = total_duration_ticks.saturating_add(frag_dur);
+        track1_mfra.push(MfraEntry {
+            time: t0.base_dts,
+            moof_offset: pos,
+            traf_number: t0.traf_number,
+        });
+        track2_mfra.push(MfraEntry {
+            time: t1.base_dts,
+            moof_offset: pos,
+            traf_number: t1.traf_number,
+        });
+        last_mfhd_seq = mfhd_seq;
+        expected_next_dts = next_dts;
+        total_duration_ticks = next_total_dur;
         fragment_count = fragment_count.saturating_add(1);
         frame_count = frame_count.saturating_add(t0.sample_count);
         if layout.has_audio {
@@ -4050,41 +4439,92 @@ fn scan_and_repair_partial_fmp4(
         return Ok(None);
     }
 
-    let truncated_tail_bytes = file_len.saturating_sub(last_valid_end);
-    file.set_len(last_valid_end).map_err(|err| {
-        StorageError::io("recovery_fmp4_truncate", "truncate session.mp4 tail", err)
-    })?;
+    // Fail closed BEFORE mutating disk if v0 32-bit duration fields would overflow (STO-07).
+    if total_duration_ticks > u64::from(u32::MAX)
+        && layout.duration_fields.iter().any(|field| !field.is_u64)
+    {
+        return Err(StorageError::integrity(
+            "recovery_fmp4_duration_overflow",
+            "session.mp4 duration exceeds 32-bit v0 moov duration field capacity",
+        ));
+    }
 
-    let mfra_bytes = build_mfra_bytes([&track1_mfra, &track2_mfra]).ok_or_else(|| {
-        StorageError::integrity("recovery_fmp4_mfra", "failed to construct mfra index box")
-    })?;
-    file.seek(SeekFrom::Start(last_valid_end))
-        .map_err(|err| StorageError::io("recovery_fmp4_seek", "seek to mfra write offset", err))?;
-    file.write_all(&mfra_bytes)
-        .map_err(|err| StorageError::io("recovery_fmp4_write", "write mfra box", err))?;
+    let existing_mfra_valid = validate_existing_trailing_mfra(
+        &file,
+        last_valid_end,
+        file_len,
+        [&track1_mfra, &track2_mfra],
+    )?;
+
+    let mut mutated_file = false;
+    let truncated_tail_bytes = if existing_mfra_valid {
+        0_u64
+    } else {
+        let truncated = file_len.saturating_sub(last_valid_end);
+        let mfra_bytes = build_mfra_bytes([&track1_mfra, &track2_mfra]).ok_or_else(|| {
+            StorageError::integrity("recovery_fmp4_mfra", "failed to construct mfra index box")
+        })?;
+        file.set_len(last_valid_end).map_err(|err| {
+            StorageError::io("recovery_fmp4_truncate", "truncate session.mp4 tail", err)
+        })?;
+        file.seek(SeekFrom::Start(last_valid_end)).map_err(|err| {
+            StorageError::io("recovery_fmp4_seek", "seek to mfra write offset", err)
+        })?;
+        file.write_all(&mfra_bytes)
+            .map_err(|err| StorageError::io("recovery_fmp4_write", "write mfra box", err))?;
+        mutated_file = true;
+        truncated
+    };
 
     for field in &layout.duration_fields {
-        file.seek(SeekFrom::Start(field.file_offset))
-            .map_err(|err| {
-                StorageError::io("recovery_fmp4_seek", "seek to moov duration offset", err)
-            })?;
+        let rel_off = field
+            .file_offset
+            .checked_sub(moov_payload_off)
+            .and_then(|v| usize::try_from(v).ok());
         if field.is_u64 {
-            file.write_all(&total_duration_ticks.to_be_bytes())
-                .map_err(|err| {
+            let expected_bytes = total_duration_ticks.to_be_bytes();
+            let already_matches = rel_off
+                .and_then(|o| moov_bytes.get(o..o + 8))
+                .is_some_and(|cur| cur == expected_bytes);
+            if !already_matches {
+                file.seek(SeekFrom::Start(field.file_offset))
+                    .map_err(|err| {
+                        StorageError::io("recovery_fmp4_seek", "seek to moov duration offset", err)
+                    })?;
+                file.write_all(&expected_bytes).map_err(|err| {
                     StorageError::io("recovery_fmp4_write", "patch u64 duration", err)
                 })?;
+                mutated_file = true;
+            }
         } else {
-            let d32 =
-                u32::try_from(total_duration_ticks.min(u64::from(u32::MAX))).unwrap_or(u32::MAX);
-            file.write_all(&d32.to_be_bytes()).map_err(|err| {
-                StorageError::io("recovery_fmp4_write", "patch u32 duration", err)
+            let d32 = u32::try_from(total_duration_ticks).map_err(|_| {
+                StorageError::integrity(
+                    "recovery_fmp4_duration_overflow",
+                    "v0 moov duration overflow",
+                )
             })?;
+            let expected_bytes = d32.to_be_bytes();
+            let already_matches = rel_off
+                .and_then(|o| moov_bytes.get(o..o + 4))
+                .is_some_and(|cur| cur == expected_bytes);
+            if !already_matches {
+                file.seek(SeekFrom::Start(field.file_offset))
+                    .map_err(|err| {
+                        StorageError::io("recovery_fmp4_seek", "seek to moov duration offset", err)
+                    })?;
+                file.write_all(&expected_bytes).map_err(|err| {
+                    StorageError::io("recovery_fmp4_write", "patch u32 duration", err)
+                })?;
+                mutated_file = true;
+            }
         }
     }
 
-    file.sync_data().map_err(|err| {
-        StorageError::io("recovery_fmp4_fsync", "fsync repaired session.mp4", err)
-    })?;
+    if mutated_file {
+        file.sync_data().map_err(|err| {
+            StorageError::io("recovery_fmp4_fsync", "fsync repaired session.mp4", err)
+        })?;
+    }
 
     Ok(Some(PartialFmp4RecoveryScan {
         codec: layout.codec,
@@ -4160,44 +4600,89 @@ fn collect_recovered_fmp4_calibration_logs(partial_path: &Path) -> StorageResult
     collect_recovered_fmp4_calibration_logs_with_names(partial_path).map(|(entries, _)| entries)
 }
 
+struct Fmp4StrayEntry {
+    parent_subdir: Option<String>,
+    entry_name: String,
+    flat_name: String,
+}
+
 fn collect_fmp4_stray_files_with_preserved(
     partial_path: &Path,
     preserved_cal_names: &HashSet<String>,
-) -> StorageResult<Vec<(PathBuf, String)>> {
+) -> StorageResult<Vec<Fmp4StrayEntry>> {
+    let partial_dir = open_directory_safe(partial_path).map_err(|err| {
+        StorageError::io("recovery_readdir", "open fmp4 staging root safely", err)
+    })?;
+    let partial_fd = partial_dir.as_raw_fd();
+    let partial_dev = fstat(partial_fd)
+        .map_err(|err| StorageError::io("recovery_readdir", "fstat fmp4 staging root", err))?
+        .st_dev;
+
     let mut stray_files = Vec::new();
-    for entry in fs::read_dir(partial_path)
+    let mut root_names: Vec<String> = list_dir_names_pinned(partial_fd)
         .map_err(|err| StorageError::io("recovery_readdir", "readdir fmp4 staging root", err))?
-        .flatten()
-    {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
+        .into_iter()
+        .filter_map(|c_name| c_name.into_string().ok())
+        .collect();
+    root_names.sort();
+
+    for name in root_names {
         if name == "session.mp4"
             || name == "manifest.json"
             || RECOVERY_CONTROL_FILES.contains(&name.as_str())
         {
             continue;
         }
-        let path = entry.path();
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
-            for sub in fs::read_dir(&path)
+        let Ok(c_name) = CString::new(name.as_str()) else {
+            continue;
+        };
+        let Ok(st) = fstatat_nofollow(partial_fd, &c_name) else {
+            continue;
+        };
+        if st.st_dev != partial_dev {
+            continue;
+        }
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            let sub_dir = openat_retry(
+                partial_fd,
+                &c_name,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+            .map_err(|err| {
+                StorageError::io("recovery_readdir", "open fmp4 stray subdir safely", err)
+            })?;
+            let sub_st = fstat(sub_dir.as_raw_fd()).map_err(|err| {
+                StorageError::io("recovery_readdir", "fstat fmp4 stray subdir", err)
+            })?;
+            if sub_st.st_dev != partial_dev {
+                continue;
+            }
+            let mut sub_names: Vec<String> = list_dir_names_pinned(sub_dir.as_raw_fd())
                 .map_err(|err| {
                     StorageError::io("recovery_readdir", "readdir fmp4 stray subdir", err)
                 })?
-                .flatten()
-            {
-                if let Ok(sname) = sub.file_name().into_string() {
-                    let is_preserved_cal_log =
-                        name == "logs" && preserved_cal_names.contains(&sname);
-                    if !is_preserved_cal_log
-                        && (name != "audio" || !is_audio_checkpoint_control_name(&sname))
-                    {
-                        stray_files.push((sub.path(), format!("{name}_{sname}")));
-                    }
+                .into_iter()
+                .filter_map(|c_sub| c_sub.into_string().ok())
+                .collect();
+            sub_names.sort();
+            for sname in sub_names {
+                let is_preserved_cal_log = name == "logs" && preserved_cal_names.contains(&sname);
+                if !is_preserved_cal_log
+                    && (name != "audio" || !is_audio_checkpoint_control_name(&sname))
+                {
+                    stray_files.push(Fmp4StrayEntry {
+                        parent_subdir: Some(name.clone()),
+                        flat_name: format!("{name}_{sname}"),
+                        entry_name: sname,
+                    });
                 }
             }
         } else {
-            stray_files.push((path, name));
+            stray_files.push(Fmp4StrayEntry {
+                parent_subdir: None,
+                flat_name: name.clone(),
+                entry_name: name,
+            });
         }
     }
     Ok(stray_files)
@@ -4206,42 +4691,143 @@ fn collect_fmp4_stray_files_with_preserved(
 #[cfg(test)]
 fn collect_fmp4_stray_files(partial_path: &Path) -> StorageResult<Vec<(PathBuf, String)>> {
     let (_, preserved) = collect_recovered_fmp4_calibration_logs_with_names(partial_path)?;
-    collect_fmp4_stray_files_with_preserved(partial_path, &preserved)
+    let entries = collect_fmp4_stray_files_with_preserved(partial_path, &preserved)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| {
+            let path = match entry.parent_subdir {
+                Some(sub) => partial_path.join(sub).join(entry.entry_name),
+                None => partial_path.join(entry.entry_name),
+            };
+            (path, entry.flat_name)
+        })
+        .collect())
 }
 
 fn quarantine_fmp4_stray_files_from_list(
     quarantine_root: &Path,
     partial_path: &Path,
     partial_name: &str,
-    stray_files: Vec<(PathBuf, String)>,
+    stray_files: Vec<Fmp4StrayEntry>,
 ) -> StorageResult<(usize, Option<PathBuf>)> {
     if stray_files.is_empty() {
         return Ok((0, None));
     }
+    let partial_dir = open_directory_safe(partial_path).map_err(|err| {
+        StorageError::io(
+            "quarantine_tail_move_failed",
+            "open partial dir safely",
+            err,
+        )
+    })?;
+    let partial_fd = partial_dir.as_raw_fd();
+    let partial_dev = fstat(partial_fd)
+        .map_err(|err| StorageError::io("quarantine_tail_move_failed", "fstat partial dir", err))?
+        .st_dev;
+
     fs::create_dir_all(quarantine_root)
         .map_err(|err| StorageError::io("quarantine_dir_create", "create quarantine root", err))?;
+    let quarantine_dir = open_directory_safe(quarantine_root).map_err(|err| {
+        StorageError::io("quarantine_dir_create", "open quarantine root safely", err)
+    })?;
     let tail_dir_name =
         allocate_unique_child_dir(quarantine_root, &format!("{partial_name}-tail"))?;
+    let tail_dir_c = CString::new(tail_dir_name.as_str()).map_err(|_| {
+        StorageError::invalid_input("invalid_path", "quarantine tail dir contains NUL byte")
+    })?;
+    let tail_dir_fd = openat_retry(
+        quarantine_dir.as_raw_fd(),
+        &tail_dir_c,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )
+    .map_err(|err| {
+        StorageError::io(
+            "quarantine_dir_create",
+            "open quarantine tail dir safely",
+            err,
+        )
+    })?;
     let tail_dir = quarantine_root.join(tail_dir_name);
     let mut moved = 0_usize;
-    for (src, flat_name) in stray_files {
-        let dst = tail_dir.join(flat_name);
-        fs::rename(&src, &dst).map_err(|err| {
-            StorageError::io(
-                "quarantine_tail_move_failed",
-                format!("move stray fmp4 file {}", src.display()),
-                err,
-            )
+    for entry in stray_files {
+        let entry_c = CString::new(entry.entry_name.as_str()).map_err(|_| {
+            StorageError::invalid_input("invalid_path", "stray entry name contains NUL byte")
         })?;
+        let flat_c = CString::new(entry.flat_name.as_str()).map_err(|_| {
+            StorageError::invalid_input("invalid_path", "stray flat name contains NUL byte")
+        })?;
+        if let Some(sub) = entry.parent_subdir {
+            let sub_c = CString::new(sub.as_str()).map_err(|_| {
+                StorageError::invalid_input("invalid_path", "stray subdir contains NUL byte")
+            })?;
+            let sub_dir = openat_retry(
+                partial_fd,
+                &sub_c,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+            .map_err(|err| {
+                StorageError::io(
+                    "quarantine_tail_move_failed",
+                    format!("open stray fmp4 subdir {sub}"),
+                    err,
+                )
+            })?;
+            let sub_st = fstat(sub_dir.as_raw_fd()).map_err(|err| {
+                StorageError::io("quarantine_tail_move_failed", "fstat stray subdir", err)
+            })?;
+            if sub_st.st_dev != partial_dev {
+                return Err(StorageError::integrity(
+                    "cross_device_boundary",
+                    "stray fmp4 subdir crosses filesystem boundary",
+                ));
+            }
+            renameat_retry(
+                sub_dir.as_raw_fd(),
+                &entry_c,
+                tail_dir_fd.as_raw_fd(),
+                &flat_c,
+            )
+            .map_err(|err| {
+                StorageError::io(
+                    "quarantine_tail_move_failed",
+                    format!("move stray fmp4 file {sub}/{}", entry.entry_name),
+                    err,
+                )
+            })?;
+        } else {
+            renameat_retry(partial_fd, &entry_c, tail_dir_fd.as_raw_fd(), &flat_c).map_err(
+                |err| {
+                    StorageError::io(
+                        "quarantine_tail_move_failed",
+                        format!("move stray fmp4 file {}", entry.entry_name),
+                        err,
+                    )
+                },
+            )?;
+        }
         moved += 1;
     }
     for leftover_dir in ["video", "audio", "logs"] {
-        let d = partial_path.join(leftover_dir);
-        if d.is_dir() {
-            let _ = fs::remove_dir(&d);
+        if let Ok(c_leftover) = CString::new(leftover_dir)
+            && let Ok(st) = fstatat_nofollow(partial_fd, &c_leftover)
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+            && st.st_dev == partial_dev
+        {
+            let _ = unlinkat_retry(partial_fd, &c_leftover, libc::AT_REMOVEDIR);
         }
     }
-    fsync_dir_pair(&tail_dir, quarantine_root);
+    let on_exfat = is_exfat_or_msdos(tail_dir_fd.as_raw_fd()).unwrap_or(false);
+    let _ = sync_dir_pair_with::<()>(
+        on_exfat,
+        || {
+            let _ = fsync_dir_fd(&tail_dir_fd);
+            Ok(())
+        },
+        || {
+            let _ = fsync_dir_fd(&quarantine_dir);
+            Ok(())
+        },
+    );
     Ok((moved, Some(tail_dir)))
 }
 
@@ -4522,6 +5108,665 @@ mod tests {
         );
         let strays2 = collect_fmp4_stray_files(&partial).unwrap();
         assert_eq!(strays2.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_push_box(out: &mut Vec<u8>, tag: &[u8; 4], body: impl FnOnce(&mut Vec<u8>)) {
+        let start = out.len();
+        out.extend_from_slice(&0_u32.to_be_bytes());
+        out.extend_from_slice(tag);
+        body(out);
+        let len = u32::try_from(out.len() - start).unwrap();
+        out[start..start + 4].copy_from_slice(&len.to_be_bytes());
+    }
+
+    #[derive(Clone)]
+    struct SyntheticFmp4Opts {
+        timescale: u32,
+        audio_sample_rate: u32,
+        audio_channels: u16,
+        with_audio: bool,
+        with_dfla: bool,
+        v1_durations: bool,
+        swap_video_traf_order: bool,
+        fragments: usize,
+        ticks_per_frag: u32,
+        mett_payload: Vec<u8>,
+    }
+
+    impl Default for SyntheticFmp4Opts {
+        fn default() -> Self {
+            Self {
+                timescale: 48_000,
+                audio_sample_rate: 48_000,
+                audio_channels: 2,
+                with_audio: true,
+                with_dfla: true,
+                v1_durations: false,
+                swap_video_traf_order: false,
+                fragments: 2,
+                ticks_per_frag: 1600,
+                mett_payload: br#"{"seq":0,"imu":[[1,2,3,4,5,6,7]]}"#.to_vec(),
+            }
+        }
+    }
+
+    fn build_synthetic_fmp4(opts: &SyntheticFmp4Opts) -> Vec<u8> {
+        let num_tracks: u32 = if opts.with_audio { 4 } else { 3 };
+        let mut out = Vec::new();
+        test_push_box(&mut out, b"ftyp", |b| {
+            b.extend_from_slice(b"isom\0\0\x02\0isomiso6");
+        });
+        test_push_box(&mut out, b"moov", |b| {
+            test_push_box(b, b"mvhd", |m| {
+                if opts.v1_durations {
+                    m.extend_from_slice(&0x0100_0000_u32.to_be_bytes());
+                    m.extend_from_slice(&[0_u8; 16]);
+                    m.extend_from_slice(&opts.timescale.to_be_bytes());
+                    m.extend_from_slice(&0_u64.to_be_bytes());
+                    m.extend_from_slice(&[0_u8; 80]);
+                } else {
+                    m.extend_from_slice(&[0_u8; 12]);
+                    m.extend_from_slice(&opts.timescale.to_be_bytes());
+                    m.extend_from_slice(&0_u32.to_be_bytes());
+                    m.extend_from_slice(&[0_u8; 80]);
+                }
+            });
+            test_push_box(b, b"mvex", |mv| {
+                test_push_box(mv, b"mehd", |me| {
+                    if opts.v1_durations {
+                        me.extend_from_slice(&0x0100_0000_u32.to_be_bytes());
+                        me.extend_from_slice(&0_u64.to_be_bytes());
+                    } else {
+                        me.extend_from_slice(&0_u32.to_be_bytes());
+                        me.extend_from_slice(&0_u32.to_be_bytes());
+                    }
+                });
+            });
+            for tid in 1_u32..=num_tracks {
+                let is_video = tid <= 2;
+                let is_audio = opts.with_audio && tid == 3;
+                test_push_box(b, b"trak", |tr| {
+                    test_push_box(tr, b"tkhd", |tk| {
+                        if opts.v1_durations {
+                            tk.extend_from_slice(&0x0100_0003_u32.to_be_bytes());
+                            tk.extend_from_slice(&[0_u8; 16]);
+                            tk.extend_from_slice(&tid.to_be_bytes());
+                            tk.extend_from_slice(&0_u32.to_be_bytes());
+                            tk.extend_from_slice(&0_u64.to_be_bytes());
+                            tk.extend_from_slice(&[0_u8; 60]);
+                        } else {
+                            tk.extend_from_slice(&0x0000_0003_u32.to_be_bytes());
+                            tk.extend_from_slice(&[0_u8; 8]);
+                            tk.extend_from_slice(&tid.to_be_bytes());
+                            tk.extend_from_slice(&0_u32.to_be_bytes());
+                            tk.extend_from_slice(&0_u32.to_be_bytes());
+                            tk.extend_from_slice(&[0_u8; 60]);
+                        }
+                    });
+                    test_push_box(tr, b"mdia", |md| {
+                        test_push_box(md, b"mdhd", |mh| {
+                            let track_ts = if is_audio {
+                                opts.audio_sample_rate
+                            } else {
+                                opts.timescale
+                            };
+                            mh.extend_from_slice(&[0_u8; 12]);
+                            mh.extend_from_slice(&track_ts.to_be_bytes());
+                            mh.extend_from_slice(&0_u64.to_be_bytes());
+                        });
+                        test_push_box(md, b"hdlr", |hd| {
+                            hd.extend_from_slice(&[0_u8; 8]);
+                            hd.extend_from_slice(if is_video {
+                                b"vide"
+                            } else if is_audio {
+                                b"soun"
+                            } else {
+                                b"meta"
+                            });
+                            hd.extend_from_slice(&[0_u8; 16]);
+                        });
+                        test_push_box(md, b"minf", |mi| {
+                            test_push_box(mi, b"stbl", |sb| {
+                                test_push_box(sb, b"stsd", |sd| {
+                                    sd.extend_from_slice(&0_u32.to_be_bytes());
+                                    sd.extend_from_slice(&1_u32.to_be_bytes());
+                                    if is_video {
+                                        test_push_box(sd, b"hvc1", |ve| {
+                                            ve.extend_from_slice(&[0_u8; 78]);
+                                        });
+                                    } else if is_audio {
+                                        test_push_box(sd, b"fLaC", |ae| {
+                                            ae.extend_from_slice(&[0_u8; 16]);
+                                            ae.extend_from_slice(
+                                                &opts.audio_channels.to_be_bytes(),
+                                            );
+                                            ae.extend_from_slice(&16_u16.to_be_bytes());
+                                            ae.extend_from_slice(&0_u32.to_be_bytes());
+                                            // Deliberately use 16.16 wrapping arithmetic like ISO-BMFF.
+                                            ae.extend_from_slice(
+                                                &(opts.audio_sample_rate.wrapping_shl(16))
+                                                    .to_be_bytes(),
+                                            );
+                                            if opts.with_dfla {
+                                                test_push_box(ae, b"dfLa", |df| {
+                                                    df.extend_from_slice(&0_u32.to_be_bytes());
+                                                    df.push(0x80);
+                                                    df.extend_from_slice(&[0, 0, 34]);
+                                                    df.extend_from_slice(&[0_u8; 10]);
+                                                    let ch_minus_1 = u64::from(
+                                                        opts.audio_channels.saturating_sub(1),
+                                                    ) & 0x7;
+                                                    let packed =
+                                                        (u64::from(opts.audio_sample_rate) << 44)
+                                                            | (ch_minus_1 << 41)
+                                                            | (15_u64 << 36);
+                                                    df.extend_from_slice(&packed.to_be_bytes());
+                                                    df.extend_from_slice(&[0_u8; 16]);
+                                                });
+                                            }
+                                        });
+                                    } else {
+                                        test_push_box(sd, b"mett", |mt| {
+                                            mt.extend_from_slice(&[0_u8; 8]);
+                                            mt.extend_from_slice(
+                                                b"\0application/x-miro-ego-sync+json\0",
+                                            );
+                                        });
+                                    }
+                                });
+                            });
+                        });
+                    });
+                });
+            }
+        });
+
+        let track_order: Vec<u32> = if opts.swap_video_traf_order {
+            let mut order = vec![2, 1];
+            for tid in 3..=num_tracks {
+                order.push(tid);
+            }
+            order
+        } else {
+            (1..=num_tracks).collect()
+        };
+
+        for frag in 0..opts.fragments {
+            let moof_off = out.len();
+            let base_dts = (frag as u64) * u64::from(opts.ticks_per_frag);
+            let payloads: Vec<Vec<u8>> = track_order
+                .iter()
+                .map(|&tid| {
+                    if tid == num_tracks {
+                        opts.mett_payload.clone()
+                    } else {
+                        vec![0xAA; 16]
+                    }
+                })
+                .collect();
+            let mut trun_off_pos = Vec::new();
+            test_push_box(&mut out, b"moof", |mf| {
+                test_push_box(mf, b"mfhd", |fh| {
+                    fh.extend_from_slice(&0_u32.to_be_bytes());
+                    fh.extend_from_slice(&((frag + 1) as u32).to_be_bytes());
+                });
+                for (&tid, payload) in track_order.iter().zip(payloads.iter()) {
+                    test_push_box(mf, b"traf", |tf| {
+                        test_push_box(tf, b"tfhd", |th| {
+                            th.extend_from_slice(&0x0002_0000_u32.to_be_bytes());
+                            th.extend_from_slice(&tid.to_be_bytes());
+                        });
+                        test_push_box(tf, b"tfdt", |td| {
+                            td.extend_from_slice(&0x0100_0000_u32.to_be_bytes());
+                            td.extend_from_slice(&base_dts.to_be_bytes());
+                        });
+                        test_push_box(tf, b"trun", |rn| {
+                            rn.extend_from_slice(&0x0000_0701_u32.to_be_bytes());
+                            rn.extend_from_slice(&1_u32.to_be_bytes());
+                            trun_off_pos.push(rn.len());
+                            rn.extend_from_slice(&0_i32.to_be_bytes());
+                            rn.extend_from_slice(&opts.ticks_per_frag.to_be_bytes());
+                            rn.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                            rn.extend_from_slice(&0_u32.to_be_bytes());
+                        });
+                    });
+                }
+            });
+            let mdat_payload_off = out.len() + 8;
+            let mut cur_rel = (mdat_payload_off - moof_off) as i32;
+            for (idx, pos) in trun_off_pos.into_iter().enumerate() {
+                out[pos..pos + 4].copy_from_slice(&cur_rel.to_be_bytes());
+                cur_rel += payloads[idx].len() as i32;
+            }
+            test_push_box(&mut out, b"mdat", |md| {
+                for p in &payloads {
+                    md.extend_from_slice(p);
+                }
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn sto_02_tracks_per_track_traf_number_and_preserves_valid_trailing_mfra() {
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-rec-sto02-{}",
+            miro_ego_core::ids::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Standard Track 1 -> traf 1, Track 2 -> traf 2: repaired mfra encodes exact traf_number.
+        let mp4_path = dir.join("session.mp4");
+        let raw = build_synthetic_fmp4(&SyntheticFmp4Opts::default());
+        fs::write(&mp4_path, &raw).unwrap();
+        let scan1 = scan_and_repair_partial_fmp4(&mp4_path).unwrap().unwrap();
+        assert_eq!(scan1.fragment_count, 2);
+        assert_eq!(scan1.truncated_tail_bytes, 0);
+        let repaired_bytes = fs::read(&mp4_path).unwrap();
+
+        // Parse the written `mfra` and confirm Track 1 has traf_number=1, Track 2 has traf_number=2.
+        let mfra_off = raw.len();
+        let mfra_slice = &repaired_bytes[mfra_off..];
+        let tfra_ranges = find_child_box_ranges_strict(mfra_slice, 8, mfra_slice.len(), *b"tfra")
+            .expect("valid mfra children");
+        assert_eq!(tfra_ranges.len(), 2);
+        for (idx, (ps, pe)) in tfra_ranges.iter().enumerate() {
+            let tfra = &mfra_slice[*ps..*pe];
+            let tid = read_be_u32(&tfra[4..8]).unwrap();
+            assert_eq!(tid, (idx as u32) + 1);
+            // Entry 0 traf_number at offset 16 (hdr) + 8 (time) + 8 (moof_off) = 32.
+            assert_eq!(tfra[32], (idx as u8) + 1);
+            // Entry 1 traf_number at offset 32 + 19 = 51.
+            assert_eq!(tfra[51], (idx as u8) + 1);
+        }
+
+        // 2. Re-running recovery on already-finalized session.mp4 with valid trailing `mfra`+`mfro`
+        //    must preserve it untouched and report `truncated_tail_bytes == 0`.
+        let scan2 = scan_and_repair_partial_fmp4(&mp4_path).unwrap().unwrap();
+        assert_eq!(scan2.truncated_tail_bytes, 0);
+        assert_eq!(fs::read(&mp4_path).unwrap(), repaired_bytes);
+
+        // 3. Corrupt Track 2's traf_number back to 1 (old broken bug): recovery must detect the
+        //    invalid mfra, truncate/replace it, and report `truncated_tail_bytes > 0`.
+        let mut broken = repaired_bytes.clone();
+        let (t2_ps, _) = tfra_ranges[1];
+        broken[mfra_off + t2_ps + 32] = 1;
+        fs::write(&mp4_path, &broken).unwrap();
+        let scan3 = scan_and_repair_partial_fmp4(&mp4_path).unwrap().unwrap();
+        assert!(scan3.truncated_tail_bytes > 0);
+        assert_eq!(fs::read(&mp4_path).unwrap(), repaired_bytes);
+
+        // 4. Swapped traf order inside `moof` (Track 2 first, Track 1 second):
+        //    Track 1 must get traf_number=2 and Track 2 must get traf_number=1!
+        let swapped_path = dir.join("swapped.mp4");
+        let swapped_raw = build_synthetic_fmp4(&SyntheticFmp4Opts {
+            swap_video_traf_order: true,
+            ..SyntheticFmp4Opts::default()
+        });
+        fs::write(&swapped_path, &swapped_raw).unwrap();
+        let _ = scan_and_repair_partial_fmp4(&swapped_path)
+            .unwrap()
+            .unwrap();
+        let swapped_repaired = fs::read(&swapped_path).unwrap();
+        let swapped_mfra = &swapped_repaired[swapped_raw.len()..];
+        let swapped_tfras =
+            find_child_box_ranges_strict(swapped_mfra, 8, swapped_mfra.len(), *b"tfra").unwrap();
+        assert_eq!(swapped_mfra[swapped_tfras[0].0 + 32], 2);
+        assert_eq!(swapped_mfra[swapped_tfras[1].0 + 32], 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sto_03_enforces_fragment_cap_and_prechecks_mfra_exact_size_without_overflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-rec-sto03-{}",
+            miro_ego_core::ids::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mp4_path = dir.join("capped.mp4");
+        let raw = build_synthetic_fmp4(&SyntheticFmp4Opts {
+            fragments: 3,
+            ..SyntheticFmp4Opts::default()
+        });
+        fs::write(&mp4_path, &raw).unwrap();
+        let err = scan_and_repair_partial_fmp4_with_cap(&mp4_path, 2).unwrap_err();
+        assert_eq!(err.code(), "recovery_fmp4_too_many_fragments");
+        // Must fail closed without mutating the file on disk.
+        assert_eq!(fs::read(&mp4_path).unwrap(), raw);
+
+        // Exact size pre-computation matches built bytes without reallocation.
+        let e1 = [MfraEntry {
+            time: 0,
+            moof_offset: 100,
+            traf_number: 1,
+        }];
+        let e2 = [MfraEntry {
+            time: 0,
+            moof_offset: 100,
+            traf_number: 2,
+        }];
+        let exact = compute_mfra_exact_size([&e1, &e2]).unwrap();
+        let built = build_mfra_bytes([&e1, &e2]).unwrap();
+        assert_eq!(built.len(), exact);
+        assert_eq!(built.capacity(), exact);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sto_07_hardens_moov_stsd_flac_rate_traf_flags_mfhd_dts_mett_and_v0_duration_overflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-rec-sto07-{}",
+            miro_ego_core::ids::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. 96 kHz audio sample rate does NOT wrap to 30,464 Hz (both with `dfLa` and with `mdhd`).
+        for with_dfla in [true, false] {
+            let p = dir.join(format!("sr96k_dfla_{with_dfla}.mp4"));
+            let bytes = build_synthetic_fmp4(&SyntheticFmp4Opts {
+                timescale: 96_000,
+                audio_sample_rate: 96_000,
+                with_dfla,
+                ..SyntheticFmp4Opts::default()
+            });
+            fs::write(&p, &bytes).unwrap();
+            let scan = scan_and_repair_partial_fmp4(&p).unwrap().unwrap();
+            assert_eq!(scan.audio_sample_rate, 96_000);
+            assert_eq!(scan.audio_channels, 2);
+        }
+
+        // 2. Invalid audio_channels (0 or 9) is rejected before mutating session.mp4.
+        for bad_ch in [0_u16, 9] {
+            let p = dir.join(format!("bad_ch_{bad_ch}.mp4"));
+            let bytes = build_synthetic_fmp4(&SyntheticFmp4Opts {
+                audio_channels: bad_ch,
+                with_dfla: false,
+                ..SyntheticFmp4Opts::default()
+            });
+            fs::write(&p, &bytes).unwrap();
+            assert!(scan_and_repair_partial_fmp4(&p).unwrap().is_none());
+            assert_eq!(fs::read(&p).unwrap(), bytes);
+        }
+
+        // 3. `find_child_box_ranges_strict` fails closed on trailing malformed child header.
+        let mut malformed_children = Vec::new();
+        test_push_box(&mut malformed_children, b"free", |b| {
+            b.extend_from_slice(&[0; 4])
+        });
+        malformed_children.extend_from_slice(&[0, 0, 0, 2]); // invalid size < 8
+        malformed_children.extend_from_slice(b"junk");
+        assert!(
+            find_child_box_ranges_strict(
+                &malformed_children,
+                0,
+                malformed_children.len(),
+                *b"free"
+            )
+            .is_none()
+        );
+
+        // 4. `parse_traf_box` rejects missing `default-base-is-moof`, `base-data-offset`,
+        //    truncated `tfhd`, and duplicate `tfhd`/`tfdt`/`trun`.
+        let make_traf = |tfhd_flags: u32, extra_tfhd: &[u8], dup_tfhd: bool| {
+            let mut traf = Vec::new();
+            let push_tfhd = |buf: &mut Vec<u8>| {
+                test_push_box(buf, b"tfhd", |th| {
+                    th.extend_from_slice(&tfhd_flags.to_be_bytes());
+                    th.extend_from_slice(&1_u32.to_be_bytes());
+                    th.extend_from_slice(extra_tfhd);
+                });
+            };
+            push_tfhd(&mut traf);
+            if dup_tfhd {
+                push_tfhd(&mut traf);
+            }
+            test_push_box(&mut traf, b"tfdt", |td| {
+                td.extend_from_slice(&0x0100_0000_u32.to_be_bytes());
+                td.extend_from_slice(&0_u64.to_be_bytes());
+            });
+            test_push_box(&mut traf, b"trun", |rn| {
+                rn.extend_from_slice(&0x0000_0701_u32.to_be_bytes());
+                rn.extend_from_slice(&1_u32.to_be_bytes());
+                rn.extend_from_slice(&100_i32.to_be_bytes());
+                rn.extend_from_slice(&1600_u32.to_be_bytes());
+                rn.extend_from_slice(&16_u32.to_be_bytes());
+                rn.extend_from_slice(&0_u32.to_be_bytes());
+            });
+            traf
+        };
+        assert!(parse_traf_box(&make_traf(0x02_0000, &[], false), 1).is_some());
+        assert!(parse_traf_box(&make_traf(0x00_0000, &[], false), 1).is_none()); // missing default-base-is-moof
+        assert!(parse_traf_box(&make_traf(0x02_0001, &[0; 8], false), 1).is_none()); // base-data-offset unsupported
+        assert!(parse_traf_box(&make_traf(0x02_0002, &[0; 2], false), 1).is_none()); // truncated tfhd
+        assert!(parse_traf_box(&make_traf(0x02_0000, &[], true), 1).is_none()); // duplicate tfhd
+
+        // 5. `MettImuCounter` rejects bare JSON primitives (`null`, `0`, `[]`).
+        for bad_mett in [&b"null"[..], b"0", b"[]", b"\"str\"", b"true"] {
+            assert!(
+                serde_json::from_slice::<MettImuCounter>(bad_mett).is_err(),
+                "non-object mett payload {bad_mett:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            serde_json::from_slice::<MettImuCounter>(br#"{"imu":[[1],[2]]}"#)
+                .unwrap()
+                .0,
+            2
+        );
+        let p_bad_mett = dir.join("bad_mett.mp4");
+        fs::write(
+            &p_bad_mett,
+            build_synthetic_fmp4(&SyntheticFmp4Opts {
+                mett_payload: b"null".to_vec(),
+                ..SyntheticFmp4Opts::default()
+            }),
+        )
+        .unwrap();
+        assert!(scan_and_repair_partial_fmp4(&p_bad_mett).unwrap().is_none());
+
+        // 6. v0 duration overflow (`total_duration_ticks > u32::MAX`) fails closed BEFORE mutating
+        //    disk, whereas v1 64-bit `moov` duration fields succeed with exact u64 value.
+        let p_v0_overflow = dir.join("v0_overflow.mp4");
+        let v0_bytes = build_synthetic_fmp4(&SyntheticFmp4Opts {
+            v1_durations: false,
+            fragments: 2,
+            ticks_per_frag: u32::MAX - 10,
+            ..SyntheticFmp4Opts::default()
+        });
+        fs::write(&p_v0_overflow, &v0_bytes).unwrap();
+        let err = scan_and_repair_partial_fmp4(&p_v0_overflow).unwrap_err();
+        assert_eq!(err.code(), "recovery_fmp4_duration_overflow");
+        assert_eq!(fs::read(&p_v0_overflow).unwrap(), v0_bytes);
+
+        let p_v1_large = dir.join("v1_large.mp4");
+        let v1_bytes = build_synthetic_fmp4(&SyntheticFmp4Opts {
+            v1_durations: true,
+            fragments: 2,
+            ticks_per_frag: u32::MAX - 10,
+            ..SyntheticFmp4Opts::default()
+        });
+        fs::write(&p_v1_large, &v1_bytes).unwrap();
+        let v1_scan = scan_and_repair_partial_fmp4(&p_v1_large).unwrap().unwrap();
+        assert_eq!(v1_scan.total_duration_ticks, 2 * u64::from(u32::MAX - 10));
+
+        // 7. `stsd` entry extending past `sde` into a sibling box must be rejected by `parse_moov_layout`.
+        let mut overrun_moov = build_synthetic_fmp4(&SyntheticFmp4Opts {
+            fragments: 1,
+            ..SyntheticFmp4Opts::default()
+        });
+        let ftyp_len = u32::from_be_bytes(overrun_moov[0..4].try_into().unwrap()) as usize;
+        let moov_len =
+            u32::from_be_bytes(overrun_moov[ftyp_len..ftyp_len + 4].try_into().unwrap()) as usize;
+        let moov_slice = &mut overrun_moov[ftyp_len + 8..ftyp_len + moov_len];
+        let stsd_pos = moov_slice
+            .windows(4)
+            .position(|w| w == b"stsd")
+            .expect("stsd tag");
+        // Sample entry box header starts at `stsd_pos + 4 (tag) + 8 (ver/flags + entry_count)`.
+        let entry_hdr_off = stsd_pos + 12;
+        let orig_entry_sz = u32::from_be_bytes(
+            moov_slice[entry_hdr_off..entry_hdr_off + 4]
+                .try_into()
+                .unwrap(),
+        );
+        // Inflate entry size by +16 bytes so it overruns `sde` while still inside `moov_bytes`.
+        moov_slice[entry_hdr_off..entry_hdr_off + 4]
+            .copy_from_slice(&(orig_entry_sz + 16).to_be_bytes());
+        assert!(parse_moov_layout(moov_slice, (ftyp_len + 8) as u64).is_none());
+
+        // 8. Fragment-level checks: duplicate `mfhd` sequence, misaligned `tfdt.base_dts`, and
+        //    mismatched `t_meta.sample_count` stop recovery cleanly before the corrupt fragment.
+        let mut dup_mfhd = build_synthetic_fmp4(&SyntheticFmp4Opts {
+            fragments: 2,
+            ..SyntheticFmp4Opts::default()
+        });
+        // Find second `mfhd` and reset its sequence_number from 2 back to 1.
+        let second_mfhd = dup_mfhd
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, w)| (w == b"mfhd").then_some(i))
+            .nth(1)
+            .unwrap();
+        dup_mfhd[second_mfhd + 8..second_mfhd + 12].copy_from_slice(&1_u32.to_be_bytes());
+        let p_dup_mfhd = dir.join("dup_mfhd.mp4");
+        fs::write(&p_dup_mfhd, &dup_mfhd).unwrap();
+        let s_dup_mfhd = scan_and_repair_partial_fmp4(&p_dup_mfhd).unwrap().unwrap();
+        assert_eq!(s_dup_mfhd.fragment_count, 1);
+
+        let mut bad_dts = build_synthetic_fmp4(&SyntheticFmp4Opts {
+            fragments: 2,
+            ..SyntheticFmp4Opts::default()
+        });
+        // Corrupt the first `tfdt` of fragment 2 so its base_dts jumps instead of matching 1600.
+        let frag2_tfdt = bad_dts
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, w)| (w == b"tfdt").then_some(i))
+            .nth(4)
+            .unwrap();
+        bad_dts[frag2_tfdt + 8..frag2_tfdt + 16].copy_from_slice(&9999_u64.to_be_bytes());
+        let p_bad_dts = dir.join("bad_dts.mp4");
+        fs::write(&p_bad_dts, &bad_dts).unwrap();
+        let s_bad_dts = scan_and_repair_partial_fmp4(&p_bad_dts).unwrap().unwrap();
+        assert_eq!(s_bad_dts.fragment_count, 1);
+
+        // Mismatched `t_meta.sample_count` (2 meta samples of 800 ticks vs 1 video frame of 1600 ticks).
+        let mut mismatch_meta = build_synthetic_fmp4(&SyntheticFmp4Opts {
+            with_audio: false,
+            fragments: 1,
+            ..SyntheticFmp4Opts::default()
+        });
+        // Rewrite fragment 1's moof+mdat cleanly with 2 meta samples in track 3.
+        let header_end = {
+            let f_len = u32::from_be_bytes(mismatch_meta[0..4].try_into().unwrap()) as usize;
+            let m_len =
+                u32::from_be_bytes(mismatch_meta[f_len..f_len + 4].try_into().unwrap()) as usize;
+            f_len + m_len
+        };
+        mismatch_meta.truncate(header_end);
+        let moof_off = mismatch_meta.len();
+        let v_payload = vec![0xAA_u8; 16];
+        let m_sample = br#"{"seq":0,"imu":[]}"#;
+        let mut trun_off_pos = Vec::new();
+        test_push_box(&mut mismatch_meta, b"moof", |mf| {
+            test_push_box(mf, b"mfhd", |fh| {
+                fh.extend_from_slice(&0_u32.to_be_bytes());
+                fh.extend_from_slice(&1_u32.to_be_bytes());
+            });
+            for tid in 1_u32..=3 {
+                test_push_box(mf, b"traf", |tf| {
+                    test_push_box(tf, b"tfhd", |th| {
+                        th.extend_from_slice(&0x0002_0000_u32.to_be_bytes());
+                        th.extend_from_slice(&tid.to_be_bytes());
+                    });
+                    test_push_box(tf, b"tfdt", |td| {
+                        td.extend_from_slice(&0x0100_0000_u32.to_be_bytes());
+                        td.extend_from_slice(&0_u64.to_be_bytes());
+                    });
+                    test_push_box(tf, b"trun", |rn| {
+                        rn.extend_from_slice(&0x0000_0701_u32.to_be_bytes());
+                        if tid == 3 {
+                            rn.extend_from_slice(&2_u32.to_be_bytes());
+                            trun_off_pos.push(rn.len());
+                            rn.extend_from_slice(&0_i32.to_be_bytes());
+                            for _ in 0..2 {
+                                rn.extend_from_slice(&800_u32.to_be_bytes());
+                                rn.extend_from_slice(&(m_sample.len() as u32).to_be_bytes());
+                                rn.extend_from_slice(&0_u32.to_be_bytes());
+                            }
+                        } else {
+                            rn.extend_from_slice(&1_u32.to_be_bytes());
+                            trun_off_pos.push(rn.len());
+                            rn.extend_from_slice(&0_i32.to_be_bytes());
+                            rn.extend_from_slice(&1600_u32.to_be_bytes());
+                            rn.extend_from_slice(&(v_payload.len() as u32).to_be_bytes());
+                            rn.extend_from_slice(&0_u32.to_be_bytes());
+                        }
+                    });
+                });
+            }
+        });
+        let mdat_payload_off = mismatch_meta.len() + 8;
+        let sizes = [v_payload.len(), v_payload.len(), m_sample.len() * 2];
+        let mut cur_rel = (mdat_payload_off - moof_off) as i32;
+        for (idx, pos) in trun_off_pos.into_iter().enumerate() {
+            mismatch_meta[pos..pos + 4].copy_from_slice(&cur_rel.to_be_bytes());
+            cur_rel += sizes[idx] as i32;
+        }
+        test_push_box(&mut mismatch_meta, b"mdat", |md| {
+            md.extend_from_slice(&v_payload);
+            md.extend_from_slice(&v_payload);
+            md.extend_from_slice(m_sample);
+            md.extend_from_slice(m_sample);
+        });
+        let p_mismatch = dir.join("mismatch_meta.mp4");
+        fs::write(&p_mismatch, &mismatch_meta).unwrap();
+        assert!(scan_and_repair_partial_fmp4(&p_mismatch).unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sto_06_sanitize_ndjson_uses_unique_excl_temp_and_does_not_clobber_predictable_tmp() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-rec-sto06-ndjson-{}",
+            miro_ego_core::ids::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, b"untouched").unwrap();
+        // Pre-plant the old predictable `{fname}.tmp` as a symlink to `outside.txt`.
+        symlink(&outside, dir.join("frames.ndjson.tmp")).unwrap();
+
+        let ndjson = dir.join("frames.ndjson");
+        fs::write(
+            &ndjson,
+            b"{\"frame_index\":0}\n{\"frame_index\":99}\n{\"frame_index\":1}\n",
+        )
+        .unwrap();
+        // Trigger compaction by filtering out the middle line (frame_index == 99).
+        let kept = sanitize_ndjson_with_filter(&ndjson, |_, v| {
+            v.get("frame_index").and_then(Value::as_u64) != Some(99)
+        })
+        .unwrap();
+        assert_eq!(kept, 2);
+        assert_eq!(
+            fs::read_to_string(&outside).unwrap(),
+            "untouched",
+            "compaction must use unique O_EXCL temp file, never predictable frames.ndjson.tmp"
+        );
+        assert_eq!(
+            fs::read_to_string(&ndjson).unwrap(),
+            "{\"frame_index\":0}\n{\"frame_index\":1}\n"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

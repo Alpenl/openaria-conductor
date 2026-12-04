@@ -16,8 +16,8 @@ use crate::{StorageError, StorageResult, VolumeManager};
 use miro_ego_core::CoreError;
 use miro_ego_core::ids::{is_valid_sha256, is_valid_uuid_v7};
 use miro_ego_core::sys::fs::{
-    fstat, fstatat_nofollow, fsync_directory, is_exfat_or_msdos, open_directory_safe, openat_retry,
-    remove_dir_tree_pinned, renameat_retry,
+    fstat, fstatat_nofollow, fsync_dir_fd, is_exfat_or_msdos, open_directory_safe, openat_retry,
+    remove_dir_tree_pinned, renameat_retry, unlinkat_retry,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -26,7 +26,23 @@ use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+
+/// RAII tracker ensuring `CaptureCoordinator::close()` waits until Phase C background trash
+/// unlinks, directory fsyncs, handle leases, and maintenance locks finish cleanly (`API-03`).
+struct PhaseCDeletionGuard<'a> {
+    coordinator: &'a CaptureCoordinator,
+}
+
+impl Drop for PhaseCDeletionGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = match self.coordinator.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.phase_c_deletions_in_flight = guard.phase_c_deletions_in_flight.saturating_sub(1);
+        self.coordinator.phase_cv.notify_all();
+    }
+}
 
 impl CaptureCoordinator {
     /// Read-only lookup of a previously persisted `delete_sessions` idempotency receipt
@@ -175,6 +191,9 @@ impl CaptureCoordinator {
         };
 
         let mut trash_names_to_unlink: Vec<String> = Vec::new();
+        // Declared before `phase_c_maintenance_lock` / `phase_c_volume_lease` so reverse drop
+        // order always releases leases/locks before signaling `close()` that Phase C drained.
+        let mut phase_c_guard: Option<PhaseCDeletionGuard<'_>> = None;
         let mut phase_c_maintenance_lock = None;
         let mut phase_c_volume_lease = None;
         let run_res: StorageResult<(DeleteSessionsResult, Value)> =
@@ -216,6 +235,16 @@ impl CaptureCoordinator {
                     let mut guard = self.state.lock().map_err(|_| {
                         StorageError::Core(CoreError::poisoned("coordinator_state"))
                     })?;
+                    // Register in-flight Phase C cleanup BEFORE leaving `Deleting` so a concurrent
+                    // `CaptureCoordinator::close()` cannot observe an empty gap and return early (`API-03`).
+                    if delete_outcome.is_ok()
+                        && !trash_names_to_unlink.is_empty()
+                        && phase_c_volume_lease.is_some()
+                    {
+                        guard.phase_c_deletions_in_flight =
+                            guard.phase_c_deletions_in_flight.saturating_add(1);
+                        phase_c_guard = Some(PhaseCDeletionGuard { coordinator: self });
+                    }
                     if guard.phase == CapturePhase::Deleting {
                         let _ = guard.transition(CapturePhase::Idle);
                         self.phase_cv.notify_all();
@@ -235,6 +264,7 @@ impl CaptureCoordinator {
             Err(err) => {
                 drop(phase_c_volume_lease);
                 drop(phase_c_maintenance_lock);
+                drop(phase_c_guard);
                 inflight_leader.fail(&err);
                 return Err(err);
             }
@@ -242,8 +272,8 @@ impl CaptureCoordinator {
 
         // Phase C: physically unlink `.miro-ego/deleting/<sid>` outside `Deleting` phase & catalog
         // lock, anchored strictly to `del_fd` via `remove_dir_tree_pinned` (`R2-STO-09`), while
-        // STILL holding `VolumeHandleLease` and shared `maintenance.lock` so `SafeSwap` and
-        // exclusive deploy/maintenance operations cannot race `/data` unlinks.
+        // STILL holding `VolumeHandleLease`, shared `maintenance.lock`, and `phase_c_guard` so
+        // `SafeSwap`, exclusive deploy/maintenance, and `close()` cannot race `/data` unlinks.
         if phase_c_volume_lease.is_some() && !self.volume.is_volume_released() {
             let deleting_root = self.volume.paths().deleting_dir();
             if let Ok(del_fd) = open_directory_safe(&deleting_root)
@@ -259,12 +289,13 @@ impl CaptureCoordinator {
                     }
                 }
                 if !self.volume.is_volume_released() {
-                    let _ = fsync_directory(&deleting_root);
+                    let _ = fsync_dir_fd(&del_fd);
                 }
             }
         }
         drop(phase_c_volume_lease);
         drop(phase_c_maintenance_lock);
+        drop(phase_c_guard);
 
         inflight_leader.succeed(json_val);
         Ok(IdempotentOutcome {
@@ -463,7 +494,7 @@ impl CaptureCoordinator {
         let mut deleted_relative_dirs = Vec::with_capacity(ordered.len());
         let mut deleted_targets: Vec<(String, String)> = Vec::with_capacity(ordered.len());
         let mut failed_sessions = Vec::new();
-        let mut touched_date_parents: HashSet<PathBuf> = HashSet::new();
+        let mut touched_date_segments: HashSet<String> = HashSet::new();
 
         // Phase A: atomically rename each `recordings/<day>/<leaf>` into `.miro-ego/deleting/<sid>`
         // using dirfd-anchored `openat` / `renameat` / `remove_dir_tree_pinned` (`R2-STO-09`).
@@ -690,7 +721,7 @@ impl CaptureCoordinator {
                 }
             }
 
-            touched_date_parents.insert(recordings_root.join(day_seg));
+            touched_date_segments.insert(day_seg.to_owned());
             deleted_targets.push((entry.session_id.clone(), entry.relative_dir.clone()));
             deleted_relative_dirs.push(entry.relative_dir);
             deleted_session_ids.push(entry.session_id);
@@ -698,32 +729,50 @@ impl CaptureCoordinator {
 
         let on_exfat = is_exfat_or_msdos(root_fd.as_raw_fd()).unwrap_or(false);
         let mut removed_any_parent = false;
-        for parent in &touched_date_parents {
-            match fs::remove_dir(parent) {
+        // STO-06: Remove empty `<date>/` directories and sync non-empty ones strictly via
+        // pinned `root_fd` (`unlinkat(..., AT_REMOVEDIR)` / `openat` + `fsync_dir_fd`).
+        for day_seg in &touched_date_segments {
+            let Ok(c_day) = CString::new(day_seg.as_str()) else {
+                continue;
+            };
+            let Ok(day_st) = fstatat_nofollow(root_fd.as_raw_fd(), &c_day) else {
+                continue;
+            };
+            if (day_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || day_st.st_dev != root_dev {
+                continue;
+            }
+            match unlinkat_retry(root_fd.as_raw_fd(), &c_day, libc::AT_REMOVEDIR) {
                 Ok(()) => {
                     removed_any_parent = true;
                 }
                 Err(_) => {
                     // STO-10: Sync non-empty `<date>/` parent directories on POSIX so child
                     // session removals inside `<date>/` are durable across crashes.
-                    if !on_exfat {
-                        let _ = fsync_directory(parent);
+                    if !on_exfat
+                        && let Ok(day_dir) = openat_retry(
+                            root_fd.as_raw_fd(),
+                            &c_day,
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                        && fstat(day_dir.as_raw_fd()).is_ok_and(|st| st.st_dev == root_dev)
+                    {
+                        let _ = fsync_dir_fd(&day_dir);
                     }
                 }
             }
         }
-        // R2-STO-11: On exFAT, `fsync_directory(&recordings_root)` executes a full-FS `syncfs`,
-        // so skip the redundant back-to-back `fsync_directory(&deleting_root)` when it ran.
+        // R2-STO-11: On exFAT, `fsync_dir_fd(&root_fd)` executes a full-FS `syncfs`,
+        // so skip the redundant back-to-back `fsync_dir_fd(del_fd)` when it ran.
         let mut synced_fs = false;
-        if removed_any_parent || (on_exfat && !touched_date_parents.is_empty()) {
-            let _ = fsync_directory(&recordings_root);
+        if removed_any_parent || (on_exfat && !touched_date_segments.is_empty()) {
+            let _ = fsync_dir_fd(&root_fd);
             synced_fs = true;
         }
-        if deleting_dir_fd.is_some()
+        if let Some(ref del_fd) = deleting_dir_fd
             && !trash_names_to_unlink.is_empty()
             && !(on_exfat && synced_fs)
         {
-            let _ = fsync_directory(&deleting_root);
+            let _ = fsync_dir_fd(del_fd);
         }
 
         // Phase B: commit single-batch `forget_paths` in `BinarySessionCatalog` + persist final
@@ -770,7 +819,7 @@ impl CaptureCoordinator {
                 }
                 *trash_names_to_unlink = remaining_trash;
                 if reclaimed_any {
-                    let _ = fsync_directory(&deleting_root);
+                    let _ = fsync_dir_fd(del_fd);
                 }
             }
 

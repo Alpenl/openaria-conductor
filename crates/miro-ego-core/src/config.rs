@@ -8,7 +8,8 @@ use crate::ids::{is_valid_sha256, is_valid_uuid_v4};
 use crate::sys::fs::{read_bounded_json, write_bytes_atomic};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 
 pub const DEVICE_CONFIG_SCHEMA: &str = "miro-ego.device-config.v1";
 pub const SETTINGS_SCHEMA: &str = "miro-ego.settings.v1";
@@ -20,6 +21,14 @@ pub const MAX_RAW_CAMERA_FPS: u32 = 240;
 pub const MAX_ENCODED_FPS: u32 = 60;
 pub const MAX_SEGMENT_FRAMES: u64 = 1_000_000;
 pub const MAX_SYNC_TIME_OFFSET_NS: i64 = 250_000_000;
+pub const MIN_AUDIO_SAMPLE_RATE_HZ: u32 = 8_000;
+pub const MAX_AUDIO_SAMPLE_RATE_HZ: u32 = 384_000;
+pub const MIN_AUDIO_CHANNELS: u16 = 1;
+pub const MAX_AUDIO_CHANNELS: u16 = 8;
+pub const MAX_AUDIO_DEVICE_LEN: usize = 128;
+pub const MIN_STORAGE_AVAILABLE_BYTES: u64 = 1024;
+pub const MIN_STORAGE_AVAILABLE_INODES: u64 = 1;
+pub const MAX_CONFIG_PATH_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -408,15 +417,18 @@ impl DeviceConfig {
                 "listen.port must be in 1..=65535",
             ));
         }
-        if !self.camera.device.is_absolute()
-            || !self.storage.mountpoint.is_absolute()
-            || !self.state_root.is_absolute()
-        {
-            return Err(CoreError::invalid_config(
-                "invalid_config",
-                "camera.device, storage.mountpoint, and state_root must be absolute paths",
-            ));
-        }
+        validate_absolute_config_path(&self.camera.device, "camera.device", "invalid_config")?;
+        validate_absolute_config_path(
+            &self.storage.mountpoint,
+            "storage.mountpoint",
+            "invalid_config",
+        )?;
+        validate_absolute_config_path(&self.state_root, "state_root", "invalid_config")?;
+        validate_storage_thresholds(
+            self.storage.minimum_available_bytes,
+            self.storage.minimum_available_inodes,
+            "invalid_config",
+        )?;
         if self.camera.width == 0
             || self.camera.width % 4 != 0
             || self.camera.width > MAX_CAMERA_DIMENSION
@@ -448,13 +460,8 @@ impl DeviceConfig {
         if let Some(exposure) = &self.camera.exposure_time_absolute {
             exposure.validate()?;
         }
-        if let Some(cal_path) = &self.camera.calibration_file
-            && (!cal_path.is_absolute() || cal_path.as_os_str().is_empty())
-        {
-            return Err(CoreError::invalid_config(
-                "invalid_config",
-                "camera.calibration_file must be a non-empty absolute path when set",
-            ));
+        if let Some(cal_path) = &self.camera.calibration_file {
+            validate_absolute_config_path(cal_path, "camera.calibration_file", "invalid_config")?;
         }
         if !(-MAX_SYNC_TIME_OFFSET_NS..=MAX_SYNC_TIME_OFFSET_NS)
             .contains(&self.camera.camera_audio_offset_ns)
@@ -517,34 +524,32 @@ impl DeviceConfig {
                 principal_id,
             } => {
                 if !isolated_network
-                    || !bearer_token_file.is_absolute()
-                    || !tls_certificate_file.is_absolute()
-                    || !tls_private_key_file.is_absolute()
                     || !(1..=128).contains(&principal_id.len())
                     || !principal_id.bytes().all(|b| (0x21..=0x7E).contains(&b))
                 {
                     return Err(CoreError::invalid_config(
                         "invalid_config",
-                        "customer security profile requires absolute credential paths and valid principal_id",
+                        "customer security profile requires isolated_network and valid principal_id",
                     ));
                 }
+                validate_absolute_config_path(
+                    bearer_token_file,
+                    "security.bearer_token_file",
+                    "invalid_config",
+                )?;
+                validate_absolute_config_path(
+                    tls_certificate_file,
+                    "security.tls_certificate_file",
+                    "invalid_config",
+                )?;
+                validate_absolute_config_path(
+                    tls_private_key_file,
+                    "security.tls_private_key_file",
+                    "invalid_config",
+                )?;
             }
         }
-        if self.audio.enabled && self.audio.device.is_empty() {
-            return Err(CoreError::invalid_config(
-                "invalid_config",
-                "audio.device must not be empty when audio is enabled",
-            ));
-        }
-        if self.audio.sample_rate_hz == 0
-            || self.audio.channels == 0
-            || self.audio.sample_format != "S16_LE"
-        {
-            return Err(CoreError::invalid_config(
-                "invalid_config",
-                "audio sample_rate_hz, channels, or sample_format is invalid",
-            ));
-        }
+        validate_audio_config(&self.audio, "invalid_config")?;
         if !self.segment_seconds.is_finite() || self.segment_seconds <= 0.0 {
             return Err(CoreError::invalid_config(
                 "invalid_config",
@@ -560,6 +565,101 @@ impl DeviceConfig {
         )?;
         Ok(())
     }
+}
+
+fn validate_absolute_config_path(path: &Path, field: &str, code: &'static str) -> CoreResult<()> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_CONFIG_PATH_BYTES || !path.is_absolute() {
+        return Err(CoreError::invalid_config(
+            code,
+            format!("{field} must be a non-empty bounded absolute path"),
+        ));
+    }
+    if bytes.iter().any(|&b| b < 0x20 || b == 0x7F)
+        || path
+            .to_str()
+            .is_some_and(|s| s.chars().any(char::is_control))
+    {
+        return Err(CoreError::invalid_config(
+            code,
+            format!("{field} must not contain control characters"),
+        ));
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(CoreError::invalid_config(
+            code,
+            format!("{field} must not contain parent directory traversal ('..')"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_audio_config(audio: &AudioConfig, code: &'static str) -> CoreResult<()> {
+    if audio.enabled && audio.device.is_empty() {
+        return Err(CoreError::invalid_config(
+            code,
+            "audio.device must not be empty when audio is enabled",
+        ));
+    }
+    if !audio.device.is_empty()
+        && (audio.device.len() > MAX_AUDIO_DEVICE_LEN
+            || audio.device.starts_with('-')
+            || audio.device.trim().is_empty()
+            || !audio.device.bytes().all(|b| (0x20..=0x7E).contains(&b)))
+    {
+        return Err(CoreError::invalid_config(
+            code,
+            "audio.device must be bounded printable ASCII not starting with '-'",
+        ));
+    }
+    if !(MIN_AUDIO_SAMPLE_RATE_HZ..=MAX_AUDIO_SAMPLE_RATE_HZ).contains(&audio.sample_rate_hz) {
+        return Err(CoreError::invalid_config(
+            code,
+            format!(
+                "audio.sample_rate_hz must be in {MIN_AUDIO_SAMPLE_RATE_HZ}..={MAX_AUDIO_SAMPLE_RATE_HZ}"
+            ),
+        ));
+    }
+    if !(MIN_AUDIO_CHANNELS..=MAX_AUDIO_CHANNELS).contains(&audio.channels) {
+        return Err(CoreError::invalid_config(
+            code,
+            format!("audio.channels must be in {MIN_AUDIO_CHANNELS}..={MAX_AUDIO_CHANNELS}"),
+        ));
+    }
+    if audio.sample_format != "S16_LE" {
+        return Err(CoreError::invalid_config(
+            code,
+            "audio.sample_format must be S16_LE",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_storage_thresholds(
+    minimum_available_bytes: u64,
+    minimum_available_inodes: u64,
+    code: &'static str,
+) -> CoreResult<()> {
+    if minimum_available_bytes < MIN_STORAGE_AVAILABLE_BYTES {
+        return Err(CoreError::invalid_config(
+            code,
+            format!(
+                "storage.minimum_available_bytes must be at least {MIN_STORAGE_AVAILABLE_BYTES}"
+            ),
+        ));
+    }
+    if minimum_available_inodes < MIN_STORAGE_AVAILABLE_INODES {
+        return Err(CoreError::invalid_config(
+            code,
+            format!(
+                "storage.minimum_available_inodes must be at least {MIN_STORAGE_AVAILABLE_INODES}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_segment_frame_bounds(
@@ -661,21 +761,12 @@ impl Settings {
         if let Some(exposure) = &self.camera.exposure_time_absolute {
             exposure.validate()?;
         }
-        if self.audio.enabled && self.audio.device.is_empty() {
-            return Err(CoreError::invalid_config(
-                "invalid_settings",
-                "settings.audio.device must not be empty when enabled",
-            ));
-        }
-        if self.audio.sample_rate_hz == 0
-            || self.audio.channels == 0
-            || self.audio.sample_format != "S16_LE"
-        {
-            return Err(CoreError::invalid_config(
-                "invalid_settings",
-                "settings.audio parameters are invalid",
-            ));
-        }
+        validate_audio_config(&self.audio, "invalid_settings")?;
+        validate_storage_thresholds(
+            self.storage.minimum_available_bytes,
+            self.storage.minimum_available_inodes,
+            "invalid_settings",
+        )?;
         self.recording.validate()?;
         Ok(())
     }
@@ -927,6 +1018,161 @@ mod tests {
             let mut bad_imu = cfg.clone();
             bad_imu.camera.camera_imu_offset_ns = bad;
             assert!(bad_imu.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn sto_04_validates_audio_bounds_storage_reserve_floors_and_clean_absolute_paths() {
+        let cfg = sample_config();
+        let settings = Settings::from_device_config(&cfg);
+
+        // Audio sample_rate_hz bounds: 8_000..=384_000.
+        for bad_rate in [0_u32, 7_999, 384_001, u32::MAX] {
+            let mut c = cfg.clone();
+            c.audio.sample_rate_hz = bad_rate;
+            assert!(
+                c.validate().is_err(),
+                "config should reject rate {bad_rate}"
+            );
+            let mut s = settings.clone();
+            s.audio.sample_rate_hz = bad_rate;
+            assert!(
+                s.validate().is_err(),
+                "settings should reject rate {bad_rate}"
+            );
+        }
+        for ok_rate in [MIN_AUDIO_SAMPLE_RATE_HZ, 48_000, MAX_AUDIO_SAMPLE_RATE_HZ] {
+            let mut c = cfg.clone();
+            c.audio.sample_rate_hz = ok_rate;
+            assert!(c.validate().is_ok());
+            let mut s = settings.clone();
+            s.audio.sample_rate_hz = ok_rate;
+            assert!(s.validate().is_ok());
+        }
+
+        // Audio channels bounds: 1..=8.
+        for bad_ch in [0_u16, 9, u16::MAX] {
+            let mut c = cfg.clone();
+            c.audio.channels = bad_ch;
+            assert!(c.validate().is_err());
+            let mut s = settings.clone();
+            s.audio.channels = bad_ch;
+            assert!(s.validate().is_err());
+        }
+        for ok_ch in [MIN_AUDIO_CHANNELS, 2, MAX_AUDIO_CHANNELS] {
+            let mut c = cfg.clone();
+            c.audio.channels = ok_ch;
+            assert!(c.validate().is_ok());
+            let mut s = settings.clone();
+            s.audio.channels = ok_ch;
+            assert!(s.validate().is_ok());
+        }
+
+        // Audio device bounded printable ASCII without leading '-'.
+        let too_long_dev = "a".repeat(MAX_AUDIO_DEVICE_LEN + 1);
+        for bad_dev in [
+            "-D",
+            "hw:0\n",
+            "hw:0\x7f",
+            "hw:音频",
+            "   ",
+            too_long_dev.as_str(),
+        ] {
+            let mut c = cfg.clone();
+            c.audio.device = bad_dev.to_owned();
+            assert!(
+                c.validate().is_err(),
+                "config should reject device {bad_dev:?}"
+            );
+            let mut s = settings.clone();
+            s.audio.device = bad_dev.to_owned();
+            assert!(
+                s.validate().is_err(),
+                "settings should reject device {bad_dev:?}"
+            );
+        }
+
+        // Storage reserve floors: non-zero minimum_available_bytes & minimum_available_inodes.
+        for bad_bytes in [0_u64, MIN_STORAGE_AVAILABLE_BYTES - 1] {
+            let mut c = cfg.clone();
+            c.storage.minimum_available_bytes = bad_bytes;
+            assert!(c.validate().is_err());
+            let mut s = settings.clone();
+            s.storage.minimum_available_bytes = bad_bytes;
+            assert!(s.validate().is_err());
+        }
+        {
+            let mut c = cfg.clone();
+            c.storage.minimum_available_inodes = 0;
+            assert!(c.validate().is_err());
+            let mut s = settings.clone();
+            s.storage.minimum_available_inodes = 0;
+            assert!(s.validate().is_err());
+        }
+        {
+            let mut c = cfg.clone();
+            c.storage.minimum_available_bytes = MIN_STORAGE_AVAILABLE_BYTES;
+            c.storage.minimum_available_inodes = MIN_STORAGE_AVAILABLE_INODES;
+            assert!(c.validate().is_ok());
+            let mut s = settings.clone();
+            s.storage.minimum_available_bytes = MIN_STORAGE_AVAILABLE_BYTES;
+            s.storage.minimum_available_inodes = MIN_STORAGE_AVAILABLE_INODES;
+            assert!(s.validate().is_ok());
+        }
+
+        // All path fields must reject `..` traversal and control characters.
+        let bad_paths = [
+            PathBuf::from("/etc/miro-ego/../shadow"),
+            PathBuf::from("/dev/video0\n"),
+            PathBuf::from("/var/lib/miro-ego/\u{0085}bad"),
+            PathBuf::from("relative/path"),
+        ];
+        for bad in &bad_paths {
+            let mut c = cfg.clone();
+            c.camera.device = bad.clone();
+            assert!(c.validate().is_err());
+
+            let mut c = cfg.clone();
+            c.storage.mountpoint = bad.clone();
+            assert!(c.validate().is_err());
+
+            let mut c = cfg.clone();
+            c.state_root = bad.clone();
+            assert!(c.validate().is_err());
+
+            let mut c = cfg.clone();
+            c.camera.calibration_file = Some(bad.clone());
+            assert!(c.validate().is_err());
+
+            let mut c = cfg.clone();
+            c.security = SecurityConfig::Customer {
+                isolated_network: true,
+                bearer_token_file: bad.clone(),
+                tls_certificate_file: PathBuf::from("/etc/miro-ego/cert.pem"),
+                tls_private_key_file: PathBuf::from("/etc/miro-ego/key.pem"),
+                principal_id: "operator-1".to_owned(),
+            };
+            assert!(c.validate().is_err());
+
+            let mut c = cfg.clone();
+            c.security = SecurityConfig::Customer {
+                isolated_network: true,
+                bearer_token_file: PathBuf::from("/etc/miro-ego/token"),
+                tls_certificate_file: bad.clone(),
+                tls_private_key_file: PathBuf::from("/etc/miro-ego/key.pem"),
+                principal_id: "operator-1".to_owned(),
+            };
+            assert!(c.validate().is_err());
+
+            let mut c = cfg.clone();
+            c.security = SecurityConfig::Customer {
+                isolated_network: true,
+                bearer_token_file: PathBuf::from("/etc/miro-ego/token"),
+                tls_certificate_file: PathBuf::from("/etc/miro-ego/cert.pem"),
+                tls_private_key_file: bad.clone(),
+                principal_id: "operator-1".to_owned(),
+            };
+            assert!(c.validate().is_err());
         }
     }
 }

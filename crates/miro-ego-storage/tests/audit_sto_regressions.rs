@@ -2412,3 +2412,82 @@ fn r2_sto_10_and_11_nonblocking_reconcile_compaction_order_and_single_pass_seal(
     assert_eq!(stopped.snapshot.device_state, "idle");
     assert_eq!(cat.list_sessions().unwrap().len(), 33);
 }
+
+#[test]
+fn sto_05_and_sto_10_rebuild_index_reverifies_artifacts_sweeps_markers_and_blocks_xss_media_types()
+{
+    let env = TestEnv::new("sto05-sto10");
+    let sid = new_uuid_v7();
+    let rel = "2026-12-04/15-30-00";
+    let session_dir = env.paths().recordings_dir().join(rel);
+    let _ = write_valid_v1_session(
+        &env.paths().recordings_dir(),
+        rel,
+        &sid,
+        "2026-12-04T15:30:00Z",
+        None,
+    );
+
+    let cat = BinarySessionCatalog::open(env.paths()).unwrap();
+    let initial = cat.get_indexed_session(&sid).unwrap().unwrap();
+    assert_eq!(
+        initial.verification.as_ref().map(|v| v.verdict.as_str()),
+        Some("usable")
+    );
+
+    // Tamper on disk WITHOUT changing manifest.json: delete a declared artifact and drop a
+    // leftover control marker.
+    fs::remove_file(session_dir.join("video/left_00000.mp4")).unwrap();
+    fs::write(session_dir.join("recording.json"), b"{\"stale\":true}\n").unwrap();
+
+    // `rebuild_index()` MUST re-verify artifacts on disk (not copy stale `"usable"`) AND sweep
+    // leftover control markers outside locks.
+    assert_eq!(cat.rebuild_index().unwrap(), 1);
+    let rebuilt = cat.get_indexed_session(&sid).unwrap().unwrap();
+    assert_eq!(
+        rebuilt.verification.as_ref().map(|v| v.verdict.as_str()),
+        Some("unusable"),
+        "rebuild_index() must detect missing/corrupt artifacts even when manifest.json is unchanged"
+    );
+    assert!(
+        !session_dir.join("recording.json").exists(),
+        "rebuild_index() must sweep leftover control markers"
+    );
+
+    // STO-10: Catalog manifest validation must reject XSS media_types via shared helper.
+    let xss_sid = new_uuid_v7();
+    let xss_rel = "2026-12-04/15-31-00";
+    let xss_dir = env.paths().recordings_dir().join(xss_rel);
+    let _ = write_valid_v1_session(
+        &env.paths().recordings_dir(),
+        xss_rel,
+        &xss_sid,
+        "2026-12-04T15:31:00Z",
+        None,
+    );
+    let manifest_path = xss_dir.join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let payload = b"<svg onload=alert(1)>";
+    fs::create_dir_all(xss_dir.join("logs")).unwrap();
+    fs::write(xss_dir.join("logs/xss.svg"), payload).unwrap();
+    let svg_sha = sha256_hex(payload);
+    manifest["logs"] = json!([{
+        "artifact_id": svg_sha,
+        "role": "log.device",
+        "path": "logs/xss.svg",
+        "media_type": "image/svg+xml",
+        "bytes": payload.len() as u64,
+        "sha256": svg_sha,
+    }]);
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cat.rebuild_index().unwrap(), 1);
+    assert!(
+        cat.get_indexed_session(&xss_sid).unwrap().is_none(),
+        "manifest declaring image/svg+xml artifact must be rejected by catalog validation"
+    );
+}
