@@ -4342,6 +4342,8 @@ mod tests {
                 frame_decimation: 2,
                 exposure_time_absolute: None,
                 calibration_file: None,
+                camera_audio_offset_ns: 0,
+                camera_imu_offset_ns: 0,
             },
             storage: StorageConfig {
                 mountpoint: PathBuf::from("/data"),

@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const CONSUMER_ACTIVE_WINDOW: Duration = Duration::from_secs(3);
+/// Maximum IMU packets (~16.7 ms at 203 pkt/s) to poll when hunting for a fresh 60 Hz frame-counter
+/// edge during active preview; idle preview always reads at most 1 packet without updating sync.
+const ACTIVE_TICK_EDGE_MAX_PACKETS: usize = 8;
+const IDLE_PREVIEW_MAX_PACKETS: usize = 1;
 
 #[derive(Clone)]
 pub struct Config {
@@ -34,6 +38,14 @@ fn poll_interval_for_state(state: &State, now: Instant) -> Duration {
         ACTIVE_POLL_INTERVAL
     } else {
         IDLE_POLL_INTERVAL
+    }
+}
+
+fn tick_edge_budget_for_state(state: &State, now: Instant) -> usize {
+    if poll_interval_for_state(state, now) == ACTIVE_POLL_INTERVAL {
+        ACTIVE_TICK_EDGE_MAX_PACKETS
+    } else {
+        IDLE_PREVIEW_MAX_PACKETS
     }
 }
 
@@ -84,8 +96,15 @@ impl Preview {
                         };
                         if registered {
                             while !stopped(&shared) {
-                                match collector.read(config.timeout.min(Duration::from_millis(200)))
-                                {
+                                let max_packets = shared
+                                    .0
+                                    .lock()
+                                    .map(|s| tick_edge_budget_for_state(&s, Instant::now()))
+                                    .unwrap_or(IDLE_PREVIEW_MAX_PACKETS);
+                                match collector.read_at_tick_edge(
+                                    config.timeout.min(Duration::from_millis(200)),
+                                    max_packets,
+                                ) {
                                     Ok(observation) => {
                                         if let Ok(mut state) = shared.0.lock() {
                                             let now = Instant::now();
@@ -274,5 +293,38 @@ mod tests {
             err.code, "invalid_state",
             "Preview::stop() must close registered active_collector so reads abort immediately"
         );
+    }
+
+    #[test]
+    fn active_vs_idle_preview_selects_tick_edge_budget_without_spinning_when_idle() {
+        let preview = Preview::default();
+        let now = Instant::now();
+        {
+            let state = preview.state.0.lock().unwrap();
+            assert_eq!(
+                tick_edge_budget_for_state(&state, now),
+                IDLE_PREVIEW_MAX_PACKETS,
+                "idle preview must stay at single-packet reads without spinning USB"
+            );
+        }
+        // Consumer read activates fresh-edge sync window.
+        let _ = preview.latest();
+        let active_now = Instant::now();
+        {
+            let state = preview.state.0.lock().unwrap();
+            assert_eq!(
+                tick_edge_budget_for_state(&state, active_now),
+                ACTIVE_TICK_EDGE_MAX_PACKETS,
+                "active preview must hunt up to 8 packets for a fresh 60 Hz tick edge"
+            );
+            assert_eq!(
+                tick_edge_budget_for_state(
+                    &state,
+                    active_now + CONSUMER_ACTIVE_WINDOW + Duration::from_millis(10)
+                ),
+                IDLE_PREVIEW_MAX_PACKETS,
+                "expired consumer window must return to single-packet idle mode"
+            );
+        }
     }
 }

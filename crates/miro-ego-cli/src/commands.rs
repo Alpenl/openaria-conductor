@@ -1117,6 +1117,8 @@ fn load_or_build_serve_config(args: &ServeArgs) -> Result<DeviceConfig, String> 
             frame_decimation: 2,
             exposure_time_absolute: Some(ExposureSetting::default()),
             calibration_file: None,
+            camera_audio_offset_ns: 0,
+            camera_imu_offset_ns: 0,
         },
         storage: StorageConfig {
             mountpoint,

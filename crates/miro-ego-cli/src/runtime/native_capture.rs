@@ -1501,6 +1501,8 @@ impl CaptureBackend for NativeCaptureBackend {
             // `EncoderProcess::bytes_written_counter()` is updated directly by the encoder
             // event thread on every fragment/sealed event without polling per frame.
             bytes_written: None,
+            camera_audio_offset_ns: self.config.camera.camera_audio_offset_ns,
+            camera_imu_offset_ns: self.config.camera.camera_imu_offset_ns,
         };
 
         if let Some(ref collector) = imu {
@@ -1712,6 +1714,8 @@ mod tests {
                 frame_decimation: 1,
                 exposure_time_absolute: None,
                 calibration_file: None,
+                camera_audio_offset_ns: 0,
+                camera_imu_offset_ns: 0,
             },
             storage: StorageConfig {
                 mountpoint: dir.join("data"),
@@ -1836,6 +1840,8 @@ exit 0
                 frame_decimation: 1,
                 exposure_time_absolute: None,
                 calibration_file: None,
+                camera_audio_offset_ns: 0,
+                camera_imu_offset_ns: 0,
             },
             storage: StorageConfig {
                 mountpoint: dir.join("data"),

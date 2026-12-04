@@ -19,6 +19,7 @@ pub const MAX_CAMERA_DIMENSION: u32 = 16_384;
 pub const MAX_RAW_CAMERA_FPS: u32 = 240;
 pub const MAX_ENCODED_FPS: u32 = 60;
 pub const MAX_SEGMENT_FRAMES: u64 = 1_000_000;
+pub const MAX_SYNC_TIME_OFFSET_NS: i64 = 250_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,10 +67,18 @@ pub struct CameraConfig {
     pub exposure_time_absolute: Option<ExposureSetting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub camera_audio_offset_ns: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub camera_imu_offset_ns: i64,
 }
 
 fn default_frame_decimation() -> u32 {
     2
+}
+
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,6 +456,26 @@ impl DeviceConfig {
                 "camera.calibration_file must be a non-empty absolute path when set",
             ));
         }
+        if !(-MAX_SYNC_TIME_OFFSET_NS..=MAX_SYNC_TIME_OFFSET_NS)
+            .contains(&self.camera.camera_audio_offset_ns)
+        {
+            return Err(CoreError::invalid_config(
+                "invalid_config",
+                format!(
+                    "camera.camera_audio_offset_ns must be within +/-{MAX_SYNC_TIME_OFFSET_NS} ns"
+                ),
+            ));
+        }
+        if !(-MAX_SYNC_TIME_OFFSET_NS..=MAX_SYNC_TIME_OFFSET_NS)
+            .contains(&self.camera.camera_imu_offset_ns)
+        {
+            return Err(CoreError::invalid_config(
+                "invalid_config",
+                format!(
+                    "camera.camera_imu_offset_ns must be within +/-{MAX_SYNC_TIME_OFFSET_NS} ns"
+                ),
+            ));
+        }
         if !is_valid_uuid_v4(&self.device.device_id) {
             return Err(CoreError::invalid_config(
                 "invalid_config",
@@ -747,6 +776,8 @@ mod tests {
                 frame_decimation: 2,
                 exposure_time_absolute: Some(ExposureSetting::default()),
                 calibration_file: None,
+                camera_audio_offset_ns: 0,
+                camera_imu_offset_ns: 0,
             },
             storage: StorageConfig {
                 mountpoint: PathBuf::from("/data"),
@@ -867,5 +898,35 @@ mod tests {
         let mut huge_seg = cfg.clone();
         huge_seg.segment_seconds = 40_000.0; // 30 fps * 40,000s = 1,200,000 > 1,000,000
         assert!(huge_seg.validate().is_err());
+
+        // Optional calibrated sync offsets default to 0 for backward-compatible device.json files,
+        // omit from JSON when 0, accept ±250 ms, and reject out-of-range values.
+        let mut legacy_json: serde_json::Value = serde_json::to_value(&cfg).unwrap();
+        assert!(
+            legacy_json["camera"]
+                .get("camera_audio_offset_ns")
+                .is_none()
+        );
+        assert!(legacy_json["camera"].get("camera_imu_offset_ns").is_none());
+        let decoded_legacy: DeviceConfig = serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(decoded_legacy.camera.camera_audio_offset_ns, 0);
+        assert_eq!(decoded_legacy.camera.camera_imu_offset_ns, 0);
+
+        legacy_json["camera"]["camera_audio_offset_ns"] = serde_json::json!(-12_500_000);
+        legacy_json["camera"]["camera_imu_offset_ns"] = serde_json::json!(8_250_000);
+        let with_offsets: DeviceConfig = serde_json::from_value(legacy_json).unwrap();
+        assert!(with_offsets.validate().is_ok());
+        assert_eq!(with_offsets.camera.camera_audio_offset_ns, -12_500_000);
+        assert_eq!(with_offsets.camera.camera_imu_offset_ns, 8_250_000);
+
+        for bad in [MAX_SYNC_TIME_OFFSET_NS + 1, -MAX_SYNC_TIME_OFFSET_NS - 1] {
+            let mut bad_audio = cfg.clone();
+            bad_audio.camera.camera_audio_offset_ns = bad;
+            assert!(bad_audio.validate().is_err());
+
+            let mut bad_imu = cfg.clone();
+            bad_imu.camera.camera_imu_offset_ns = bad;
+            assert!(bad_imu.validate().is_err());
+        }
     }
 }

@@ -375,7 +375,7 @@ wheels = [
 
 [[package]]
 name = "miro-ego-host"
-version = "0.3.2"
+version = "0.3.3"
 source = { virtual = "." }
 
 [package.optional-dependencies]

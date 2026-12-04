@@ -17,6 +17,7 @@ Environment=RUST_LOG=info
 EnvironmentFile=-/etc/default/miro-ego-data-volume
 ExecStart=/opt/miro-ego/current/bin/miro-ego serve --config /etc/miro-ego/device.json
 LimitCORE=0
+LimitRTPRIO=20
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=miro-ego

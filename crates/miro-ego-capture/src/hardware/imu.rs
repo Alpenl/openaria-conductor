@@ -23,6 +23,21 @@ const SAMPLES_PER_PACKET: usize = 2;
 const DEVICE_TIMESTAMP_MODULUS: u64 = 1 << 24;
 const DEFAULT_STALE_POLL: Duration = Duration::from_micros(2500);
 const DEFAULT_SAMPLE_PERIOD_NS: u64 = 2_500_000;
+const IMU_DT_EMA_ALPHA: f64 = 0.15;
+const IMU_MIN_PACKET_DT_NS: u64 = 1_500_000;
+const IMU_MAX_PACKET_DT_NS: u64 = 12_000_000;
+const IMU_GAP_MULTIPLIER: f64 = 1.8;
+const IMU_CADENCE_LOCK_PACKETS: u64 = 8;
+const IMU_CADENCE_ACQ_ALPHA: f64 = 0.25;
+const IMU_CADENCE_ACQ_BETA: f64 = 0.08;
+const IMU_CADENCE_TRACK_ALPHA: f64 = 0.12;
+const IMU_CADENCE_TRACK_BETA: f64 = 0.004;
+const IMU_MAX_PHASE_CLAMP_NS: i64 = 1_500_000;
+const IMU_CADENCE_REBASE_NS: f64 = 1_000_000_000.0;
+const SYNC_ROBUST_MIN_POINTS: usize = 6;
+const SYNC_MIN_UNCERTAINTY_NS: u64 = 50_000;
+const SYNC_ROBUST_MAD_SCALE: f64 = 3.5 * 1.4826;
+const SYNC_ROBUST_MIN_THRESHOLD_NS: f64 = 150_000.0;
 const XU_GUID_BYTES: [u8; 16] = [
     0x2c, 0xf4, 0xc2, 0xd5, 0x08, 0x18, 0x9f, 0x4d, 0xbe, 0x56, 0x75, 0x3e, 0x27, 0x1c, 0x92, 0x44,
 ];
@@ -165,7 +180,13 @@ struct IoState {
     nominal_packet_ticks: Option<u64>,
     observed_tick_deltas: usize,
     last_packet_monotonic_ns: Option<u64>,
+    last_smoothed_packet_monotonic_ns: Option<u64>,
     last_sample_monotonic_ns: Option<u64>,
+    smoothed_packet_dt_ns: Option<f64>,
+    cadence_anchor_ns: u64,
+    cadence_rel_ns: f64,
+    cadence_dt_ns: Option<f64>,
+    cadence_packets: u64,
 }
 
 impl Collector {
@@ -258,6 +279,43 @@ impl Collector {
     }
 
     pub fn read(&self, timeout: Duration) -> Result<ImuObservation, ImuError> {
+        self.execute_read(timeout, |io, timeout, stop, stop_gate| {
+            io.read(timeout, stop, stop_gate)
+        })
+    }
+
+    /// Read an IMU observation while updating `TimeSynchronizer` only when a fresh hardware
+    /// `device_ticks` transition is observed within `max_packets` reads.
+    ///
+    /// With `max_packets == 1` (lightweight idle preview), reads a single fresh packet without
+    /// polluting `TimeSynchronizer` with random-phase stale timestamps. With `max_packets >= 2`
+    /// (active preview), polls up to `max_packets` packets within `timeout` until `device_ticks`
+    /// advances once, honoring `stop` immediately.
+    pub fn read_at_tick_edge(
+        &self,
+        timeout: Duration,
+        max_packets: usize,
+    ) -> Result<ImuObservation, ImuError> {
+        if max_packets == 0 {
+            return Err(ImuError::new(
+                "invalid_argument",
+                "IMU max_packets must be positive",
+            ));
+        }
+        self.execute_read(timeout, |io, timeout, stop, stop_gate| {
+            io.read_at_tick_edge(timeout, max_packets, stop, stop_gate)
+        })
+    }
+
+    fn execute_read<F>(&self, timeout: Duration, op: F) -> Result<ImuObservation, ImuError>
+    where
+        F: FnOnce(
+            &mut IoState,
+            Duration,
+            &AtomicBool,
+            &(Mutex<bool>, Condvar),
+        ) -> Result<ImuObservation, ImuError>,
+    {
         if timeout.is_zero() {
             return Err(ImuError::new(
                 "invalid_argument",
@@ -273,7 +331,7 @@ impl Collector {
                 io.close();
                 return Err(ImuError::new("invalid_state", "IMU source is closed"));
             }
-            let result = io.read(timeout, &self.stop, &self.stop_gate);
+            let result = op(&mut io, timeout, &self.stop, &self.stop_gate);
             match &result {
                 Ok(observation) => {
                     if let Ok(mut latest) = self.latest_observation.lock() {
@@ -378,7 +436,13 @@ impl IoState {
             nominal_packet_ticks: None,
             observed_tick_deltas: 0,
             last_packet_monotonic_ns: None,
+            last_smoothed_packet_monotonic_ns: None,
             last_sample_monotonic_ns: None,
+            smoothed_packet_dt_ns: None,
+            cadence_anchor_ns: 0,
+            cadence_rel_ns: 0.0,
+            cadence_dt_ns: None,
+            cadence_packets: 0,
         }
     }
     fn verify_packet_length(&mut self) -> Result<(), ImuError> {
@@ -411,16 +475,101 @@ impl IoState {
         self.observe_packet(packet_read)
     }
 
+    fn read_at_tick_edge(
+        &mut self,
+        timeout: Duration,
+        max_packets: usize,
+        stop: &AtomicBool,
+        stop_gate: &(Mutex<bool>, Condvar),
+    ) -> Result<ImuObservation, ImuError> {
+        let deadline = monotonic_ns()?.saturating_add(duration_ns(timeout)?);
+        self.read_at_tick_edge_with(max_packets, stop, |io| {
+            let now = monotonic_ns()?;
+            if now >= deadline {
+                return Err(ImuError::retryable(
+                    "sensor_stalled",
+                    "IMU did not advance before timeout",
+                ));
+            }
+            let remaining = Duration::from_nanos(deadline - now);
+            io.read_fresh_packet(remaining, stop, stop_gate)
+        })
+    }
+
+    fn read_at_tick_edge_with<F>(
+        &mut self,
+        max_packets: usize,
+        stop: &AtomicBool,
+        mut read_next: F,
+    ) -> Result<ImuObservation, ImuError>
+    where
+        F: FnMut(&mut Self) -> Result<PacketRead, ImuError>,
+    {
+        if stop.load(Ordering::Acquire) {
+            return Err(ImuError::new("invalid_state", "IMU source is closed"));
+        }
+        let first_read = read_next(self)?;
+        let first_packet = decode_packet(&first_read.payload);
+        let initial_ticks = self
+            .unwrapper
+            .update(u64::from(first_packet.device_timestamp_raw))?;
+        if max_packets <= 1 {
+            return self.observe_decoded_packet(first_read, first_packet, initial_ticks, false);
+        }
+        let mut latest = (first_read, first_packet, initial_ticks);
+        for _ in 1..max_packets {
+            if stop.load(Ordering::Acquire) {
+                return Err(ImuError::new("invalid_state", "IMU source is closed"));
+            }
+            match read_next(self) {
+                Ok(next_read) => {
+                    let next_packet = decode_packet(&next_read.payload);
+                    let next_ticks = self
+                        .unwrapper
+                        .update(u64::from(next_packet.device_timestamp_raw))?;
+                    if next_ticks > initial_ticks {
+                        return self.observe_decoded_packet(
+                            next_read,
+                            next_packet,
+                            next_ticks,
+                            true,
+                        );
+                    }
+                    latest = (next_read, next_packet, next_ticks);
+                }
+                Err(error) if error.code == "sensor_stalled" => {
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.observe_decoded_packet(latest.0, latest.1, latest.2, false)
+    }
+
     fn observe_packet(&mut self, packet_read: PacketRead) -> Result<ImuObservation, ImuError> {
         let packet = decode_packet(&packet_read.payload);
         let device_ticks = self
             .unwrapper
             .update(u64::from(packet.device_timestamp_raw))?;
-        let estimate = self.synchronizer.add(
-            device_ticks,
-            packet_read.host_read_start_ns,
-            packet_read.host_read_end_ns,
-        )?;
+        self.observe_decoded_packet(packet_read, packet, device_ticks, true)
+    }
+
+    fn observe_decoded_packet(
+        &mut self,
+        packet_read: PacketRead,
+        packet: DecodedPacket,
+        device_ticks: u64,
+        update_synchronizer: bool,
+    ) -> Result<ImuObservation, ImuError> {
+        let estimate = if update_synchronizer {
+            self.synchronizer.add(
+                device_ticks,
+                packet_read.host_read_start_ns,
+                packet_read.host_read_end_ns,
+            )?
+        } else {
+            self.synchronizer.estimate()?
+        };
 
         let mut dropped_samples = 0_u64;
         if let Some(prev_ticks) = self.last_device_ticks {
@@ -452,22 +601,113 @@ impl IoState {
         }
         self.last_device_ticks = Some(device_ticks);
 
-        let packet_mono_ns =
+        let raw_packet_mono_ns =
             midpoint_ns(packet_read.host_read_start_ns, packet_read.host_read_end_ns);
+        let smoothed_packet_mono_ns = match self.last_packet_monotonic_ns {
+            None => {
+                self.cadence_anchor_ns = raw_packet_mono_ns;
+                self.cadence_rel_ns = 0.0;
+                self.cadence_dt_ns = None;
+                self.cadence_packets = 0;
+                self.smoothed_packet_dt_ns = None;
+                raw_packet_mono_ns
+            }
+            Some(prev_raw) => {
+                let raw_dt = raw_packet_mono_ns.saturating_sub(prev_raw);
+                let is_gap = self
+                    .smoothed_packet_dt_ns
+                    .is_some_and(|dt| (raw_dt as f64) > dt * IMU_GAP_MULTIPLIER)
+                    || raw_dt > IMU_MAX_PACKET_DT_NS;
+                let is_burst = raw_dt < IMU_MIN_PACKET_DT_NS;
+                if is_gap || is_burst {
+                    self.cadence_anchor_ns = raw_packet_mono_ns;
+                    self.cadence_rel_ns = 0.0;
+                    self.cadence_dt_ns = None;
+                    self.cadence_packets = 0;
+                    if is_gap {
+                        self.smoothed_packet_dt_ns = None;
+                    }
+                    raw_packet_mono_ns
+                } else {
+                    let dt_f = (raw_dt as f64)
+                        .clamp(IMU_MIN_PACKET_DT_NS as f64, IMU_MAX_PACKET_DT_NS as f64);
+                    let smoothed = match self.cadence_dt_ns {
+                        Some(cadence_dt) => {
+                            let (alpha, beta) = if self.cadence_packets < IMU_CADENCE_LOCK_PACKETS {
+                                (IMU_CADENCE_ACQ_ALPHA, IMU_CADENCE_ACQ_BETA)
+                            } else {
+                                (IMU_CADENCE_TRACK_ALPHA, IMU_CADENCE_TRACK_BETA)
+                            };
+                            let pred_rel = self.cadence_rel_ns + cadence_dt;
+                            let meas_rel = (i128::from(raw_packet_mono_ns)
+                                - i128::from(self.cadence_anchor_ns))
+                                as f64;
+                            let err = meas_rel - pred_rel;
+                            let updated_rel = pred_rel + alpha * err;
+                            let clamped_corr = (updated_rel - meas_rel).clamp(
+                                -(IMU_MAX_PHASE_CLAMP_NS as f64),
+                                IMU_MAX_PHASE_CLAMP_NS as f64,
+                            );
+                            let final_rel = meas_rel + clamped_corr;
+                            let next_dt = (cadence_dt + beta * err)
+                                .clamp(IMU_MIN_PACKET_DT_NS as f64, IMU_MAX_PACKET_DT_NS as f64);
+                            self.cadence_rel_ns = final_rel;
+                            self.cadence_dt_ns = Some(next_dt);
+                            self.cadence_packets = self.cadence_packets.saturating_add(1);
+                            if self.cadence_rel_ns.abs() >= IMU_CADENCE_REBASE_NS {
+                                let shift = self.cadence_rel_ns.trunc() as i64;
+                                let shifted_anchor =
+                                    i128::from(self.cadence_anchor_ns) + i128::from(shift);
+                                if let Ok(new_anchor) = u64::try_from(shifted_anchor) {
+                                    self.cadence_anchor_ns = new_anchor;
+                                    self.cadence_rel_ns -= shift as f64;
+                                }
+                            }
+                            let out_i128 = i128::from(self.cadence_anchor_ns)
+                                + (self.cadence_rel_ns.round() as i128);
+                            u64::try_from(out_i128.max(1)).unwrap_or(raw_packet_mono_ns)
+                        }
+                        None => {
+                            self.cadence_anchor_ns = raw_packet_mono_ns;
+                            self.cadence_rel_ns = 0.0;
+                            self.cadence_dt_ns = Some(dt_f);
+                            self.cadence_packets = 1;
+                            raw_packet_mono_ns
+                        }
+                    };
+                    let step_dt_f = self
+                        .last_smoothed_packet_monotonic_ns
+                        .and_then(|prev| smoothed.checked_sub(prev))
+                        .map(|d| d as f64)
+                        .unwrap_or(dt_f)
+                        .clamp(IMU_MIN_PACKET_DT_NS as f64, IMU_MAX_PACKET_DT_NS as f64);
+                    let ema_dt = match self.smoothed_packet_dt_ns {
+                        Some(prev_ema) => {
+                            (1.0 - IMU_DT_EMA_ALPHA) * prev_ema + IMU_DT_EMA_ALPHA * step_dt_f
+                        }
+                        None => step_dt_f,
+                    }
+                    .clamp(IMU_MIN_PACKET_DT_NS as f64, IMU_MAX_PACKET_DT_NS as f64);
+                    self.smoothed_packet_dt_ns = Some(ema_dt);
+                    smoothed
+                }
+            }
+        };
+
         let sample_period_ns = self
-            .last_packet_monotonic_ns
-            .and_then(|prev| packet_mono_ns.checked_sub(prev))
-            .map(|packet_dt| (packet_dt / (SAMPLES_PER_PACKET as u64)).max(1))
+            .smoothed_packet_dt_ns
+            .map(|dt| (dt / (SAMPLES_PER_PACKET as f64)).round() as u64)
             .unwrap_or(DEFAULT_SAMPLE_PERIOD_NS)
-            .min(DEFAULT_SAMPLE_PERIOD_NS * 4);
-        let raw_sample0_ns = packet_mono_ns.saturating_sub(sample_period_ns);
+            .max(1);
+        let raw_sample0_ns = smoothed_packet_mono_ns.saturating_sub(sample_period_ns);
         let sample0_mono_ns = match self.last_sample_monotonic_ns {
             Some(prev) => raw_sample0_ns.max(prev.saturating_add(1)),
             None => raw_sample0_ns,
         };
-        let sample1_mono_ns = packet_mono_ns.max(sample0_mono_ns.saturating_add(1));
+        let sample1_mono_ns = smoothed_packet_mono_ns.max(sample0_mono_ns.saturating_add(1));
         let sample_mono = [sample0_mono_ns, sample1_mono_ns];
-        self.last_packet_monotonic_ns = Some(packet_mono_ns);
+        self.last_packet_monotonic_ns = Some(raw_packet_mono_ns);
+        self.last_smoothed_packet_monotonic_ns = Some(smoothed_packet_mono_ns);
         self.last_sample_monotonic_ns = Some(sample1_mono_ns);
 
         let packet_sequence = self.packet_sequence;
@@ -1047,6 +1287,48 @@ impl TimeSynchronizer {
         self.estimate()
     }
 
+    fn weighted_ols_subset(
+        points: &VecDeque<SyncPoint>,
+        origin: SyncPoint,
+        indices: &[usize],
+    ) -> Option<(f64, f64, f64)> {
+        let mut sum_w = 0.0_f64;
+        let mut sum_wx = 0.0_f64;
+        let mut sum_wy = 0.0_f64;
+        for &idx in indices {
+            let point = points[idx];
+            let sigma = (point.uncertainty_ns.max(SYNC_MIN_UNCERTAINTY_NS) as f64)
+                / (SYNC_MIN_UNCERTAINTY_NS as f64);
+            let weight = 1.0 / (sigma * sigma);
+            let x = (point.device_ticks - origin.device_ticks) as f64;
+            let y = (point.host_ns - origin.host_ns) as f64;
+            sum_w += weight;
+            sum_wx += weight * x;
+            sum_wy += weight * y;
+        }
+        if sum_w <= 0.0 || !sum_w.is_finite() {
+            return None;
+        }
+        let mean_dx = sum_wx / sum_w;
+        let mean_dy = sum_wy / sum_w;
+        let mut sxx = 0.0_f64;
+        let mut sxy = 0.0_f64;
+        for &idx in indices {
+            let point = points[idx];
+            let sigma = (point.uncertainty_ns.max(SYNC_MIN_UNCERTAINTY_NS) as f64)
+                / (SYNC_MIN_UNCERTAINTY_NS as f64);
+            let weight = 1.0 / (sigma * sigma);
+            let x = (point.device_ticks - origin.device_ticks) as f64 - mean_dx;
+            let y = (point.host_ns - origin.host_ns) as f64 - mean_dy;
+            sxx += weight * x * x;
+            sxy += weight * x * y;
+        }
+        if sxx <= 0.0 || !sxx.is_finite() {
+            return None;
+        }
+        Some((mean_dx, mean_dy, sxy / sxx))
+    }
+
     fn estimate(&self) -> Result<SyncEstimate, ImuError> {
         let count = self.points.len();
         if count < self.minimum_points {
@@ -1063,51 +1345,145 @@ impl TimeSynchronizer {
                 quality: "insufficient",
             });
         };
-        let count_f64 = count as f64;
-        let mean_dx = self
-            .points
-            .iter()
-            .map(|point| (point.device_ticks - origin.device_ticks) as f64)
-            .sum::<f64>()
-            / count_f64;
-        let mean_dy = self
-            .points
-            .iter()
-            .map(|point| (point.host_ns - origin.host_ns) as f64)
-            .sum::<f64>()
-            / count_f64;
-        let denominator = self
-            .points
-            .iter()
-            .map(|point| {
-                let x = (point.device_ticks - origin.device_ticks) as f64 - mean_dx;
-                x * x
-            })
-            .sum::<f64>();
-        if denominator == 0.0 {
+        if count < SYNC_ROBUST_MIN_POINTS {
+            let count_f64 = count as f64;
+            let mean_dx = self
+                .points
+                .iter()
+                .map(|point| (point.device_ticks - origin.device_ticks) as f64)
+                .sum::<f64>()
+                / count_f64;
+            let mean_dy = self
+                .points
+                .iter()
+                .map(|point| (point.host_ns - origin.host_ns) as f64)
+                .sum::<f64>()
+                / count_f64;
+            let denominator = self
+                .points
+                .iter()
+                .map(|point| {
+                    let x = (point.device_ticks - origin.device_ticks) as f64 - mean_dx;
+                    x * x
+                })
+                .sum::<f64>();
+            if denominator == 0.0 {
+                return Ok(SyncEstimate {
+                    offset_ns: None,
+                    residual_ns: None,
+                    quality: "insufficient",
+                });
+            }
+            let scale = self
+                .points
+                .iter()
+                .map(|point| {
+                    let x = (point.device_ticks - origin.device_ticks) as f64 - mean_dx;
+                    let y = (point.host_ns - origin.host_ns) as f64 - mean_dy;
+                    x * y
+                })
+                .sum::<f64>()
+                / denominator;
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(ImuError::new(
+                    "invalid_clock_fit",
+                    "device clock fit slope is invalid",
+                ));
+            }
+            let delta_from_origin =
+                (mean_dy - scale * mean_dx) - scale * (origin.device_ticks as f64);
+            if !delta_from_origin.is_finite()
+                || delta_from_origin < (i64::MIN as f64)
+                || delta_from_origin > (i64::MAX as f64)
+            {
+                return Err(ImuError::new(
+                    "invalid_clock_fit",
+                    "device clock offset is out of range",
+                ));
+            }
+            let offset_i128 = i128::from(origin.host_ns) + (delta_from_origin.round() as i128);
+            let offset_ns = i64::try_from(offset_i128).map_err(|_| {
+                ImuError::new("invalid_clock_fit", "device clock offset overflowed i64")
+            })?;
+            let fit_residual = self
+                .points
+                .iter()
+                .map(|point| {
+                    let x = (point.device_ticks - origin.device_ticks) as f64 - mean_dx;
+                    let y = (point.host_ns - origin.host_ns) as f64 - mean_dy;
+                    (y - scale * x).abs()
+                })
+                .fold(0.0_f64, f64::max);
+            let uncertainty = self
+                .points
+                .iter()
+                .map(|point| point.uncertainty_ns)
+                .max()
+                .unwrap_or(0);
+            let residual = (fit_residual.ceil() as u64).saturating_add(uncertainty);
+            let quality = if residual > self.good_residual_ns {
+                "degraded"
+            } else {
+                "good"
+            };
+            return Ok(SyncEstimate {
+                offset_ns: Some(offset_ns),
+                residual_ns: Some(residual),
+                quality,
+            });
+        }
+
+        // count >= 6: inverse-variance weighted 2-pass MAD-filtered robust regression.
+        let all_indices: Vec<usize> = (0..count).collect();
+        let Some((mx1, my1, scale1)) =
+            Self::weighted_ols_subset(&self.points, origin, &all_indices)
+        else {
             return Ok(SyncEstimate {
                 offset_ns: None,
                 residual_ns: None,
                 quality: "insufficient",
             });
-        }
-        let scale = self
-            .points
-            .iter()
-            .map(|point| {
-                let x = (point.device_ticks - origin.device_ticks) as f64 - mean_dx;
-                let y = (point.host_ns - origin.host_ns) as f64 - mean_dy;
-                x * y
-            })
-            .sum::<f64>()
-            / denominator;
-        if !scale.is_finite() || scale <= 0.0 {
+        };
+        if !scale1.is_finite() || scale1 <= 0.0 {
             return Err(ImuError::new(
                 "invalid_clock_fit",
                 "device clock fit slope is invalid",
             ));
         }
-        let delta_from_origin = (mean_dy - scale * mean_dx) - scale * (origin.device_ticks as f64);
+
+        let mut ranked: Vec<(usize, f64)> = (0..count)
+            .map(|idx| {
+                let point = self.points[idx];
+                let x = (point.device_ticks - origin.device_ticks) as f64 - mx1;
+                let y = (point.host_ns - origin.host_ns) as f64 - my1;
+                (idx, (y - scale1 * x).abs())
+            })
+            .collect();
+        ranked.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+        let mad = if count % 2 == 1 {
+            ranked[count / 2].1
+        } else {
+            0.5 * (ranked[count / 2 - 1].1 + ranked[count / 2].1)
+        };
+        let threshold = (SYNC_ROBUST_MAD_SCALE * mad).max(SYNC_ROBUST_MIN_THRESHOLD_NS);
+        let min_inliers = (count * 3).div_ceil(5).max(3);
+        let within_threshold = ranked
+            .iter()
+            .take_while(|&&(_, res)| res <= threshold)
+            .count();
+        let inlier_count = within_threshold.max(min_inliers).min(count);
+        let inlier_indices: Vec<usize> =
+            ranked[..inlier_count].iter().map(|&(idx, _)| idx).collect();
+
+        let (mx2, my2, scale2, eval_indices) =
+            match Self::weighted_ols_subset(&self.points, origin, &inlier_indices) {
+                Some((mx, my, scale)) if scale.is_finite() && scale > 0.0 => {
+                    (mx, my, scale, inlier_indices.as_slice())
+                }
+                _ => (mx1, my1, scale1, all_indices.as_slice()),
+            };
+
+        let delta_from_origin = (my2 - scale2 * mx2) - scale2 * (origin.device_ticks as f64);
         if !delta_from_origin.is_finite()
             || delta_from_origin < (i64::MIN as f64)
             || delta_from_origin > (i64::MAX as f64)
@@ -1121,22 +1497,37 @@ impl TimeSynchronizer {
         let offset_ns = i64::try_from(offset_i128).map_err(|_| {
             ImuError::new("invalid_clock_fit", "device clock offset overflowed i64")
         })?;
-        let fit_residual = self
-            .points
+
+        let mut inlier_fit_res: Vec<f64> = eval_indices
             .iter()
-            .map(|point| {
-                let x = (point.device_ticks - origin.device_ticks) as f64 - mean_dx;
-                let y = (point.host_ns - origin.host_ns) as f64 - mean_dy;
-                (y - scale * x).abs()
+            .map(|&idx| {
+                let point = self.points[idx];
+                let x = (point.device_ticks - origin.device_ticks) as f64 - mx2;
+                let y = (point.host_ns - origin.host_ns) as f64 - my2;
+                (y - scale2 * x).abs()
             })
-            .fold(0.0_f64, f64::max);
-        let uncertainty = self
-            .points
+            .collect();
+        inlier_fit_res.sort_unstable_by(f64::total_cmp);
+        let k = inlier_fit_res.len();
+        let p95_idx = ((k * 95).saturating_sub(1) / 100).min(k.saturating_sub(1));
+        let p95_fit_residual = inlier_fit_res.get(p95_idx).copied().unwrap_or(0.0);
+
+        let mut inlier_unc: Vec<u64> = eval_indices
             .iter()
-            .map(|point| point.uncertainty_ns)
-            .max()
-            .unwrap_or(0);
-        let residual = (fit_residual.ceil() as u64).saturating_add(uncertainty);
+            .map(|&idx| self.points[idx].uncertainty_ns)
+            .collect();
+        inlier_unc.sort_unstable();
+        let median_uncertainty = if k == 0 {
+            0
+        } else if k % 2 == 1 {
+            inlier_unc[k / 2]
+        } else {
+            let lo = u128::from(inlier_unc[k / 2 - 1]);
+            let hi = u128::from(inlier_unc[k / 2]);
+            u64::try_from((lo + hi) / 2).unwrap_or(inlier_unc[k / 2])
+        };
+
+        let residual = (p95_fit_residual.ceil() as u64).saturating_add(median_uncertainty);
         let quality = if residual > self.good_residual_ns {
             "degraded"
         } else {
@@ -1623,5 +2014,187 @@ mod tests {
             "Collector::close() must wake stale-poll wait promptly, took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn robust_weighted_synchronizer_rejects_isolated_outliers_and_flags_sustained_jitter() {
+        // 1. Isolated scheduling/RTT spikes among 20 clean 60 Hz tick edges report "good".
+        let mut sync = TimeSynchronizer::default();
+        let base_host = 100_000_000_000_u64;
+        let tick_ns = 16_666_667_u64;
+        let mut last_est = None;
+        for step in 1_u64..=20 {
+            let ideal = base_host + step * tick_ns;
+            let (start, end) = match step {
+                7 => (ideal + 4_000_000 - 100_000, ideal + 4_000_000 + 100_000), // +4 ms scheduling spike
+                14 => (ideal - 200_000, ideal + 6_000_000), // huge USB RTT spike (unc=3.1 ms, mid=+2.9 ms)
+                _ => (ideal - 100_000, ideal + 100_000),    // normal 100 us half-RTT
+            };
+            last_est = Some(sync.add(step, start, end).unwrap());
+        }
+        let est = last_est.unwrap();
+        assert_eq!(
+            est.quality, "good",
+            "isolated spikes must not degrade quality: {est:?}"
+        );
+        assert!(
+            est.residual_ns.unwrap() <= 200_000,
+            "isolated spikes inflated residual: {:?}",
+            est.residual_ns
+        );
+        assert!(
+            (est.offset_ns.unwrap() - base_host as i64).abs() <= 5_000,
+            "isolated spikes biased offset: {:?}",
+            est.offset_ns
+        );
+
+        // 2. Sustained >1 ms jitter across the window MUST still report "degraded".
+        let mut degraded_sync = TimeSynchronizer::default();
+        let mut deg_est = None;
+        for step in 1_u64..=20 {
+            let ideal = base_host + step * tick_ns;
+            let jittered = if step % 2 == 0 {
+                ideal + 1_800_000
+            } else {
+                ideal - 1_800_000
+            };
+            deg_est = Some(
+                degraded_sync
+                    .add(step, jittered - 100_000, jittered + 100_000)
+                    .unwrap(),
+            );
+        }
+        let deg = deg_est.unwrap();
+        assert_eq!(deg.quality, "degraded");
+        assert!(deg.residual_ns.unwrap() > 1_000_000);
+    }
+
+    #[test]
+    fn cadence_smoother_reduces_inter_sample_jitter_by_more_than_3x_and_stays_clamped() {
+        let mut state = IoState::new(None, 3, 1, Duration::from_millis(1));
+        let base_ns = 50_000_000_000_u64;
+        let true_pkt_dt = 4_932_000_u64; // ~202.75 packets/s (~405.5 Hz samples)
+        let jitter_pattern: [i64; 16] = [
+            -420_000, 510_000, -310_000, 890_000, -520_000, 180_000, 640_000, -470_000, 390_000,
+            -610_000, 1_050_000, -350_000, 270_000, -490_000, 580_000, -290_000,
+        ];
+
+        let mut raw_sample_ts = Vec::new();
+        let mut smooth_sample_ts = Vec::new();
+        let mut prev_raw_mid: Option<u64> = None;
+
+        for idx in 0_u64..120 {
+            let ideal_mid = base_ns + idx * true_pkt_dt;
+            let jitter = jitter_pattern[(idx as usize) % jitter_pattern.len()];
+            let raw_mid = (ideal_mid as i64 + jitter) as u64;
+            let ticks = ((idx * true_pkt_dt) / 16_666_667) as u32 + 1;
+
+            let legacy_period = prev_raw_mid
+                .and_then(|p| raw_mid.checked_sub(p))
+                .map(|dt| (dt / 2).max(1))
+                .unwrap_or(2_500_000);
+            raw_sample_ts.push(raw_mid - legacy_period);
+            raw_sample_ts.push(raw_mid);
+            prev_raw_mid = Some(raw_mid);
+
+            let obs = state
+                .observe_packet(PacketRead {
+                    payload: packet(ticks, (idx % 100) as i16),
+                    host_read_start_ns: raw_mid - 150_000,
+                    host_read_end_ns: raw_mid + 150_000,
+                })
+                .unwrap();
+            assert!(
+                (i128::from(obs.samples[1].host_monotonic_ns) - i128::from(raw_mid)).abs()
+                    <= i128::from(super::IMU_MAX_PHASE_CLAMP_NS),
+                "smoothed packet timestamp drifted outside ±1.5 ms clamp"
+            );
+            smooth_sample_ts.push(obs.samples[0].host_monotonic_ns);
+            smooth_sample_ts.push(obs.samples[1].host_monotonic_ns);
+        }
+
+        assert!(smooth_sample_ts.windows(2).all(|w| w[0] < w[1]));
+
+        let stdev = |vals: &[u64]| -> f64 {
+            let dts: Vec<f64> = vals[40..]
+                .windows(2)
+                .map(|w| (w[1] - w[0]) as f64)
+                .collect();
+            let mean = dts.iter().sum::<f64>() / dts.len() as f64;
+            let var = dts.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / dts.len() as f64;
+            var.sqrt()
+        };
+        let raw_std = stdev(&raw_sample_ts);
+        let smooth_std = stdev(&smooth_sample_ts);
+        assert!(
+            raw_std > smooth_std * 3.0,
+            "expected >3x IMU inter-sample jitter reduction: raw_std={raw_std:.1} ns, smooth_std={smooth_std:.1} ns"
+        );
+    }
+
+    #[test]
+    fn read_at_tick_edge_keeps_idle_clean_and_achieves_good_active_preview_sync() {
+        let stop = AtomicBool::new(false);
+        let mut state = IoState::new(None, 3, 1, Duration::from_millis(1));
+        let base_ns = 10_000_000_000_u64;
+        let frame_ns = 16_666_667_u64;
+
+        // 1. Lightweight idle reads (max_packets=1) at random [0, 16.7ms] phases every 500ms
+        //    must NEVER pollute TimeSynchronizer into "degraded".
+        for poll in 0_u64..10 {
+            let random_phase = (poll * 5_333_333) % frame_ns;
+            let t = base_ns + poll * 500_000_000 + random_phase;
+            let tick = ((t - base_ns) / frame_ns) as u32 + 1;
+            let obs = state
+                .read_at_tick_edge_with(1, &stop, |_| {
+                    Ok(PacketRead {
+                        payload: packet(tick, poll as i16),
+                        host_read_start_ns: t - 100_000,
+                        host_read_end_ns: t + 100_000,
+                    })
+                })
+                .unwrap();
+            assert_eq!(obs.samples[0].sync_quality, "insufficient");
+        }
+
+        // 2. Active preview polls (max_packets=8) starting at random phases every ~20 ms
+        //    advance until the 60 Hz tick edge flips and converge to "good" sub-ms sync!
+        let active_start_ns = base_ns + 6_000_000_000;
+        let mut last_quality = "insufficient";
+        let mut last_residual = None;
+        for poll in 0_u64..10 {
+            let poll_start =
+                active_start_ns + poll * 21_500_000 + ((poll * 3_700_000) % 12_000_000);
+            let mut step = 0_u64;
+            let obs = state
+                .read_at_tick_edge_with(8, &stop, |_| {
+                    let pkt_t = poll_start + step * 4_932_000;
+                    step += 1;
+                    let tick = ((pkt_t - base_ns) / frame_ns) as u32 + 1;
+                    let edge_t = base_ns + u64::from(tick - 1) * frame_ns + 250_000;
+                    let obs_t = if step > 1 && pkt_t >= edge_t && pkt_t - edge_t < 4_932_000 {
+                        edge_t
+                    } else {
+                        pkt_t
+                    };
+                    Ok(PacketRead {
+                        payload: packet(tick, step as i16),
+                        host_read_start_ns: obs_t - 100_000,
+                        host_read_end_ns: obs_t + 100_000,
+                    })
+                })
+                .unwrap();
+            last_quality = obs.samples[0].sync_quality;
+            last_residual = obs.samples[0].sync_residual_ns;
+        }
+        assert_eq!(last_quality, "good");
+        assert!(last_residual.unwrap() < 500_000);
+
+        // 3. Stop flag aborts read_at_tick_edge_with immediately without blocking.
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let err = state
+            .read_at_tick_edge_with(8, &stop, |_| unreachable!("must abort before reading"))
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_state");
     }
 }

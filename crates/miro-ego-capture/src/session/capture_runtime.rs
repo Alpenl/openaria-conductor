@@ -87,6 +87,15 @@ pub struct RuntimeSnapshot {
 
 const SYNCED_IMU_QUEUE_MAX_SAMPLES: usize = 8192;
 
+#[inline]
+fn shift_timestamp_ns(ts_ns: u64, offset_ns: i64) -> u64 {
+    if offset_ns >= 0 {
+        ts_ns.saturating_add(offset_ns as u64)
+    } else {
+        ts_ns.saturating_sub(offset_ns.unsigned_abs())
+    }
+}
+
 #[derive(Default)]
 pub struct SyncedImuQueue {
     inner: Mutex<VecDeque<ImuSample>>,
@@ -122,13 +131,35 @@ impl SyncedImuQueue {
     }
 
     pub fn drain_up_to_into(&self, max_monotonic_ns: u64, out: &mut Vec<ImuSample>) {
+        let mut unused_last = None;
+        self.drain_up_to_shifted_into(max_monotonic_ns, 0, &mut unused_last, out);
+    }
+
+    fn drain_up_to_shifted_into(
+        &self,
+        max_monotonic_ns: u64,
+        offset_ns: i64,
+        last_emitted_ns: &mut Option<u64>,
+        out: &mut Vec<ImuSample>,
+    ) {
         out.clear();
         if let Ok(mut guard) = self.inner.lock() {
             while let Some(front) = guard.front() {
-                if front.host_monotonic_ns > max_monotonic_ns {
+                let shifted = shift_timestamp_ns(front.host_monotonic_ns, offset_ns);
+                if shifted > max_monotonic_ns {
                     break;
                 }
-                if let Some(sample) = guard.pop_front() {
+                if let Some(mut sample) = guard.pop_front() {
+                    if offset_ns != 0 {
+                        let ts = match *last_emitted_ns {
+                            Some(prev) => shifted.max(prev.saturating_add(1)),
+                            None => shifted.max(1),
+                        };
+                        sample.host_monotonic_ns = ts;
+                        *last_emitted_ns = Some(ts);
+                    } else {
+                        *last_emitted_ns = Some(sample.host_monotonic_ns);
+                    }
                     out.push(sample);
                 }
             }
@@ -136,9 +167,13 @@ impl SyncedImuQueue {
     }
 
     pub fn discard_up_to(&self, max_monotonic_ns: u64) {
+        self.discard_up_to_shifted(max_monotonic_ns, 0);
+    }
+
+    fn discard_up_to_shifted(&self, max_monotonic_ns: u64, offset_ns: i64) {
         if let Ok(mut guard) = self.inner.lock() {
             while let Some(front) = guard.front() {
-                if front.host_monotonic_ns > max_monotonic_ns {
+                if shift_timestamp_ns(front.host_monotonic_ns, offset_ns) > max_monotonic_ns {
                     break;
                 }
                 let _ = guard.pop_front();
@@ -153,9 +188,32 @@ impl SyncedImuQueue {
     }
 
     pub fn drain_all_into(&self, out: &mut Vec<ImuSample>) {
+        let mut unused_last = None;
+        self.drain_all_shifted_into(0, &mut unused_last, out);
+    }
+
+    fn drain_all_shifted_into(
+        &self,
+        offset_ns: i64,
+        last_emitted_ns: &mut Option<u64>,
+        out: &mut Vec<ImuSample>,
+    ) {
         out.clear();
         if let Ok(mut guard) = self.inner.lock() {
-            out.extend(guard.drain(..));
+            while let Some(mut sample) = guard.pop_front() {
+                if offset_ns != 0 {
+                    let shifted = shift_timestamp_ns(sample.host_monotonic_ns, offset_ns);
+                    let ts = match *last_emitted_ns {
+                        Some(prev) => shifted.max(prev.saturating_add(1)),
+                        None => shifted.max(1),
+                    };
+                    sample.host_monotonic_ns = ts;
+                    *last_emitted_ns = Some(ts);
+                } else {
+                    *last_emitted_ns = Some(sample.host_monotonic_ns);
+                }
+                out.push(sample);
+            }
         }
     }
 
@@ -180,6 +238,8 @@ pub struct SyncedCaptureConfig {
     pub fps: u32,
     pub frames_written: Option<Arc<AtomicU64>>,
     pub bytes_written: Option<Arc<AtomicU64>>,
+    pub camera_audio_offset_ns: i64,
+    pub camera_imu_offset_ns: i64,
 }
 
 pub struct RecordingTarget {
@@ -748,6 +808,7 @@ impl Runtime {
                 match thread::Builder::new()
                     .name("capture-imu".to_owned())
                     .spawn(move || {
+                        let _ = miro_ego_core::sys::clock::try_enable_realtime_priority(10);
                         run_imu_loop(ImuLoopContext {
                             collector,
                             sink: sink_for_worker,
@@ -1308,9 +1369,16 @@ fn process_frame(
                 if let Some(synced) = &paused_rec.synced
                     && !paused_rec.synced_pending_active.load(Ordering::Acquire)
                 {
-                    synced.imu_queue.discard_up_to(frame.host_monotonic_ns);
+                    synced.imu_queue.discard_up_to_shifted(
+                        frame.host_monotonic_ns,
+                        synced.camera_imu_offset_ns,
+                    );
+                    let shifted_raw = shift_timestamp_ns(
+                        frame.host_monotonic_raw_ns,
+                        synced.camera_audio_offset_ns,
+                    );
                     if let Some(audio) = &synced.audio
-                        && let Some(s_cur) = audio.map_raw_ns_to_sample(frame.host_monotonic_raw_ns)
+                        && let Some(s_cur) = audio.map_raw_ns_to_sample(shifted_raw)
                     {
                         audio.drop_samples_before(s_cur);
                     }
@@ -1599,6 +1667,7 @@ struct SyncedScratch {
     pcm: Vec<u8>,
     imu: Vec<ImuSample>,
     meta: Vec<u8>,
+    last_imu_monotonic_ns: Option<u64>,
 }
 
 impl SyncedScratch {
@@ -1607,6 +1676,7 @@ impl SyncedScratch {
             pcm: Vec::new(),
             imu: Vec::with_capacity(32),
             meta: Vec::with_capacity(1024),
+            last_imu_monotonic_ns: None,
         }
     }
 }
@@ -1837,8 +1907,9 @@ fn compute_synced_interval(
 ) -> (u64, u32) {
     let default_dur = synced.timescale / synced.fps.max(1);
     if let Some(audio) = &synced.audio {
+        let shifted_next_raw = shift_timestamp_ns(next_raw_ns, synced.camera_audio_offset_ns);
         let mapped = audio
-            .map_raw_ns_to_sample(next_raw_ns)
+            .map_raw_ns_to_sample(shifted_next_raw)
             .unwrap_or_else(|| s_k.saturating_add(u64::from(default_dur)));
         let s_next = mapped.clamp(s_k.saturating_add(16), s_k.saturating_add(65_535));
         let dur = (s_next - s_k) as u32;
@@ -1879,10 +1950,17 @@ fn flush_pending_synced_frame(
         .unwrap_or(default_dur)
         .clamp(16, max_tail_dur);
     match imu_cutoff_ns {
-        None => synced.imu_queue.drain_all_into(&mut scratch.imu),
-        Some(cutoff_ns) => synced
-            .imu_queue
-            .drain_up_to_into(cutoff_ns, &mut scratch.imu),
+        None => synced.imu_queue.drain_all_shifted_into(
+            synced.camera_imu_offset_ns,
+            &mut scratch.last_imu_monotonic_ns,
+            &mut scratch.imu,
+        ),
+        Some(cutoff_ns) => synced.imu_queue.drain_up_to_shifted_into(
+            cutoff_ns,
+            synced.camera_imu_offset_ns,
+            &mut scratch.last_imu_monotonic_ns,
+            &mut scratch.imu,
+        ),
     }
     submit_synced_frame_pair(
         recording,
@@ -1890,10 +1968,20 @@ fn flush_pending_synced_frame(
         &prev.item,
         prev.hw_sample_start,
         dur,
-        Duration::from_millis(120),
+        synced_pcm_timeout(120, synced.camera_audio_offset_ns),
         false,
         scratch,
     )
+}
+
+#[inline]
+fn synced_pcm_timeout(base_ms: u64, camera_audio_offset_ns: i64) -> Duration {
+    let extra = if camera_audio_offset_ns > 0 {
+        Duration::from_nanos(camera_audio_offset_ns as u64)
+    } else {
+        Duration::ZERO
+    };
+    Duration::from_millis(base_ms).saturating_add(extra)
 }
 
 fn run_record_loop(
@@ -1987,10 +2075,16 @@ fn run_record_loop(
             }
             if let RecordWork::Frame(item) = work {
                 if let Some(synced) = &recording.synced {
-                    synced.imu_queue.discard_up_to(item.frame.host_monotonic_ns);
+                    synced.imu_queue.discard_up_to_shifted(
+                        item.frame.host_monotonic_ns,
+                        synced.camera_imu_offset_ns,
+                    );
+                    let shifted_raw = shift_timestamp_ns(
+                        item.frame.host_monotonic_raw_ns,
+                        synced.camera_audio_offset_ns,
+                    );
                     if let Some(audio) = &synced.audio
-                        && let Some(s_cur) =
-                            audio.map_raw_ns_to_sample(item.frame.host_monotonic_raw_ns)
+                        && let Some(s_cur) = audio.map_raw_ns_to_sample(shifted_raw)
                     {
                         audio.drop_samples_before(s_cur);
                     }
@@ -2057,16 +2151,19 @@ fn run_record_loop(
                         if dur <= default_dur.saturating_add(default_dur / 2) {
                             last_synced_dur = Some(dur);
                         }
-                        synced
-                            .imu_queue
-                            .drain_up_to_into(item.frame.host_monotonic_ns, &mut scratch.imu);
+                        synced.imu_queue.drain_up_to_shifted_into(
+                            item.frame.host_monotonic_ns,
+                            synced.camera_imu_offset_ns,
+                            &mut scratch.last_imu_monotonic_ns,
+                            &mut scratch.imu,
+                        );
                         let res = submit_synced_frame_pair(
                             &recording,
                             synced,
                             &prev.item,
                             prev.hw_sample_start,
                             dur,
-                            Duration::from_millis(250),
+                            synced_pcm_timeout(250, synced.camera_audio_offset_ns),
                             true,
                             &mut scratch,
                         );
@@ -2094,15 +2191,22 @@ fn run_record_loop(
                             }
                         }
                     } else {
+                        let shifted_raw_ns = shift_timestamp_ns(
+                            item.frame.host_monotonic_raw_ns,
+                            synced.camera_audio_offset_ns,
+                        );
                         let s0 = synced
                             .audio
                             .as_ref()
-                            .and_then(|a| a.map_raw_ns_to_sample(item.frame.host_monotonic_raw_ns))
+                            .and_then(|a| a.map_raw_ns_to_sample(shifted_raw_ns))
                             .unwrap_or(next_unanchored_tick);
                         if let Some(audio) = &synced.audio {
                             audio.drop_samples_before(s0);
                         }
-                        synced.imu_queue.discard_up_to(item.frame.host_monotonic_ns);
+                        synced.imu_queue.discard_up_to_shifted(
+                            item.frame.host_monotonic_ns,
+                            synced.camera_imu_offset_ns,
+                        );
                         synced_pending = Some(PendingSyncedFrame {
                             item,
                             hw_sample_start: s0,
@@ -4370,6 +4474,8 @@ mod tests {
             fps: 30,
             frames_written: None,
             bytes_written: None,
+            camera_audio_offset_ns: 0,
+            camera_imu_offset_ns: 0,
         };
         let (s_next, dur) = compute_synced_interval(&synced, 20_000_000, 53_333_333, 1_000);
         assert_eq!(dur, 1_599);
@@ -4469,6 +4575,8 @@ mod tests {
                     fps: 30,
                     frames_written: None,
                     bytes_written: None,
+                    camera_audio_offset_ns: 0,
+                    camera_imu_offset_ns: 0,
                 }),
             })
             .unwrap();
@@ -4625,6 +4733,8 @@ mod tests {
                     fps: 30,
                     frames_written: Some(Arc::clone(&frames_written)),
                     bytes_written: Some(Arc::clone(&bytes_written)),
+                    camera_audio_offset_ns: 0,
+                    camera_imu_offset_ns: 0,
                 }),
             })
             .unwrap();
@@ -4743,6 +4853,8 @@ mod tests {
                     fps: 30,
                     frames_written: None,
                     bytes_written: None,
+                    camera_audio_offset_ns: 0,
+                    camera_imu_offset_ns: 0,
                 }),
             })
             .unwrap();
@@ -4874,6 +4986,8 @@ mod tests {
                     fps: 30,
                     frames_written: None,
                     bytes_written: None,
+                    camera_audio_offset_ns: 0,
+                    camera_imu_offset_ns: 0,
                 }),
             })
             .unwrap();
@@ -5005,6 +5119,8 @@ mod tests {
                     fps: 30,
                     frames_written: None,
                     bytes_written: None,
+                    camera_audio_offset_ns: 0,
+                    camera_imu_offset_ns: 0,
                 }),
             })
             .unwrap();
@@ -5243,6 +5359,8 @@ mod tests {
                     fps: 30,
                     frames_written: None,
                     bytes_written: None,
+                    camera_audio_offset_ns: 0,
+                    camera_imu_offset_ns: 0,
                 }),
             })
             .unwrap();
@@ -5291,5 +5409,182 @@ mod tests {
         assert!(!recording_present(&runtime.shared));
         drop(state);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn calibrated_time_offsets_preserve_zero_byte_identity_and_shift_audio_and_imu_accurately() {
+        let make_imu = |seq: u64, ts_ns: u64| ImuSample {
+            sequence: seq,
+            packet_sequence: seq / 2,
+            sample_index: (seq % 2) as u8,
+            device_timestamp_raw: seq as u32,
+            device_ticks: seq,
+            host_read_start_ns: ts_ns.saturating_sub(100_000),
+            host_read_end_ns: ts_ns.saturating_add(100_000),
+            host_monotonic_ns: ts_ns,
+            accelerometer: crate::hardware::imu::RawVector3 { x: 1, y: 2, z: 3 },
+            gyroscope: crate::hardware::imu::RawVector3 {
+                x: -1,
+                y: -2,
+                z: -3,
+            },
+            sync_offset_ns: None,
+            sync_residual_ns: None,
+            sync_quality: "good",
+        };
+
+        // 1. Seed a real SyncedAudioCapture clock bridge at exact 48 kHz (1 ms = 48 samples).
+        let audio = Arc::new(SyncedAudioCapture::new("hw:0,0", 48_000, 2).unwrap());
+        let base_raw = 10_000_000_000_u64;
+        for step in 1_u64..=8 {
+            audio.test_observe_anchor(base_raw + step * 5_000_000, step * 240);
+        }
+
+        let mk_cfg = |audio_off: i64, imu_off: i64| SyncedCaptureConfig {
+            audio: Some(Arc::clone(&audio)),
+            imu_queue: Arc::new(SyncedImuQueue::new()),
+            timescale: 48_000,
+            fps: 30,
+            frames_written: None,
+            bytes_written: None,
+            camera_audio_offset_ns: audio_off,
+            camera_imu_offset_ns: imu_off,
+        };
+
+        // Frame 0 at base_raw + 50 ms -> 2400 samples; Frame 1 at +83.333333 ms -> 4000 samples (dur=1600).
+        let f0_raw = base_raw + 50_000_000;
+        let f1_raw = base_raw + 83_333_333;
+        let cfg_zero = mk_cfg(0, 0);
+        let s0_zero = audio
+            .map_raw_ns_to_sample(shift_timestamp_ns(f0_raw, cfg_zero.camera_audio_offset_ns))
+            .unwrap();
+        assert_eq!(s0_zero, 2_400);
+        let (s1_zero, dur_zero) = compute_synced_interval(&cfg_zero, f0_raw, f1_raw, s0_zero);
+        assert_eq!((s1_zero, dur_zero), (4_000, 1_600));
+
+        // +10 ms audio offset shifts mapped sample start & end by +480 samples; -5 ms shifts by -240 samples.
+        let cfg_pos = mk_cfg(10_000_000, 0);
+        let s0_pos = audio
+            .map_raw_ns_to_sample(shift_timestamp_ns(f0_raw, cfg_pos.camera_audio_offset_ns))
+            .unwrap();
+        assert_eq!(s0_pos, 2_880);
+        let (s1_pos, dur_pos) = compute_synced_interval(&cfg_pos, f0_raw, f1_raw, s0_pos);
+        assert_eq!((s1_pos, dur_pos), (4_480, 1_600));
+
+        let cfg_neg = mk_cfg(-5_000_000, 0);
+        let s0_neg = audio
+            .map_raw_ns_to_sample(shift_timestamp_ns(f0_raw, cfg_neg.camera_audio_offset_ns))
+            .unwrap();
+        assert_eq!(s0_neg, 2_160);
+        let (s1_neg, dur_neg) = compute_synced_interval(&cfg_neg, f0_raw, f1_raw, s0_neg);
+        assert_eq!((s1_neg, dur_neg), (3_760, 1_600));
+
+        // 2. Default offset=0 IMU drain + Track 4 serialization is byte-identical to unshifted drain.
+        let samples = vec![
+            make_imu(1, 20_000_000),
+            make_imu(2, 30_000_000),
+            make_imu(3, 40_000_000),
+        ];
+        let q_ref = SyncedImuQueue::new();
+        q_ref.push_samples(&samples);
+        let q_zero = SyncedImuQueue::new();
+        q_zero.push_samples(&samples);
+        let frame = evidence_frame(1, Some(7));
+        let ref_drained = q_ref.drain_up_to(35_000_000);
+        let mut zero_drained = Vec::new();
+        let mut last_zero = None;
+        q_zero.drain_up_to_shifted_into(35_000_000, 0, &mut last_zero, &mut zero_drained);
+        let meta_ref = serialize_synced_frame_meta(
+            0,
+            1,
+            20_000_000,
+            f0_raw,
+            2_400,
+            1_600,
+            &frame,
+            Some(7),
+            &ref_drained,
+        );
+        let meta_zero = serialize_synced_frame_meta(
+            0,
+            1,
+            20_000_000,
+            f0_raw,
+            2_400,
+            1_600,
+            &frame,
+            Some(7),
+            &zero_drained,
+        );
+        assert_eq!(
+            meta_ref, meta_zero,
+            "offset=0 Track 4 metadata must be byte-identical"
+        );
+
+        // 3. Positive (+10 ms) and negative (-10 ms) IMU offsets shift both bucket cutoffs and Track 4 timestamps.
+        let q_pos = SyncedImuQueue::new();
+        q_pos.push_samples(&samples);
+        let mut pos_out = Vec::new();
+        let mut last_pos = None;
+        // Cutoff 35 ms with +10 ms offset: sample 1 (20+10=30 <= 35) drains; sample 2 (30+10=40 > 35) waits!
+        q_pos.drain_up_to_shifted_into(35_000_000, 10_000_000, &mut last_pos, &mut pos_out);
+        assert_eq!(pos_out.len(), 1);
+        assert_eq!(pos_out[0].host_monotonic_ns, 30_000_000);
+        let pos_meta = serialize_synced_frame_meta(
+            0,
+            1,
+            20_000_000,
+            f0_raw,
+            2_400,
+            1_600,
+            &frame,
+            Some(7),
+            &pos_out,
+        );
+        let pos_json: serde_json::Value = serde_json::from_slice(&pos_meta).unwrap();
+        assert_eq!(pos_json["imu"][0][0], 30_000_000);
+
+        let q_neg = SyncedImuQueue::new();
+        q_neg.push_samples(&samples);
+        let mut neg_out = Vec::new();
+        let mut last_neg = None;
+        // Cutoff 35 ms with -10 ms offset: all 3 samples (10, 20, 30 ms <= 35 ms) drain cleanly!
+        q_neg.drain_up_to_shifted_into(35_000_000, -10_000_000, &mut last_neg, &mut neg_out);
+        assert_eq!(
+            neg_out
+                .iter()
+                .map(|s| s.host_monotonic_ns)
+                .collect::<Vec<_>>(),
+            vec![10_000_000, 20_000_000, 30_000_000]
+        );
+
+        // 4. Negative offset saturating near zero still preserves >= 1 contract & strict monotonicity.
+        let q_sat = SyncedImuQueue::new();
+        q_sat.push_samples(&[make_imu(1, 1_000), make_imu(2, 2_000), make_imu(3, 3_000)]);
+        let mut sat_out = Vec::new();
+        let mut last_sat = None;
+        q_sat.drain_all_shifted_into(-50_000, &mut last_sat, &mut sat_out);
+        assert_eq!(
+            sat_out
+                .iter()
+                .map(|s| s.host_monotonic_ns)
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+
+        // 5. Positive camera_audio_offset_ns extends PCM wait timeouts so calibrated future slices never fail with audio_timeout.
+        assert_eq!(synced_pcm_timeout(120, 0), Duration::from_millis(120));
+        assert_eq!(
+            synced_pcm_timeout(120, -50_000_000),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            synced_pcm_timeout(120, 100_000_000),
+            Duration::from_millis(220)
+        );
+        assert_eq!(
+            synced_pcm_timeout(250, 250_000_000),
+            Duration::from_millis(500)
+        );
     }
 }
