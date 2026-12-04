@@ -18,21 +18,23 @@ EnvironmentFile=-/etc/default/miro-ego-data-volume
 ExecStart=/opt/miro-ego/current/bin/miro-ego serve --config /etc/miro-ego/device.json
 LimitCORE=0
 LimitRTPRIO=20
+LimitRTTIME=500000
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=miro-ego
 Restart=on-failure
 RestartSec=2s
-TimeoutStopSec=60s
+TimeoutStopSec=120s
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 # Use ProtectSystem=full (not strict + ReadWritePaths=-/data) so systemd never
 # creates a private bind-mount over /data that blocks host SafeSwap / RO->RW
-# `umount /data` with EBUSY or shadows late /data mounts. Lock down /var
-# explicitly while keeping /var/lib/miro-ego writable.
+# `umount /data` with EBUSY or shadows late /data mounts. Lock down /var and /sys
+# explicitly while keeping /var/lib/miro-ego and /sys/class/leds writable.
 ProtectSystem=full
 ProtectKernelTunables=no
+ReadOnlyPaths=/sys
 ReadOnlyPaths=/proc/sys -/proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/proc/timer_stats -/proc/fs -/proc/irq
 ReadOnlyPaths=/var
 ProtectKernelModules=yes
@@ -48,8 +50,11 @@ CapabilityBoundingSet=
 ReadWritePaths=/var/lib/miro-ego
 ReadWritePaths=-/sys/class/leds
 ReadWritePaths=/run/miro-ego
+RestrictNamespaces=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

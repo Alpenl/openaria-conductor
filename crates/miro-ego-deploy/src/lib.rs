@@ -19,9 +19,9 @@ pub use bundle::{
     MAX_TOTAL_BUNDLE_BYTES, OfflinePackageDescriptor, OfflinePackageHook, ParsedSemVer,
     REQUIRED_BINARIES, StoreLayer, TARGET_PLATFORM, VerifiedBundle, compare_semver_strict,
     copy_and_verify_safe, default_release_public_key, default_release_signing_seed, hash_file_safe,
-    is_allowed_bundle_asset_path, parse_semver_strict, sign_bundle_manifest_with_seed,
-    validate_aarch64_elf64_header, validate_bundle_relative_path, validate_commit_sha,
-    verify_bundle_dir, verify_bundle_dir_with_key, verify_bundle_manifest,
+    is_allowed_bundle_asset_path, is_using_default_dev_signing_key, parse_semver_strict,
+    sign_bundle_manifest_with_seed, validate_aarch64_elf64_header, validate_bundle_relative_path,
+    validate_commit_sha, verify_bundle_dir, verify_bundle_dir_with_key, verify_bundle_manifest,
     verify_bundle_manifest_with_key,
 };
 pub use manager::{
@@ -34,13 +34,16 @@ pub use manager::{
     SystemctlRunner, TransactionAction, TransactionState, UninstallReport,
 };
 pub use ota::{
-    CurlOtaTransport, DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT,
+    CurlOtaTransport, DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT, DEFAULT_RELEASE_CHANNEL,
     DEFAULT_RELEASE_MANIFEST_URL, MAX_RELEASE_NOTES_BYTES, MAX_REMOTE_MANIFEST_BYTES, OtaTransport,
-    RELEASE_MANIFEST_SCHEMA, RemoteBundleAsset, RemoteReleaseManifest, StagingCleanupGuard,
-    configured_manifest_url, download_and_verify_ota_bundle, extract_bundle_archive_safe,
-    fetch_remote_release_manifest, is_newer_version, parse_and_validate_remote_manifest,
-    parse_semver_tuple, sweep_stale_ota_staging_dirs, validate_https_url,
-    verify_updates_root_mounted,
+    RELEASE_MANIFEST_SCHEMA, RELEASE_MANIFEST_SIGNATURE_DOMAIN, RemoteBundleAsset,
+    RemoteReleaseManifest, StagingCleanupGuard, configured_manifest_url,
+    configured_release_channel, download_and_verify_ota_bundle, extract_bundle_archive_safe,
+    fetch_remote_release_manifest, fetch_remote_release_manifest_with_key_and_channel,
+    is_newer_version, parse_and_validate_remote_manifest, parse_rfc3339_utc_secs,
+    parse_semver_tuple, release_manifest_signature_url, sign_remote_release_manifest_with_seed,
+    sweep_stale_ota_staging_dirs, validate_https_url, validate_release_channel,
+    verify_remote_release_manifest_signature, verify_updates_root_mounted,
 };
 pub use rpc::{
     DEFAULT_ALLOWED_UPDATES_ROOT, DEFAULT_DEPLOY_CLIENT_TIMEOUT, DEFAULT_DEPLOY_IDLE_TIMEOUT,

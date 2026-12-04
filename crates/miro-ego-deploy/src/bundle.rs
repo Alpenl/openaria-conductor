@@ -88,6 +88,61 @@ const fn parse_compile_time_pubkey_hex(raw: Option<&str>) -> Option<[u8; 32]> {
 const COMPILED_RELEASE_PUBLIC_KEY: Option<[u8; 32]> =
     parse_compile_time_pubkey_hex(option_env!("MIRO_EGO_RELEASE_PUBLIC_KEY_HEX"));
 
+const fn env_is_truthy_const(raw: Option<&str>) -> bool {
+    match raw {
+        Some(s) => {
+            let b = s.as_bytes();
+            (b.len() == 1 && b[0] == b'1')
+                || (b.len() == 4
+                    && (b[0] == b't' || b[0] == b'T')
+                    && (b[1] == b'r' || b[1] == b'R')
+                    && (b[2] == b'u' || b[2] == b'U')
+                    && (b[3] == b'e' || b[3] == b'E'))
+        }
+        None => false,
+    }
+}
+
+const _: () = {
+    if env_is_truthy_const(option_env!("MIRO_EGO_REQUIRE_PINNED_RELEASE_KEY"))
+        && COMPILED_RELEASE_PUBLIC_KEY.is_none()
+    {
+        panic!(
+            "MIRO_EGO_REQUIRE_PINNED_RELEASE_KEY is enabled, but MIRO_EGO_RELEASE_PUBLIC_KEY_HEX is unset"
+        );
+    }
+};
+
+/// Strict truthy env parser: accepts only `1`, `true`, or `yes` (case-insensitive, trimmed).
+pub(crate) fn parse_truthy_env_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("yes")
+}
+
+pub(crate) fn env_flag_is_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| parse_truthy_env_value(&v))
+        .unwrap_or(false)
+}
+
+/// Enforce that firmware verification/installation does not silently trust the publicly-known
+/// default development Ed25519 signing key unless `MIRO_EGO_ALLOW_DEV_SIGNING_KEY=1` is set.
+pub(crate) fn ensure_trusted_release_signing_key_enforced(enforce: bool) -> DeployResult<()> {
+    if enforce
+        && is_using_default_dev_signing_key()
+        && !env_flag_is_truthy("MIRO_EGO_ALLOW_DEV_SIGNING_KEY")
+    {
+        return Err(DeployError::Failed {
+            message: "dev_signing_key_rejected: refusing firmware operation using the default development Ed25519 signing key; rebuild with MIRO_EGO_RELEASE_PUBLIC_KEY_HEX or explicitly set MIRO_EGO_ALLOW_DEV_SIGNING_KEY=1 for local development".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_trusted_release_signing_key() -> DeployResult<()> {
+    ensure_trusted_release_signing_key_enforced(!cfg!(test))
+}
+
 /// Returns `true` when this binary was built without a pinned compile-time
 /// `MIRO_EGO_RELEASE_PUBLIC_KEY_HEX` and is falling back to the publicly-known
 /// default development Ed25519 release signing key.
@@ -138,9 +193,12 @@ pub fn sign_bundle_manifest_with_seed(manifest_bytes: &[u8], seed: &[u8; 32]) ->
     }
 }
 
-fn decode_signature_hex_strict(raw_sig_file: &[u8]) -> DeployResult<[u8; 64]> {
+pub(crate) fn decode_signature_hex_strict(
+    raw_sig_file: &[u8],
+    label: &str,
+) -> DeployResult<[u8; 64]> {
     let text = std::str::from_utf8(raw_sig_file).map_err(|_| DeployError::InvalidBundle {
-        message: "bundle.json.sig is not valid ASCII/UTF-8".to_owned(),
+        message: format!("{label} is not valid ASCII/UTF-8"),
     })?;
     let trimmed = text.trim_end_matches([' ', '\t', '\r', '\n']);
     if trimmed.len() != 128
@@ -149,7 +207,7 @@ fn decode_signature_hex_strict(raw_sig_file: &[u8]) -> DeployResult<[u8; 64]> {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return Err(DeployError::InvalidBundle {
-            message: "bundle.json.sig must contain exactly 128 lowercase hex characters".to_owned(),
+            message: format!("{label} must contain exactly 128 lowercase hex characters"),
         });
     }
     let hex_bytes = trimmed.as_bytes();
@@ -160,7 +218,7 @@ fn decode_signature_hex_strict(raw_sig_file: &[u8]) -> DeployResult<[u8; 64]> {
             b @ b'a'..=b'f' => b - b'a' + 10,
             _ => {
                 return Err(DeployError::InvalidBundle {
-                    message: "invalid hex digit in bundle.json.sig".to_owned(),
+                    message: format!("invalid hex digit in {label}"),
                 });
             }
         };
@@ -169,7 +227,7 @@ fn decode_signature_hex_strict(raw_sig_file: &[u8]) -> DeployResult<[u8; 64]> {
             b @ b'a'..=b'f' => b - b'a' + 10,
             _ => {
                 return Err(DeployError::InvalidBundle {
-                    message: "invalid hex digit in bundle.json.sig".to_owned(),
+                    message: format!("invalid hex digit in {label}"),
                 });
             }
         };
@@ -560,7 +618,7 @@ pub(crate) fn verify_bundle_manifest_bytes(
         });
     }
 
-    let signature_bytes = decode_signature_hex_strict(sig_raw)?;
+    let signature_bytes = decode_signature_hex_strict(sig_raw, BUNDLE_SIGNATURE_FILENAME)?;
     let mut signed_message =
         Vec::with_capacity(BUNDLE_SIGNATURE_DOMAIN.len() + manifest_bytes.len());
     signed_message.extend_from_slice(BUNDLE_SIGNATURE_DOMAIN);

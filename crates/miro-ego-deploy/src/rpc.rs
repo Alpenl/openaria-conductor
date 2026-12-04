@@ -40,8 +40,8 @@ pub const DEPLOY_REQUEST_SCHEMA: &str = "miro-ego.deploy-control-request.v1";
 pub const DEPLOY_RESPONSE_SCHEMA: &str = "miro-ego.deploy-control-response.v1";
 pub const FIRMWARE_TASK_STATE_SCHEMA: &str = "miro-ego.firmware-task-state.v1";
 pub const MAX_DEPLOY_RPC_LINE_BYTES: usize = 64 * 1024;
-pub const MAX_DEPLOY_TASK_STATE_BYTES: usize = 256 * 1024;
-pub const MAX_DEPLOY_IDEMPOTENCY_ENTRIES: usize = 256;
+pub const MAX_DEPLOY_TASK_STATE_BYTES: usize = 512 * 1024;
+pub const MAX_DEPLOY_IDEMPOTENCY_ENTRIES: usize = 512;
 pub const DEFAULT_DEPLOY_SERVER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_DEPLOY_SERVER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_DEPLOY_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -319,7 +319,9 @@ impl Drop for ActiveTaskDropGuard {
             idempotency: guard.idempotency.clone(),
         };
         drop(guard);
-        let _ = self.coord.persist_task_state(&persisted);
+        if let Err(err) = self.coord.persist_task_state(&persisted) {
+            eprintln!("miro-ego-deploy: warning: failed persisting dropped task state: {err}");
+        }
         self.coord.bump_activity();
         self.coord.idle_cv.notify_all();
         self.coord.wake_fd.wake();
@@ -594,6 +596,9 @@ impl DeployTaskCoordinator {
             }
         }
 
+        // DEP-07: Fail closed BEFORE accepting/verifying if using the default dev signing key.
+        self.manager.check_pinned_release_signing_key()?;
+
         verify_updates_root_mounted(&self.allowed_updates_root)?;
         validate_bundle_under_updates_root(&self.allowed_updates_root, &bundle_dir)?;
 
@@ -663,6 +668,9 @@ impl DeployTaskCoordinator {
                 });
             }
         }
+
+        // DEP-07: Fail closed BEFORE accepting RPC or downloading OTA archive if using dev key.
+        self.manager.check_pinned_release_signing_key()?;
 
         let Some(manifest_url) = self.ota_manifest_url.clone() else {
             return Err(DeployError::Blocked {
@@ -830,7 +838,7 @@ impl DeployTaskCoordinator {
             + Send
             + 'static,
     {
-        let (prev_handle, to_persist) = {
+        let (prev_handle, prev_latest_task, prev_idempotency, to_persist) = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((ref scope, ref req_hash)) = idem_meta {
                 if let Some(existing) = guard.idempotency.iter().find(|e| &e.scope == scope) {
@@ -855,6 +863,8 @@ impl DeployTaskCoordinator {
                     message: "deployment_busy: another firmware task is already active".to_owned(),
                 });
             }
+            let prev_latest_task = guard.latest_task.clone();
+            let prev_idempotency = guard.idempotency.clone();
             guard.active = true;
             guard.response_flushed = false;
             guard.latest_task = Some(initial_task.clone());
@@ -874,12 +884,28 @@ impl DeployTaskCoordinator {
                 latest_task: guard.latest_task.clone(),
                 idempotency: guard.idempotency.clone(),
             };
-            (guard.worker_handle.take(), persisted)
+            (
+                guard.worker_handle.take(),
+                prev_latest_task,
+                prev_idempotency,
+                persisted,
+            )
         };
         if let Some(h) = prev_handle {
             let _ = h.join();
         }
-        let _ = self.persist_task_state(&to_persist);
+        // API-04: Do not silently swallow task/idempotency persistence errors before spawning the
+        // worker; roll back in-memory state and return an error so an unpersisted 202 replay
+        // cannot be lost across idle exits.
+        if let Err(err) = self.persist_task_state(&to_persist) {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.active = false;
+            guard.latest_task = prev_latest_task;
+            guard.idempotency = prev_idempotency;
+            self.idle_cv.notify_all();
+            self.wake_fd.wake();
+            return Err(err);
+        }
 
         let coord = Arc::clone(self);
         let task_id = initial_task.id.clone();
@@ -977,7 +1003,11 @@ impl DeployTaskCoordinator {
                         idempotency: guard.idempotency.clone(),
                     }
                 };
-                let _ = coord.persist_task_state(&final_persisted);
+                if let Err(err) = coord.persist_task_state(&final_persisted) {
+                    eprintln!(
+                        "miro-ego-deploy: warning: failed persisting final firmware task state: {err}"
+                    );
+                }
                 active_guard.completed_cleanly = true;
                 coord.bump_activity();
                 coord.idle_cv.notify_all();
@@ -1015,7 +1045,11 @@ impl DeployTaskCoordinator {
                         idempotency: guard.idempotency.clone(),
                     }
                 };
-                let _ = self.persist_task_state(&persisted);
+                if let Err(persist_err) = self.persist_task_state(&persisted) {
+                    eprintln!(
+                        "miro-ego-deploy: warning: failed persisting failed spawn task state: {persist_err}"
+                    );
+                }
                 Err(DeployError::Failed {
                     message: format!("failed to spawn deploy worker thread: {err}"),
                 })
@@ -1812,10 +1846,12 @@ fn dispatch_raw_payload(
                     false,
                 );
             };
-            let activate = body
-                .get("activate")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let activate = match parse_rpc_activate(body) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return DeployRpcResponse::error("request_invalid", msg, Some(op), false);
+                }
+            };
             let bundle_path = PathBuf::from(bundle_dir_str);
             if !bundle_path.is_absolute() {
                 return DeployRpcResponse::error(
@@ -1865,10 +1901,12 @@ fn dispatch_raw_payload(
                     false,
                 );
             };
-            let activate = body
-                .get("activate")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let activate = match parse_rpc_activate(body) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return DeployRpcResponse::error("request_invalid", msg, Some(op), false);
+                }
+            };
             let idem_meta = match extract_idempotency_meta(
                 "ota_update",
                 &request,
@@ -1904,10 +1942,12 @@ fn dispatch_raw_payload(
                     false,
                 );
             };
-            let activate = body
-                .get("activate")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let activate = match parse_rpc_activate(body) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return DeployRpcResponse::error("request_invalid", msg, Some(op), false);
+                }
+            };
             let idem_meta = match extract_idempotency_meta(
                 "rollback",
                 &request,
@@ -1930,6 +1970,18 @@ fn dispatch_raw_payload(
             Some(op),
             false,
         ),
+    }
+}
+
+fn parse_rpc_activate(body: &Value) -> Result<bool, &'static str> {
+    // DEP-03: Live deploy RPC mutations must never allow `activate: false`, which would
+    // bypass health checks/auto-rollback or strand services offline.
+    match body.get("activate") {
+        None | Some(Value::Bool(true)) => Ok(true),
+        Some(Value::Bool(false)) => {
+            Err("activate=false is not permitted on live deploy RPC mutations")
+        }
+        Some(_) => Err("activate must be a boolean"),
     }
 }
 
@@ -3014,6 +3066,7 @@ mod tests {
 
         struct DelayedOtaTransport {
             manifest_bytes: Vec<u8>,
+            manifest_sig_bytes: Vec<u8>,
             archive_bytes: Vec<u8>,
             delay: Duration,
             entered_fetch: Arc<(Mutex<bool>, Condvar)>,
@@ -3023,10 +3076,13 @@ mod tests {
         impl OtaTransport for DelayedOtaTransport {
             fn fetch_bytes(
                 &self,
-                _url: &str,
+                url: &str,
                 _max_bytes: usize,
                 _timeout: Duration,
             ) -> DeployResult<Vec<u8>> {
+                if url.ends_with(".sig") {
+                    return Ok(self.manifest_sig_bytes.clone());
+                }
                 Ok(self.manifest_bytes.clone())
             }
             fn download_to_file(
@@ -3042,12 +3098,12 @@ mod tests {
             }
             fn fetch_bytes_cancellable(
                 &self,
-                _url: &str,
+                url: &str,
                 _max_bytes: usize,
                 _timeout: Duration,
                 cancel: Option<&AtomicBool>,
             ) -> DeployResult<Vec<u8>> {
-                if self.gate_fetch {
+                if !url.ends_with(".sig") && self.gate_fetch {
                     {
                         let (lock, cv) = &*self.entered_fetch;
                         *lock.lock().unwrap() = true;
@@ -3073,6 +3129,9 @@ mod tests {
                         message: "ota_cancelled: manifest fetch cancelled during shutdown"
                             .to_owned(),
                     });
+                }
+                if url.ends_with(".sig") {
+                    return Ok(self.manifest_sig_bytes.clone());
                 }
                 Ok(self.manifest_bytes.clone())
             }
@@ -3116,6 +3175,16 @@ mod tests {
         })
         .unwrap();
 
+        let manifest_v1_sig = format!(
+            "{}\n",
+            crate::ota::sign_remote_release_manifest_with_seed(
+                &manifest_v1_doc,
+                crate::ota::DEFAULT_RELEASE_CHANNEL,
+                &crate::bundle::default_release_signing_seed(),
+            )
+        )
+        .into_bytes();
+
         // Point `allowed_updates_root` to a path that does NOT even exist: online OTA must stage
         // strictly on rootfs (`releases_dir`) and NEVER create or touch `allowed_updates_root`!
         let untouched_updates_root = root.join("never-touched-data-updates");
@@ -3127,6 +3196,7 @@ mod tests {
         ));
         let transport = Arc::new(DelayedOtaTransport {
             manifest_bytes: manifest_v1_doc.clone(),
+            manifest_sig_bytes: manifest_v1_sig.clone(),
             archive_bytes: archive_v1_bytes.clone(),
             delay: Duration::ZERO,
             entered_fetch: Arc::new((Mutex::new(false), Condvar::new())),
@@ -3222,6 +3292,7 @@ mod tests {
         let release_idle = Arc::new((Mutex::new(false), Condvar::new()));
         let transport_idle = Arc::new(DelayedOtaTransport {
             manifest_bytes: manifest_v1_doc.clone(),
+            manifest_sig_bytes: manifest_v1_sig.clone(),
             archive_bytes: archive_v1_bytes.clone(),
             delay: Duration::ZERO,
             entered_fetch: Arc::clone(&entered_idle),
@@ -3279,6 +3350,7 @@ mod tests {
         let release_sig = Arc::new((Mutex::new(false), Condvar::new()));
         let transport_sig = Arc::new(DelayedOtaTransport {
             manifest_bytes: manifest_v1_doc,
+            manifest_sig_bytes: manifest_v1_sig,
             archive_bytes: archive_v1_bytes,
             delay: Duration::ZERO,
             entered_fetch: Arc::clone(&entered_sig),
@@ -3323,5 +3395,150 @@ mod tests {
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(root_idle);
         let _ = fs::remove_dir_all(root_sig);
+    }
+
+    #[test]
+    fn v34_api04_dep03_dep07_rpc_idempotency_activate_and_dev_key_gates() {
+        assert_eq!(MAX_DEPLOY_IDEMPOTENCY_ENTRIES, 512);
+
+        let (root, paths) = temp_env("v34-rpc-gates");
+        let updates_dir = root.join("updates");
+        fs::create_dir_all(&updates_dir).unwrap();
+        let commit_v1 = "a".repeat(40);
+        let b1 = updates_dir.join(&commit_v1);
+        build_valid_bundle(&b1, "0.3.5", &commit_v1, &[]);
+
+        let sock = paths.run_dir.join("gates.sock");
+        let mgr = Arc::new(ReleaseManager::new(
+            paths.clone(),
+            Arc::new(NoopSystemctl),
+            Arc::new(OkHealth),
+        ));
+        let cfg = DeployRpcServerConfig::default()
+            .with_allowed_updates_root(&updates_dir)
+            .with_ota_manifest_url(Some(
+                "https://example.invalid/rdk-x5/latest.json".to_owned(),
+            ));
+        let server = DeployRpcServer::bind(&sock, Arc::clone(&mgr), cfg).unwrap();
+        let client = DeployRpcClient::new(&sock);
+
+        // DEP-03: RPC install, ota_update, and rollback MUST reject `activate: false`!
+        for err in [
+            client.install(&b1, &commit_v1, false).unwrap_err(),
+            client
+                .ota_update_idempotent(&commit_v1, false, Some("op"), Some("k-ota-noact"), None)
+                .unwrap_err(),
+            client.rollback(&commit_v1, false).unwrap_err(),
+        ] {
+            assert!(
+                err.to_string().contains("activate=false is not permitted"),
+                "DEP-03: expected activate=false rejection, got: {err}"
+            );
+        }
+
+        // API-04: Unpersitable `firmware-task.json` MUST return Err instead of swallowing error
+        // and accepting a 202 task whose idempotency key would vanish on idle exit!
+        fs::create_dir_all(&paths.deploy_state_root).unwrap();
+        // Make `firmware-task.json` a non-empty directory so atomic rename over it fails with EISDIR/ENOTEMPTY.
+        let blocking_dir = paths.firmware_task_file();
+        fs::create_dir_all(blocking_dir.join("blocker")).unwrap();
+        let err_persist = client
+            .install_idempotent(
+                &b1,
+                &commit_v1,
+                true,
+                Some("op"),
+                Some("k-persist-fail"),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err_persist.to_string().contains("failed writing"),
+            "API-04: persist_task_state failure must propagate, got: {err_persist}"
+        );
+        // Coordinator must remain cleanly idle (not wedged with active=true).
+        assert!(
+            server
+                .wait_for_idle(Duration::from_secs(2))
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_dir_all(&blocking_dir).unwrap();
+        server.shutdown();
+
+        // DEP-07: Enforced ReleaseManager rejects dev signing key BEFORE accepting install/ota_update
+        // or calling OtaTransport!
+        if crate::bundle::is_using_default_dev_signing_key()
+            && !crate::bundle::env_flag_is_truthy("MIRO_EGO_ALLOW_DEV_SIGNING_KEY")
+        {
+            struct CountingOtaTransport {
+                calls: AtomicUsize,
+            }
+            impl OtaTransport for CountingOtaTransport {
+                fn fetch_bytes(
+                    &self,
+                    _url: &str,
+                    _max_bytes: usize,
+                    _timeout: Duration,
+                ) -> DeployResult<Vec<u8>> {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(Vec::new())
+                }
+                fn download_to_file(
+                    &self,
+                    _url: &str,
+                    _dest: &Path,
+                    _max_bytes: u64,
+                    _timeout: Duration,
+                ) -> DeployResult<()> {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            }
+            let counter = Arc::new(CountingOtaTransport {
+                calls: AtomicUsize::new(0),
+            });
+            let sock2 = paths.run_dir.join("enforced.sock");
+            let enforced_mgr = Arc::new(
+                ReleaseManager::new(paths.clone(), Arc::new(NoopSystemctl), Arc::new(OkHealth))
+                    .with_enforce_pinned_key_in_customer_profile(true),
+            );
+            let srv2 = DeployRpcServer::bind(
+                &sock2,
+                enforced_mgr,
+                DeployRpcServerConfig::default()
+                    .with_allowed_updates_root(&updates_dir)
+                    .with_ota_manifest_url(Some(
+                        "https://example.invalid/rdk-x5/latest.json".to_owned(),
+                    ))
+                    .with_ota_transport(Arc::clone(&counter) as Arc<dyn OtaTransport>),
+            )
+            .unwrap();
+            let cli2 = DeployRpcClient::new(&sock2);
+            let err_inst = cli2.install(&b1, &commit_v1, true).unwrap_err();
+            assert!(
+                err_inst
+                    .to_string()
+                    .contains("default development Ed25519 signing key"),
+                "DEP-07: start_install must fail closed on dev key, got: {err_inst}"
+            );
+            let err_ota = cli2
+                .ota_update_idempotent(&commit_v1, true, Some("op"), Some("k-dev-ota"), None)
+                .unwrap_err();
+            assert!(
+                err_ota
+                    .to_string()
+                    .contains("default development Ed25519 signing key"),
+                "DEP-07: start_ota_update must fail closed on dev key, got: {err_ota}"
+            );
+            assert_eq!(
+                counter.calls.load(Ordering::SeqCst),
+                0,
+                "DEP-07: rejected dev key must never hit OtaTransport"
+            );
+            srv2.shutdown();
+        }
+
+        let _ = fs::remove_dir_all(root);
     }
 }

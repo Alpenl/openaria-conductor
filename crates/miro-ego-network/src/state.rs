@@ -398,6 +398,19 @@ impl PersistedNetworkState {
                 deadline.validate()?;
             }
         }
+        // DEP-10: Strictly validate persisted managed profile names against path traversal / flags.
+        if let Some(profile) = &self.rescue_profile {
+            crate::nmcli::validate_managed_profile_name(profile)?;
+        }
+        if let Some(profile) = &self.lkg_wifi_profile {
+            crate::nmcli::validate_managed_profile_name(profile)?;
+        }
+        if let Some(profile) = &self.lkg_ethernet_profile {
+            crate::nmcli::validate_managed_profile_name(profile)?;
+        }
+        if let Some(retained) = &self.retained_candidate {
+            crate::nmcli::validate_managed_profile_name(&retained.profile_name)?;
+        }
         Ok(())
     }
 }
@@ -540,6 +553,40 @@ impl NetworkStateStore {
         })
     }
 
+    /// Return `(StateSnapshot, rescue_ssid)` without cloning `receipts` (hot-path status read, `DEP-08`).
+    pub fn status_snapshot(&self) -> NetworkResult<(StateSnapshot, Option<String>)> {
+        let guard = self.lock_state()?;
+        let snap = StateSnapshot {
+            authority_epoch: guard.authority_epoch.clone(),
+            source_revision: guard.source_revision,
+            saved: guard.saved,
+            verified: guard.verified,
+            desired: guard.desired.clone(),
+            transaction: guard.transaction.clone(),
+        };
+        Ok((snap, guard.rescue_ssid.clone()))
+    }
+
+    pub fn rescue_profile(&self) -> NetworkResult<Option<String>> {
+        Ok(self.lock_state()?.rescue_profile.clone())
+    }
+
+    pub fn lkg_wifi_profile(&self) -> NetworkResult<Option<String>> {
+        Ok(self.lock_state()?.lkg_wifi_profile.clone())
+    }
+
+    pub fn lkg_ethernet_profile(&self) -> NetworkResult<Option<String>> {
+        Ok(self.lock_state()?.lkg_ethernet_profile.clone())
+    }
+
+    pub fn lkg_profiles(&self) -> NetworkResult<(Option<String>, Option<String>)> {
+        let guard = self.lock_state()?;
+        Ok((
+            guard.lkg_wifi_profile.clone(),
+            guard.lkg_ethernet_profile.clone(),
+        ))
+    }
+
     pub fn full_state(&self) -> NetworkResult<PersistedNetworkState> {
         Ok(self.lock_state()?.clone())
     }
@@ -641,6 +688,7 @@ impl NetworkStateStore {
     }
 
     pub fn set_rescue_info(&self, profile: String, ssid: String) -> NetworkResult<()> {
+        crate::nmcli::validate_managed_profile_name(&profile)?;
         let mut state = self.lock_state()?;
         if state.rescue_profile.as_deref() == Some(profile.as_str())
             && state.rescue_ssid.as_deref() == Some(ssid.as_str())
@@ -653,6 +701,9 @@ impl NetworkStateStore {
     }
 
     pub fn set_lkg_profile(&self, is_wifi: bool, profile: Option<String>) -> NetworkResult<()> {
+        if let Some(ref name) = profile {
+            crate::nmcli::validate_managed_profile_name(name)?;
+        }
         let mut state = self.lock_state()?;
         if is_wifi {
             state.lkg_wifi_profile = profile;
@@ -1185,5 +1236,92 @@ mod tests {
     fn formats_known_utc_timestamps_accurately() {
         assert_eq!(format_utc_iso8601(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc_iso8601(1_709_210_096), "2024-02-29T12:34:56Z");
+    }
+
+    #[test]
+    fn v34_dep08_dep10_status_snapshot_and_persisted_profile_validation() {
+        let path = temp_state_path("v34-dep08-dep10");
+        let store = NetworkStateStore::open_or_init(&path).unwrap();
+        store
+            .set_rescue_info(
+                "miro-ego-hotspot-rescue-abc123".to_owned(),
+                "MiroEgo-ABC123".to_owned(),
+            )
+            .unwrap();
+        store
+            .set_lkg_profile(true, Some("miro-ego-wifi-client-112233".to_owned()))
+            .unwrap();
+        store
+            .set_lkg_profile(false, Some("miro-ego-ethernet-dhcp-445566".to_owned()))
+            .unwrap();
+
+        // DEP-08: `status_snapshot()` and LKG getters match `full_state()` without cloning receipts.
+        let (snap, rescue_ssid) = store.status_snapshot().unwrap();
+        let full = store.full_state().unwrap();
+        assert_eq!(snap.authority_epoch, full.authority_epoch);
+        assert_eq!(snap.source_revision, full.source_revision);
+        assert_eq!(rescue_ssid, full.rescue_ssid);
+        assert_eq!(
+            store.rescue_profile().unwrap().as_deref(),
+            Some("miro-ego-hotspot-rescue-abc123")
+        );
+        assert_eq!(
+            store.lkg_wifi_profile().unwrap().as_deref(),
+            Some("miro-ego-wifi-client-112233")
+        );
+        assert_eq!(
+            store.lkg_ethernet_profile().unwrap().as_deref(),
+            Some("miro-ego-ethernet-dhcp-445566")
+        );
+        assert_eq!(
+            store.lkg_profiles().unwrap(),
+            (
+                Some("miro-ego-wifi-client-112233".to_owned()),
+                Some("miro-ego-ethernet-dhcp-445566".to_owned())
+            )
+        );
+
+        // DEP-10: Tampered `state.json` containing traversal/flag profile names fails validation!
+        for bad_name in [
+            "../etc/passwd",
+            "-flag-injection",
+            "arbitrary-unmanaged",
+            "miro-ego-Upper",
+            "miro-ego-bad/slash",
+        ] {
+            let mut tampered = full.clone();
+            tampered.rescue_profile = Some(bad_name.to_owned());
+            assert!(
+                tampered.validate().is_err(),
+                "DEP-10: rescue_profile={bad_name:?} must fail validate()"
+            );
+
+            let mut tampered = full.clone();
+            tampered.lkg_wifi_profile = Some(bad_name.to_owned());
+            assert!(
+                tampered.validate().is_err(),
+                "DEP-10: lkg_wifi_profile={bad_name:?} must fail validate()"
+            );
+
+            let mut tampered = full.clone();
+            tampered.lkg_ethernet_profile = Some(bad_name.to_owned());
+            assert!(
+                tampered.validate().is_err(),
+                "DEP-10: lkg_ethernet_profile={bad_name:?} must fail validate()"
+            );
+
+            let mut tampered = full.clone();
+            tampered.retained_candidate = Some(RetainedCandidate {
+                transaction_id: "tx-1".to_owned(),
+                profile_name: bad_name.to_owned(),
+                desired: DesiredState::ethernet_dhcp(),
+            });
+            assert!(
+                tampered.validate().is_err(),
+                "DEP-10: retained_candidate.profile_name={bad_name:?} must fail validate()"
+            );
+        }
+
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

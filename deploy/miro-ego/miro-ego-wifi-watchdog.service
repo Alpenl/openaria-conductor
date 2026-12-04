@@ -22,18 +22,24 @@ TimeoutStartSec=5min
 Nice=10
 IOSchedulingClass=idle
 NoNewPrivileges=yes
+PrivateDevices=yes
 PrivateTmp=yes
 ProtectHome=yes
 # Use ProtectSystem=full (not strict + ReadWritePaths=-/data/logs) so systemd never
 # creates a private bind-mount over /data/logs that blocks host SafeSwap / RO->RW
 # `umount /data` with EBUSY or shadows late /data mounts.
 ProtectSystem=full
-ReadOnlyPaths=/var
+ReadOnlyPaths=/opt /var
 ReadWritePaths=/run/miro-ego
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_BOOT CAP_SYS_MODULE
-AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_BOOT CAP_SYS_MODULE
+AmbientCapabilities=
 RestrictSUIDSGID=yes
 LockPersonality=yes

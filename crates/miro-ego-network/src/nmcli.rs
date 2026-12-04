@@ -606,8 +606,66 @@ impl StaticIpv4Config {
     }
 }
 
+/// Validate a Linux network interface name (`^[A-Za-z0-9_.-]{1,15}$`, non-leading `-`/`.`, no `..`).
+pub fn validate_interface_name(interface: &str) -> NetworkResult<()> {
+    let bytes = interface.as_bytes();
+    if bytes.is_empty() || bytes.len() > 15 {
+        return Err(NetworkError::Invalid {
+            message: format!("invalid_interface_name: {interface:?} must be 1..=15 bytes"),
+        });
+    }
+    if bytes[0] == b'-' || bytes[0] == b'.' || interface.contains("..") {
+        return Err(NetworkError::Invalid {
+            message: format!(
+                "invalid_interface_name: {interface:?} must not start with '-' or '.' or contain '..'"
+            ),
+        });
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(NetworkError::Invalid {
+            message: format!(
+                "invalid_interface_name: {interface:?} contains unsupported characters"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Strictly validate a Miro-Ego managed NetworkManager profile name (`^miro-ego-[a-z0-9-]+$`).
+pub fn validate_managed_profile_name(profile_name: &str) -> NetworkResult<()> {
+    let Some(rest) = profile_name.strip_prefix("miro-ego-") else {
+        return Err(NetworkError::Invalid {
+            message: format!("invalid_profile_name: {profile_name:?} must start with 'miro-ego-'"),
+        });
+    };
+    if rest.is_empty() || profile_name.len() > 128 {
+        return Err(NetworkError::Invalid {
+            message: format!("invalid_profile_name: {profile_name:?} has invalid length"),
+        });
+    }
+    if !rest
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(NetworkError::Invalid {
+            message: format!(
+                "invalid_profile_name: {profile_name:?} must match ^miro-ego-[a-z0-9-]+$"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Return `true` when `profile_name` is a Miro-Ego managed hotspot/AP profile name.
+pub fn is_managed_hotspot_profile(profile_name: &str) -> bool {
+    profile_name == "miro-ego-hotspot" || profile_name.starts_with("miro-ego-hotspot-")
+}
+
 /// Profile specification for writing a NetworkManager `.nmconnection` file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ProfileSpec {
     Hotspot {
         ssid: String,
@@ -621,6 +679,45 @@ pub enum ProfileSpec {
     },
     EthernetDhcp,
     EthernetStatic(StaticIpv4Config),
+}
+
+impl std::fmt::Debug for ProfileSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hotspot {
+                ssid, ipv4_cidr, ..
+            } => f
+                .debug_struct("Hotspot")
+                .field("ssid", ssid)
+                .field("psk", &"[REDACTED]")
+                .field("ipv4_cidr", ipv4_cidr)
+                .finish(),
+            Self::WifiClient {
+                ssid,
+                security,
+                psk,
+            } => f
+                .debug_struct("WifiClient")
+                .field("ssid", ssid)
+                .field("security", security)
+                .field("psk", &psk.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::EthernetDhcp => f.write_str("EthernetDhcp"),
+            Self::EthernetStatic(cfg) => f.debug_tuple("EthernetStatic").field(cfg).finish(),
+        }
+    }
+}
+
+impl Drop for ProfileSpec {
+    fn drop(&mut self) {
+        match self {
+            Self::Hotspot { psk, .. } => crate::zeroize_string(psk),
+            Self::WifiClient {
+                psk: Some(secret), ..
+            } => crate::zeroize_string(secret),
+            _ => {}
+        }
+    }
 }
 
 impl ProfileSpec {
@@ -1430,6 +1527,14 @@ pub struct NmcliBackend {
     ssid_cache: Mutex<HashMap<String, (String, Instant)>>,
 }
 
+impl Drop for NmcliBackend {
+    fn drop(&mut self) {
+        if let Some(ref mut psk) = self.rescue_psk_override {
+            crate::zeroize_string(psk);
+        }
+    }
+}
+
 impl NmcliBackend {
     pub fn new(
         runner: Arc<dyn CommandRunner>,
@@ -1581,9 +1686,18 @@ impl NmcliBackend {
         &self.runtime_profile_dir
     }
 
+    pub fn validate_interfaces(&self) -> NetworkResult<()> {
+        validate_interface_name(&self.wifi_interface)?;
+        validate_interface_name(&self.ethernet_interface)?;
+        Ok(())
+    }
+
     /// Capture a zero-fork Linux kernel network fingerprint for this backend's configured
     /// interfaces and NetworkManager profile directories.
     pub fn kernel_network_fingerprint(&self) -> Option<KernelNetworkFingerprint> {
+        if self.validate_interfaces().is_err() {
+            return None;
+        }
         probe_linux_kernel_network_fingerprint(
             &self.wifi_interface,
             &self.ethernet_interface,
@@ -1592,9 +1706,11 @@ impl NmcliBackend {
         )
     }
 
-    pub fn profile_path(&self, profile_name: &str) -> PathBuf {
-        self.profile_dir
-            .join(format!("{profile_name}.nmconnection"))
+    pub fn profile_path(&self, profile_name: &str) -> NetworkResult<PathBuf> {
+        validate_managed_profile_name(profile_name)?;
+        Ok(self
+            .profile_dir
+            .join(format!("{profile_name}.nmconnection")))
     }
 
     /// Scan Wi-Fi networks, coalescing concurrent in-flight callers onto a single `nmcli` call.
@@ -1635,6 +1751,7 @@ impl NmcliBackend {
     }
 
     fn execute_wifi_scan(&self) -> NetworkResult<Vec<WifiScanEntry>> {
+        validate_interface_name(&self.wifi_interface)?;
         let out = self.runner.run(
             "nmcli",
             &[
@@ -1757,6 +1874,7 @@ impl NmcliBackend {
 
     /// Disconnect a NetworkManager-managed interface (e.g. when leaving managed Ethernet mode).
     pub fn disconnect_device(&self, interface: &str) -> NetworkResult<()> {
+        validate_interface_name(interface)?;
         let out = self.runner.run(
             "nmcli",
             &["device", "disconnect", interface],
@@ -1804,10 +1922,10 @@ impl NmcliBackend {
     }
 
     /// Promote a verified `WifiClient` profile to `autoconnect=true` across reboots via
-    /// `nmcli connection modify <profile> connection.autoconnect yes` while preserving any
+    /// `nmcli connection modify id <profile> connection.autoconnect yes` while preserving any
     /// stored keyfile passphrase on disk.
     pub fn promote_wifi_client_autoconnect(&self, profile_name: &str) -> NetworkResult<()> {
-        let path = self.profile_path(profile_name);
+        let path = self.profile_path(profile_name)?;
         let mut rollback_prev: Option<String> = None;
         if path.is_file() {
             let previous = fs::read_to_string(&path).map_err(|err| NetworkError::Backend {
@@ -1825,6 +1943,7 @@ impl NmcliBackend {
             &[
                 "connection",
                 "modify",
+                "id",
                 profile_name,
                 "connection.autoconnect",
                 "yes",
@@ -1861,6 +1980,8 @@ impl NmcliBackend {
         spec: &ProfileSpec,
         autoconnect_override: Option<bool>,
     ) -> NetworkResult<PathBuf> {
+        self.validate_interfaces()?;
+        let path = self.profile_path(profile_name)?;
         let rendered = render_nmconnection_with_autoconnect(
             profile_name,
             spec,
@@ -1874,7 +1995,6 @@ impl NmcliBackend {
                 self.profile_dir.display()
             ),
         })?;
-        let path = self.profile_path(profile_name);
         let prior_bytes = match fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_file() => {
                 Some(fs::read(&path).map_err(|err| NetworkError::Backend {
@@ -1928,7 +2048,7 @@ impl NmcliBackend {
                 self.profile_dir.display()
             ),
         })?;
-        let path = self.profile_path(&profile_name);
+        let path = self.profile_path(&profile_name)?;
 
         if path.exists() {
             let meta = fs::symlink_metadata(&path).map_err(|err| NetworkError::Backend {
@@ -2062,6 +2182,8 @@ impl NmcliBackend {
         wait_secs: u64,
         is_wifi_client: bool,
     ) -> NetworkResult<()> {
+        validate_managed_profile_name(profile_name)?;
+        validate_interface_name(interface)?;
         let wait_arg = wait_secs.max(1).to_string();
         let timeout = Duration::from_secs(wait_secs.saturating_add(2).max(5));
         let out = self.runner.run(
@@ -2087,7 +2209,7 @@ impl NmcliBackend {
     /// Delete a connection via `nmcli` and remove its keyfile if present.
     pub fn delete_connection(&self, profile_name: &str) -> NetworkResult<()> {
         self.invalidate_ssid_cache();
-        let path = self.profile_path(profile_name);
+        let path = self.profile_path(profile_name)?;
         let removed_file = match fs::remove_file(&path) {
             Ok(()) => true,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
@@ -2117,6 +2239,7 @@ impl NmcliBackend {
     /// Inspect link state, active connection, IPv4 addresses, and routes WITHOUT invoking
     /// `nmcli device wifi list --rescan no` (saving a subprocess fork when SSID/signal are unused).
     pub fn inspect_device_link_only(&self, interface: &str) -> NetworkResult<DeviceLinkSnapshot> {
+        validate_interface_name(interface)?;
         let out = self.runner.run(
             "nmcli",
             &[
@@ -2191,6 +2314,9 @@ impl NmcliBackend {
     }
 
     fn inspect_active_wifi_signal(&self, interface: &str) -> (Option<String>, Option<i32>) {
+        if validate_interface_name(interface).is_err() {
+            return (None, None);
+        }
         let Ok(out) = self.runner.run(
             "nmcli",
             &[
@@ -2236,6 +2362,24 @@ impl NmcliBackend {
         (None, None)
     }
 
+    /// Determine whether an active `wlan` connection is operating in AP/hotspot mode (`DEP-09`).
+    ///
+    /// Matches managed AP profile names (`miro-ego-hotspot` / `miro-ego-hotspot-*`) or explicit
+    /// `[wifi] mode=ap` in an unmanaged NetworkManager keyfile — never arbitrary `"hotspot"`
+    /// substrings or IP `10.42.0.1/24` leases.
+    pub fn is_wlan_ap_mode(&self, connection: Option<&str>) -> bool {
+        let Some(conn) = connection else {
+            return false;
+        };
+        if is_managed_hotspot_profile(conn) {
+            return true;
+        }
+        if conn.starts_with("miro-ego-") {
+            return false;
+        }
+        self.read_profile_is_ap_mode(conn).unwrap_or(false)
+    }
+
     /// Build a `WifiStatus` projection for `NetworkController::status()`.
     pub fn wifi_status(&self) -> NetworkResult<WifiStatus> {
         let snap = self.inspect_device(&self.wifi_interface)?;
@@ -2246,15 +2390,7 @@ impl NmcliBackend {
 
         let mode = if !snap.connected {
             NetworkMode::Offline
-        } else if snap
-            .connection
-            .as_deref()
-            .is_some_and(|c| c.contains("hotspot"))
-            || snap
-                .ipv4_addresses
-                .iter()
-                .any(|a| a == DEFAULT_HOTSPOT_IPV4_CIDR)
-        {
+        } else if self.is_wlan_ap_mode(snap.connection.as_deref()) {
             NetworkMode::Hotspot
         } else {
             NetworkMode::Station
@@ -2279,6 +2415,7 @@ impl NmcliBackend {
     /// Count currently associated stations on `wifi_interface` via `iw dev <iface> station dump`.
     /// Fails closed (`Err`) whenever `iw` exits non-zero or cannot be spawned.
     pub fn ap_station_count(&self) -> NetworkResult<usize> {
+        validate_interface_name(&self.wifi_interface)?;
         let out = self.runner.run(
             "iw",
             &["dev", &self.wifi_interface, "station", "dump"],
@@ -2326,6 +2463,19 @@ impl NmcliBackend {
         }
         read_profile_ssid_in_dir(&self.profile_dir, profile_name)
             .or_else(|| read_profile_ssid_in_dir(&self.runtime_profile_dir, profile_name))
+    }
+
+    fn read_profile_is_ap_mode(&self, profile_name: &str) -> Option<bool> {
+        if profile_name.is_empty()
+            || profile_name.contains('/')
+            || profile_name.contains('\\')
+            || profile_name.contains('\0')
+            || profile_name.contains("..")
+        {
+            return None;
+        }
+        read_profile_is_ap_mode_in_dir(&self.profile_dir, profile_name)
+            .or_else(|| read_profile_is_ap_mode_in_dir(&self.runtime_profile_dir, profile_name))
     }
 
     /// Attempt to gather `wlan`, `eth`, and full `devices` list in a single `nmcli device show`
@@ -2445,14 +2595,7 @@ impl NmcliBackend {
                 None,
             ),
             Some(snap) if snap.connected => {
-                let is_ap = snap
-                    .connection
-                    .as_deref()
-                    .is_some_and(|c| c.contains("hotspot"))
-                    || snap
-                        .ipv4_addresses
-                        .iter()
-                        .any(|a| a == DEFAULT_HOTSPOT_IPV4_CIDR);
+                let is_ap = self.is_wlan_ap_mode(snap.connection.as_deref());
                 let ips = strip_cidr_prefixes(&usable_ipv4_cidrs(&snap.ipv4_addresses));
                 let resolved_ssid = snap
                     .ssid
@@ -2746,6 +2889,67 @@ struct ParsedDeviceShowEntry {
     connection: Option<String>,
     ipv4_addresses: Vec<String>,
     routes: Vec<String>,
+}
+
+fn parse_nmconnection_id_and_wifi_mode(text: &str) -> (Option<String>, Option<bool>) {
+    let mut section = "";
+    let mut conn_id = None;
+    let mut is_ap = None;
+    for raw in text.lines() {
+        let no_cr = raw.trim_end_matches('\r');
+        let line = no_cr.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line;
+            continue;
+        }
+        let Some((k, v)) = no_cr.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        if section == "[connection]" && key == "id" {
+            let trimmed_id = v.trim();
+            if !trimmed_id.is_empty() {
+                conn_id = Some(keyfile_unescape(trimmed_id));
+            }
+        } else if section == "[wifi]" && key == "mode" {
+            let mode = v.trim();
+            if !mode.is_empty() {
+                is_ap = Some(mode.eq_ignore_ascii_case("ap"));
+            }
+        }
+        if conn_id.is_some() && is_ap.is_some() {
+            break;
+        }
+    }
+    (conn_id, is_ap)
+}
+
+fn read_profile_is_ap_mode_in_dir(dir: &Path, profile_name: &str) -> Option<bool> {
+    let direct_path = dir.join(format!("{profile_name}.nmconnection"));
+    if let Ok(text) = fs::read_to_string(&direct_path) {
+        let (_, is_ap) = parse_nmconnection_id_and_wifi_mode(&text);
+        if is_ap.is_some() {
+            return is_ap;
+        }
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.take(MAX_NM_PROFILE_SCAN_FILES).flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("nmconnection") {
+            continue;
+        }
+        if path == direct_path {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let (conn_id, is_ap) = parse_nmconnection_id_and_wifi_mode(&text);
+        if conn_id.as_deref() == Some(profile_name) {
+            return Some(is_ap.unwrap_or(false));
+        }
+    }
+    None
 }
 
 fn parse_nmconnection_id_and_ssid(text: &str) -> (Option<String>, Option<String>) {
@@ -3413,7 +3617,7 @@ mod tests {
 
         // Generated per-device PSK must NOT be the insecure legacy "12345678", and must be
         // persisted with mode 0600!
-        let path = backend.profile_path(&first.profile_name);
+        let path = backend.profile_path(&first.profile_name).unwrap();
         let original = fs::read_to_string(&path).unwrap();
         assert!(!original.contains("psk=12345678"));
         let psk_file = dir.join(RESCUE_HOTSPOT_PSK_FILENAME);
@@ -3540,7 +3744,7 @@ mod tests {
         // Numeric / semicolon-shaped SSIDs ("101", "10;20") encode safely as NM uint8 lists
         // and round-trip losslessly.
         for numeric_ssid in ["101", "0", "255", "10;20"] {
-            let prof = format!("miro-ego-wifi-client-{}", numeric_ssid.replace(';', "_"));
+            let prof = format!("miro-ego-wifi-client-{}", numeric_ssid.replace(';', "-"));
             backend
                 .write_profile(
                     &prof,
@@ -3551,7 +3755,7 @@ mod tests {
                     },
                 )
                 .unwrap();
-            let raw = fs::read_to_string(backend.profile_path(&prof)).unwrap();
+            let raw = fs::read_to_string(backend.profile_path(&prof).unwrap()).unwrap();
             assert!(!raw.contains(&format!("ssid={numeric_ssid}\n")));
             assert_eq!(
                 backend.read_profile_ssid(&prof),
@@ -3647,7 +3851,7 @@ mod tests {
                 .is_err()
         );
         let keyfile =
-            fs::read_to_string(backend.profile_path("miro-ego-wifi-client-test")).unwrap();
+            fs::read_to_string(backend.profile_path("miro-ego-wifi-client-test").unwrap()).unwrap();
         assert!(keyfile.contains("autoconnect=false"));
 
         // SystemCommandRunner bounds output and kills process groups cleanly on timeout.
@@ -3695,7 +3899,7 @@ mod tests {
         let dir = temp_dir("rescue-powersave-backfill");
         let backend = NmcliBackend::new(Arc::new(NoopRunner), &dir, "wlan0", "eth0");
         let (ssid, profile_name) = derive_rescue_identity("board-legacy").unwrap();
-        let path = backend.profile_path(&profile_name);
+        let path = backend.profile_path(&profile_name).unwrap();
         let legacy_keyfile = format!(
             "[connection]\nid={profile_name}\nuuid=11111111-1111-1111-1111-111111111111\ntype=wifi\ninterface-name=wlan0\nautoconnect=true\n\n[wifi]\nmode=ap\nssid={ssid}\n\n[wifi-security]\nkey-mgmt=wpa-psk\npsk=operator-custom-psk\n\n[ipv4]\nmethod=shared\naddress1=10.42.0.1/24\n\n[ipv6]\nmethod=disabled\n"
         );
@@ -4335,7 +4539,7 @@ mod tests {
         backend.set_rescue_psk_path_if_unset(dir.join("rescue-psk"));
 
         let (ssid, profile_name) = derive_rescue_identity("rdk-x5-open").unwrap();
-        let profile_path = backend.profile_path(&profile_name);
+        let profile_path = backend.profile_path(&profile_name).unwrap();
         // Customized profile with NO `[wifi-security]` section (previously silently left open!).
         let open_custom = format!(
             "[connection]\nid={profile_name}\ntype=wifi\ninterface-name=wlan0\nautoconnect=false\ntimestamp=1700000000\n\n[wifi]\nmode=ap\nband=bg\npowersave=2\nssid={ssid}\n\n[ipv4]\nmethod=shared\naddress1=10.42.0.1/24\n"
@@ -4448,7 +4652,12 @@ mod tests {
                 .write_profile_staged("miro-ego-eth-new-fail", &ProfileSpec::EthernetDhcp)
                 .is_err()
         );
-        assert!(!backend.profile_path("miro-ego-eth-new-fail").exists());
+        assert!(
+            !backend
+                .profile_path("miro-ego-eth-new-fail")
+                .unwrap()
+                .exists()
+        );
 
         // R2-DEP-16(a): `promote_wifi_client_autoconnect` skips `nmcli connection modify` when
         // profile already has `autoconnect=true`, and runs it when `autoconnect=false`.
@@ -4482,14 +4691,189 @@ mod tests {
             .promote_wifi_client_autoconnect("miro-ego-wifi-noop")
             .unwrap();
         assert!(
-            runner
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|c| c.iter().any(|a| a == "modify")),
-            "promote from autoconnect=false must invoke nmcli connection modify"
+            runner.calls.lock().unwrap().iter().any(|c| c.starts_with(&[
+                "connection".to_owned(),
+                "modify".to_owned(),
+                "id".to_owned(),
+                "miro-ego-wifi-noop".to_owned(),
+            ])),
+            "promote from autoconnect=false must invoke nmcli connection modify id <profile>"
         );
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn v34_dep09_dep10_dep11_ap_classification_validation_and_secret_redaction() {
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-v34-nmcli-{}",
+            miro_ego_core::ids::new_uuid_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // DEP-11: Debug output for ProfileSpec and StationCredentials MUST redact secrets.
+        let hs_spec = ProfileSpec::Hotspot {
+            ssid: "MiroEgo-12345678".to_owned(),
+            psk: "SUPER-SECRET-AP-PSK".to_owned(),
+            ipv4_cidr: DEFAULT_HOTSPOT_IPV4_CIDR.to_owned(),
+        };
+        let hs_dbg = format!("{hs_spec:?}");
+        assert!(hs_dbg.contains("[REDACTED]"), "got: {hs_dbg}");
+        assert!(!hs_dbg.contains("SUPER-SECRET-AP-PSK"), "got: {hs_dbg}");
+
+        let sta_spec = ProfileSpec::WifiClient {
+            ssid: "CorpNet".to_owned(),
+            security: WifiSecurity::Wpa2Personal,
+            psk: Some("CORP-SECRET-PASS".to_owned()),
+        };
+        let sta_dbg = format!("{sta_spec:?}");
+        assert!(sta_dbg.contains("[REDACTED]"), "got: {sta_dbg}");
+        assert!(!sta_dbg.contains("CORP-SECRET-PASS"), "got: {sta_dbg}");
+
+        let creds = crate::StationCredentials {
+            ssid: "CorpNet".to_owned(),
+            passphrase: "STATION-SECRET-PASS".to_owned(),
+            country_code: Some("US".to_owned()),
+        };
+        let creds_dbg = format!("{creds:?}");
+        assert!(creds_dbg.contains("[REDACTED]"), "got: {creds_dbg}");
+        assert!(
+            !creds_dbg.contains("STATION-SECRET-PASS"),
+            "got: {creds_dbg}"
+        );
+
+        // DEP-10: Interface and managed profile allowlists reject flags and path traversal.
+        for bad_iface in [
+            "",
+            "-wlan0",
+            ".wlan0",
+            "eth..0",
+            "a/b",
+            "iface_name_too_long_16",
+        ] {
+            assert!(
+                validate_interface_name(bad_iface).is_err(),
+                "DEP-10: interface {bad_iface:?} must be rejected"
+            );
+        }
+        for ok_iface in ["wlan0", "eth0", "enp1s0.10", "wlx001122"] {
+            assert!(
+                validate_interface_name(ok_iface).is_ok(),
+                "DEP-10: interface {ok_iface:?} must be accepted"
+            );
+        }
+        for bad_prof in [
+            "",
+            "../evil",
+            "miro-ego-",
+            "miro-ego-../escape",
+            "-flag",
+            "Lab-hotspot",
+            "miro-ego-BadCase",
+            "miro-ego-under_score",
+        ] {
+            assert!(
+                validate_managed_profile_name(bad_prof).is_err(),
+                "DEP-10: profile {bad_prof:?} must be rejected"
+            );
+        }
+        struct StaticShowRunner {
+            show_stdout: Mutex<String>,
+        }
+        impl CommandRunner for StaticShowRunner {
+            fn run(
+                &self,
+                _program: &str,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                let stdout = if args.contains(&"show") {
+                    self.show_stdout.lock().unwrap().clone()
+                } else {
+                    String::new()
+                };
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout,
+                    stderr: String::new(),
+                })
+            }
+        }
+        let dummy_runner = Arc::new(StaticShowRunner {
+            show_stdout: Mutex::new(String::new()),
+        });
+        let backend_bad_iface = NmcliBackend::new(dummy_runner, &dir, "-evil", "eth0");
+        assert!(backend_bad_iface.validate_interfaces().is_err());
+        assert!(backend_bad_iface.scan_wifi().is_err());
+        assert!(backend_bad_iface.ap_station_count().is_err());
+        assert!(backend_bad_iface.disconnect_device("-evil").is_err());
+        assert!(backend_bad_iface.profile_path("../escape").is_err());
+
+        // DEP-09: Wi-Fi client profile named `"Lab-hotspot"` OR client IP `10.42.0.1/24` MUST NOT
+        // be misclassified as AP mode!
+        let show_runner = Arc::new(StaticShowRunner {
+            show_stdout: Mutex::new(
+                concat!(
+                    "GENERAL.DEVICE:wlan0\n",
+                    "GENERAL.TYPE:wifi\n",
+                    "GENERAL.STATE:100 (connected)\n",
+                    "GENERAL.CONNECTION:Lab-hotspot\n",
+                    "IP4.ADDRESS[1]:10.42.0.1/24\n",
+                    "IP4.ROUTE[1]:dst = 0.0.0.0/0, nh = 10.42.0.254, mt = 600\n",
+                )
+                .to_owned(),
+            ),
+        });
+        let backend = NmcliBackend::new(show_runner.clone(), &dir, "wlan0", "eth0");
+        let ws = backend.wifi_status().unwrap();
+        assert_eq!(
+            ws.mode,
+            NetworkMode::Station,
+            "DEP-09: client profile containing 'hotspot' and IP 10.42.0.1/24 must classify as Station"
+        );
+        let obs = backend.observed_network_state(
+            Some("MiroEgo-RESCUE01"),
+            "miro-ego",
+            8080,
+            crate::mdns::MdnsScheme::Http,
+        );
+        assert_eq!(obs.wifi_client.state, "connected");
+        assert_ne!(obs.ap.state, "active");
+
+        // Conversely, managed `miro-ego-hotspot-rescue-*` DOES classify as Hotspot / active AP!
+        *show_runner.show_stdout.lock().unwrap() = concat!(
+            "GENERAL.DEVICE:wlan0\n",
+            "GENERAL.TYPE:wifi\n",
+            "GENERAL.STATE:100 (connected)\n",
+            "GENERAL.CONNECTION:miro-ego-hotspot-rescue-0123456789ab\n",
+            "IP4.ADDRESS[1]:10.42.0.1/24\n",
+        )
+        .to_owned();
+        let ws_ap = backend.wifi_status().unwrap();
+        assert_eq!(ws_ap.mode, NetworkMode::Hotspot);
+        let obs_ap = backend.observed_network_state(
+            Some("MiroEgo-RESCUE01"),
+            "miro-ego",
+            8080,
+            crate::mdns::MdnsScheme::Http,
+        );
+        assert_eq!(obs_ap.ap.state, "active");
+        assert_eq!(obs_ap.wifi_client.state, "disconnected");
+
+        // Unmanaged profile with explicit `[wifi] mode=ap` keyfile also classifies as AP.
+        fs::write(
+            dir.join("external-ap.nmconnection"),
+            "[connection]\nid=external-ap\n[wifi]\nmode=ap\nssid=ExtAP\n",
+        )
+        .unwrap();
+        assert!(backend.is_wlan_ap_mode(Some("external-ap")));
+        // Unmanaged profile with `[wifi] mode=infrastructure` (even if named "Lab-hotspot") is NOT AP.
+        fs::write(
+            dir.join("Lab-hotspot.nmconnection"),
+            "[connection]\nid=Lab-hotspot\n[wifi]\nmode=infrastructure\nssid=LabHotspot\n",
+        )
+        .unwrap();
+        assert!(!backend.is_wlan_ap_mode(Some("Lab-hotspot")));
 
         fs::remove_dir_all(dir).unwrap();
     }

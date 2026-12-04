@@ -14,10 +14,78 @@ if [ -L "$CONFIG_FILE" ] || [ ! -f "$CONFIG_FILE" ] || [ ! -r "$CONFIG_FILE" ]; 
     exit 0
 fi
 
-# Always no-op in `customer` security profile.
-if [ ! -L "$DEVICE_CONFIG" ] && [ -f "$DEVICE_CONFIG" ] && [ -r "$DEVICE_CONFIG" ]; then
-    if grep -Eq '"profile"[[:space:]]*:[[:space:]]*"customer"' "$DEVICE_CONFIG" 2>/dev/null; then
+# Always no-op in `customer` security profile; fail closed on unreadable/symlink/malformed device.json.
+if [ -e "$DEVICE_CONFIG" ] || [ -L "$DEVICE_CONFIG" ]; then
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf 'miro-ego-device-login: python3 is required to verify %s\n' "$DEVICE_CONFIG" >&2
+        exit 1
+    fi
+    profile_rc=0
+    python3 - "$DEVICE_CONFIG" <<'PY' || profile_rc=$?
+import json
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+except FileNotFoundError:
+    sys.exit(0)
+except OSError as exc:
+    sys.stderr.write(
+        f"miro-ego-device-login: refusing unreadable or symlink device config {path}: {exc}\n"
+    )
+    sys.exit(2)
+
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+        sys.stderr.write(f"miro-ego-device-login: refusing invalid device config {path}\n")
+        sys.exit(2)
+    chunks = []
+    total = 0
+    while True:
+        buf = os.read(fd, 65537 - total)
+        if not buf:
+            break
+        total += len(buf)
+        if total > 65536:
+            sys.stderr.write(f"miro-ego-device-login: device config {path} exceeds 64 KiB limit\n")
+            sys.exit(2)
+        chunks.append(buf)
+    raw = b"".join(chunks)
+finally:
+    os.close(fd)
+
+try:
+    doc = json.loads(raw.decode("utf-8"))
+except Exception as exc:
+    sys.stderr.write(f"miro-ego-device-login: refusing malformed device config {path}: {exc}\n")
+    sys.exit(2)
+
+if not isinstance(doc, dict):
+    sys.stderr.write(f"miro-ego-device-login: device config {path} must be a JSON object\n")
+    sys.exit(2)
+
+security = doc.get("security")
+if security is None:
+    sys.exit(0)
+if not isinstance(security, dict):
+    sys.stderr.write(f"miro-ego-device-login: malformed security section in {path}\n")
+    sys.exit(2)
+profile = security.get("profile")
+if profile is None or profile == "lab":
+    sys.exit(0)
+if profile == "customer":
+    sys.exit(10)
+sys.stderr.write(f"miro-ego-device-login: refusing unrecognized security.profile in {path}\n")
+sys.exit(2)
+PY
+    if [ "$profile_rc" -eq 10 ]; then
         exit 0
+    elif [ "$profile_rc" -ne 0 ]; then
+        exit 1
     fi
 fi
 
