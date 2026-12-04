@@ -354,7 +354,7 @@ jobs:
     outputs:
       miro_ego_sha256: ${{ steps.digest.outputs.miro_ego_sha256 }}
       encoder_sha256: ${{ steps.digest.outputs.encoder_sha256 }}
-      public_key_hex: ${{ steps.pubkey.outputs.public_key_hex }}
+      public_key_sha256: ${{ steps.pubkey.outputs.public_key_sha256 }}
     steps:
       - name: Enforce release tag gate
         run: |
@@ -377,7 +377,8 @@ jobs:
             echo "::error::MIRO_EGO_RELEASE_PUBLIC_KEY_HEX (64-char hex) must be configured in repository/environment vars or secrets so compiler jobs never handle the release signing seed." >&2
             exit 1
           fi
-          echo "public_key_hex=${pub_key}" >> "$GITHUB_OUTPUT"
+          pub_sha="$(printf '%s' "${pub_key}" | sha256sum | awk '{print $1}')"
+          echo "public_key_sha256=${pub_sha}" >> "$GITHUB_OUTPUT"
 
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
@@ -513,8 +514,13 @@ jobs:
       - name: Cross-compile pure-Rust miro-ego with pinned production public key (no cache)
         env:
           MIRO_EGO_GIT_COMMIT: ${{ needs.prepare.outputs.commit }}
-          MIRO_EGO_RELEASE_PUBLIC_KEY_HEX: ${{ steps.pubkey.outputs.public_key_hex }}
+          MIRO_EGO_RELEASE_PUBLIC_KEY_HEX: ${{ vars.MIRO_EGO_RELEASE_PUBLIC_KEY_HEX || secrets.MIRO_EGO_RELEASE_PUBLIC_KEY_HEX || '' }}
         run: |
+          export MIRO_EGO_RELEASE_PUBLIC_KEY_HEX="${MIRO_EGO_RELEASE_PUBLIC_KEY_HEX,,}"
+          if [[ ! "${MIRO_EGO_RELEASE_PUBLIC_KEY_HEX}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::MIRO_EGO_RELEASE_PUBLIC_KEY_HEX must be a valid 64-char hex key." >&2
+            exit 1
+          fi
           cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.28 -p miro-ego-cli
           cp target/aarch64-unknown-linux-gnu/release/miro-ego dist-unsigned/miro-ego
 
@@ -598,11 +604,15 @@ jobs:
         env:
           MIRO_EGO_VERSION: ${{ needs.prepare.outputs.version }}
           MIRO_EGO_COMMIT: ${{ needs.prepare.outputs.commit }}
-          EXPECTED_PUBLIC_KEY_HEX: ${{ needs.build-release-unsigned.outputs.public_key_hex }}
+          EXPECTED_PUBLIC_KEY_SHA256: ${{ needs.build-release-unsigned.outputs.public_key_sha256 }}
           MIRO_EGO_RELEASE_SIGNING_SEED_HEX: ${{ secrets.MIRO_EGO_RELEASE_SIGNING_SEED_HEX || '' }}
         run: |
           if [[ -z "${MIRO_EGO_RELEASE_SIGNING_SEED_HEX}" ]]; then
             echo "::error::MIRO_EGO_RELEASE_SIGNING_SEED_HEX is required for production tag releases." >&2
+            exit 1
+          fi
+          if [[ ! "${EXPECTED_PUBLIC_KEY_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Missing or invalid EXPECTED_PUBLIC_KEY_SHA256 from build-release-unsigned." >&2
             exit 1
           fi
           derived_pub="$(
@@ -613,10 +623,13 @@ jobs:
           print(pub_hex)
           PY
           )"
-          if [[ "${derived_pub}" != "${EXPECTED_PUBLIC_KEY_HEX}" ]]; then
+          derived_pub="${derived_pub,,}"
+          derived_pub_sha="$(printf '%s' "${derived_pub}" | sha256sum | awk '{print $1}')"
+          if [[ "${derived_pub_sha}" != "${EXPECTED_PUBLIC_KEY_SHA256}" ]]; then
             echo "::error::MIRO_EGO_RELEASE_SIGNING_SEED_HEX public key does not match the MIRO_EGO_RELEASE_PUBLIC_KEY_HEX embedded in miro-ego." >&2
             exit 1
           fi
+          echo "MIRO_EGO_RELEASE_PUBLIC_KEY_HEX=${derived_pub}" >> "$GITHUB_ENV"
           mkdir -p dist-rdk-x5
           /tmp/miro-ego-oss-venv/bin/python scripts/build_rdk_x5_bundle.py \
             --miro-ego-bin dist-unsigned/miro-ego \
@@ -628,7 +641,7 @@ jobs:
 
       - name: Verify signed bundle integrity before OSS publish
         env:
-          MIRO_EGO_RELEASE_PUBLIC_KEY_HEX: ${{ needs.build-release-unsigned.outputs.public_key_hex }}
+          MIRO_EGO_RELEASE_PUBLIC_KEY_HEX: ${{ env.MIRO_EGO_RELEASE_PUBLIC_KEY_HEX }}
         run: |
           (cd dist-rdk-x5/bundle && sha256sum --check --strict SHA256SUMS)
           PYTHONPATH=tools /tmp/miro-ego-oss-venv/bin/python - <<'PY'
@@ -649,7 +662,7 @@ jobs:
           OSS_ENDPOINT: ${{ secrets.OSS_ENDPOINT || '' }}
           OSS_BUCKET: ${{ secrets.OSS_BUCKET || '' }}
           OSS_PUBLIC_BASE_URL: ${{ secrets.OSS_PUBLIC_BASE_URL || '' }}
-          MIRO_EGO_RELEASE_PUBLIC_KEY_HEX: ${{ needs.build-release-unsigned.outputs.public_key_hex }}
+          MIRO_EGO_RELEASE_PUBLIC_KEY_HEX: ${{ env.MIRO_EGO_RELEASE_PUBLIC_KEY_HEX }}
         run: |
           if [[ -z "${OSS_ACCESS_KEY_ID}" || -z "${OSS_ACCESS_KEY_SECRET}" ]]; then
             echo "::error::OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET are required to publish release tag ${GITHUB_REF_NAME}." >&2
