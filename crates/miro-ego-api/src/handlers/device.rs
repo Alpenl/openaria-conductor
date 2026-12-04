@@ -5,7 +5,7 @@ use crate::error::ApiError;
 use crate::handlers::{
     is_lower_hex_exact, parse_strict_query, run_with_pinned_permit, truncate_untrusted_field,
 };
-use crate::middleware::{GatewayState, RequestCtx, read_strict_json_object_with_timeout};
+use crate::middleware::{GatewayState, PeerIp, RequestCtx, read_strict_json_object_with_timeout};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header;
@@ -150,19 +150,23 @@ pub async fn serve_web_asset(
 /// `GET /api/v1/device` (`getDevice`)
 pub async fn get_device(
     State(state): State<Arc<GatewayState>>,
-    method: Method,
-    headers: HeaderMap,
+    req: Request<Body>,
 ) -> Response<Body> {
-    let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
+    let (parts, _) = req.into_parts();
+    let is_loopback = parts
+        .extensions
+        .get::<PeerIp>()
+        .is_none_or(|peer| peer.is_loopback());
+    let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
     if let Err(resp) = ctx
-        .authorize_read(&state, &headers, "getDevice", None)
+        .authorize_read(&state, &parts.headers, "getDevice", None)
         .await
     {
         return *resp;
     }
     match state
         .backend
-        .device_info_json(state.security.profile())
+        .device_info_json_for_peer(state.security.profile(), is_loopback)
         .await
     {
         Ok(payload) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
@@ -427,7 +431,11 @@ pub async fn firmware_status(
         );
     };
     let backend = Arc::clone(&state.backend);
-    match run_with_pinned_permit(permit, async move { backend.firmware_status().await }).await {
+    match run_with_pinned_permit(&state.task_tracker, permit, async move {
+        backend.firmware_status().await
+    })
+    .await
+    {
         Ok((_permit, body)) => ctx.json_response(StatusCode::OK, &body, &[]),
         Err(err) => ctx.error_response(err),
     }
@@ -494,19 +502,26 @@ pub async fn firmware_check(
     {
         return *resp;
     }
+    // API-05: Isolate `/api/v1/firmware/check` onto its own semaphore so slow remote manifest
+    // checks by read-only `firmwareStatus` principals can never starve `firmwareStatus`,
+    // `firmwareUpdate`, or `rollbackFirmware` slots.
     let Ok(Ok(permit)) = tokio::time::timeout(
         Duration::from_millis(100),
-        Arc::clone(&state.firmware_semaphore).acquire_owned(),
+        Arc::clone(&state.firmware_check_semaphore).acquire_owned(),
     )
     .await
     else {
         return ctx.error_response(
-            ApiError::service_unavailable("firmware_busy", "firmware control channel is busy")
+            ApiError::service_unavailable("firmware_busy", "firmware check channel is busy")
                 .with_header("Retry-After", "1"),
         );
     };
     let backend = Arc::clone(&state.backend);
-    match run_with_pinned_permit(permit, async move { backend.firmware_check(force).await }).await {
+    match run_with_pinned_permit(&state.task_tracker, permit, async move {
+        backend.firmware_check(force).await
+    })
+    .await
+    {
         Ok((_permit, body)) => ctx.json_response(StatusCode::OK, &body, &[]),
         Err(err) => ctx.error_response(err),
     }

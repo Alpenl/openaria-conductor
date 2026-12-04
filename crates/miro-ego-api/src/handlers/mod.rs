@@ -7,11 +7,12 @@ pub mod network;
 pub mod sessions;
 
 use crate::error::{ApiError, ApiResult};
-use crate::middleware::RequestCtx;
+use crate::middleware::{RequestCtx, TaskTracker};
 use axum::body::Body;
 use axum::http::header;
 use axum::http::{Response, StatusCode, Uri};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Parse raw URI query parameters strictly: rejects duplicate keys and malformed percent-encoding.
 pub fn parse_strict_query(uri: &Uri) -> ApiResult<HashMap<String, String>> {
@@ -114,16 +115,22 @@ pub struct DownloadResponseMeta<'a> {
     pub content_disposition: Option<&'a str>,
 }
 
-/// Run an async backend operation while pinning `permit` inside a detached Tokio task so a
-/// disconnecting HTTP client cannot release concurrency permits before uncancellable
-/// `spawn_blocking` backend work finishes.
-pub(crate) async fn run_with_pinned_permit<P, T, F>(permit: P, fut: F) -> ApiResult<(P, T)>
+/// Run an async backend operation while pinning `permit` inside a tracked detached Tokio task so
+/// a disconnecting HTTP client cannot release concurrency permits before uncancellable
+/// `spawn_blocking` backend work finishes, while graceful shutdown still drains it (`API-03`).
+pub(crate) async fn run_with_pinned_permit<P, T, F>(
+    tracker: &Arc<TaskTracker>,
+    permit: P,
+    fut: F,
+) -> ApiResult<(P, T)>
 where
     P: Send + 'static,
     T: Send + 'static,
     F: std::future::Future<Output = ApiResult<T>> + Send + 'static,
 {
+    let task_guard = tracker.track();
     tokio::spawn(async move {
+        let _task_guard = task_guard;
         let res = fut.await;
         res.map(|val| (permit, val))
     })

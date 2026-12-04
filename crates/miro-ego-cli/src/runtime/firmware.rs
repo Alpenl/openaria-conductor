@@ -5,11 +5,15 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 pub(super) const FIRMWARE_CHECK_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Default cooldown enforced on `GET /api/v1/firmware/check?force=true` (`API-05`).
+pub(super) const DEFAULT_FIRMWARE_FORCE_CHECK_COOLDOWN: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct FirmwareRuntimeState {
     pub checked_at: Option<u64>,
     pub checked_instant: Option<Instant>,
+    pub last_force_check_instant: Option<Instant>,
+    pub updates_dir_entries: Option<Vec<String>>,
     pub available: Option<Value>,
     pub available_is_online: bool,
     pub task: Option<Value>,

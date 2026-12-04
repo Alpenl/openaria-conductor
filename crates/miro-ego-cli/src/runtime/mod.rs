@@ -31,7 +31,7 @@ use miro_ego_api::{
     SecurityPolicy, TlsConfig,
 };
 use miro_ego_core::config::{DeviceConfig, SecurityConfig};
-use miro_ego_core::ids::hex_encode;
+use miro_ego_core::ids::{hex_encode, new_uuid_v4};
 use miro_ego_core::paths::{DataVolumePaths, SYSTEM_ENCODER_BIN, SYSTEM_RUN_DIR};
 use miro_ego_core::sys::fs::read_bounded_bytes;
 use miro_ego_deploy::{
@@ -314,6 +314,30 @@ pub struct BoundDaemon {
     pub timer_poll_interval: Duration,
 }
 
+/// Safely test directory writability without predictable filenames or symlink following (`API-11`).
+pub(crate) fn probe_dir_writable_safe(dir: &Path) -> bool {
+    for _ in 0..3 {
+        let probe = dir.join(format!(".miro-ego-probe-{}", new_uuid_v4()));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        match opts.open(&probe) {
+            Ok(_) => {
+                let _ = fs::remove_file(&probe);
+                return true;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// Assemble all storage, capture, preview, security, and HTTP server subsystems, running
 /// startup `StagingRecoveryManager::recover_staging()` BEFORE opening HTTP intake!
 pub async fn bind_daemon(options: DaemonServeOptions) -> Result<BoundDaemon, String> {
@@ -328,21 +352,7 @@ pub async fn bind_daemon(options: DaemonServeOptions) -> Result<BoundDaemon, Str
             if options.relaxed_volume && dir == Path::new(SYSTEM_RUN_DIR) {
                 if fs::create_dir_all(&dir).is_ok()
                     && fs::metadata(&dir).is_ok_and(|m| !m.permissions().readonly())
-                    && {
-                        let probe = dir.join(format!(".miro-ego-probe-{}", std::process::id()));
-                        match fs::OpenOptions::new()
-                            .create(true)
-                            .truncate(true)
-                            .write(true)
-                            .open(&probe)
-                        {
-                            Ok(_) => {
-                                let _ = fs::remove_file(&probe);
-                                true
-                            }
-                            Err(_) => false,
-                        }
-                    }
+                    && probe_dir_writable_safe(&dir)
                 {
                     Some(dir)
                 } else {
@@ -786,5 +796,41 @@ mod tests {
         let bad = resolve_device_allowed_hosts_with_hostname(Some("local"), &dev_cfg, &[]);
         assert!(!bad.contains(&"local".to_owned()));
         assert!(!bad.contains(&"local.local".to_owned()));
+    }
+
+    #[test]
+    fn api11_probe_dir_writable_safe_creates_and_cleans_probe_safely() {
+        let dir = std::env::temp_dir().join(format!("miro-ego-api11-probe-{}", new_uuid_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        // Pre-seed a PID-named symlink to confirm predictable PID paths are never touched.
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"do-not-truncate").unwrap();
+        #[cfg(unix)]
+        {
+            let pid_probe = dir.join(format!(".miro-ego-probe-{}", std::process::id()));
+            std::os::unix::fs::symlink(&victim, &pid_probe).unwrap();
+        }
+
+        assert!(probe_dir_writable_safe(&dir));
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            b"do-not-truncate",
+            "probe_dir_writable_safe must never follow or truncate PID-named symlinks"
+        );
+        // No leftover random probe files remain.
+        let leftover: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with(".miro-ego-probe-")
+                    && name != format!(".miro-ego-probe-{}", std::process::id())
+            })
+            .collect();
+        assert!(leftover.is_empty());
+
+        // Non-existent directory returns false cleanly.
+        assert!(!probe_dir_writable_safe(&dir.join("missing")));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

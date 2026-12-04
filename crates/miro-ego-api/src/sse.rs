@@ -5,6 +5,7 @@
 
 use crate::backend::GatewayBackend;
 use crate::error::{ApiError, ApiResult};
+use crate::middleware::{DEFAULT_SSE_SEND_STALL_TIMEOUT, TaskGuard};
 use bytes::Bytes;
 use futures_util::Stream;
 use serde_json::{Map, Value};
@@ -19,6 +20,8 @@ use tokio::sync::{OwnedSemaphorePermit, broadcast, watch};
 pub const DEFAULT_REPLAY_CAPACITY: usize = 128;
 pub const CAPTURE_EVENT_SCHEMA: &str = "miro-ego.capture-event.v1";
 pub const NETWORK_EVENT_SCHEMA: &str = "miro-ego.network-event.v1";
+/// Bounded SSE userspace backpressure queue depth (`API-01`).
+const SSE_CHANNEL_DEPTH: usize = 8;
 
 const RESYNC_ANCHOR_LIMIT: usize = 256;
 const RETIRED_AUTHORITY_EPOCH_LIMIT: usize = 64;
@@ -1130,6 +1133,21 @@ pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
     }
 }
 
+async fn send_sse_chunk(
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+    chunk: Bytes,
+    send_stall_timeout: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown_rx) => false,
+        res = tokio::time::timeout(send_stall_timeout, tx.send(Ok(chunk))) => {
+            matches!(res, Ok(Ok(())))
+        }
+    }
+}
+
 /// Build an async `axum::body::Body` for capture SSE streaming.
 ///
 /// `sub` MUST be subscribed BEFORE calling `replay_or_snapshot` so events published between
@@ -1138,42 +1156,68 @@ pub(crate) async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
 #[allow(clippy::too_many_arguments)]
 pub fn capture_sse_body(
     buffer: Arc<EventReplayBuffer>,
-    mut sub: broadcast::Receiver<u64>,
+    sub: broadcast::Receiver<u64>,
     backend: Arc<dyn GatewayBackend>,
     initial_events: Vec<SseEvent>,
     initial_cursor: u64,
     heartbeat_interval: Duration,
     permit: OwnedSemaphorePermit,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> axum::body::Body {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    capture_sse_body_with_options(
+        buffer,
+        sub,
+        backend,
+        initial_events,
+        initial_cursor,
+        heartbeat_interval,
+        DEFAULT_SSE_SEND_STALL_TIMEOUT,
+        permit,
+        shutdown_rx,
+        None,
+    )
+}
+
+/// Build an async `axum::body::Body` for capture SSE streaming with explicit send-stall timeout,
+/// generic concurrency permit, and shutdown task guard (`API-01`, `API-03`).
+#[allow(clippy::too_many_arguments)]
+pub fn capture_sse_body_with_options<P: Send + 'static>(
+    buffer: Arc<EventReplayBuffer>,
+    mut sub: broadcast::Receiver<u64>,
+    backend: Arc<dyn GatewayBackend>,
+    initial_events: Vec<SseEvent>,
+    initial_cursor: u64,
+    heartbeat_interval: Duration,
+    send_stall_timeout: Duration,
+    permit: P,
+    mut shutdown_rx: watch::Receiver<bool>,
+    task_guard: Option<TaskGuard>,
+) -> axum::body::Body {
+    let send_stall_timeout = send_stall_timeout.max(Duration::from_millis(20));
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(SSE_CHANNEL_DEPTH);
     tokio::spawn(async move {
+        let _task_guard = task_guard;
         let _permit = permit;
         let mut cursor = initial_cursor;
 
         if initial_events.is_empty() {
-            tokio::select! {
-                biased;
-                _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                res = tx.send(Ok(Bytes::from_static(CONNECTED_COMMENT_BYTES))) => {
-                    if res.is_err() {
-                        return;
-                    }
-                }
+            if !send_sse_chunk(
+                &tx,
+                Bytes::from_static(CONNECTED_COMMENT_BYTES),
+                send_stall_timeout,
+                &mut shutdown_rx,
+            )
+            .await
+            {
+                return;
             }
         } else {
             for event in initial_events {
                 match event.encode() {
                     Ok(chunk) => {
                         cursor = event.delivery_id;
-                        tokio::select! {
-                            biased;
-                            _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                            res = tx.send(Ok(chunk)) => {
-                                if res.is_err() {
-                                    return;
-                                }
-                            }
+                        if !send_sse_chunk(&tx, chunk, send_stall_timeout, &mut shutdown_rx).await {
+                            return;
                         }
                     }
                     Err(_) => return,
@@ -1229,26 +1273,21 @@ pub fn capture_sse_body(
                     for (delivery_id, encoded) in batch {
                         cursor = delivery_id;
                         let chunk = (*encoded).clone();
-                        tokio::select! {
-                            biased;
-                            _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                            res = tx.send(Ok(chunk)) => {
-                                if res.is_err() {
-                                    return;
-                                }
-                            }
+                        if !send_sse_chunk(&tx, chunk, send_stall_timeout, &mut shutdown_rx).await {
+                            return;
                         }
                     }
                 }
                 _ = heartbeat.tick() => {
-                    tokio::select! {
-                        biased;
-                        _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                        res = tx.send(Ok(Bytes::from_static(HEARTBEAT_BYTES))) => {
-                            if res.is_err() {
-                                return;
-                            }
-                        }
+                    if !send_sse_chunk(
+                        &tx,
+                        Bytes::from_static(HEARTBEAT_BYTES),
+                        send_stall_timeout,
+                        &mut shutdown_rx,
+                    )
+                    .await
+                    {
+                        return;
                     }
                 }
             }
@@ -1264,42 +1303,68 @@ pub fn capture_sse_body(
 #[allow(clippy::too_many_arguments)]
 pub fn network_sse_body(
     buffer: Arc<NetworkEventReplayBuffer>,
-    mut sub: broadcast::Receiver<u64>,
+    sub: broadcast::Receiver<u64>,
     backend: Arc<dyn GatewayBackend>,
     initial_events: Vec<SseEvent>,
     initial_cursor: u64,
     heartbeat_interval: Duration,
     permit: OwnedSemaphorePermit,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> axum::body::Body {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    network_sse_body_with_options(
+        buffer,
+        sub,
+        backend,
+        initial_events,
+        initial_cursor,
+        heartbeat_interval,
+        DEFAULT_SSE_SEND_STALL_TIMEOUT,
+        permit,
+        shutdown_rx,
+        None,
+    )
+}
+
+/// Build an async `axum::body::Body` for network SSE streaming with explicit send-stall timeout,
+/// generic concurrency permit, and shutdown task guard (`API-01`, `API-03`).
+#[allow(clippy::too_many_arguments)]
+pub fn network_sse_body_with_options<P: Send + 'static>(
+    buffer: Arc<NetworkEventReplayBuffer>,
+    mut sub: broadcast::Receiver<u64>,
+    backend: Arc<dyn GatewayBackend>,
+    initial_events: Vec<SseEvent>,
+    initial_cursor: u64,
+    heartbeat_interval: Duration,
+    send_stall_timeout: Duration,
+    permit: P,
+    mut shutdown_rx: watch::Receiver<bool>,
+    task_guard: Option<TaskGuard>,
+) -> axum::body::Body {
+    let send_stall_timeout = send_stall_timeout.max(Duration::from_millis(20));
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(SSE_CHANNEL_DEPTH);
     tokio::spawn(async move {
+        let _task_guard = task_guard;
         let _permit = permit;
         let mut cursor = initial_cursor;
 
         if initial_events.is_empty() {
-            tokio::select! {
-                biased;
-                _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                res = tx.send(Ok(Bytes::from_static(CONNECTED_COMMENT_BYTES))) => {
-                    if res.is_err() {
-                        return;
-                    }
-                }
+            if !send_sse_chunk(
+                &tx,
+                Bytes::from_static(CONNECTED_COMMENT_BYTES),
+                send_stall_timeout,
+                &mut shutdown_rx,
+            )
+            .await
+            {
+                return;
             }
         } else {
             for event in initial_events {
                 match event.encode() {
                     Ok(chunk) => {
                         cursor = event.delivery_id;
-                        tokio::select! {
-                            biased;
-                            _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                            res = tx.send(Ok(chunk)) => {
-                                if res.is_err() {
-                                    return;
-                                }
-                            }
+                        if !send_sse_chunk(&tx, chunk, send_stall_timeout, &mut shutdown_rx).await {
+                            return;
                         }
                     }
                     Err(_) => return,
@@ -1350,26 +1415,21 @@ pub fn network_sse_body(
                     for (delivery_id, encoded) in batch {
                         cursor = delivery_id;
                         let chunk = (*encoded).clone();
-                        tokio::select! {
-                            biased;
-                            _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                            res = tx.send(Ok(chunk)) => {
-                                if res.is_err() {
-                                    return;
-                                }
-                            }
+                        if !send_sse_chunk(&tx, chunk, send_stall_timeout, &mut shutdown_rx).await {
+                            return;
                         }
                     }
                 }
                 _ = heartbeat.tick() => {
-                    tokio::select! {
-                        biased;
-                        _ = wait_for_shutdown(&mut shutdown_rx) => return,
-                        res = tx.send(Ok(Bytes::from_static(HEARTBEAT_BYTES))) => {
-                            if res.is_err() {
-                                return;
-                            }
-                        }
+                    if !send_sse_chunk(
+                        &tx,
+                        Bytes::from_static(HEARTBEAT_BYTES),
+                        send_stall_timeout,
+                        &mut shutdown_rx,
+                    )
+                    .await
+                    {
+                        return;
                     }
                 }
             }
@@ -1493,5 +1553,81 @@ mod tests {
         assert!(wire.starts_with(&format!("id: {id2}\nevent: state\ndata: ")));
         assert!(wire.ends_with("\n\n"));
         assert!(wire.contains(&format!("\"sse_delivery_id\":\"{id2}\"")));
+    }
+
+    #[tokio::test]
+    async fn api01_and_api03_sse_bodies_timeout_on_stalled_consumer_and_release_task_guard() {
+        let backend = Arc::new(crate::backend::MockGatewayBackend::new());
+        let tracker = crate::middleware::TaskTracker::new();
+        let epoch = miro_ego_core::ids::new_uuid_v4();
+        let sid = miro_ego_core::ids::new_uuid_v7();
+
+        // 1. Capture SSE send-stall timeout drops permit and TaskGuard when consumer stops polling.
+        let cap_buf = Arc::new(EventReplayBuffer::new(32));
+        let cap_cursor = cap_buf.publish(sample_state(&epoch, 1, &sid)).unwrap();
+        let cap_sub = cap_buf.subscribe();
+        let cap_sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let cap_permit = Arc::clone(&cap_sem).acquire_owned().await.unwrap();
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let _cap_body = capture_sse_body_with_options(
+            Arc::clone(&cap_buf),
+            cap_sub,
+            Arc::clone(&backend) as Arc<dyn GatewayBackend>,
+            Vec::new(),
+            cap_cursor,
+            Duration::from_secs(30),
+            Duration::from_millis(60),
+            cap_permit,
+            sd_rx.clone(),
+            Some(tracker.track()),
+        );
+        for rev in 2..=(SSE_CHANNEL_DEPTH as u64 + 6) {
+            let _ = cap_buf.publish(sample_state(&epoch, rev, &sid));
+        }
+
+        // 2. Network SSE send-stall timeout drops permit and TaskGuard when consumer stops polling.
+        let net_buf = Arc::new(NetworkEventReplayBuffer::new(32));
+        let mk_net = |rev: u64| {
+            json!({
+                "schema": "miro-ego.network-status.v1",
+                "authority_epoch": epoch,
+                "source_revision": rev,
+                "observed_at": "2026-12-04T05:00:00Z",
+                "saved": false,
+                "verified": false,
+                "desired": { "mode": "hotspot", "wifi_client": null, "ethernet": null },
+                "observed": { "ap": {}, "wifi_client": {}, "wired": {}, "default_route": "none", "mdns": {}, "devices": [] },
+                "transaction": { "current": null, "latest": null },
+                "mutation_capability": { "enabled": true, "disabled_reason": null },
+                "concurrency_capability": {}
+            })
+        };
+        let net_init = net_buf.replay_or_snapshot(None, mk_net(1)).unwrap();
+        let net_cursor = net_init[0].delivery_id;
+        let net_sub = net_buf.subscribe();
+        let net_sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let net_permit = Arc::clone(&net_sem).acquire_owned().await.unwrap();
+        let _net_body = network_sse_body_with_options(
+            Arc::clone(&net_buf),
+            net_sub,
+            Arc::clone(&backend) as Arc<dyn GatewayBackend>,
+            Vec::new(),
+            net_cursor,
+            Duration::from_secs(30),
+            Duration::from_millis(60),
+            net_permit,
+            sd_rx,
+            Some(tracker.track()),
+        );
+        for rev in 2..=(SSE_CHANNEL_DEPTH as u64 + 6) {
+            let _ = net_buf.observe(mk_net(rev));
+        }
+
+        assert!(
+            tracker.drain(Duration::from_secs(2)).await,
+            "stalled SSE producers must exit on send_stall_timeout and drop TaskGuards"
+        );
+        assert_eq!(cap_sem.available_permits(), 1);
+        assert_eq!(net_sem.available_permits(), 1);
     }
 }

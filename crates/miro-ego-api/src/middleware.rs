@@ -18,14 +18,222 @@ use bytes::Bytes;
 use miro_ego_core::ids::new_uuid_v4;
 use miro_ego_core::sys::fs::{DEFAULT_IO_BUFFER_BYTES, parse_strict_json_value};
 use serde_json::Value;
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_JSON_DEPTH: usize = 32;
 pub const DEFAULT_REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_DOWNLOAD_MIN_BYTES_PER_SEC: u64 = 16 * 1024;
+pub const DEFAULT_SSE_SEND_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_PREVIEW_FRAME_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Canonicalized peer IP address injected into Axum request extensions by [`crate::server::GatewayServer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PeerIp(pub IpAddr);
+
+impl PeerIp {
+    pub fn is_loopback(self) -> bool {
+        canonicalize_peer_ip(self.0).is_loopback()
+    }
+}
+
+/// Normalize IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to IPv4 so per-IP caps and loopback
+/// checks treat dual-stack mappings identically.
+pub fn canonicalize_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Bucket non-loopback IPv6 peers by `/64` prefix so a single SLAAC LAN host cannot bypass
+/// per-IP caps by rotating interface identifiers across the same `/64` subnet (`R2-API-11`).
+pub fn bucket_external_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(
+                segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0,
+            ))
+        }
+    }
+}
+
+/// Lightweight lock-free tracker for detached async and blocking tasks so graceful shutdown can
+/// wait for all mutating / `/data`-fd tasks to unwind cleanly (`API-03`).
+#[derive(Default)]
+pub struct TaskTracker {
+    active: AtomicUsize,
+    notify: Notify,
+}
+
+/// RAII guard decrementing [`TaskTracker`] when a tracked task completes or unwinds.
+pub struct TaskGuard {
+    tracker: Arc<TaskTracker>,
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        if self.tracker.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.notify.notify_waiters();
+        }
+    }
+}
+
+impl TaskTracker {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: AtomicUsize::new(0),
+            notify: Notify::new(),
+        })
+    }
+
+    pub fn track(self: &Arc<Self>) -> TaskGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        TaskGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_idle(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Wait up to `timeout` for all tracked tasks to finish. Returns `true` if completely idle.
+    pub async fn drain(&self, timeout: Duration) -> bool {
+        if self.active.load(Ordering::Acquire) == 0 {
+            return true;
+        }
+        tokio::time::timeout(timeout, self.wait_idle())
+            .await
+            .is_ok()
+    }
+}
+
+/// Fair admission limiter enforcing a global ceiling (`total_semaphore`), a reserved loopback
+/// slice immune to external exhaustion, and a per-external-IP (IPv6 `/64` bucketed) cap (`API-01`).
+pub struct FairSlotLimiter {
+    total_semaphore: Arc<Semaphore>,
+    external_semaphore: Arc<Semaphore>,
+    max_per_ip: usize,
+    per_ip_counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+/// RAII concurrency permit returned by [`FairSlotLimiter::try_acquire`].
+pub struct SlotPermit {
+    _total_permit: OwnedSemaphorePermit,
+    _external_permit: Option<OwnedSemaphorePermit>,
+    tracked_external_ip: Option<(Arc<FairSlotLimiter>, IpAddr)>,
+}
+
+impl Drop for SlotPermit {
+    fn drop(&mut self) {
+        if let Some((limiter, ip)) = self.tracked_external_ip.take()
+            && let Ok(mut counts) = limiter.per_ip_counts.lock()
+            && let Some(active) = counts.get_mut(&ip)
+        {
+            *active = active.saturating_sub(1);
+            if *active == 0 {
+                counts.remove(&ip);
+            }
+        }
+    }
+}
+
+impl FairSlotLimiter {
+    pub fn new(
+        total_semaphore: Arc<Semaphore>,
+        total_capacity: usize,
+        loopback_reserve: usize,
+        max_per_ip: usize,
+    ) -> Arc<Self> {
+        let total = total_capacity.max(1);
+        let effective_reserve = if total > 1 {
+            loopback_reserve.min(total - 1)
+        } else {
+            0
+        };
+        let max_external = (total - effective_reserve).max(1);
+        let capped_per_ip = max_per_ip.min(max_external).max(1);
+        Arc::new(Self {
+            total_semaphore,
+            external_semaphore: Arc::new(Semaphore::new(max_external)),
+            max_per_ip: capped_per_ip,
+            per_ip_counts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Try to acquire one slot for `peer_ip` (`None` is treated as loopback for direct router tests).
+    pub fn try_acquire(self: &Arc<Self>, peer_ip: Option<IpAddr>) -> Option<SlotPermit> {
+        let canonical = peer_ip.map(canonicalize_peer_ip);
+        let is_loopback = canonical.is_none_or(|ip| ip.is_loopback());
+        if is_loopback {
+            let total_permit = Arc::clone(&self.total_semaphore).try_acquire_owned().ok()?;
+            return Some(SlotPermit {
+                _total_permit: total_permit,
+                _external_permit: None,
+                tracked_external_ip: None,
+            });
+        }
+
+        let bucket =
+            bucket_external_peer_ip(canonical.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+        let external_permit = Arc::clone(&self.external_semaphore)
+            .try_acquire_owned()
+            .ok()?;
+
+        // Check per-IP cap first under mutex, then acquire total semaphore; rollback on failure.
+        {
+            let mut counts = self.per_ip_counts.lock().ok()?;
+            let active = counts.entry(bucket).or_insert(0);
+            if *active >= self.max_per_ip {
+                if *active == 0 {
+                    counts.remove(&bucket);
+                }
+                return None;
+            }
+            *active += 1;
+        }
+
+        match Arc::clone(&self.total_semaphore).try_acquire_owned() {
+            Ok(total_permit) => Some(SlotPermit {
+                _total_permit: total_permit,
+                _external_permit: Some(external_permit),
+                tracked_external_ip: Some((Arc::clone(self), bucket)),
+            }),
+            Err(_) => {
+                if let Ok(mut counts) = self.per_ip_counts.lock()
+                    && let Some(active) = counts.get_mut(&bucket)
+                {
+                    *active = active.saturating_sub(1);
+                    if *active == 0 {
+                        counts.remove(&bucket);
+                    }
+                }
+                None
+            }
+        }
+    }
+}
 
 /// Exact `Access-Control-Expose-Headers` value mandated by Miro-Ego Device API v1.
 pub const CORS_EXPOSE_HEADERS: &str = "Accept-Ranges, Content-Range, ETag, Idempotency-Replayed, Retry-After, Miro-Ego-Audit-Status, Miro-Ego-Error-Code, Miro-Ego-Manifest-SHA256, Miro-Ego-Wait-State";
@@ -35,11 +243,22 @@ pub const CORS_EXPOSE_HEADERS: &str = "Accept-Ranges, Content-Range, ETag, Idemp
 pub struct GatewayRuntimeConfig {
     pub external_scheme: String,
     pub max_concurrent_downloads: usize,
+    pub max_downloads_per_ip: usize,
+    pub download_loopback_reserve: usize,
     pub max_sse_connections: usize,
+    pub max_sse_per_ip: usize,
+    pub sse_loopback_reserve: usize,
     pub max_preview_streams: usize,
+    pub max_preview_per_ip: usize,
+    pub preview_loopback_reserve: usize,
     pub max_firmware_slots: usize,
+    pub max_firmware_check_slots: usize,
     pub sse_heartbeat_interval: Duration,
+    pub sse_send_stall_timeout: Duration,
+    pub preview_frame_inactivity_timeout: Duration,
     pub download_chunk_bytes: usize,
+    pub download_stall_timeout: Duration,
+    pub download_min_bytes_per_sec: u64,
     pub request_body_timeout: Duration,
 }
 
@@ -48,11 +267,22 @@ impl Default for GatewayRuntimeConfig {
         Self {
             external_scheme: "http".to_owned(),
             max_concurrent_downloads: 8,
+            max_downloads_per_ip: 2,
+            download_loopback_reserve: 1,
             max_sse_connections: 4,
-            max_preview_streams: 2,
+            max_sse_per_ip: 2,
+            sse_loopback_reserve: 1,
+            max_preview_streams: 3,
+            max_preview_per_ip: 1,
+            preview_loopback_reserve: 1,
             max_firmware_slots: 4,
+            max_firmware_check_slots: 4,
             sse_heartbeat_interval: Duration::from_secs(15),
+            sse_send_stall_timeout: DEFAULT_SSE_SEND_STALL_TIMEOUT,
+            preview_frame_inactivity_timeout: DEFAULT_PREVIEW_FRAME_INACTIVITY_TIMEOUT,
             download_chunk_bytes: DEFAULT_IO_BUFFER_BYTES,
+            download_stall_timeout: DEFAULT_DOWNLOAD_STALL_TIMEOUT,
+            download_min_bytes_per_sec: DEFAULT_DOWNLOAD_MIN_BYTES_PER_SEC,
             request_body_timeout: DEFAULT_REQUEST_BODY_TIMEOUT,
         }
     }
@@ -65,12 +295,17 @@ pub struct GatewayState {
     pub config: GatewayRuntimeConfig,
     pub allowed_hosts: Arc<HashSet<String>>,
     pub download_semaphore: Arc<Semaphore>,
+    pub download_limiter: Arc<FairSlotLimiter>,
     pub artifact_delete_gate: Arc<ArtifactDeleteGate>,
     pub idempotency_coalescer: Arc<IdempotencyCoalescer>,
     pub log_etag_cache: Arc<LogEtagCache>,
     pub sse_semaphore: Arc<Semaphore>,
+    pub sse_limiter: Arc<FairSlotLimiter>,
     pub preview_semaphore: Arc<Semaphore>,
+    pub preview_limiter: Arc<FairSlotLimiter>,
     pub firmware_semaphore: Arc<Semaphore>,
+    pub firmware_check_semaphore: Arc<Semaphore>,
+    pub task_tracker: Arc<TaskTracker>,
     shutdown_tx: watch::Sender<bool>,
     pub shutdown_rx: watch::Receiver<bool>,
 }
@@ -86,19 +321,49 @@ impl GatewayState {
         let max_sse = config.max_sse_connections.max(1);
         let max_preview = config.max_preview_streams.max(1);
         let max_fw = config.max_firmware_slots.max(1);
+        let max_fw_check = config.max_firmware_check_slots.max(1);
+        let download_semaphore = Arc::new(Semaphore::new(max_downloads));
+        let sse_semaphore = Arc::new(Semaphore::new(max_sse));
+        let preview_semaphore = Arc::new(Semaphore::new(max_preview));
+        let download_limiter = FairSlotLimiter::new(
+            Arc::clone(&download_semaphore),
+            max_downloads,
+            config.download_loopback_reserve,
+            config.max_downloads_per_ip,
+        );
+        let sse_limiter = FairSlotLimiter::new(
+            Arc::clone(&sse_semaphore),
+            max_sse,
+            config.sse_loopback_reserve,
+            config.max_sse_per_ip,
+        );
+        let preview_limiter = FairSlotLimiter::new(
+            Arc::clone(&preview_semaphore),
+            max_preview,
+            config.preview_loopback_reserve,
+            config.max_preview_per_ip,
+        );
+        let task_tracker = TaskTracker::new();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Arc::new(Self {
             backend,
             security,
             config,
             allowed_hosts: Arc::new(allowed_hosts),
-            download_semaphore: Arc::new(Semaphore::new(max_downloads)),
+            download_semaphore,
+            download_limiter,
             artifact_delete_gate: Arc::new(ArtifactDeleteGate::new()),
-            idempotency_coalescer: Arc::new(IdempotencyCoalescer::default()),
+            idempotency_coalescer: Arc::new(
+                IdempotencyCoalescer::default().with_task_tracker(Arc::clone(&task_tracker)),
+            ),
             log_etag_cache: Arc::new(LogEtagCache::default()),
-            sse_semaphore: Arc::new(Semaphore::new(max_sse)),
-            preview_semaphore: Arc::new(Semaphore::new(max_preview)),
+            sse_semaphore,
+            sse_limiter,
+            preview_semaphore,
+            preview_limiter,
             firmware_semaphore: Arc::new(Semaphore::new(max_fw)),
+            firmware_check_semaphore: Arc::new(Semaphore::new(max_fw_check)),
+            task_tracker,
             shutdown_tx,
             shutdown_rx,
         })
@@ -109,9 +374,15 @@ impl GatewayState {
         self.shutdown_rx.clone()
     }
 
-    /// Broadcast immediate graceful shutdown to all open SSE, preview, and HTTP/1.1 tasks.
+    /// Broadcast immediate graceful shutdown to all open SSE, preview, download, and HTTP/1.1 tasks.
     pub fn signal_shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Drain all detached gateway background tasks (mutations, deletes, pinned permits, file
+    /// readers, SSE/H.264 pump tasks) up to `timeout`. Returns `true` if all tasks finished.
+    pub async fn drain_background_tasks(&self, timeout: Duration) -> bool {
+        self.task_tracker.drain(timeout).await
     }
 }
 
@@ -1044,4 +1315,85 @@ fn fallback_500() -> Response<Body> {
         .status(StatusCode::INTERNAL_SERVER_ERROR)
         .body(Body::empty())
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api01_fair_slot_limiter_enforces_per_ip_ipv6_64_and_loopback_reserve() {
+        let total_sem = Arc::new(Semaphore::new(4));
+        let limiter = FairSlotLimiter::new(Arc::clone(&total_sem), 4, 1, 2);
+        let ext_a: IpAddr = "192.168.50.10".parse().unwrap();
+        let mapped_a: IpAddr = "::ffff:192.168.50.10".parse().unwrap();
+        let ext_v6_1: IpAddr = "2001:db8:cafe:0001::1".parse().unwrap();
+        let ext_v6_2: IpAddr = "2001:db8:cafe:0001::99".parse().unwrap();
+        let ext_v6_3: IpAddr = "2001:db8:cafe:0001::abcd".parse().unwrap();
+        let ext_other: IpAddr = "10.0.0.5".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // Single external IP capped at 2 (including IPv4-mapped IPv6 canonicalization).
+        let p1 = limiter.try_acquire(Some(ext_a)).expect("ext_a #1");
+        let p2 = limiter.try_acquire(Some(mapped_a)).expect("ext_a #2");
+        assert!(
+            limiter.try_acquire(Some(ext_a)).is_none(),
+            "3rd slot from same external IP must fail per-IP cap"
+        );
+
+        // External cap is total(4) - loopback_reserve(1) = 3; another external IP takes the 3rd.
+        let p3 = limiter.try_acquire(Some(ext_v6_1)).expect("ext_v6 #1");
+        assert!(
+            limiter.try_acquire(Some(ext_other)).is_none(),
+            "4th external slot must be rejected to preserve loopback reserve"
+        );
+
+        // Loopback STILL acquires the reserved 4th slot while external pool is saturated!
+        let p_lo = limiter
+            .try_acquire(Some(loopback))
+            .expect("loopback reserve slot must remain available");
+        assert_eq!(total_sem.available_permits(), 0);
+
+        // Release ext_a permits and verify IPv6 /64 bucketing caps distinct host IDs at 2.
+        drop((p1, p2));
+        let p_v6_2 = limiter.try_acquire(Some(ext_v6_2)).expect("ext_v6 #2");
+        assert!(
+            limiter.try_acquire(Some(ext_v6_3)).is_none(),
+            "3rd host ID in same IPv6 /64 must share per-IP bucket"
+        );
+        drop((p3, p_v6_2, p_lo));
+        assert_eq!(total_sem.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn api03_task_tracker_drains_detached_tasks_and_times_out_when_stuck() {
+        let tracker = TaskTracker::new();
+        assert_eq!(tracker.active_count(), 0);
+        assert!(tracker.drain(Duration::from_millis(50)).await);
+
+        let g1 = tracker.track();
+        let g2 = tracker.track();
+        assert_eq!(tracker.active_count(), 2);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            drop(g1);
+        });
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            drop(g2);
+        });
+        assert!(
+            tracker.drain(Duration::from_secs(1)).await,
+            "drain must wait for detached tasks and return true"
+        );
+        assert_eq!(tracker.active_count(), 0);
+
+        let stuck = tracker.track();
+        assert!(
+            !tracker.drain(Duration::from_millis(30)).await,
+            "drain must return false when a task outlives timeout"
+        );
+        drop(stuck);
+        assert!(tracker.drain(Duration::from_millis(100)).await);
+    }
 }

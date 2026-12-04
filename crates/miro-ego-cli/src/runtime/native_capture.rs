@@ -417,7 +417,9 @@ pub struct NativeCaptureBackend {
     imu_xu_unavailable: Arc<AtomicBool>,
     focus_cache: FocusCache,
     active_imu: ActiveImuSlot,
-    cached_network: Mutex<(String, Value)>,
+    /// Shared immutable projection updated by background pollers; stored behind `Arc` so status
+    /// polls release the mutex immediately without deep-cloning under the lock (`API-10`).
+    cached_network: Mutex<Arc<(String, Value)>>,
     connect_lock: Mutex<()>,
     stream: Mutex<Option<Arc<NativeCameraStream>>>,
     runtime: Mutex<Option<Arc<Runtime>>>,
@@ -489,7 +491,7 @@ impl NativeCaptureBackend {
             imu_xu_unavailable: Arc::new(AtomicBool::new(false)),
             focus_cache: FocusCache::new(),
             active_imu: Arc::new(Mutex::new(None)),
-            cached_network: Mutex::new(initial_net),
+            cached_network: Mutex::new(Arc::new(initial_net)),
             connect_lock: Mutex::new(()),
             stream: Mutex::new(None),
             runtime: Mutex::new(None),
@@ -506,9 +508,19 @@ impl NativeCaptureBackend {
     /// so `runtime_observation()` never blocks capture start/pause/resume/stop on `nmcli` RPCs.
     pub fn refresh_cached_network_status(&self, status: Option<&ControllerStatus>) {
         let projected = project_network_observation(status);
-        if let Ok(mut guard) = self.cached_network.lock() {
-            *guard = projected;
+        if let Ok(mut guard) = self.cached_network.lock()
+            && **guard != projected
+        {
+            *guard = Arc::new(projected);
         }
+    }
+
+    /// Snapshot the shared `Arc<(String, Value)>` network observation without deep cloning (`API-10`).
+    pub fn cached_network_observation(&self) -> Arc<(String, Value)> {
+        self.cached_network
+            .lock()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|_| Arc::new(project_network_observation(None)))
     }
 
     /// Attempt to open (or recover an exited preview worker on) the V4L2 camera stream.
@@ -551,6 +563,7 @@ impl NativeCaptureBackend {
             if let Some(old) = old_stream {
                 let _ = old.close();
             }
+            self.mjpeg_hub.clear();
             self.focus_cache.invalidate();
             self.imu_preview.stop();
             invalidate_imu_xu_cache(self.imu_device.as_deref().and_then(Path::to_str));
@@ -618,13 +631,21 @@ impl NativeCaptureBackend {
     pub(super) fn is_preview_worker_running(&self) -> bool {
         let has_stream = self.stream.lock().ok().is_some_and(|g| g.is_some());
         if !has_stream {
+            self.mjpeg_hub.clear();
             return false;
         }
-        self.runtime
+        let running = self
+            .runtime
             .lock()
             .ok()
             .and_then(|g| g.clone())
-            .is_some_and(|rt| rt.snapshot().is_ok_and(|snap| snap.running))
+            .is_some_and(|rt| rt.snapshot().is_ok_and(|snap| snap.running));
+        if !running {
+            // API-08: Camera preview worker exited / camera disconnected -> clear MJPEG hub so
+            // connected viewers close promptly and release `preview_semaphore` slots.
+            self.mjpeg_hub.clear();
+        }
+        running
     }
 
     /// Acquire an encoder process for a single capture session: uses the persistent
@@ -751,6 +772,7 @@ impl NativeCaptureBackend {
         }
         self.recording_demand.store(false, Ordering::Release);
         self.preview_buf.set_on_publish(None);
+        self.mjpeg_hub.clear();
         if let Ok(mut guard) = self.runtime.lock() {
             if let Some(rt) = guard.take() {
                 let _ = rt.close(Duration::from_secs(3));
@@ -1569,11 +1591,8 @@ impl CaptureBackend for NativeCaptureBackend {
             .map(|t| t.clamp(-40.0, 125.0))
             .unwrap_or(0.0);
 
-        let (connection_method, network) = self
-            .cached_network
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| project_network_observation(None));
+        let cached_net = self.cached_network_observation();
+        let (connection_method, network) = (cached_net.0.clone(), cached_net.1.clone());
 
         let active_imu_entry = self.active_imu.lock().ok().and_then(|g| g.clone());
         let live_imu = match active_imu_entry {
@@ -2056,6 +2075,88 @@ done
         );
 
         manager.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api08_and_api10_native_capture_clears_hub_on_shutdown_and_shares_network_arc() {
+        use miro_ego_core::config::{
+            AudioConfig, CameraConfig, DEVICE_CONFIG_SCHEMA, DeviceIdentity, ListenConfig,
+            SecurityConfig, StorageConfig,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-native-api0810-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = DeviceConfig {
+            schema: DEVICE_CONFIG_SCHEMA.to_owned(),
+            listen: ListenConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 8080,
+            },
+            camera: CameraConfig {
+                device: dir.join("nonexistent-video0"),
+                width: 64,
+                height: 32,
+                fps: 30,
+                frame_decimation: 1,
+                exposure_time_absolute: None,
+                calibration_file: None,
+                camera_audio_offset_ns: 0,
+                camera_imu_offset_ns: 0,
+            },
+            storage: StorageConfig {
+                mountpoint: dir.join("data"),
+                minimum_available_bytes: 1024 * 1024,
+                minimum_available_inodes: 16,
+            },
+            state_root: dir.join("state"),
+            device: DeviceIdentity {
+                device_id: "00000000-0000-4000-8000-000000000002".to_owned(),
+                device_label: "Miro-Ego-API0810".to_owned(),
+                hardware_fingerprint: format!("sha256:{}", "c".repeat(64)),
+            },
+            security: SecurityConfig::Lab {
+                isolated_network: true,
+            },
+            audio: AudioConfig::default(),
+            recording: RecordingEncoding::default(),
+            segment_seconds: 1.0,
+        };
+
+        let hub = Arc::new(MjpegPreviewHub::new(30));
+        let backend =
+            NativeCaptureBackend::open(cfg, dir.join("no-encoder"), None, Arc::clone(&hub))
+                .unwrap();
+
+        // API-10: Repeated reads of cached network observation share one Arc without cloning.
+        let obs1 = backend.cached_network_observation();
+        let obs2 = backend.cached_network_observation();
+        assert!(Arc::ptr_eq(&obs1, &obs2));
+        backend.refresh_cached_network_status(None);
+        let obs3 = backend.cached_network_observation();
+        assert!(
+            Arc::ptr_eq(&obs1, &obs3),
+            "unchanged network refresh must retain existing Arc without allocating"
+        );
+
+        // API-08: Disconnecting / shutting down clears stale MJPEG frames so viewers close cleanly.
+        hub.publish(Bytes::from_static(b"\xff\xd8\xde\xad\xff\xd9"))
+            .unwrap();
+        assert!(hub.latest().is_some());
+        backend.shutdown();
+        assert!(
+            hub.latest().is_none(),
+            "NativeCaptureBackend::shutdown must clear MjpegPreviewHub"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -113,6 +113,49 @@ pub fn parse_single_range(
     }))
 }
 
+/// Validate RFC 9110 single byte-range header syntax independently of the file size so malformed
+/// `Range` requests can be rejected before opening or SHA-256 hashing a diagnostic log file (`API-07`).
+pub fn validate_single_range_syntax(value: &str) -> Result<(), &'static str> {
+    let Some(selected) = value.strip_prefix("bytes=") else {
+        return Err("unsupported Range unit; only bytes= is supported");
+    };
+    if selected.contains(',') {
+        return Err("multi-range requests are not supported");
+    }
+    if let Some(suffix) = selected.strip_prefix('-') {
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("invalid suffix byte range");
+        }
+        if suffix.bytes().all(|b| b == b'0') {
+            return Err("suffix byte range length must be positive");
+        }
+        return Ok(());
+    }
+    let Some((first_text, last_text)) = selected.split_once('-') else {
+        return Err("malformed byte range syntax");
+    };
+    if first_text.is_empty()
+        || !first_text.bytes().all(|b| b.is_ascii_digit())
+        || (!last_text.is_empty() && !last_text.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("byte range offsets must be decimal digits");
+    }
+    if !last_text.is_empty() {
+        // Compare arbitrary-length non-negative decimal integers without overflowing u64.
+        let f_trim = first_text.trim_start_matches('0');
+        let l_trim = last_text.trim_start_matches('0');
+        let last_lt_first = match l_trim.len().cmp(&f_trim.len()) {
+            std::cmp::Ordering::Less => true,
+            std::cmp::Ordering::Greater => false,
+            std::cmp::Ordering::Equal => l_trim < f_trim,
+        };
+        if last_lt_first {
+            return Err("byte range end offset precedes start offset");
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate RFC 9110 `If-Range` against a strong quoted ETag.
 /// Returns `true` when `Range` should be applied (`If-Range` absent or exact strong match).
 pub fn if_range_allows_partial(if_range: Option<&str>, is_single: bool, etag: &str) -> bool {

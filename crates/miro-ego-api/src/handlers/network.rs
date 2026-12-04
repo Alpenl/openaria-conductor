@@ -6,10 +6,11 @@ use crate::error::ApiError;
 use crate::handlers::{run_with_pinned_permit, truncate_untrusted_field};
 use crate::idempotency::NETWORK_MUTATION_SCOPE;
 use crate::middleware::{
-    GatewayState, HeaderExtract, RequestCtx, read_strict_json_object_with_timeout,
+    GatewayState, HeaderExtract, PeerIp, RequestCtx, read_strict_json_object_with_timeout,
     single_header_str,
 };
-use crate::sse::{EventCursor, network_sse_body, parse_last_event_id};
+use crate::server::ConnectionSocketControl;
+use crate::sse::{EventCursor, network_sse_body_with_options, parse_last_event_id};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header;
@@ -118,9 +119,13 @@ pub async fn stream_network_events(
     {
         return *resp;
     }
-    let Ok(permit) = Arc::clone(&state.sse_semaphore).try_acquire_owned() else {
+    let peer_ip = parts.extensions.get::<PeerIp>().map(|p| p.0);
+    let Some(permit) = state.sse_limiter.try_acquire(peer_ip) else {
         return ctx.error_response(ApiError::stream_capacity_exhausted());
     };
+    if let Some(socket_ctrl) = parts.extensions.get::<Arc<ConnectionSocketControl>>() {
+        socket_ctrl.shrink_sndbuf_for_sse();
+    }
 
     // Subscribe BEFORE replay_or_snapshot so concurrent publishes never miss a broadcast wakeup.
     let buffer = state.backend.network_event_buffer();
@@ -128,10 +133,9 @@ pub async fn stream_network_events(
 
     let backend_for_status = Arc::clone(&state.backend);
     let (permit, current_status) =
-        match run_with_pinned_permit(
-            permit,
-            async move { backend_for_status.network_status().await },
-        )
+        match run_with_pinned_permit(&state.task_tracker, permit, async move {
+            backend_for_status.network_status().await
+        })
         .await
         {
             Ok(pair) => pair,
@@ -150,21 +154,24 @@ pub async fn stream_network_events(
         })
         .unwrap_or(0);
 
-    let body = network_sse_body(
+    let body = network_sse_body_with_options(
         buffer,
         sub,
         Arc::clone(&state.backend),
         initial_events,
         initial_cursor,
         state.config.sse_heartbeat_interval,
+        state.config.sse_send_stall_timeout,
         permit,
         state.subscribe_shutdown(),
+        Some(state.task_tracker.track()),
     );
 
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::CONNECTION, "close")
         .header("X-Accel-Buffering", "no");
     builder = ctx.apply_common_headers(builder, &[]);
     builder.body(body).unwrap_or_else(|_| {

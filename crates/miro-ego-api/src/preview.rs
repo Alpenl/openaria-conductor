@@ -1,7 +1,8 @@
 //! Zero-copy MJPEG (`GET /api/v1/preview`) and H.264 fMP4 / Annex-B (`GET /api/v1/preview/h264`)
-//! preview fanout hubs using `tokio::sync::watch` and `tokio::sync::broadcast` of `Arc<Bytes>`.
+//! preview fanout hubs using `tokio::sync::watch` and `tokio::sync::broadcast` of refcounted `Bytes`.
 
 use crate::error::{ApiError, ApiResult};
+use crate::middleware::{DEFAULT_PREVIEW_FRAME_INACTIVITY_TIMEOUT, TaskGuard};
 use bytes::{BufMut, Bytes, BytesMut};
 use futures_util::Stream;
 use std::fmt::Write as _;
@@ -19,20 +20,31 @@ pub const MJPEG_CONTENT_TYPE: &str = "multipart/x-mixed-replace; boundary=miro-e
 #[derive(Debug, Clone)]
 pub struct PreviewFrame {
     pub sequence: u64,
-    pub jpeg: Arc<Bytes>,
-    /// Pre-built continuation boundary header `"\r\n--miro-ego-preview\r\nContent-Type: image/jpeg\r\nContent-Length: <len>\r\n\r\n"`.
-    /// First part slices `[2..]`; subsequent parts emit the full buffer to terminate the prior frame
-    /// without a separate 2-byte `\r\n` chunk.
-    part_header: Bytes,
+    pub jpeg: Bytes,
+    /// Optional pre-built continuation boundary header
+    /// `"\r\n--miro-ego-preview\r\nContent-Type: image/jpeg\r\nContent-Length: <len>\r\n\r\n"`.
+    /// Populated eagerly only when `active_viewers > 0` (`API-10`) and formatted lazily otherwise.
+    part_header: Option<Bytes>,
 }
 
 impl PreviewFrame {
     fn first_part_header(&self) -> Bytes {
-        self.part_header.slice(2..)
+        match &self.part_header {
+            Some(header) => header.slice(2..),
+            None => encode_mjpeg_part_header(self.jpeg.len()),
+        }
     }
 
     fn continuation_part_header(&self) -> Bytes {
-        self.part_header.clone()
+        match &self.part_header {
+            Some(header) => header.clone(),
+            None => encode_mjpeg_continuation_header(self.jpeg.len()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_preformatted_header(&self) -> bool {
+        self.part_header.is_some()
     }
 }
 
@@ -121,24 +133,31 @@ impl MjpegPreviewHub {
         self.now_ms().saturating_sub(last) < hold_ms
     }
 
-    /// Publish a new JPEG frame (shared across all subscribers via `Arc<Bytes>`).
+    /// Publish a new JPEG frame (shared zero-copy across subscribers via bare `Bytes`, skipping
+    /// multipart header allocation when no MJPEG stream viewers are connected, `API-10`).
     pub fn publish(&self, jpeg: Bytes) -> ApiResult<u64> {
         if jpeg.is_empty() {
             return Err(ApiError::bad_request("preview JPEG must be non-empty"));
         }
-        let part_header = encode_mjpeg_continuation_header(jpeg.len());
+        let part_header = if self.active_viewers.load(Ordering::Acquire) > 0 {
+            Some(encode_mjpeg_continuation_header(jpeg.len()))
+        } else {
+            None
+        };
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let frame = PreviewFrame {
             sequence: seq,
-            jpeg: Arc::new(jpeg),
+            jpeg,
             part_header,
         };
         self.tx.send_replace(Some(frame));
         Ok(seq)
     }
 
+    /// Clear the latest frame and notify connected MJPEG streams so viewers terminate promptly
+    /// on camera disconnect (`API-08`). No-op if already cleared.
     pub fn clear(&self) {
-        self.tx.send_replace(None);
+        self.tx.send_if_modified(|slot| slot.take().is_some());
     }
 
     pub fn latest(&self) -> Option<PreviewFrame> {
@@ -200,12 +219,13 @@ enum MjpegStreamStep {
     AwaitNext,
 }
 
-struct MjpegStreamState {
-    _permit: OwnedSemaphorePermit,
+struct MjpegStreamState<P> {
+    _permit: P,
     _viewer_guard: MjpegViewerGuard,
     rx: watch::Receiver<Option<PreviewFrame>>,
     shutdown_rx: watch::Receiver<bool>,
     min_period: Duration,
+    frame_inactivity_timeout: Duration,
     next_allowed: tokio::time::Instant,
     last_seq: u64,
     step: MjpegStreamStep,
@@ -216,7 +236,8 @@ struct MjpegStreamState {
 /// chunks per frame with `\r\n` folded onto each subsequent part header).
 ///
 /// Holds the preview concurrency `permit` and viewer count guard until the viewer disconnects,
-/// `shutdown_rx` triggers, or the stream ends.
+/// `shutdown_rx` triggers, `hub.clear()` fires on camera disconnect, or frame inactivity exceeds
+/// the timeout (`API-08`).
 pub fn mjpeg_stream_body(
     hub: Arc<MjpegPreviewHub>,
     requested_fps: Option<u32>,
@@ -224,10 +245,31 @@ pub fn mjpeg_stream_body(
     permit: OwnedSemaphorePermit,
     shutdown_rx: watch::Receiver<bool>,
 ) -> axum::body::Body {
+    mjpeg_stream_body_with_timeout(
+        hub,
+        requested_fps,
+        initial_frame,
+        permit,
+        shutdown_rx,
+        DEFAULT_PREVIEW_FRAME_INACTIVITY_TIMEOUT,
+    )
+}
+
+/// Build an async zero-copy MJPEG stream with explicit frame-inactivity timeout and generic permit
+/// (`API-01`, `API-08`).
+pub fn mjpeg_stream_body_with_timeout<P: Send + 'static>(
+    hub: Arc<MjpegPreviewHub>,
+    requested_fps: Option<u32>,
+    initial_frame: PreviewFrame,
+    permit: P,
+    shutdown_rx: watch::Receiver<bool>,
+    frame_inactivity_timeout: Duration,
+) -> axum::body::Body {
     let effective_fps = requested_fps
         .map(|f| f.clamp(1, hub.max_fps()))
         .unwrap_or_else(|| hub.max_fps());
     let min_period = Duration::from_secs_f64(1.0 / f64::from(effective_fps));
+    let frame_inactivity_timeout = frame_inactivity_timeout.max(Duration::from_millis(20));
     let rx = hub.subscribe();
     let viewer_guard = MjpegViewerGuard::new(Arc::clone(&hub));
     let initial_state = MjpegStreamState {
@@ -236,11 +278,12 @@ pub fn mjpeg_stream_body(
         rx,
         shutdown_rx,
         min_period,
+        frame_inactivity_timeout,
         next_allowed: tokio::time::Instant::now() + min_period,
         last_seq: initial_frame.sequence,
         step: MjpegStreamStep::EmitHeader {
             header: initial_frame.first_part_header(),
-            jpeg: (*initial_frame.jpeg).clone(),
+            jpeg: initial_frame.jpeg,
         },
     };
 
@@ -259,18 +302,20 @@ pub fn mjpeg_stream_body(
             MjpegStreamStep::AwaitNext => {}
         }
 
+        let inactivity_deadline = tokio::time::Instant::now() + state.frame_inactivity_timeout;
         loop {
-            let maybe_newer = state
-                .rx
-                .borrow_and_update()
-                .clone()
-                .filter(|f| f.sequence != state.last_seq);
-            let frame = if let Some(f) = maybe_newer {
-                f
+            let current = state.rx.borrow_and_update().clone();
+            let Some(current_frame) = current else {
+                // Hub was cleared (camera disconnected) -> close stream immediately (`API-08`).
+                return None;
+            };
+            let frame = if current_frame.sequence != state.last_seq {
+                current_frame
             } else {
                 tokio::select! {
                     biased;
                     _ = crate::sse::wait_for_shutdown(&mut state.shutdown_rx) => return None,
+                    _ = tokio::time::sleep_until(inactivity_deadline) => return None,
                     changed = state.rx.changed() => {
                         if changed.is_err() {
                             return None;
@@ -286,7 +331,8 @@ pub fn mjpeg_stream_body(
                     }
                 }
                 let Some(f) = state.rx.borrow_and_update().clone() else {
-                    continue;
+                    // Hub was cleared while waiting -> close stream immediately (`API-08`).
+                    return None;
                 };
                 if f.sequence == state.last_seq {
                     continue;
@@ -302,7 +348,8 @@ pub fn mjpeg_stream_body(
                     _ = tokio::time::sleep_until(state.next_allowed) => {}
                 }
                 let Some(freshed) = state.rx.borrow_and_update().clone() else {
-                    continue;
+                    // Hub was cleared during pacing sleep -> close stream immediately (`API-08`).
+                    return None;
                 };
                 if freshed.sequence == state.last_seq {
                     continue;
@@ -314,7 +361,7 @@ pub fn mjpeg_stream_body(
                     tokio::time::Instant::now(),
                 );
                 let header = freshed.continuation_part_header();
-                let jpeg = (*freshed.jpeg).clone();
+                let jpeg = freshed.jpeg;
                 state.step = MjpegStreamStep::EmitJpeg(jpeg);
                 return Some((Ok::<Bytes, std::io::Error>(header), state));
             }
@@ -326,7 +373,7 @@ pub fn mjpeg_stream_body(
                 tokio::time::Instant::now(),
             );
             let header = frame.continuation_part_header();
-            let jpeg = (*frame.jpeg).clone();
+            let jpeg = frame.jpeg;
             state.step = MjpegStreamStep::EmitJpeg(jpeg);
             return Some((Ok::<Bytes, std::io::Error>(header), state));
         }
@@ -341,14 +388,14 @@ const PREVIEW_SEND_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// One H.264 media fragment carried over the preview broadcast channel.
 #[derive(Debug, Clone)]
 pub struct H264Fragment {
-    pub bytes: Arc<Bytes>,
+    pub bytes: Bytes,
     pub is_keyframe: bool,
 }
 
 #[derive(Default)]
 struct H264HubState {
-    init_segment: Option<Arc<Bytes>>,
-    gop_fragments: Vec<Arc<Bytes>>,
+    init_segment: Option<Bytes>,
+    gop_fragments: Vec<Bytes>,
 }
 
 /// Low-bandwidth H.264 fragmented MP4 (`video/mp4`) or Annex-B (`video/h264`) preview hub.
@@ -415,7 +462,7 @@ impl H264PreviewHub {
             let next = if segment.is_empty() {
                 None
             } else {
-                Some(Arc::new(segment))
+                Some(segment)
             };
             let changed = match (&state.init_segment, &next) {
                 (None, None) => false,
@@ -429,7 +476,7 @@ impl H264PreviewHub {
         }
     }
 
-    pub async fn init_segment(&self) -> Option<Arc<Bytes>> {
+    pub async fn init_segment(&self) -> Option<Bytes> {
         self.state.lock().ok().and_then(|g| g.init_segment.clone())
     }
 
@@ -461,22 +508,21 @@ impl H264PreviewHub {
         if fragment.is_empty() {
             return 0;
         }
-        let arc = Arc::new(fragment);
         let item = H264Fragment {
-            bytes: Arc::clone(&arc),
+            bytes: fragment.clone(),
             is_keyframe,
         };
         if let Ok(mut state) = self.state.lock() {
             if is_keyframe {
                 state.gop_fragments.clear();
-                state.gop_fragments.push(arc);
+                state.gop_fragments.push(fragment);
             } else if !state.gop_fragments.is_empty() {
                 if state.gop_fragments.len() >= MAX_H264_GOP_FRAGMENTS {
                     // GOP exceeded cap; clear cached fragments and wait for the next IDR
                     // rather than serving a truncated prefix.
                     state.gop_fragments.clear();
                 } else {
-                    state.gop_fragments.push(arc);
+                    state.gop_fragments.push(fragment);
                 }
             }
             return self.tx.send(item).unwrap_or(0);
@@ -492,11 +538,7 @@ impl H264PreviewHub {
     /// latest IDR keyframe) and subscribe to subsequent live fragments without race windows.
     pub fn subscribe_with_gop(
         &self,
-    ) -> (
-        Option<Arc<Bytes>>,
-        Vec<Arc<Bytes>>,
-        broadcast::Receiver<H264Fragment>,
-    ) {
+    ) -> (Option<Bytes>, Vec<Bytes>, broadcast::Receiver<H264Fragment>) {
         if let Ok(state) = self.state.lock() {
             let rx = self.tx.subscribe();
             return (state.init_segment.clone(), state.gop_fragments.clone(), rx);
@@ -657,7 +699,7 @@ fn is_annex_b_idr_or_sps(buf: &[u8]) -> bool {
 
 /// Build an async streaming `axum::body::Body` for `GET /api/v1/preview/h264`.
 pub fn h264_stream_body(
-    init_segment: Option<Arc<Bytes>>,
+    init_segment: Option<Bytes>,
     rx: broadcast::Receiver<H264Fragment>,
     permit: OwnedSemaphorePermit,
     shutdown_rx: watch::Receiver<bool>,
@@ -668,17 +710,41 @@ pub fn h264_stream_body(
 /// Build an async streaming `axum::body::Body` for `GET /api/v1/preview/h264`, replaying
 /// `gop_fragments` (from the latest IDR keyframe) immediately after `init_segment` before live frames.
 pub fn h264_stream_body_with_gop(
-    init_segment: Option<Arc<Bytes>>,
-    gop_fragments: Vec<Arc<Bytes>>,
-    mut rx: broadcast::Receiver<H264Fragment>,
+    init_segment: Option<Bytes>,
+    gop_fragments: Vec<Bytes>,
+    rx: broadcast::Receiver<H264Fragment>,
     permit: OwnedSemaphorePermit,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> axum::body::Body {
+    h264_stream_body_with_options(
+        init_segment,
+        gop_fragments,
+        rx,
+        permit,
+        shutdown_rx,
+        DEFAULT_PREVIEW_FRAME_INACTIVITY_TIMEOUT,
+        None,
+    )
+}
+
+/// Build an async streaming `axum::body::Body` for `GET /api/v1/preview/h264` with explicit
+/// frame-inactivity timeout, generic permit, and shutdown task guard (`API-01`, `API-03`, `API-08`).
+#[allow(clippy::too_many_arguments)]
+pub fn h264_stream_body_with_options<P: Send + 'static>(
+    init_segment: Option<Bytes>,
+    gop_fragments: Vec<Bytes>,
+    mut rx: broadcast::Receiver<H264Fragment>,
+    permit: P,
+    mut shutdown_rx: watch::Receiver<bool>,
+    frame_inactivity_timeout: Duration,
+    task_guard: Option<TaskGuard>,
+) -> axum::body::Body {
+    let frame_inactivity_timeout = frame_inactivity_timeout.max(Duration::from_millis(20));
     let (tx, out_rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     tokio::spawn(async move {
+        let _task_guard = task_guard;
         let _permit = permit;
-        if let Some(init) = init_segment {
-            let chunk = (*init).clone();
+        if let Some(chunk) = init_segment {
             tokio::select! {
                 biased;
                 _ = crate::sse::wait_for_shutdown(&mut shutdown_rx) => return,
@@ -690,8 +756,7 @@ pub fn h264_stream_body_with_gop(
             }
         }
         let mut awaiting_keyframe = gop_fragments.is_empty();
-        for gop_frag in gop_fragments {
-            let chunk = (*gop_frag).clone();
+        for chunk in gop_fragments {
             tokio::select! {
                 biased;
                 _ = crate::sse::wait_for_shutdown(&mut shutdown_rx) => return,
@@ -702,11 +767,13 @@ pub fn h264_stream_body_with_gop(
                 }
             }
         }
+        let mut inactivity_deadline = tokio::time::Instant::now() + frame_inactivity_timeout;
         loop {
             tokio::select! {
                 biased;
                 _ = crate::sse::wait_for_shutdown(&mut shutdown_rx) => return,
                 _ = tx.closed() => return,
+                _ = tokio::time::sleep_until(inactivity_deadline) => return,
                 msg = rx.recv() => {
                     match msg {
                         Ok(fragment) => {
@@ -716,7 +783,7 @@ pub fn h264_stream_body_with_gop(
                                 }
                                 awaiting_keyframe = false;
                             }
-                            let chunk = (*fragment.bytes).clone();
+                            let chunk = fragment.bytes;
                             tokio::select! {
                                 biased;
                                 _ = crate::sse::wait_for_shutdown(&mut shutdown_rx) => return,
@@ -726,6 +793,7 @@ pub fn h264_stream_body_with_gop(
                                     }
                                 }
                             }
+                            inactivity_deadline = tokio::time::Instant::now() + frame_inactivity_timeout;
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             // Slow viewer dropped intermediate fragments; skip non-keyframes until next IDR.
@@ -765,19 +833,13 @@ mod tests {
         hub.publish_fragment(Bytes::from_static(b"P-1"));
 
         let (init1, gop1, _rx1) = hub.subscribe_with_gop();
-        assert_eq!(
-            init1.as_deref().map(Bytes::as_ref),
-            Some(b"INIT-A".as_slice())
-        );
+        assert_eq!(init1.as_deref(), Some(b"INIT-A".as_slice()));
         assert_eq!(gop1.len(), 2);
 
         // Changing init_segment atomically clears stale GOP fragments.
         hub.set_init_segment_blocking(Bytes::from_static(b"INIT-B"));
         let (init2, gop2, _rx2) = hub.subscribe_with_gop();
-        assert_eq!(
-            init2.as_deref().map(Bytes::as_ref),
-            Some(b"INIT-B".as_slice())
-        );
+        assert_eq!(init2.as_deref(), Some(b"INIT-B".as_slice()));
         assert!(gop2.is_empty(), "changing init_segment must clear GOP");
 
         // Exceeding MAX_H264_GOP_FRAGMENTS clears cached GOP instead of keeping truncated prefix.
@@ -1023,8 +1085,8 @@ mod tests {
             2,
             "non-IDR fMP4 fragment with 00 00 01 05 bytes must append to GOP instead of clearing it"
         );
-        assert_eq!(*gop[0], idr_frag);
-        assert_eq!(*gop[1], p_frag);
+        assert_eq!(gop[0], idr_frag);
+        assert_eq!(gop[1], p_frag);
 
         // 3. Keyframe via `tfhd` default-sample-flags when `trun` carries no sample flags.
         let tfhd_idr = make_fmp4_fragment(Some(0x0200_0000), None, b"tfhd-idr");
@@ -1034,7 +1096,7 @@ mod tests {
         hub.publish_fragment(tfhd_idr.clone());
         let (_init2, gop2, _rx2) = hub.subscribe_with_gop();
         assert_eq!(gop2.len(), 1);
-        assert_eq!(*gop2[0], tfhd_idr);
+        assert_eq!(gop2[0], tfhd_idr);
 
         // 4. Non-fMP4 (`video/h264` Annex-B) hubs continue detecting Annex-B IDR/SPS start codes.
         let annexb_hub = H264PreviewHub::new_annex_b(16);
@@ -1043,5 +1105,126 @@ mod tests {
         annexb_hub.publish_fragment(Bytes::from_static(b"\x00\x00\x00\x01\x41slice"));
         let (_a_init, a_gop, _a_rx) = annexb_hub.subscribe_with_gop();
         assert_eq!(a_gop.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn api08_mjpeg_stream_closes_on_clear_and_inactivity_timeout_and_h264_times_out() {
+        use futures_util::StreamExt;
+
+        // 1. MJPEG stream terminates promptly when `hub.clear()` publishes `None` (camera disconnect).
+        let hub = Arc::new(MjpegPreviewHub::new(30));
+        hub.publish(Bytes::from_static(b"\xff\xd8\xaa\xff\xd9"))
+            .unwrap();
+        let initial = hub.latest().unwrap();
+        let sem = Arc::new(Semaphore::new(1));
+        let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+        let (_sd_tx, sd_rx) = watch::channel(false);
+        let body = mjpeg_stream_body_with_timeout(
+            Arc::clone(&hub),
+            Some(30),
+            initial,
+            permit,
+            sd_rx.clone(),
+            Duration::from_secs(10),
+        );
+        assert_eq!(hub.active_stream_viewers(), 1);
+        let mut stream = body.into_data_stream();
+        // Drain initial header + jpeg.
+        let _ = stream.next().await.unwrap().unwrap();
+        let _ = stream.next().await.unwrap().unwrap();
+
+        hub.clear();
+        let tail = tokio::time::timeout(Duration::from_millis(500), stream.next())
+            .await
+            .expect("MJPEG stream must close immediately on hub.clear()");
+        assert!(tail.is_none());
+        drop(stream);
+        assert_eq!(hub.active_stream_viewers(), 0);
+        assert_eq!(sem.available_permits(), 1);
+
+        // 2. MJPEG stream closes on frame-inactivity timeout even without `hub.clear()`.
+        hub.publish(Bytes::from_static(b"\xff\xd8\xbb\xff\xd9"))
+            .unwrap();
+        let initial2 = hub.latest().unwrap();
+        let permit2 = Arc::clone(&sem).acquire_owned().await.unwrap();
+        let body2 = mjpeg_stream_body_with_timeout(
+            Arc::clone(&hub),
+            Some(30),
+            initial2,
+            permit2,
+            sd_rx.clone(),
+            Duration::from_millis(70),
+        );
+        let mut stream2 = body2.into_data_stream();
+        let _ = stream2.next().await.unwrap().unwrap();
+        let _ = stream2.next().await.unwrap().unwrap();
+        let tail2 = tokio::time::timeout(Duration::from_millis(500), stream2.next())
+            .await
+            .expect("MJPEG stream must close on frame-inactivity timeout");
+        assert!(tail2.is_none());
+        drop(stream2);
+        assert_eq!(hub.active_stream_viewers(), 0);
+        assert_eq!(sem.available_permits(), 1);
+
+        // 3. H.264 stream closes on frame-inactivity timeout and releases permit + TaskGuard.
+        let h264_hub = H264PreviewHub::new_annex_b(8);
+        h264_hub.set_init_segment_blocking(Bytes::from_static(b"\x00\x00\x00\x01\x67sps"));
+        h264_hub.publish_fragment(Bytes::from_static(b"\x00\x00\x00\x01\x65idr"));
+        let (init_seg, gop, rx) = h264_hub.subscribe_with_gop();
+        let tracker = crate::middleware::TaskTracker::new();
+        let h264_permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+        let h264_body = h264_stream_body_with_options(
+            init_seg,
+            gop,
+            rx,
+            h264_permit,
+            sd_rx,
+            Duration::from_millis(70),
+            Some(tracker.track()),
+        );
+        let mut h264_stream = h264_body.into_data_stream();
+        let _ = h264_stream.next().await.unwrap().unwrap(); // init
+        let _ = h264_stream.next().await.unwrap().unwrap(); // keyframe
+        let h264_tail = tokio::time::timeout(Duration::from_millis(500), h264_stream.next())
+            .await
+            .expect("H.264 stream must close on frame-inactivity timeout");
+        assert!(h264_tail.is_none());
+        assert!(tracker.drain(Duration::from_secs(1)).await);
+        assert_eq!(sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn api10_mjpeg_hub_defers_header_when_no_viewers_and_preserves_bare_bytes() {
+        let hub = Arc::new(MjpegPreviewHub::new(30));
+        let raw_idle = Bytes::from_static(b"\xff\xd8\x11\x22\xff\xd9");
+        hub.publish(raw_idle.clone()).unwrap();
+        let frame_idle = hub.latest().unwrap();
+        assert!(
+            !frame_idle.has_preformatted_header(),
+            "publish with active_viewers == 0 must skip eager multipart header allocation"
+        );
+        assert_eq!(
+            frame_idle.jpeg.as_ptr(),
+            raw_idle.as_ptr(),
+            "PreviewFrame.jpeg must store bare Bytes zero-copy"
+        );
+        // Lazy header formatting still produces exact Content-Length header when needed.
+        let lazy_hdr = frame_idle.first_part_header();
+        assert!(
+            std::str::from_utf8(&lazy_hdr)
+                .unwrap()
+                .contains(&format!("Content-Length: {}", raw_idle.len()))
+        );
+
+        // Once a viewer is connected, publish pre-formats the multipart header once for fan-out.
+        let _guard = MjpegViewerGuard::new(Arc::clone(&hub));
+        let raw_live = Bytes::from_static(b"\xff\xd8\x33\x44\x55\xff\xd9");
+        hub.publish(raw_live.clone()).unwrap();
+        let frame_live = hub.latest().unwrap();
+        assert!(
+            frame_live.has_preformatted_header(),
+            "publish with active_viewers > 0 must pre-format shared multipart header"
+        );
+        assert_eq!(frame_live.jpeg.as_ptr(), raw_live.as_ptr());
     }
 }

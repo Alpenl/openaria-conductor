@@ -3,7 +3,10 @@
 
 use crate::backend::GatewayBackend;
 use crate::error::{ApiError, ApiResult};
-use crate::middleware::{DEFAULT_REQUEST_BODY_TIMEOUT, GatewayRuntimeConfig, GatewayState};
+use crate::middleware::{
+    DEFAULT_REQUEST_BODY_TIMEOUT, GatewayRuntimeConfig, GatewayState, PeerIp,
+    bucket_external_peer_ip, canonicalize_peer_ip,
+};
 use crate::router::build_router;
 use crate::security::{SecurityPolicy, SecurityProfile, normalize_allowed_hosts};
 use axum::Router;
@@ -18,7 +21,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io::BufReader;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -26,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
@@ -37,6 +40,17 @@ pub const DEFAULT_LOOPBACK_CONNECTIONS: usize = 16;
 pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 16;
 /// Strict HTTP/1.1 read buffer ceiling (16 KiB) preventing per-socket ~408 KiB header buffer DoS.
 pub const MAX_HTTP1_BUF_SIZE: usize = 16 * 1024;
+/// Minimum bytes that must be written within `write_stall_timeout` once socket backpressure
+/// engages, preventing 1-byte slow-drip attacks from pinning downloads/leases indefinitely (`API-01`).
+pub const DEFAULT_MIN_WRITE_STALL_PROGRESS_BYTES: usize = 64 * 1024;
+/// Bounded default TCP `SO_SNDBUF` (256 KiB) keeping kernel socket send memory bounded while
+/// preserving full LAN download throughput (`API-01`).
+#[cfg(unix)]
+pub const DEFAULT_TCP_SO_SNDBUF: libc::c_int = 256 * 1024;
+/// Tighter TCP `SO_SNDBUF` (16 KiB) applied to long-lived SSE sockets so non-reading peers that
+/// still ACK TCP packets hit userspace write backpressure promptly (`API-01`).
+#[cfg(unix)]
+pub const SSE_TCP_SO_SNDBUF: libc::c_int = 16 * 1024;
 
 /// TLS 1.2+ server configuration using `rustls` with the pure-Rust/C `ring` crypto provider.
 #[derive(Clone)]
@@ -109,6 +123,7 @@ pub struct GatewayServerConfig {
     pub request_body_timeout: Duration,
     pub keep_alive_idle_timeout: Duration,
     pub write_stall_timeout: Duration,
+    pub min_write_stall_progress_bytes: usize,
     pub max_connections: usize,
     pub max_loopback_connections: usize,
     pub max_connections_per_ip: usize,
@@ -128,6 +143,7 @@ impl GatewayServerConfig {
             request_body_timeout: DEFAULT_REQUEST_BODY_TIMEOUT,
             keep_alive_idle_timeout: Duration::from_secs(15),
             write_stall_timeout: Duration::from_secs(30),
+            min_write_stall_progress_bytes: DEFAULT_MIN_WRITE_STALL_PROGRESS_BYTES,
             max_connections: 64,
             max_loopback_connections: DEFAULT_LOOPBACK_CONNECTIONS,
             max_connections_per_ip: DEFAULT_MAX_CONNECTIONS_PER_IP,
@@ -155,6 +171,7 @@ pub struct GatewayServer {
     request_header_timeout: Duration,
     keep_alive_idle_timeout: Duration,
     write_stall_timeout: Duration,
+    min_write_stall_progress_bytes: usize,
     max_connections: usize,
     max_loopback_connections: usize,
     max_connections_per_ip: usize,
@@ -217,6 +234,7 @@ impl GatewayServer {
                 .keep_alive_idle_timeout
                 .max(Duration::from_millis(50)),
             write_stall_timeout: config.write_stall_timeout.max(Duration::from_millis(20)),
+            min_write_stall_progress_bytes: config.min_write_stall_progress_bytes.max(1),
             max_connections,
             max_loopback_connections,
             max_connections_per_ip,
@@ -282,16 +300,19 @@ impl GatewayServer {
                     let header_timeout = self.request_header_timeout;
                     let idle_timeout = self.keep_alive_idle_timeout;
                     let write_stall_timeout = self.write_stall_timeout;
+                    let min_write_stall_progress_bytes = self.min_write_stall_progress_bytes;
                     let drain_timeout = self.shutdown_drain_timeout;
                     let mut conn_shutdown_rx = shutdown_rx.clone();
+                    let peer_ip = PeerIp(canonicalize_peer_ip(peer_addr.ip()));
 
                     join_set.spawn(async move {
                         let _permit = permit;
+                        let (managed_stream, socket_control) = ManagedTcpStream::new(stream);
                         if let Some(acceptor) = tls_acceptor {
                             let handshake = tokio::select! {
                                 biased;
                                 _ = wait_for_shutdown(&mut conn_shutdown_rx) => return,
-                                res = tokio::time::timeout(tls_timeout, acceptor.accept(stream)) => res,
+                                res = tokio::time::timeout(tls_timeout, acceptor.accept(managed_stream)) => res,
                             };
                             let Ok(Ok(tls_stream)) = handshake else {
                                 return;
@@ -299,20 +320,26 @@ impl GatewayServer {
                             serve_http1_stream(
                                 tls_stream,
                                 router,
+                                peer_ip,
+                                socket_control,
                                 header_timeout,
                                 idle_timeout,
                                 write_stall_timeout,
+                                min_write_stall_progress_bytes,
                                 drain_timeout,
                                 &mut conn_shutdown_rx,
                             )
                             .await;
                         } else {
                             serve_http1_stream(
-                                stream,
+                                managed_stream,
                                 router,
+                                peer_ip,
+                                socket_control,
                                 header_timeout,
                                 idle_timeout,
                                 write_stall_timeout,
+                                min_write_stall_progress_bytes,
                                 drain_timeout,
                                 &mut conn_shutdown_rx,
                             )
@@ -335,28 +362,13 @@ impl GatewayServer {
             join_set.abort_all();
             while join_set.join_next().await.is_some() {}
         }
+        // Drain detached gateway tasks (in-flight idempotent mutations, deletes, pinned permits,
+        // and file-streaming blocking readers) before returning to daemon teardown (`API-03`).
+        let _ = self
+            .state
+            .drain_background_tasks(self.shutdown_drain_timeout.max(Duration::from_secs(5)))
+            .await;
         Ok(())
-    }
-}
-
-fn canonicalize_peer_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
-}
-
-/// Bucket non-loopback IPv6 peers by `/64` prefix so a single SLAAC LAN host cannot bypass
-/// `max_per_ip` by rotating interface identifiers across the same `/64` subnet (`R2-API-11`).
-fn bucket_external_peer_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            IpAddr::V6(Ipv6Addr::new(
-                segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0,
-            ))
-        }
     }
 }
 
@@ -469,6 +481,14 @@ fn configure_tcp_keepalive(stream: &tokio::net::TcpStream) {
             std::ptr::from_ref(&keepcnt).cast(),
             std::mem::size_of_val(&keepcnt) as libc::socklen_t,
         );
+        let sndbuf: libc::c_int = DEFAULT_TCP_SO_SNDBUF;
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            std::ptr::from_ref(&sndbuf).cast(),
+            std::mem::size_of_val(&sndbuf) as libc::socklen_t,
+        );
     }
     #[cfg(target_os = "linux")]
     {
@@ -492,6 +512,112 @@ fn configure_tcp_keepalive(stream: &tokio::net::TcpStream) {
 
 #[cfg(not(unix))]
 fn configure_tcp_keepalive(_stream: &tokio::net::TcpStream) {}
+
+/// Safe handle allowing an HTTP handler (specifically SSE endpoints) to tighten `SO_SNDBUF` on the
+/// active TCP socket without risking use-after-close fd reuse (`API-01`).
+pub(crate) struct ConnectionSocketControl {
+    #[cfg(unix)]
+    fd: Mutex<Option<std::os::fd::RawFd>>,
+}
+
+impl ConnectionSocketControl {
+    pub(crate) fn shrink_sndbuf_for_sse(&self) {
+        #[cfg(unix)]
+        {
+            if let Ok(guard) = self.fd.lock()
+                && let Some(fd) = *guard
+            {
+                let sndbuf: libc::c_int = SSE_TCP_SO_SNDBUF;
+                // SAFETY: `ManagedTcpStream::drop` clears `self.fd` under this mutex before
+                // dropping its `TcpStream`, guaranteeing `fd` is open and owned by this socket.
+                unsafe {
+                    let _ = libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_SNDBUF,
+                        std::ptr::from_ref(&sndbuf).cast(),
+                        std::mem::size_of_val(&sndbuf) as libc::socklen_t,
+                    );
+                }
+            }
+        }
+    }
+}
+
+struct ManagedTcpStream {
+    stream: TcpStream,
+    control: Arc<ConnectionSocketControl>,
+}
+
+impl ManagedTcpStream {
+    fn new(stream: TcpStream) -> (Self, Arc<ConnectionSocketControl>) {
+        #[cfg(unix)]
+        let control = {
+            use std::os::fd::AsRawFd;
+            Arc::new(ConnectionSocketControl {
+                fd: Mutex::new(Some(stream.as_raw_fd())),
+            })
+        };
+        #[cfg(not(unix))]
+        let control = Arc::new(ConnectionSocketControl {});
+        (
+            Self {
+                stream,
+                control: Arc::clone(&control),
+            },
+            control,
+        )
+    }
+}
+
+impl Drop for ManagedTcpStream {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Ok(mut guard) = self.control.fd.lock() {
+            *guard = None;
+        }
+    }
+}
+
+impl AsyncRead for ManagedTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ManagedTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
 
 struct ConnectionIdleTracker {
     active_count: AtomicUsize,
@@ -563,6 +689,8 @@ impl HttpBody for GuardedResponseBody {
 struct TrackedRouterService {
     router: Router,
     tracker: Arc<ConnectionIdleTracker>,
+    peer_ip: PeerIp,
+    socket_control: Arc<ConnectionSocketControl>,
 }
 
 impl HyperService<hyper::Request<Incoming>> for TrackedRouterService {
@@ -571,8 +699,11 @@ impl HyperService<hyper::Request<Incoming>> for TrackedRouterService {
     type Future =
         Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
 
-    fn call(&self, req: hyper::Request<Incoming>) -> Self::Future {
+    fn call(&self, mut req: hyper::Request<Incoming>) -> Self::Future {
         let guard = ActiveRequestGuard::acquire(Arc::clone(&self.tracker));
+        req.extensions_mut().insert(self.peer_ip);
+        req.extensions_mut()
+            .insert(Arc::clone(&self.socket_control));
         let router = self.router.clone();
         Box::pin(async move {
             let Ok(resp) = router.oneshot(req).await;
@@ -588,28 +719,104 @@ struct IdleTimeoutIo<IO> {
     io: IO,
     idle_timeout: Duration,
     write_stall_timeout: Duration,
+    min_write_stall_progress_bytes: usize,
     tracker: Arc<ConnectionIdleTracker>,
     observed_epoch: u64,
     sleep: Pin<Box<tokio::time::Sleep>>,
     write_stall_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    write_stall_bytes: usize,
 }
 
 impl<IO> IdleTimeoutIo<IO> {
+    #[cfg(test)]
     fn new(
         io: IO,
         idle_timeout: Duration,
         write_stall_timeout: Duration,
         tracker: Arc<ConnectionIdleTracker>,
     ) -> Self {
+        Self::with_min_progress(
+            io,
+            idle_timeout,
+            write_stall_timeout,
+            DEFAULT_MIN_WRITE_STALL_PROGRESS_BYTES,
+            tracker,
+        )
+    }
+
+    fn with_min_progress(
+        io: IO,
+        idle_timeout: Duration,
+        write_stall_timeout: Duration,
+        min_write_stall_progress_bytes: usize,
+        tracker: Arc<ConnectionIdleTracker>,
+    ) -> Self {
         Self {
             io,
             idle_timeout,
             write_stall_timeout,
+            min_write_stall_progress_bytes: min_write_stall_progress_bytes.max(1),
             tracker,
             observed_epoch: 0,
             sleep: Box::pin(tokio::time::sleep(idle_timeout)),
             write_stall_sleep: None,
+            write_stall_bytes: 0,
         }
+    }
+
+    fn reset_write_stall(&mut self) {
+        self.write_stall_sleep = None;
+        self.write_stall_bytes = 0;
+    }
+
+    fn record_write_progress(
+        &mut self,
+        cx: &mut Context<'_>,
+        written: usize,
+        attempted: usize,
+    ) -> std::io::Result<usize> {
+        let active = self.tracker.active_count.load(Ordering::Acquire);
+        if active == 0 {
+            self.reset_write_stall();
+            if written > 0 {
+                let ep = self.tracker.idle_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                self.observed_epoch = ep;
+                self.sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + self.idle_timeout);
+            }
+            return Ok(written);
+        }
+
+        if written > 0 {
+            let _ = self.tracker.idle_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+
+        // Only engage or retain the rolling write-stall throughput floor when the socket has
+        // experienced backpressure (`write_stall_sleep.is_some()` or a partial write `n < attempted`).
+        // Healthy idle SSE heartbeats complete immediately (`n == attempted`) with `write_stall_sleep == None`.
+        let partial = attempted > 0 && written < attempted;
+        if self.write_stall_sleep.is_none() && !partial {
+            return Ok(written);
+        }
+
+        let stall_timeout = self.write_stall_timeout;
+        let stall_sleep = self
+            .write_stall_sleep
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(stall_timeout)));
+        self.write_stall_bytes = self.write_stall_bytes.saturating_add(written);
+        if self.write_stall_bytes >= self.min_write_stall_progress_bytes {
+            self.reset_write_stall();
+            return Ok(written);
+        }
+        if stall_sleep.as_mut().poll(cx).is_ready() {
+            self.reset_write_stall();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP response write throughput below minimum sustained floor",
+            ));
+        }
+        Ok(written)
     }
 }
 
@@ -624,6 +831,9 @@ impl<IO: AsyncRead + Unpin> AsyncRead for IdleTimeoutIo<IO> {
         match Pin::new(&mut this.io).poll_read(cx, buf) {
             Poll::Ready(res) => {
                 if res.is_ok() && buf.filled().len() > before {
+                    if this.tracker.active_count.load(Ordering::Acquire) == 0 {
+                        this.reset_write_stall();
+                    }
                     let ep = this.tracker.idle_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                     this.observed_epoch = ep;
                     this.sleep
@@ -639,6 +849,7 @@ impl<IO: AsyncRead + Unpin> AsyncRead for IdleTimeoutIo<IO> {
                         return Poll::Pending;
                     }
                 }
+                this.reset_write_stall();
                 let cur_epoch = this.tracker.idle_epoch.load(Ordering::Acquire);
                 if cur_epoch != this.observed_epoch {
                     this.observed_epoch = cur_epoch;
@@ -669,7 +880,7 @@ impl<IO> IdleTimeoutIo<IO> {
             .write_stall_sleep
             .get_or_insert_with(|| Box::pin(tokio::time::sleep(stall_timeout)));
         if stall_sleep.as_mut().poll(cx).is_ready() {
-            self.write_stall_sleep = None;
+            self.reset_write_stall();
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 timeout_msg,
@@ -687,24 +898,9 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutIo<IO> {
     ) -> Poll<std::io::Result<usize>> {
         let this = &mut *self;
         match Pin::new(&mut this.io).poll_write(cx, buf) {
-            Poll::Ready(Ok(n)) => {
-                if n > 0 {
-                    this.write_stall_sleep = None;
-                    let ep = this.tracker.idle_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-                    // Avoid resetting Tokio's timer wheel on every TLS record while a response
-                    // body (`active_count > 0`, e.g. MJPEG / range download) is actively streaming;
-                    // `poll_read` will refresh `sleep` from `idle_epoch` once keep-alive idles.
-                    if this.tracker.active_count.load(Ordering::Relaxed) == 0 {
-                        this.observed_epoch = ep;
-                        this.sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + this.idle_timeout);
-                    }
-                }
-                Poll::Ready(Ok(n))
-            }
+            Poll::Ready(Ok(n)) => Poll::Ready(this.record_write_progress(cx, n, buf.len())),
             Poll::Ready(Err(err)) => {
-                this.write_stall_sleep = None;
+                this.reset_write_stall();
                 Poll::Ready(Err(err))
             }
             Poll::Pending => match this.poll_write_stall(cx, "HTTP response write stalled") {
@@ -720,22 +916,13 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutIo<IO> {
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
         let this = &mut *self;
+        let total_attempted: usize = bufs
+            .iter()
+            .fold(0usize, |acc, s| acc.saturating_add(s.len()));
         match Pin::new(&mut this.io).poll_write_vectored(cx, bufs) {
-            Poll::Ready(Ok(n)) => {
-                if n > 0 {
-                    this.write_stall_sleep = None;
-                    let ep = this.tracker.idle_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-                    if this.tracker.active_count.load(Ordering::Relaxed) == 0 {
-                        this.observed_epoch = ep;
-                        this.sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + this.idle_timeout);
-                    }
-                }
-                Poll::Ready(Ok(n))
-            }
+            Poll::Ready(Ok(n)) => Poll::Ready(this.record_write_progress(cx, n, total_attempted)),
             Poll::Ready(Err(err)) => {
-                this.write_stall_sleep = None;
+                this.reset_write_stall();
                 Poll::Ready(Err(err))
             }
             Poll::Pending => match this.poll_write_stall(cx, "HTTP response write stalled") {
@@ -752,9 +939,17 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutIo<IO> {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = &mut *self;
         match Pin::new(&mut this.io).poll_flush(cx) {
-            Poll::Ready(res) => {
-                this.write_stall_sleep = None;
-                Poll::Ready(res)
+            Poll::Ready(Ok(())) => {
+                // Do not clear an active backpressure throughput window on a no-op TCP flush;
+                // only clear once the request has completed (`active_count == 0`).
+                if this.tracker.active_count.load(Ordering::Acquire) == 0 {
+                    this.reset_write_stall();
+                }
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Err(err)) => {
+                this.reset_write_stall();
+                Poll::Ready(Err(err))
             }
             Poll::Pending => this.poll_write_stall(cx, "HTTP response flush stalled"),
         }
@@ -764,7 +959,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutIo<IO> {
         let this = &mut *self;
         match Pin::new(&mut this.io).poll_shutdown(cx) {
             Poll::Ready(res) => {
-                this.write_stall_sleep = None;
+                this.reset_write_stall();
                 Poll::Ready(res)
             }
             Poll::Pending => this.poll_write_stall(cx, "HTTP response shutdown stalled"),
@@ -772,21 +967,35 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for IdleTimeoutIo<IO> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve_http1_stream<IO>(
     io: IO,
     router: Router,
+    peer_ip: PeerIp,
+    socket_control: Arc<ConnectionSocketControl>,
     header_timeout: Duration,
     idle_timeout: Duration,
     write_stall_timeout: Duration,
+    min_write_stall_progress_bytes: usize,
     drain_timeout: Duration,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let tracker = ConnectionIdleTracker::new();
-    let tracked_io =
-        IdleTimeoutIo::new(io, idle_timeout, write_stall_timeout, Arc::clone(&tracker));
-    let service = TrackedRouterService { router, tracker };
+    let tracked_io = IdleTimeoutIo::with_min_progress(
+        io,
+        idle_timeout,
+        write_stall_timeout,
+        min_write_stall_progress_bytes,
+        Arc::clone(&tracker),
+    );
+    let service = TrackedRouterService {
+        router,
+        tracker,
+        peer_ip,
+        socket_control,
+    };
     let mut builder = http1::Builder::new();
     builder.timer(TokioTimer::new());
     builder.header_read_timeout(header_timeout);
@@ -990,5 +1199,145 @@ mod tests {
 
         drop((p_a1, p_a2, p_b1, p_b2, p_lo1));
         assert!(limiter.try_acquire(v6_a3).is_some());
+    }
+
+    struct SlowDripWriteIo {
+        interval: Duration,
+        next_ready: Option<Pin<Box<tokio::time::Sleep>>>,
+        bytes_per_tick: usize,
+    }
+
+    impl AsyncRead for SlowDripWriteIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for SlowDripWriteIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let interval = self.interval;
+            let sleep = self
+                .next_ready
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(interval)));
+            match sleep.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    self.next_ready = None;
+                    Poll::Ready(Ok(buf.len().min(self.bytes_per_tick)))
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn api01_idle_timeout_io_aborts_slow_drip_below_floor_and_preserves_healthy_writes() {
+        let tracker = ConnectionIdleTracker::new();
+        let req_guard = ActiveRequestGuard::acquire(Arc::clone(&tracker));
+        // Trickle 1 byte every 15ms: well below 64-byte progress floor over 70ms stall window.
+        let mut slow_io = IdleTimeoutIo::with_min_progress(
+            SlowDripWriteIo {
+                interval: Duration::from_millis(15),
+                next_ready: None,
+                bytes_per_tick: 1,
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(70),
+            64,
+            Arc::clone(&tracker),
+        );
+        let payload = vec![0x5a_u8; 4096];
+        let err = slow_io.write_all(&payload).await.unwrap_err();
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut,
+            "1-byte trickle below throughput floor must time out instead of resetting stall timer"
+        );
+        drop(req_guard);
+
+        // Healthy stream exceeding the progress floor completes cleanly without spurious timeout.
+        let req_guard2 = ActiveRequestGuard::acquire(Arc::clone(&tracker));
+        let mut healthy_io = IdleTimeoutIo::with_min_progress(
+            SlowDripWriteIo {
+                interval: Duration::from_millis(10),
+                next_ready: None,
+                bytes_per_tick: 128,
+            },
+            Duration::from_secs(5),
+            Duration::from_millis(80),
+            64,
+            Arc::clone(&tracker),
+        );
+        let small = vec![0x33_u8; 512];
+        healthy_io
+            .write_all(&small)
+            .await
+            .expect("writes meeting throughput floor must succeed");
+        drop(req_guard2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn api01_socket_sndbuf_is_bounded_and_sse_shrinks_sndbuf_safely() {
+        use std::os::fd::AsRawFd;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client_res, accept_res) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let _client = client_res.unwrap();
+        let (server_stream, _) = accept_res.unwrap();
+
+        configure_tcp_keepalive(&server_stream);
+        let fd = server_stream.as_raw_fd();
+        let read_sndbuf = |raw_fd: libc::c_int| -> libc::c_int {
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of_val(&val) as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    raw_fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    std::ptr::from_mut(&mut val).cast(),
+                    &raw mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            val
+        };
+
+        let initial_sndbuf = read_sndbuf(fd);
+        // Linux doubles the requested SO_SNDBUF value for kernel bookkeeping.
+        assert!(
+            initial_sndbuf <= DEFAULT_TCP_SO_SNDBUF * 2 + 4096,
+            "default SO_SNDBUF must stay bounded, got {initial_sndbuf}"
+        );
+
+        let (managed, control) = ManagedTcpStream::new(server_stream);
+        control.shrink_sndbuf_for_sse();
+        let sse_sndbuf = read_sndbuf(fd);
+        assert!(
+            sse_sndbuf <= SSE_TCP_SO_SNDBUF * 2 + 4096,
+            "SSE SO_SNDBUF must shrink to bounded kernel buffer, got {sse_sndbuf}"
+        );
+
+        // Dropping ManagedTcpStream invalidates fd before closing socket -> subsequent call is a safe no-op.
+        drop(managed);
+        control.shrink_sndbuf_for_sse();
     }
 }

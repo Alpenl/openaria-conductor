@@ -27,10 +27,11 @@ pub use backend::{
     MockArtifact, MockArtifactBacking, MockGatewayBackend, MockLogEntry, MockSession,
 };
 pub use downloads::{
-    ArtifactDeleteGate, DEFAULT_LOG_ETAG_CACHE_CAPACITY, DownloadSource, LogEtagCache,
-    OpenRepresentation, ResolvedRange, SessionDownloadLease, compute_page_aligned_dontneed,
-    open_safe_log_file, open_safe_log_file_with_cache, stream_download_body,
-    stream_download_body_with_lease, stream_download_body_with_session_lease,
+    ArtifactDeleteGate, DEFAULT_LOG_ETAG_CACHE_CAPACITY, DownloadSource, DownloadStreamOptions,
+    LogEtagCache, OpenRepresentation, ResolvedRange, SessionDownloadLease,
+    compute_page_aligned_dontneed, open_safe_log_file, open_safe_log_file_with_cache,
+    stream_download_body, stream_download_body_with_lease, stream_download_body_with_options,
+    stream_download_body_with_session_lease,
 };
 pub use error::{
     API_ERROR_SCHEMA, ApiError, ApiResult, HEADER_AUDIT_STATUS, HEADER_ERROR_CODE,
@@ -40,14 +41,18 @@ pub use idempotency::{
     DEFAULT_IDEMPOTENCY_CAPACITY, DEFAULT_IDEMPOTENCY_TTL, IdempotencyCoalescer,
     NETWORK_MUTATION_SCOPE,
 };
-pub use middleware::{CORS_EXPOSE_HEADERS, GatewayRuntimeConfig, GatewayState, MAX_BODY_BYTES};
+pub use middleware::{
+    CORS_EXPOSE_HEADERS, FairSlotLimiter, GatewayRuntimeConfig, GatewayState, MAX_BODY_BYTES,
+    PeerIp, SlotPermit, TaskGuard, TaskTracker,
+};
 pub use preview::{
     H264Fragment, H264PreviewHub, MJPEG_BOUNDARY, MJPEG_CONTENT_TYPE, MjpegPreviewHub,
-    PreviewFrame, h264_stream_body_with_gop,
+    PreviewFrame, h264_stream_body_with_gop, h264_stream_body_with_options,
+    mjpeg_stream_body_with_timeout,
 };
 pub use range::{
     ByteRange, UnsatisfiableRange, infer_log_media_type, is_valid_log_name, is_valid_log_prefix,
-    parse_single_range,
+    parse_single_range, validate_single_range_syntax,
 };
 pub use router::{API_V1_PREFIX, ROUTE_TABLE, RouteOperationSpec, build_router};
 pub use security::{
