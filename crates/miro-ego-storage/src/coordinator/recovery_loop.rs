@@ -16,14 +16,15 @@ use miro_ego_core::CoreError;
 use miro_ego_core::ids::is_valid_uuid_v7;
 use miro_ego_core::sys::clock::monotonic_ns;
 use miro_ego_core::sys::fs::{
-    fstat, fsync_directory, is_exfat_or_msdos, open_directory_safe, read_bounded_json,
+    fstat, fstatat_nofollow, fsync_directory, is_exfat_or_msdos, open_directory_safe, openat_retry,
+    read_bounded_json, remove_dir_tree_pinned,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -83,12 +84,12 @@ impl CaptureCoordinator {
         };
         let recordings_root = self.volume.paths().recordings_dir();
         let deleting_root = self.volume.paths().deleting_dir();
-        let (root_dev, on_exfat) = match open_directory_safe(&recordings_root) {
+        let (recordings_root_fd, root_dev, on_exfat) = match open_directory_safe(&recordings_root) {
             Ok(dir) => match fstat(dir.as_raw_fd()) {
-                Ok(st) => (
-                    st.st_dev,
-                    is_exfat_or_msdos(dir.as_raw_fd()).unwrap_or(false),
-                ),
+                Ok(st) => {
+                    let exfat = is_exfat_or_msdos(dir.as_raw_fd()).unwrap_or(false);
+                    (Some(dir), st.st_dev, exfat)
+                }
                 Err(_) => return,
             },
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -97,6 +98,7 @@ impl CaptureCoordinator {
                 };
                 match fstat(del_dir.as_raw_fd()) {
                     Ok(st) => (
+                        None,
                         st.st_dev,
                         is_exfat_or_msdos(del_dir.as_raw_fd()).unwrap_or(false),
                     ),
@@ -106,16 +108,89 @@ impl CaptureCoordinator {
             Err(_) => return,
         };
 
-        // Pin `deleting_root` when present so a planted symlink at `.miro-ego/deleting`
-        // can never direct `remove_dir_all` outside the recording volume (`STO-03`).
-        let deleting_dir_safe = match open_directory_safe(&deleting_root) {
+        // Pin `deleting_root` BEFORE deleting any `rec_dir` (`STO-03`, `R2-STO-09`) so a planted
+        // symlink at `.miro-ego/deleting` can neither direct removal outside the volume NOR leave
+        // already-deleted recordings misreported in `failed_sessions`.
+        let deleting_dir_fd = match open_directory_safe(&deleting_root) {
             Ok(del_dir) => match fstat(del_dir.as_raw_fd()) {
-                Ok(st) if st.st_dev == root_dev => Ok(Some(del_dir)),
-                Ok(_) => Err("deleting directory crosses filesystem boundary"),
-                Err(_) => Err("failed to stat deleting directory"),
+                Ok(st) if st.st_dev == root_dev => Some(del_dir),
+                Ok(_) => {
+                    let failed_sessions = intent
+                        .targets
+                        .into_iter()
+                        .map(|(sid, _)| FailedDeleteSession {
+                            session_id: sid,
+                            error: "deleting directory crosses filesystem boundary".to_owned(),
+                        })
+                        .collect();
+                    let res = DeleteSessionsResult {
+                        schema: SESSION_DELETE_RESULT_SCHEMA.to_owned(),
+                        deleted_session_ids: Vec::new(),
+                        failed_sessions,
+                    };
+                    if let Ok(json_val) = serde_json::to_value(&res) {
+                        let _ = self.receipts.commit_delete_sessions_bundle(
+                            &intent.principal_id,
+                            &intent.key,
+                            &intent.request_hash,
+                            json_val,
+                            writable,
+                        );
+                    }
+                    return;
+                }
+                Err(_) => {
+                    let failed_sessions = intent
+                        .targets
+                        .into_iter()
+                        .map(|(sid, _)| FailedDeleteSession {
+                            session_id: sid,
+                            error: "failed to stat deleting directory".to_owned(),
+                        })
+                        .collect();
+                    let res = DeleteSessionsResult {
+                        schema: SESSION_DELETE_RESULT_SCHEMA.to_owned(),
+                        deleted_session_ids: Vec::new(),
+                        failed_sessions,
+                    };
+                    if let Ok(json_val) = serde_json::to_value(&res) {
+                        let _ = self.receipts.commit_delete_sessions_bundle(
+                            &intent.principal_id,
+                            &intent.key,
+                            &intent.request_hash,
+                            json_val,
+                            writable,
+                        );
+                    }
+                    return;
+                }
             },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err("deleting directory failed symlink or open check"),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => {
+                let failed_sessions = intent
+                    .targets
+                    .into_iter()
+                    .map(|(sid, _)| FailedDeleteSession {
+                        session_id: sid,
+                        error: "deleting directory failed symlink or open check".to_owned(),
+                    })
+                    .collect();
+                let res = DeleteSessionsResult {
+                    schema: SESSION_DELETE_RESULT_SCHEMA.to_owned(),
+                    deleted_session_ids: Vec::new(),
+                    failed_sessions,
+                };
+                if let Ok(json_val) = serde_json::to_value(&res) {
+                    let _ = self.receipts.commit_delete_sessions_bundle(
+                        &intent.principal_id,
+                        &intent.key,
+                        &intent.request_hash,
+                        json_val,
+                        writable,
+                    );
+                }
+                return;
+            }
         };
 
         let mut deleted_ids = Vec::with_capacity(intent.targets.len());
@@ -135,6 +210,14 @@ impl CaptureCoordinator {
                         });
                     }
                 };
+            let Some((day_seg, leaf_seg)) = rel.split_once('/') else {
+                failed_sessions.push(FailedDeleteSession {
+                    session_id: sid,
+                    error: "refusing to delete invalid pending delete target".to_owned(),
+                });
+                abort_remaining(&mut failed_sessions, &mut iter);
+                break;
+            };
             if !is_valid_uuid_v7(&sid) || !is_canonical_session_relative_dir(&rel) {
                 failed_sessions.push(FailedDeleteSession {
                     session_id: sid,
@@ -143,36 +226,104 @@ impl CaptureCoordinator {
                 abort_remaining(&mut failed_sessions, &mut iter);
                 break;
             }
-            let rec_dir = recordings_root.join(&rel);
-            if let Some(parent) = rec_dir.parent()
-                && let Ok(pmeta) = fs::symlink_metadata(parent)
-                && (pmeta.file_type().is_symlink() || !pmeta.is_dir() || pmeta.dev() != root_dev)
-            {
+            let (Ok(c_day), Ok(c_leaf), Ok(c_sid)) = (
+                CString::new(day_seg),
+                CString::new(leaf_seg),
+                CString::new(sid.as_str()),
+            ) else {
                 failed_sessions.push(FailedDeleteSession {
                     session_id: sid,
-                    error: "parent date directory failed symlink or st_dev check".to_owned(),
+                    error: "refusing to delete invalid pending delete target".to_owned(),
                 });
                 abort_remaining(&mut failed_sessions, &mut iter);
                 break;
-            }
-            let rec_removed: bool;
-            match fs::symlink_metadata(&rec_dir) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_dir() || meta.dev() != root_dev {
+            };
+
+            let mut rec_removed = true;
+            if let Some(ref root_fd) = recordings_root_fd {
+                let day_dir_opt = match openat_retry(
+                    root_fd.as_raw_fd(),
+                    &c_day,
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                ) {
+                    Ok(day_dir) => match fstat(day_dir.as_raw_fd()) {
+                        Ok(dst) if dst.st_dev == root_dev => Some(day_dir),
+                        Ok(_) => {
+                            failed_sessions.push(FailedDeleteSession {
+                                session_id: sid,
+                                error: "parent date directory failed symlink or st_dev check"
+                                    .to_owned(),
+                            });
+                            abort_remaining(&mut failed_sessions, &mut iter);
+                            break;
+                        }
+                        Err(err) => {
+                            if is_transient_delete_io_error(&err) {
+                                encountered_transient_io_err = true;
+                            }
+                            failed_sessions.push(FailedDeleteSession {
+                                session_id: sid,
+                                error: format!("failed to stat parent date directory: {err}"),
+                            });
+                            abort_remaining(&mut failed_sessions, &mut iter);
+                            break;
+                        }
+                    },
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                    Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
                         failed_sessions.push(FailedDeleteSession {
                             session_id: sid,
-                            error: "session directory failed symlink or st_dev check".to_owned(),
+                            error: "parent date directory failed symlink or st_dev check"
+                                .to_owned(),
                         });
                         abort_remaining(&mut failed_sessions, &mut iter);
                         break;
                     }
-                    match fs::remove_dir_all(&rec_dir) {
-                        Ok(()) => {
-                            rec_removed = true;
-                            if let Some(parent) = rec_dir.parent()
-                                && parent != recordings_root
+                    Err(err) => {
+                        if is_transient_delete_io_error(&err) {
+                            encountered_transient_io_err = true;
+                        }
+                        failed_sessions.push(FailedDeleteSession {
+                            session_id: sid,
+                            error: format!("failed to open parent date directory: {err}"),
+                        });
+                        abort_remaining(&mut failed_sessions, &mut iter);
+                        break;
+                    }
+                };
+                if let Some(day_dir) = day_dir_opt {
+                    match fstatat_nofollow(day_dir.as_raw_fd(), &c_leaf) {
+                        Ok(meta) => {
+                            if (meta.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                                || meta.st_dev != root_dev
                             {
-                                touched_date_parents.insert(parent.to_path_buf());
+                                failed_sessions.push(FailedDeleteSession {
+                                    session_id: sid,
+                                    error: "session directory failed symlink or st_dev check"
+                                        .to_owned(),
+                                });
+                                abort_remaining(&mut failed_sessions, &mut iter);
+                                break;
+                            }
+                            match remove_dir_tree_pinned(day_dir.as_raw_fd(), &c_leaf, root_dev) {
+                                Ok(()) => {
+                                    rec_removed = true;
+                                    touched_date_parents.insert(recordings_root.join(day_seg));
+                                }
+                                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                                    rec_removed = true;
+                                }
+                                Err(err) => {
+                                    if is_transient_delete_io_error(&err) {
+                                        encountered_transient_io_err = true;
+                                    }
+                                    failed_sessions.push(FailedDeleteSession {
+                                        session_id: sid,
+                                        error: format!("failed to remove session directory: {err}"),
+                                    });
+                                    abort_remaining(&mut failed_sessions, &mut iter);
+                                    break;
+                                }
                             }
                         }
                         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -184,48 +335,20 @@ impl CaptureCoordinator {
                             }
                             failed_sessions.push(FailedDeleteSession {
                                 session_id: sid,
-                                error: format!("failed to remove session directory: {err}"),
+                                error: format!("failed to stat session directory: {err}"),
                             });
                             abort_remaining(&mut failed_sessions, &mut iter);
                             break;
                         }
                     }
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    rec_removed = true;
-                }
-                Err(err) => {
-                    if is_transient_delete_io_error(&err) {
-                        encountered_transient_io_err = true;
-                    }
-                    failed_sessions.push(FailedDeleteSession {
-                        session_id: sid,
-                        error: format!("failed to stat session directory: {err}"),
-                    });
-                    abort_remaining(&mut failed_sessions, &mut iter);
-                    break;
-                }
             }
 
-            if let Err(del_err_msg) = deleting_dir_safe {
-                if rec_removed {
-                    forgotten_rels.push(rel);
-                }
-                failed_sessions.push(FailedDeleteSession {
-                    session_id: sid,
-                    error: del_err_msg.to_owned(),
-                });
-                abort_remaining(&mut failed_sessions, &mut iter);
-                break;
-            }
-
-            if matches!(deleting_dir_safe, Ok(Some(_))) {
-                let trash_dir = deleting_root.join(&sid);
-                match fs::symlink_metadata(&trash_dir) {
+            if let Some(ref del_dir) = deleting_dir_fd {
+                match fstatat_nofollow(del_dir.as_raw_fd(), &c_sid) {
                     Ok(tmeta) => {
-                        if tmeta.file_type().is_symlink()
-                            || !tmeta.is_dir()
-                            || tmeta.dev() != root_dev
+                        if (tmeta.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                            || tmeta.st_dev != root_dev
                         {
                             if rec_removed {
                                 forgotten_rels.push(rel);
@@ -238,7 +361,7 @@ impl CaptureCoordinator {
                             abort_remaining(&mut failed_sessions, &mut iter);
                             break;
                         }
-                        match fs::remove_dir_all(&trash_dir) {
+                        match remove_dir_tree_pinned(del_dir.as_raw_fd(), &c_sid, root_dev) {
                             Ok(()) => {}
                             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                             Err(err) => {
@@ -294,12 +417,14 @@ impl CaptureCoordinator {
                 }
             }
         }
+        let mut synced_fs = false;
         if (removed_any_parent || (on_exfat && !touched_date_parents.is_empty()))
             && recordings_root.is_dir()
         {
             let _ = fsync_directory(&recordings_root);
+            synced_fs = true;
         }
-        if matches!(deleting_dir_safe, Ok(Some(_))) {
+        if deleting_dir_fd.is_some() && !(on_exfat && synced_fs) {
             let _ = fsync_directory(&deleting_root);
         }
         if !forgotten_rels.is_empty() && self.catalog.forget_paths(&forgotten_rels).is_err() {
@@ -493,6 +618,7 @@ impl CaptureCoordinator {
             guard.volume_released = false;
             guard.released_mount_signature = None;
             guard.saw_unmount_since_release = false;
+            guard.last_failed_released_mount_identity = None;
             guard.volume_admission_in_progress = false;
             busy_guard.disarm();
             if volume_changed {
@@ -526,13 +652,15 @@ impl CaptureCoordinator {
             }
             guard.recovery_failure_streak = 0;
             guard.next_recovery_retry_at = None;
+            guard.last_failed_released_mount_identity = None;
         }
-        self.reconcile_and_admit_volume(false)
+        self.reconcile_and_admit_volume(false, None)
     }
 
     fn reconcile_and_admit_volume(
         &self,
         run_recovery_always: bool,
+        attempted_mount_identity: Option<String>,
     ) -> StorageResult<VolumeAdmission> {
         let (prev, prev_vid, was_released, was_failed) = {
             let mut guard = self
@@ -543,7 +671,9 @@ impl CaptureCoordinator {
                 return Err(guard.busy_error("refresh volume admission"));
             }
             guard.volume_admission_in_progress = true;
-            guard.saw_unmount_since_release = false;
+            // R2-STO-02: Do NOT clear `saw_unmount_since_release` or `volume_released`
+            // until `self.volume.admit()` succeeds; otherwise transient udev delays wedge
+            // auto-recovery and invalid swapped cards momentarily un-release `/data`!
             self.phase_cv.notify_all();
             (
                 guard.admission.clone(),
@@ -554,7 +684,6 @@ impl CaptureCoordinator {
         };
         let mut busy_guard = VolumeAdmissionBusyGuard::new(&self.state, &self.phase_cv);
 
-        self.volume.set_volume_released(false);
         let prev_binding = if was_released || was_failed {
             None
         } else {
@@ -567,13 +696,10 @@ impl CaptureCoordinator {
                 )
             })
         };
-        let admitted = match self.volume.admit(prev_binding) {
+        let admitted = match self.volume.admit_and_clear_released(prev_binding) {
             Ok(adm) => adm,
             Err(err) => {
-                if was_released {
-                    self.volume.set_volume_released(true);
-                }
-                if (was_failed || prev.is_none())
+                if (was_released || was_failed || prev.is_none())
                     && let Ok(mut guard) = self.state.lock()
                 {
                     let streak = guard.recovery_failure_streak.saturating_add(1);
@@ -583,6 +709,9 @@ impl CaptureCoordinator {
                         .min(RECOVERY_BACKOFF_MAX_SECS);
                     guard.next_recovery_retry_at =
                         Some(Instant::now() + Duration::from_secs(delay_secs));
+                    if let Some(mnt_id) = attempted_mount_identity {
+                        guard.last_failed_released_mount_identity = Some(mnt_id);
+                    }
                 }
                 return Err(err);
             }
@@ -632,6 +761,9 @@ impl CaptureCoordinator {
             guard.volume_released = false;
             guard.released_mount_signature = None;
             guard.saw_unmount_since_release = false;
+            guard.last_failed_released_mount_identity = None;
+            guard.recovery_failure_streak = 0;
+            guard.next_recovery_retry_at = None;
             guard.last_failure_reason = None;
             guard.volume_admission_in_progress = false;
             busy_guard.disarm();
@@ -722,7 +854,7 @@ impl CaptureCoordinator {
         if let Some(h) = handle {
             h.abort();
         }
-        let media_lost = !self.volume.is_mounted_and_writable();
+        let media_lost = !self.volume.is_mounted_and_writable_live();
         let _ = self
             .record_unsuccessful_stop(&meta, progress, "failed", &code, &msg, media_lost, false);
         Ok(true)
@@ -771,10 +903,11 @@ impl CaptureCoordinator {
             volume_released,
             busy_for_ops,
             released_sig,
-            saw_unmount,
+            mut saw_unmount,
             has_admission,
             active_session_id,
-            next_retry_at,
+            mut next_retry_at,
+            last_failed_mnt_id,
         ) = {
             let guard = self
                 .state
@@ -789,15 +922,18 @@ impl CaptureCoordinator {
                 guard.admission.is_some(),
                 guard.active.as_ref().map(|a| a.session_id.clone()),
                 guard.next_recovery_retry_at,
+                guard.last_failed_released_mount_identity.clone(),
             )
         };
 
         if !matches!(phase, CapturePhase::Recording | CapturePhase::Paused) {
             if !busy_for_ops && phase != CapturePhase::Closing {
                 if phase == CapturePhase::Failed || volume_released {
-                    // STO-06: While `volume_released == true`, monitor unmount/remount strictly
-                    // via `/proc/self/mountinfo` without opening `/data`, preventing kernel
-                    // directory-FD `EBUSY` races with `umount /data` during `SafeSwap`.
+                    // STO-06 / R2-STO-02: While `volume_released == true`, monitor unmount/remount
+                    // strictly via `/proc/self/mountinfo` (+ kernel `POLLPRI`/`IN_UNMOUNT`) without
+                    // opening `/data`, preventing `umount /data` `EBUSY` races during `SafeSwap`
+                    // and exponential-backoff periods for rejected cards.
+                    let mut passive_mount_identity: Option<String> = None;
                     if volume_released {
                         let old_mnt = released_sig.as_ref().map(|(_, _, m)| m.as_str());
                         match self.volume.observe_released_mount(old_mnt) {
@@ -807,14 +943,42 @@ impl CaptureCoordinator {
                                 if same_released_mount {
                                     return Ok(ReserveEnforcementOutcome::Healthy);
                                 }
-                                // Mount ID changed or returned after unmount: fall through to
-                                // probe + re-admit the new mount generation below.
+                                let same_failed_mount = last_failed_mnt_id
+                                    .as_deref()
+                                    .is_some_and(|prev_failed| prev_failed == mount_identity);
+                                if same_failed_mount {
+                                    let backoff_elapsed = next_retry_at
+                                        .is_none_or(|deadline| Instant::now() >= deadline);
+                                    if !backoff_elapsed {
+                                        return Ok(ReserveEnforcementOutcome::Healthy);
+                                    }
+                                } else if last_failed_mnt_id.is_some() {
+                                    if let Ok(mut guard) = self.state.lock() {
+                                        guard.recovery_failure_streak = 0;
+                                        guard.next_recovery_retry_at = None;
+                                        guard.last_failed_released_mount_identity = None;
+                                    }
+                                    next_retry_at = None;
+                                }
+                                passive_mount_identity = Some(mount_identity);
+                            }
+                            ReleasedMountObservation::Remounted { mount_identity } => {
+                                saw_unmount = true;
+                                next_retry_at = None;
+                                if let Ok(mut guard) = self.state.lock() {
+                                    guard.saw_unmount_since_release = true;
+                                    guard.recovery_failure_streak = 0;
+                                    guard.next_recovery_retry_at = None;
+                                    guard.last_failed_released_mount_identity = None;
+                                }
+                                passive_mount_identity = Some(mount_identity);
                             }
                             ReleasedMountObservation::Unmounted => {
                                 if let Ok(mut guard) = self.state.lock() {
                                     guard.saw_unmount_since_release = true;
                                     guard.recovery_failure_streak = 0;
                                     guard.next_recovery_retry_at = None;
+                                    guard.last_failed_released_mount_identity = None;
                                 }
                                 return Ok(ReserveEnforcementOutcome::Healthy);
                             }
@@ -854,13 +1018,31 @@ impl CaptureCoordinator {
                                         disk_vid.as_deref().is_some_and(|v| v != old_vid)
                                     }
                                 };
+                            let current_mnt_id = passive_mount_identity
+                                .unwrap_or_else(|| cap.mount_identity.clone());
+                            let changed_since_last_failure = last_failed_mnt_id
+                                .as_deref()
+                                .is_some_and(|prev_failed| prev_failed != current_mnt_id);
+                            if changed_since_last_failure {
+                                if let Ok(mut guard) = self.state.lock() {
+                                    guard.recovery_failure_streak = 0;
+                                    guard.next_recovery_retry_at = None;
+                                    guard.last_failed_released_mount_identity = None;
+                                }
+                                next_retry_at = None;
+                            }
                             let backoff_elapsed =
                                 next_retry_at.is_none_or(|deadline| Instant::now() >= deadline);
-                            if (phase == CapturePhase::Failed
-                                && (saw_unmount || backoff_elapsed || mount_changed))
-                                || (volume_released && (saw_unmount || mount_changed))
-                            {
-                                let _ = self.reconcile_and_admit_volume(true);
+                            let should_attempt = if volume_released {
+                                (saw_unmount || mount_changed) && backoff_elapsed
+                            } else {
+                                // `phase == CapturePhase::Failed`: honor backoff unless the
+                                // mount/device actually changed since the last failed attempt.
+                                backoff_elapsed || changed_since_last_failure
+                            };
+                            if should_attempt {
+                                let _ =
+                                    self.reconcile_and_admit_volume(true, Some(current_mnt_id));
                             }
                         }
                         _ => {
@@ -868,6 +1050,7 @@ impl CaptureCoordinator {
                                 guard.saw_unmount_since_release = true;
                                 guard.recovery_failure_streak = 0;
                                 guard.next_recovery_retry_at = None;
+                                guard.last_failed_released_mount_identity = None;
                             }
                         }
                     }
@@ -878,7 +1061,7 @@ impl CaptureCoordinator {
                     let backoff_elapsed =
                         next_retry_at.is_none_or(|deadline| Instant::now() >= deadline);
                     if backoff_elapsed {
-                        let _ = self.reconcile_and_admit_volume(true);
+                        let _ = self.reconcile_and_admit_volume(true, None);
                     }
                 }
             }

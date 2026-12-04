@@ -731,6 +731,9 @@ impl CaptureCoordinator {
                 adm.mount_identity.clone(),
             ));
             guard.saw_unmount_since_release = false;
+            guard.last_failed_released_mount_identity = None;
+            guard.recovery_failure_streak = 0;
+            guard.next_recovery_retry_at = None;
             guard.safe_swap_in_progress = false;
             busy_guard.disarm();
             self.phase_cv.notify_all();
@@ -825,7 +828,7 @@ impl CaptureCoordinator {
 
         if let Some((bg_code, bg_msg)) = handle.take_failure() {
             handle.abort();
-            let media_lost = !self.volume.is_mounted_and_writable();
+            let media_lost = !self.volume.is_mounted_and_writable_live();
             let failed_snap = self.record_unsuccessful_stop(
                 &meta,
                 final_progress,
@@ -846,7 +849,7 @@ impl CaptureCoordinator {
                     key,
                     req_hash,
                     json_val,
-                    !media_lost && self.volume.is_mounted_and_writable(),
+                    !media_lost && self.volume.is_mounted_and_writable_live(),
                 );
             }
             return Ok(wrapped);
@@ -855,7 +858,7 @@ impl CaptureCoordinator {
         let captured = match handle.finish(stop_reason) {
             Ok(artifacts) => artifacts,
             Err(err) => {
-                let media_lost = !self.volume.is_mounted_and_writable();
+                let media_lost = !self.volume.is_mounted_and_writable_live();
                 let terminal_state =
                     if !media_lost && is_transient_storage_error(&err) && meta.staging_dir.is_dir()
                     {
@@ -883,7 +886,7 @@ impl CaptureCoordinator {
                         key,
                         req_hash,
                         json_val,
-                        !media_lost && self.volume.is_mounted_and_writable(),
+                        !media_lost && self.volume.is_mounted_and_writable_live(),
                     );
                 }
                 return Ok(wrapped);
@@ -931,7 +934,7 @@ impl CaptureCoordinator {
         let sealed = match self.seal_and_publish(&meta, &captured) {
             Ok(s) => s,
             Err(err) => {
-                let media_lost = !self.volume.is_mounted_and_writable();
+                let media_lost = !self.volume.is_mounted_and_writable_live();
                 let terminal_state =
                     if !media_lost && is_transient_storage_error(&err) && meta.staging_dir.is_dir()
                     {
@@ -959,7 +962,7 @@ impl CaptureCoordinator {
                         key,
                         req_hash,
                         json_val,
-                        !media_lost && self.volume.is_mounted_and_writable(),
+                        !media_lost && self.volume.is_mounted_and_writable_live(),
                     );
                 }
                 return Ok(wrapped);
@@ -1001,6 +1004,7 @@ impl CaptureCoordinator {
                         guard.volume_released = false;
                         guard.released_mount_signature = None;
                         guard.saw_unmount_since_release = false;
+                        guard.last_failed_released_mount_identity = None;
                         guard.transition(CapturePhase::Idle)?;
                         stop_guard.disarm();
                         self.phase_cv.notify_all();
@@ -1125,6 +1129,9 @@ impl CaptureCoordinator {
                     meta.admission.mount_identity.clone(),
                 ));
                 guard.saw_unmount_since_release = false;
+                guard.last_failed_released_mount_identity = None;
+                guard.recovery_failure_streak = 0;
+                guard.next_recovery_retry_at = None;
                 guard.transition(CapturePhase::Idle)?;
                 stop_guard.disarm();
                 self.phase_cv.notify_all();

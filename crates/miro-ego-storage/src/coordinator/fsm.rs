@@ -135,6 +135,7 @@ pub(super) struct CoordinatorState {
     pub volume_admission_in_progress: bool,
     pub released_mount_signature: Option<(String, u64, String)>,
     pub saw_unmount_since_release: bool,
+    pub last_failed_released_mount_identity: Option<String>,
     pub active: Option<ActiveSessionContext>,
     pub retained_unsuccessful: Option<CaptureSnapshotRecording>,
     pub timer_settings: CaptureTimerSettings,
@@ -259,6 +260,14 @@ impl CaptureCoordinator {
             volume_writable,
             active_volume_id.as_deref(),
         );
+        let vol_for_receipts = Arc::clone(&volume);
+        receipts.set_on_disk_error(Arc::new(move || {
+            vol_for_receipts.invalidate_writable_cache();
+        }));
+        let vol_for_catalog = Arc::clone(&volume);
+        catalog.set_on_disk_error(Arc::new(move || {
+            vol_for_catalog.invalidate_writable_cache();
+        }));
 
         // Invalidate stale safe-swap receipt if it does not match the current mount generation.
         if let Ok(Some(existing_receipt)) = receipts.get_safe_swap(volume_writable) {
@@ -300,6 +309,7 @@ impl CaptureCoordinator {
                 volume_admission_in_progress: false,
                 released_mount_signature: None,
                 saw_unmount_since_release: false,
+                last_failed_released_mount_identity: None,
                 active: None,
                 retained_unsuccessful: None,
                 timer_settings,
@@ -2275,7 +2285,7 @@ impl CaptureCoordinator {
         if media_lost {
             self.volume.invalidate_admission_cache();
         }
-        let volume_writable = !media_lost && self.volume.is_mounted_and_writable();
+        let volume_writable = !media_lost && self.volume.is_mounted_and_writable_live();
         if volume_writable && terminal_state != "recoverable" && ctx.staging_dir.exists() {
             let base_name = ctx
                 .staging_dir
@@ -2311,6 +2321,9 @@ impl CaptureCoordinator {
             let target_phase = if media_lost {
                 guard.last_failure_reason = Some(safe_msg);
                 guard.saw_unmount_since_release = true;
+                guard.recovery_failure_streak = 0;
+                guard.next_recovery_retry_at = None;
+                guard.last_failed_released_mount_identity = None;
                 CapturePhase::Failed
             } else {
                 CapturePhase::Idle

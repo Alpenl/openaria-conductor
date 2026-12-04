@@ -50,10 +50,10 @@ impl Drop for VolumeHandleLease {
     }
 }
 
-const CRC32_TABLE: [u32; 256] = build_crc32_table();
+const CRC32_TABLES: [[u32; 256]; 8] = build_crc32_slice_by_8_tables();
 
-const fn build_crc32_table() -> [u32; 256] {
-    let mut table = [0_u32; 256];
+const fn build_crc32_slice_by_8_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0_u32; 256]; 8];
     let mut idx = 0_usize;
     while idx < 256 {
         let mut crc = idx as u32;
@@ -66,20 +66,86 @@ const fn build_crc32_table() -> [u32; 256] {
             }
             bit += 1;
         }
-        table[idx] = crc;
+        tables[0][idx] = crc;
         idx += 1;
     }
-    table
+    let mut t = 1_usize;
+    while t < 8 {
+        let mut i = 0_usize;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xff) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-/// Compute standard IEEE 802.3 CRC32 checksum.
-pub fn crc32_ieee(data: &[u8]) -> u32 {
+/// Portable slice-by-8 IEEE 802.3 CRC32 fallback (used on x86_64 and CPUs without ARMv8 CRC).
+fn crc32_ieee_slice_by_8(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffff_u32;
-    for &byte in data {
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ crc;
+        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xff) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xff) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xff) as usize]
+            ^ CRC32_TABLES[4][((lo >> 24) & 0xff) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xff) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xff) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xff) as usize]
+            ^ CRC32_TABLES[0][((hi >> 24) & 0xff) as usize];
+    }
+    for &byte in chunks.remainder() {
         let index = ((crc ^ u32::from(byte)) & 0xff) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[index];
+        crc = (crc >> 8) ^ CRC32_TABLES[0][index];
     }
     !crc
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "crc")]
+unsafe fn crc32_ieee_aarch64_hw(data: &[u8]) -> u32 {
+    use core::arch::aarch64::{__crc32b, __crc32d, __crc32h, __crc32w};
+
+    let mut crc = 0xffff_ffff_u32;
+    let mut rest = data;
+    while rest.len() >= 8 {
+        let word = u64::from_le_bytes([
+            rest[0], rest[1], rest[2], rest[3], rest[4], rest[5], rest[6], rest[7],
+        ]);
+        crc = __crc32d(crc, word);
+        rest = &rest[8..];
+    }
+    if rest.len() >= 4 {
+        let word = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+        crc = __crc32w(crc, word);
+        rest = &rest[4..];
+    }
+    if rest.len() >= 2 {
+        let half = u16::from_le_bytes([rest[0], rest[1]]);
+        crc = __crc32h(crc, half);
+        rest = &rest[2..];
+    }
+    if let Some(&byte) = rest.first() {
+        crc = __crc32b(crc, byte);
+    }
+    !crc
+}
+
+/// Compute standard IEEE 802.3 CRC32 checksum, accelerating with ARMv8.2 hardware `__crc32*`
+/// instructions on AArch64 (Cortex-A55) and a portable slice-by-8 fallback elsewhere (`R2-STO-13`).
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: Runtime feature check confirmed ARMv8 CRC32 instructions are supported.
+            return unsafe { crc32_ieee_aarch64_hw(data) };
+        }
+    }
+    crc32_ieee_slice_by_8(data)
 }
 
 /// Compute lowercase 64-char hex SHA-256 of `data`.
@@ -479,5 +545,60 @@ pub fn is_canonical_session_relative_dir(relative_dir: &str) -> bool {
         is_unknown_time_dir_name(leaf)
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crc32_ieee_bitwise_reference(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffff_u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xedb8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn r2_sto_13_crc32_ieee_matches_reference_across_all_lengths_and_alignments() {
+        assert_eq!(crc32_ieee(b""), 0);
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32_ieee_slice_by_8(b"123456789"), 0xcbf4_3926);
+
+        let mut buf = vec![0_u8; 256];
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        for b in &mut buf {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (state >> 56) as u8;
+        }
+        for offset in 0..16 {
+            for len in 0..=131 {
+                let slice = &buf[offset..offset + len];
+                let expected = crc32_ieee_bitwise_reference(slice);
+                assert_eq!(
+                    crc32_ieee_slice_by_8(slice),
+                    expected,
+                    "slice-by-8 mismatch at offset={offset} len={len}"
+                );
+                assert_eq!(
+                    crc32_ieee(slice),
+                    expected,
+                    "crc32_ieee mismatch at offset={offset} len={len}"
+                );
+            }
+        }
+
+        let large: Vec<u8> = (0..65_537_usize)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        assert_eq!(crc32_ieee(&large), crc32_ieee_bitwise_reference(&large));
     }
 }

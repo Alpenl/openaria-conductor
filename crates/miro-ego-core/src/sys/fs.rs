@@ -266,6 +266,226 @@ pub fn renameat2_noreplace(old_path: &CStr, new_path: &CStr) -> io::Result<()> {
     }
 }
 
+/// Rename a single directory entry anchored to open parent directory descriptors (`renameat`).
+pub fn renameat_retry(
+    old_dir_fd: RawFd,
+    old_name: &CStr,
+    new_dir_fd: RawFd,
+    new_name: &CStr,
+) -> io::Result<()> {
+    if old_dir_fd < 0 || new_dir_fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    loop {
+        // SAFETY: `old_name` and `new_name` are NUL-terminated C strings and descriptors are valid.
+        let rc = unsafe {
+            libc::renameat(
+                old_dir_fd,
+                old_name.as_ptr(),
+                new_dir_fd,
+                new_name.as_ptr(),
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Unlink a file or empty directory entry anchored to `dir_fd` (`unlinkat`).
+pub fn unlinkat_retry(dir_fd: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<()> {
+    if dir_fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    loop {
+        // SAFETY: `name` is a NUL-terminated C string and `dir_fd` is a valid directory fd.
+        let rc = unsafe { libc::unlinkat(dir_fd, name.as_ptr(), flags) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+struct DirStreamGuard(*mut libc::DIR);
+
+impl Drop for DirStreamGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `fdopendir` and is closed exactly once here.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+}
+
+/// List non-`.` / non-`..` child entry names inside an already-open directory descriptor `dir_fd`
+/// using a duplicated descriptor + `fdopendir`/`readdir` so callers never depend on mutable paths
+/// and never mutate a directory while an active `DIR*` stream iterates it.
+pub fn list_dir_names_pinned(dir_fd: RawFd) -> io::Result<Vec<CString>> {
+    let dup_fd = dup_cloexec(dir_fd)?;
+    // Reset file offset of the duplicated fd to start of directory stream (shared open-file-desc).
+    // SAFETY: `dup_fd` is a valid directory descriptor; `lseek(0, SEEK_SET)` rewinds readdir.
+    let _ = unsafe { libc::lseek(dup_fd, 0, libc::SEEK_SET) };
+    // SAFETY: `fdopendir` takes ownership of `dup_fd` on success.
+    let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+    if dir_ptr.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed so `dup_fd` is still owned here.
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(err);
+    }
+    let _guard = DirStreamGuard(dir_ptr);
+    let mut names = Vec::new();
+    loop {
+        // Clear errno before `readdir` so EOF (`null` with errno==0) is distinguished from error.
+        // SAFETY: `__errno_location()` returns the thread-local errno pointer on Linux/glibc/musl.
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        // SAFETY: `dir_ptr` is a valid open `DIR*`.
+        let entry = unsafe { libc::readdir(dir_ptr) };
+        if entry.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(err);
+            }
+            break;
+        }
+        // SAFETY: `d_name` is a NUL-terminated C string within `libc::dirent`.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(name.to_owned());
+    }
+    Ok(names)
+}
+
+const MAX_PINNED_REMOVE_DEPTH: usize = 64;
+
+fn validate_single_child_cstr(name: &CStr) -> io::Result<()> {
+    let bytes = name.to_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "child name must be a single path component",
+        ));
+    }
+    Ok(())
+}
+
+fn remove_dir_contents_pinned(dir_fd: RawFd, expected_dev: u64, depth: usize) -> io::Result<()> {
+    if depth >= MAX_PINNED_REMOVE_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "directory nesting exceeds maximum pinned removal depth",
+        ));
+    }
+    // Loop until empty in case the filesystem yields directory entries across passes.
+    loop {
+        let names = list_dir_names_pinned(dir_fd)?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let mut progressed = false;
+        for name in names {
+            let st = match fstatat_nofollow(dir_fd, &name) {
+                Ok(s) => s,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            if st.st_dev != expected_dev {
+                return Err(io::Error::from_raw_os_error(libc::EXDEV));
+            }
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                let child_dir = match openat_retry(
+                    dir_fd,
+                    &name,
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                ) {
+                    Ok(d) => d,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
+                };
+                let child_st = fstat(child_dir.as_raw_fd())?;
+                if child_st.st_dev != expected_dev {
+                    return Err(io::Error::from_raw_os_error(libc::EXDEV));
+                }
+                remove_dir_contents_pinned(child_dir.as_raw_fd(), expected_dev, depth + 1)?;
+                drop(child_dir);
+                match unlinkat_retry(dir_fd, &name, libc::AT_REMOVEDIR) {
+                    Ok(()) => progressed = true,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => progressed = true,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                match unlinkat_retry(dir_fd, &name, 0) {
+                    Ok(()) => progressed = true,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => progressed = true,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Recursively remove child directory `child_name` anchored strictly to `parent_fd`,
+/// enforcing `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, `fstatat(AT_SYMLINK_NOFOLLOW)`, and
+/// `st_dev == expected_dev` at every level so symlinks or nested mountpoints can never be
+/// traversed or unlinked outside the pinned filesystem (`R2-STO-09`).
+pub fn remove_dir_tree_pinned(
+    parent_fd: RawFd,
+    child_name: &CStr,
+    expected_dev: u64,
+) -> io::Result<()> {
+    if parent_fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    validate_single_child_cstr(child_name)?;
+    let st = fstatat_nofollow(parent_fd, child_name)?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target entry is not a non-symlink directory",
+        ));
+    }
+    if st.st_dev != expected_dev {
+        return Err(io::Error::from_raw_os_error(libc::EXDEV));
+    }
+    let child_dir = openat_retry(
+        parent_fd,
+        child_name,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    )?;
+    let child_st = fstat(child_dir.as_raw_fd())?;
+    if child_st.st_dev != expected_dev {
+        return Err(io::Error::from_raw_os_error(libc::EXDEV));
+    }
+    remove_dir_contents_pinned(child_dir.as_raw_fd(), expected_dev, 0)?;
+    drop(child_dir);
+    match unlinkat_retry(parent_fd, child_name, libc::AT_REMOVEDIR) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 /// Safely open a regular file read-only with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`,
 /// verifying `S_ISREG` and `st_nlink == 1` (no symlinks, FIFOs, devices, or hardlinks).
 pub fn open_readonly_safe(path: &Path) -> io::Result<File> {
@@ -1257,5 +1477,39 @@ mod tests {
         drop(other_file);
         assert_ne!(other_path, temp_path);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn r2_sto_09_remove_dir_tree_pinned_removes_nested_without_following_symlinks() {
+        let root = temp_dir("pinned-rm");
+        let outside = temp_dir("pinned-rm-outside");
+        let outside_file = outside.join("precious.txt");
+        fs::write(&outside_file, b"keep-me").unwrap();
+
+        // Build nested tree containing a symlink to `outside` and a regular subdir.
+        let child = root.join("target-session");
+        fs::create_dir_all(child.join("video")).unwrap();
+        fs::write(child.join("video/clip.mp4"), b"video-data").unwrap();
+        std::os::unix::fs::symlink(&outside, child.join("escape_link")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("symlink_child")).unwrap();
+
+        let parent_dir = open_directory_safe(&root).unwrap();
+        let parent_dev = fstat(parent_dir.as_raw_fd()).unwrap().st_dev;
+
+        // Symlinked top-level child must be rejected without touching outside target.
+        assert!(remove_dir_tree_pinned(parent_dir.as_raw_fd(), c"symlink_child", parent_dev).is_err());
+        assert!(outside_file.is_file());
+
+        // Real nested directory is recursively removed while symlink inside is unlinked, not followed.
+        remove_dir_tree_pinned(parent_dir.as_raw_fd(), c"target-session", parent_dev).unwrap();
+        assert!(!child.exists());
+        assert!(outside_file.is_file());
+
+        // Path traversal / non-single-component names are rejected.
+        assert!(remove_dir_tree_pinned(parent_dir.as_raw_fd(), c"../escape", parent_dev).is_err());
+        assert!(remove_dir_tree_pinned(parent_dir.as_raw_fd(), c"a/b", parent_dev).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 }

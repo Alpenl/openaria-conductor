@@ -51,9 +51,19 @@ pub struct RingStats {
 }
 
 const STORED_ENTRY_OVERHEAD_BYTES: usize = 64;
+const DRAIN_CHUNK_BYTES: usize = 64 * 1024;
+
+#[derive(Serialize)]
+struct TelemetryEntryBody<'a> {
+    monotonic_ns: u64,
+    level: LogLevel,
+    target: &'a str,
+    event: &'a str,
+    payload: &'a Value,
+}
 
 struct StoredEntry {
-    entry: TelemetryEntry,
+    seq: u64,
     serialized_line: String,
     approx_bytes: usize,
 }
@@ -120,14 +130,18 @@ impl BoundedRingLog {
         let trunc_target_end = floor_char_boundary_at(&target, 128);
         let trunc_event_end = floor_char_boundary_at(&event, 128);
 
-        let mut entry = TelemetryEntry {
-            seq: 0,
+        // Serialize the entry body outside the ring mutex so large JSON payloads never stall
+        // concurrent callers (R2-STO-12).
+        let body_json = serialize_entry_body(&TelemetryEntryBody {
             monotonic_ns: now_ns,
             level,
-            target,
-            event,
-            payload,
-        };
+            target: &target,
+            event: &event,
+            payload: &payload,
+        })?;
+        let body_suffix = body_json.strip_prefix('{').ok_or_else(|| {
+            CoreError::invalid_input("telemetry_encode", "serialized telemetry entry not object")
+        })?;
 
         let mut guard = self
             .state
@@ -135,22 +149,30 @@ impl BoundedRingLog {
             .map_err(|_| CoreError::poisoned("telemetry_ring"))?;
         let seq = guard.next_seq;
         guard.next_seq = guard.next_seq.saturating_add(1);
-        entry.seq = seq;
 
-        let mut serialized_line = serialize_entry_line(&entry)?;
+        let mut serialized_line = assemble_entry_line(seq, body_suffix);
         let mut approx_bytes = serialized_line
             .len()
             .saturating_add(STORED_ENTRY_OVERHEAD_BYTES);
         if approx_bytes > self.max_bytes {
-            entry
-                .target
-                .truncate(trunc_target_end.min(entry.target.len()));
-            entry.event.truncate(trunc_event_end.min(entry.event.len()));
-            entry.payload = serde_json::json!({
+            let truncated_payload = serde_json::json!({
                 "truncated": true,
                 "original_bytes": approx_bytes,
             });
-            serialized_line = serialize_entry_line(&entry)?;
+            let trunc_body = serialize_entry_body(&TelemetryEntryBody {
+                monotonic_ns: now_ns,
+                level,
+                target: &target[..trunc_target_end.min(target.len())],
+                event: &event[..trunc_event_end.min(event.len())],
+                payload: &truncated_payload,
+            })?;
+            let trunc_suffix = trunc_body.strip_prefix('{').ok_or_else(|| {
+                CoreError::invalid_input(
+                    "telemetry_encode",
+                    "serialized truncated telemetry entry not object",
+                )
+            })?;
+            serialized_line = assemble_entry_line(seq, trunc_suffix);
             approx_bytes = serialized_line
                 .len()
                 .saturating_add(STORED_ENTRY_OVERHEAD_BYTES);
@@ -174,7 +196,7 @@ impl BoundedRingLog {
 
         guard.used_bytes += approx_bytes;
         guard.entries.push_back(StoredEntry {
-            entry,
+            seq,
             serialized_line,
             approx_bytes,
         });
@@ -198,21 +220,37 @@ impl BoundedRingLog {
 
     /// Snapshot all currently buffered entries in chronological order without draining.
     pub fn snapshot(&self) -> CoreResult<Vec<TelemetryEntry>> {
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| CoreError::poisoned("telemetry_ring"))?;
-        Ok(guard.entries.iter().map(|s| s.entry.clone()).collect())
+        let raw_lines: Vec<String> = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::poisoned("telemetry_ring"))?;
+            guard
+                .entries
+                .iter()
+                .map(|s| s.serialized_line.clone())
+                .collect()
+        };
+        raw_lines
+            .iter()
+            .map(|line| deserialize_entry_line(line))
+            .collect()
     }
 
     /// Drain all buffered entries in chronological order and reset `used_bytes` to 0.
     pub fn drain(&self) -> CoreResult<Vec<TelemetryEntry>> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| CoreError::poisoned("telemetry_ring"))?;
-        guard.used_bytes = 0;
-        Ok(guard.entries.drain(..).map(|s| s.entry).collect())
+        let drained: VecDeque<StoredEntry> = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::poisoned("telemetry_ring"))?;
+            guard.used_bytes = 0;
+            std::mem::take(&mut guard.entries)
+        };
+        drained
+            .iter()
+            .map(|s| deserialize_entry_line(&s.serialized_line))
+            .collect()
     }
 
     /// Flush buffered entries to a new NDJSON file (e.g., on `/data/.miro-ego/telemetry/`
@@ -240,19 +278,18 @@ impl BoundedRingLog {
             CoreError::invalid_input("telemetry_flush_failed", "telemetry path contains NUL byte")
         })?;
 
-        let lines: Vec<(u64, String)> = {
+        let (first_seq, last_seq) = {
             let guard = self
                 .state
                 .lock()
                 .map_err(|_| CoreError::poisoned("telemetry_ring"))?;
-            guard
-                .entries
-                .iter()
-                .map(|s| (s.entry.seq, s.serialized_line.clone()))
-                .collect()
-        };
-        let Some(&(last_seq, _)) = lines.last() else {
-            return Ok(0);
+            let Some(front) = guard.entries.front() else {
+                return Ok(0);
+            };
+            let Some(back) = guard.entries.back() else {
+                return Ok(0);
+            };
+            (front.seq, back.seq)
         };
 
         match std::fs::symlink_metadata(path) {
@@ -276,21 +313,58 @@ impl BoundedRingLog {
         let (temp_path, file) = create_unique_temp_file(parent, file_name, 0o640)
             .map_err(|err| CoreError::io("telemetry_flush_failed", "create telemetry dump", err))?;
 
-        let write_result = (|| -> CoreResult<()> {
+        let write_result = (|| -> CoreResult<usize> {
             let temp_c = CString::new(temp_path.as_os_str().as_bytes()).map_err(|_| {
                 CoreError::invalid_input(
                     "telemetry_flush_failed",
                     "temporary telemetry path contains NUL byte",
                 )
             })?;
-            let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
-            for (_, line) in &lines {
-                writer
-                    .write_all(line.as_bytes())
-                    .and_then(|()| writer.write_all(b"\n"))
-                    .map_err(|err| {
-                        CoreError::io("telemetry_flush_failed", "write telemetry dump", err)
-                    })?;
+            let mut writer = io::BufWriter::with_capacity(DRAIN_CHUNK_BYTES, file);
+            let mut next_seq = first_seq;
+            let mut written_count = 0_usize;
+            let mut chunk: Vec<(u64, String)> = Vec::new();
+            loop {
+                chunk.clear();
+                {
+                    let guard = self
+                        .state
+                        .lock()
+                        .map_err(|_| CoreError::poisoned("telemetry_ring"))?;
+                    let mut chunk_bytes = 0_usize;
+                    let start_idx = guard
+                        .entries
+                        .partition_point(|entry| entry.seq < next_seq);
+                    for entry in guard.entries.iter().skip(start_idx) {
+                        if entry.seq > last_seq {
+                            break;
+                        }
+                        if !chunk.is_empty()
+                            && chunk_bytes.saturating_add(entry.serialized_line.len())
+                                > DRAIN_CHUNK_BYTES
+                        {
+                            break;
+                        }
+                        chunk_bytes = chunk_bytes.saturating_add(entry.serialized_line.len());
+                        chunk.push((entry.seq, entry.serialized_line.clone()));
+                    }
+                }
+                if chunk.is_empty() {
+                    break;
+                }
+                for (seq, line) in &chunk {
+                    writer
+                        .write_all(line.as_bytes())
+                        .and_then(|()| writer.write_all(b"\n"))
+                        .map_err(|err| {
+                            CoreError::io("telemetry_flush_failed", "write telemetry dump", err)
+                        })?;
+                    written_count = written_count.saturating_add(1);
+                    next_seq = seq.saturating_add(1);
+                }
+                if next_seq > last_seq {
+                    break;
+                }
             }
             writer.flush().map_err(|err| {
                 CoreError::io("telemetry_flush_failed", "flush telemetry dump", err)
@@ -347,20 +421,23 @@ impl BoundedRingLog {
             fsync_directory(parent).map_err(|err| {
                 CoreError::io("telemetry_flush_failed", "sync telemetry directory", err)
             })?;
-            Ok(())
+            Ok(written_count)
         })();
 
-        if let Err(err) = write_result {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(err);
-        }
+        let written_count = match write_result {
+            Ok(count) => count,
+            Err(err) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(err);
+            }
+        };
 
         let mut guard = self
             .state
             .lock()
             .map_err(|_| CoreError::poisoned("telemetry_ring"))?;
         while let Some(front) = guard.entries.front() {
-            if front.entry.seq <= last_seq {
+            if front.seq <= last_seq {
                 if let Some(removed) = guard.entries.pop_front() {
                     guard.used_bytes = guard.used_bytes.saturating_sub(removed.approx_bytes);
                 }
@@ -368,7 +445,7 @@ impl BoundedRingLog {
                 break;
             }
         }
-        Ok(lines.len())
+        Ok(written_count)
     }
 }
 
@@ -378,9 +455,20 @@ impl Default for BoundedRingLog {
     }
 }
 
-fn serialize_entry_line(entry: &TelemetryEntry) -> CoreResult<String> {
-    serde_json::to_string(entry)
+fn serialize_entry_body(body: &TelemetryEntryBody<'_>) -> CoreResult<String> {
+    serde_json::to_string(body)
         .map_err(|err| CoreError::invalid_input("telemetry_encode", err.to_string()))
+}
+
+fn assemble_entry_line(seq: u64, body_suffix: &str) -> String {
+    let mut out = String::with_capacity(body_suffix.len().saturating_add(24));
+    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{{\"seq\":{seq},{body_suffix}"));
+    out
+}
+
+fn deserialize_entry_line(line: &str) -> CoreResult<TelemetryEntry> {
+    serde_json::from_str(line)
+        .map_err(|err| CoreError::invalid_input("telemetry_decode", err.to_string()))
 }
 
 #[cfg(test)]
@@ -503,6 +591,60 @@ mod tests {
         assert_eq!(ring.drain_to_ndjson_file(&valid).unwrap(), 1);
         assert_eq!(ring.stats().unwrap().entry_count, 0);
         assert_eq!(ring.stats().unwrap().used_bytes, 0);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn r2_sto_12_single_representation_footprint_and_chunked_ndjson_drain() {
+        // Prove StoredEntry no longer embeds a duplicate TelemetryEntry / serde_json::Value tree.
+        assert!(
+            std::mem::size_of::<StoredEntry>() <= 48,
+            "StoredEntry must stay single-representation (got {} bytes)",
+            std::mem::size_of::<StoredEntry>()
+        );
+
+        let ring = BoundedRingLog::new(256 * 1024);
+        // Push > 128 KiB (> 2 drain chunks of 64 KiB) to exercise multi-chunk streaming drain.
+        let pad = "p".repeat(1024);
+        for idx in 0..160_u64 {
+            ring.push(
+                LogLevel::Info,
+                "storage",
+                "chunk_test",
+                serde_json::json!({ "idx": idx, "pad": pad }),
+            )
+            .unwrap();
+        }
+        let before = ring.stats().unwrap();
+        assert_eq!(before.entry_count, 160);
+        assert!(before.used_bytes > DRAIN_CHUNK_BYTES * 2);
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-telemetry-r2sto12-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let out = dir.join("chunked.ndjson");
+        let written = ring.drain_to_ndjson_file(&out).unwrap();
+        assert_eq!(written, 160);
+        assert_eq!(ring.stats().unwrap().entry_count, 0);
+        assert_eq!(ring.stats().unwrap().used_bytes, 0);
+
+        let text = fs::read_to_string(&out).unwrap();
+        let parsed: Vec<TelemetryEntry> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 160);
+        assert_eq!(parsed[0].seq, 0);
+        assert_eq!(parsed[0].payload["idx"], 0);
+        assert_eq!(parsed[159].seq, 159);
+        assert_eq!(parsed[159].payload["idx"], 159);
 
         fs::remove_dir_all(dir).unwrap();
     }

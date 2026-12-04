@@ -86,9 +86,12 @@ struct ReceiptStoreState {
     wal_entries: usize,
 }
 
+type DiskErrorHookFn = Arc<dyn Fn() + Send + Sync>;
+
 pub(super) struct ReceiptStore {
     paths: DataVolumePaths,
     state: Mutex<ReceiptStoreState>,
+    on_disk_error: Mutex<Option<DiskErrorHookFn>>,
 }
 
 fn encode_wal_line(entry: &ReceiptWalEntry) -> Option<Vec<u8>> {
@@ -271,6 +274,24 @@ impl ReceiptStore {
                 wal_bytes,
                 wal_entries,
             }),
+            on_disk_error: Mutex::new(None),
+        }
+    }
+
+    pub(super) fn set_on_disk_error(&self, hook: DiskErrorHookFn) {
+        match self.on_disk_error.lock() {
+            Ok(mut guard) => *guard = Some(hook),
+            Err(poisoned) => *poisoned.into_inner() = Some(hook),
+        }
+    }
+
+    fn notify_disk_error(&self) {
+        let hook = match self.on_disk_error.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(cb) = hook {
+            cb();
         }
     }
 
@@ -718,6 +739,10 @@ impl ReceiptStore {
 
     /// Atomically clear `pending_delete` and commit the `delete_sessions` idempotency receipt
     /// BEFORE unlinking directories inside `.miro-ego/deleting/`.
+    ///
+    /// R2-STO-05: Rolls back the full `PersistedReceipts` snapshot (including the idempotency
+    /// entry and `has_unpersisted_ram_changes`) on failure so RAM idempotency never diverges
+    /// from on-disk receipts.
     pub(super) fn commit_delete_sessions_bundle(
         &self,
         principal_id: &str,
@@ -731,7 +756,14 @@ impl ReceiptStore {
             .lock()
             .map_err(|_| StorageError::Core(CoreError::poisoned("receipt_store")))?;
         self.ensure_loaded_from_disk_locked(&mut guard, volume_writable);
-        let prev_pending = guard.receipts.pending_delete.clone();
+        if !volume_writable {
+            return Err(StorageError::Unavailable {
+                message: "recording volume is not writable to persist delete_sessions receipt"
+                    .to_owned(),
+            });
+        }
+        let prev_receipts = guard.receipts.clone();
+        let prev_unpersisted = guard.has_unpersisted_ram_changes;
         guard.receipts.pending_delete = None;
         let _ = Self::insert_idempotency_locked(
             &mut guard.receipts,
@@ -741,18 +773,10 @@ impl ReceiptStore {
             request_hash,
             response_json,
         );
-        if volume_writable {
-            if let Err(err) = self.persist_locked(&mut guard, true) {
-                guard.receipts.pending_delete = prev_pending;
-                return Err(err);
-            }
-        } else {
-            guard.receipts.pending_delete = prev_pending;
-            guard.has_unpersisted_ram_changes = true;
-            return Err(StorageError::Unavailable {
-                message: "recording volume is not writable to persist delete_sessions receipt"
-                    .to_owned(),
-            });
+        if let Err(err) = self.persist_locked(&mut guard, true) {
+            guard.receipts = prev_receipts;
+            guard.has_unpersisted_ram_changes = prev_unpersisted;
+            return Err(err);
         }
         Ok(())
     }
@@ -838,6 +862,7 @@ impl ReceiptStore {
         let receipts_dir = self.paths.receipts_dir();
         if !receipts_dir.is_dir() {
             state.has_unpersisted_ram_changes = true;
+            self.notify_disk_error();
             return;
         }
         let entry = ReceiptWalEntry {
@@ -868,10 +893,12 @@ impl ReceiptStore {
             .open(&wal_path)
         else {
             state.has_unpersisted_ram_changes = true;
+            self.notify_disk_error();
             return;
         };
         let Ok(st) = fstat(file.as_raw_fd()) else {
             state.has_unpersisted_ram_changes = true;
+            self.notify_disk_error();
             return;
         };
         #[allow(clippy::useless_conversion)]
@@ -903,6 +930,7 @@ impl ReceiptStore {
             state.wal_entries = state.wal_entries.saturating_add(1);
         } else {
             state.has_unpersisted_ram_changes = true;
+            self.notify_disk_error();
             if file.set_len(orig_len).is_err() || file.sync_data().is_err() {
                 state.wal_entries = MAX_RECEIPT_WAL_ENTRIES;
             }
@@ -917,6 +945,7 @@ impl ReceiptStore {
         let receipts_dir = self.paths.receipts_dir();
         if !receipts_dir.is_dir() {
             state.has_unpersisted_ram_changes = true;
+            self.notify_disk_error();
             return Err(StorageError::Unavailable {
                 message: format!(
                     "receipts directory {} is unavailable",
@@ -973,6 +1002,7 @@ impl ReceiptStore {
                     Err(err) => {
                         state.receipts.snapshot_seq = prev_seq;
                         state.has_unpersisted_ram_changes = true;
+                        self.notify_disk_error();
                         return Err(StorageError::io(
                             "receipt_persist_failed",
                             "persist coordinator receipts",
@@ -1664,5 +1694,68 @@ mod tests {
             disk_snap.safe_swap.is_none(),
             "set_safe_swap(None) must clear disk safe_swap after same-volume_id remount reload"
         );
+    }
+
+    #[test]
+    fn r2_sto_05_commit_delete_sessions_bundle_rolls_back_full_ram_state_on_error() {
+        let env = TempReceiptsEnv::new("r2sto05-rollback");
+        let vid = new_uuid_v4();
+        let store = ReceiptStore::open(env.paths.clone(), true, Some(&vid));
+        let intent = PendingDeleteIntent {
+            principal_id: "op-1".to_owned(),
+            key: "del-key-1".to_owned(),
+            request_hash: "req-hash-1".to_owned(),
+            targets: vec![("sid-1".to_owned(), "2026-12-04/10-00-00".to_owned())],
+            recorded_at: "2026-12-04T10:00:00Z".to_owned(),
+        };
+        store
+            .set_pending_delete_intent(Some(intent.clone()), true)
+            .unwrap();
+
+        // 1) Volume not writable -> fails closed without mutating RAM idempotency or dirty flag.
+        assert!(
+            store
+                .commit_delete_sessions_bundle(
+                    "op-1",
+                    "del-key-1",
+                    "req-hash-1",
+                    json!({"deleted_session_ids": ["sid-1"], "failed_sessions": []}),
+                    false,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .lookup_idempotency("op-1", "delete_sessions", "del-key-1", "req-hash-1", false)
+                .unwrap()
+                .is_none(),
+            "unpersisted delete_sessions idempotency must NOT linger in RAM when unwritable"
+        );
+        assert!(!store.has_unpersisted_ram_changes());
+        assert_eq!(store.peek_pending_delete_intent(false), Some(intent.clone()));
+
+        // 2) Disk persist failure (receipts_dir removed) -> rolls back BOTH pending_delete AND
+        //    idempotency entry AND `has_unpersisted_ram_changes`.
+        fs::remove_dir_all(env.paths.receipts_dir()).unwrap();
+        assert!(
+            store
+                .commit_delete_sessions_bundle(
+                    "op-1",
+                    "del-key-1",
+                    "req-hash-1",
+                    json!({"deleted_session_ids": ["sid-1"], "failed_sessions": []}),
+                    true,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .lookup_idempotency("op-1", "delete_sessions", "del-key-1", "req-hash-1", false)
+                .unwrap()
+                .is_none(),
+            "failed persist_locked must roll back RAM delete_sessions idempotency entry"
+        );
+        assert!(!store.has_unpersisted_ram_changes());
+        assert_eq!(store.peek_pending_delete_intent(false), Some(intent));
     }
 }
