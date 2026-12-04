@@ -1746,39 +1746,68 @@ def _is_oss_already_exists(exc: Exception, oss2_mod: Any) -> bool:
     return getattr(exc, "status", 0) == 409 and getattr(exc, "code", "") == "FileAlreadyExists"
 
 
+def _is_oss_access_denied(exc: Exception) -> bool:
+    return getattr(exc, "status", 0) == 403 or getattr(exc, "code", "") == "AccessDenied"
+
+
 def _acquire_oss_publish_lock(bucket: Any, lock_key: str, oss2_mod: Any) -> str:
-    """Acquire an atomic OSS publish lock using ``x-oss-forbid-overwrite: true``."""
+    """Acquire an OSS publish lock via ``x-oss-forbid-overwrite: true``.
+
+    Supports least-privilege RAM policies that allow ``oss:PutObject`` /
+    ``oss:GetObject`` but deny ``oss:DeleteObject`` by reclaiming released or
+    expired lock objects via overwrite + ownership readback.
+    """
     lock_id = uuid.uuid4().hex
     now = int(time.time())
     payload = json.dumps(
-        {"lock_id": lock_id, "acquired_at": now, "expires_at": now + _PUBLISH_LOCK_TTL_SECONDS}
+        {
+            "lock_id": lock_id,
+            "acquired_at": now,
+            "expires_at": now + _PUBLISH_LOCK_TTL_SECONDS,
+            "released": False,
+        }
     ).encode("utf-8")
-    lock_headers = {
+    base_headers = {
         "Content-Type": "application/json; charset=utf-8",
         "x-oss-object-acl": "private",
-        "x-oss-forbid-overwrite": "true",
     }
+    create_headers = {**base_headers, "x-oss-forbid-overwrite": "true"}
     for _attempt in range(2):
         try:
-            bucket.put_object(lock_key, payload, headers=lock_headers)
+            bucket.put_object(lock_key, payload, headers=create_headers)
             return lock_id
         except Exception as exc:
             if not _is_oss_already_exists(exc, oss2_mod):
                 raise
-            # Inspect existing lock to see if it is expired (stale after crash) or active.
+            # Inspect existing lock to see if it is released, expired (stale), or active.
             try:
                 existing = bucket.get_object(lock_key)
                 raw = existing.read(16 * 1024 + 1)
                 doc = json.loads(raw.decode("utf-8"))
+                released = bool(doc.get("released", False))
                 expires_at = int(doc.get("expires_at", 0))
             except Exception:
+                released = False
                 expires_at = 0
-            if expires_at > int(time.time()):
+            if not released and expires_at > int(time.time()):
                 raise RuntimeError(
                     "Concurrent OSS publish lock is active; aborting to prevent race"
                 ) from exc
-            # Stale lock expired: remove and retry atomic acquisition once.
-            bucket.delete_object(lock_key)
+            # Stale or released lock: delete and retry atomic create when DeleteObject is
+            # permitted; fall back to overwrite + ownership readback under least-privilege RAM.
+            try:
+                bucket.delete_object(lock_key)
+            except Exception as del_exc:
+                if not _is_oss_access_denied(del_exc):
+                    raise
+                bucket.put_object(lock_key, payload, headers=base_headers)
+                verify_obj = bucket.get_object(lock_key)
+                verify_doc = json.loads(verify_obj.read(16 * 1024 + 1).decode("utf-8"))
+                if verify_doc.get("lock_id") != lock_id:
+                    raise RuntimeError(
+                        "Concurrent OSS publish lock contention detected; aborting"
+                    ) from exc
+                return lock_id
     raise RuntimeError("Failed to acquire OSS publish lock after reclaiming stale lock")
 
 
@@ -1787,8 +1816,24 @@ def _release_oss_publish_lock(bucket: Any, lock_key: str, lock_id: str) -> None:
     try:
         existing = bucket.get_object(lock_key)
         doc = json.loads(existing.read(16 * 1024 + 1).decode("utf-8"))
-        if doc.get("lock_id") == lock_id:
+        if doc.get("lock_id") != lock_id:
+            return
+        try:
             bucket.delete_object(lock_key)
+        except Exception as del_exc:
+            if not _is_oss_access_denied(del_exc):
+                raise
+            released_payload = json.dumps(
+                {"lock_id": lock_id, "released": True, "expires_at": 0}
+            ).encode("utf-8")
+            bucket.put_object(
+                lock_key,
+                released_payload,
+                headers={
+                    "Content-Type": "application/json; charset=utf-8",
+                    "x-oss-object-acl": "private",
+                },
+            )
     except Exception:
         pass
 

@@ -681,6 +681,53 @@ class TestPublishRdkX5Oss(unittest.TestCase):
         self.assertTrue(any(k.endswith("/install.sh") for k in uploaded))
         self.assertEqual(lock_store, {})
 
+        # 4. Least-privilege RAM key (oss:DeleteObject denied -> HTTP 403 AccessDenied):
+        #    reclaims stale lock via overwrite + readback, marks lock released on finish,
+        #    and allows an immediate subsequent publish without DeleteObject!
+        class AccessDenied(Exception):
+            status = 403
+            code = "AccessDenied"
+
+        class NoDeleteBucket(BootstrapBucket):
+            def delete_object(self, _key: str) -> None:
+                raise AccessDenied("DeleteObject denied by RAM policy")
+
+        fake_oss2_nodelete = types.ModuleType("oss2")
+        fake_oss2_nodelete.exceptions = types.SimpleNamespace(
+            NoSuchKey=NoSuchKey, ObjectAlreadyExists=ObjectAlreadyExists
+        )
+        fake_oss2_nodelete.ProviderAuthV4 = lambda p: p  # type: ignore[attr-defined]
+        fake_oss2_nodelete.Bucket = NoDeleteBucket  # type: ignore[attr-defined]
+
+        uploaded.clear()
+        latest_attempts[0] = 0
+        lock_store["rdk-x5/.publish.lock"] = json.dumps(
+            {"lock_id": "stale-from-prior", "acquired_at": 1, "expires_at": 2}
+        ).encode("utf-8")
+        with (
+            patch.dict(sys.modules, {"oss2": fake_oss2_nodelete, "oss2.credentials": fake_creds}),
+            patch.dict(os.environ, {"OSS_ACCESS_KEY_ID": "id", "OSS_ACCESS_KEY_SECRET": "sec"}),
+            patch.object(pub, "verify_anonymous_download"),
+            patch.object(pub.time, "sleep"),
+        ):
+            pub.publish_to_oss(prepared, self.config, aliyun_profile=None)
+        self.assertTrue(any(k.endswith("/install.sh") for k in uploaded))
+        released_doc = json.loads(lock_store["rdk-x5/.publish.lock"].decode("utf-8"))
+        self.assertTrue(released_doc["released"])
+        self.assertEqual(released_doc["expires_at"], 0)
+
+        # Immediate second publish reclaims the released marker even within the 900s TTL.
+        uploaded.clear()
+        latest_attempts[0] = 0
+        with (
+            patch.dict(sys.modules, {"oss2": fake_oss2_nodelete, "oss2.credentials": fake_creds}),
+            patch.dict(os.environ, {"OSS_ACCESS_KEY_ID": "id", "OSS_ACCESS_KEY_SECRET": "sec"}),
+            patch.object(pub, "verify_anonymous_download"),
+            patch.object(pub.time, "sleep"),
+        ):
+            pub.publish_to_oss(prepared, self.config, aliyun_profile=None)
+        self.assertTrue(any(k.endswith("/install.sh") for k in uploaded))
+
     @unittest.skipUnless(os.name == "posix" and Path("/bin/sh").exists(), "POSIX /bin/sh required")
     def test_install_sh_r2_cache_dir_ustar_pax_origin_and_dash_signal_traps(self) -> None:
         # Regression tests for R2-REL-03, R2-REL-06, and R2-REL-09.
