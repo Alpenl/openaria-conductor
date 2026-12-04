@@ -13,6 +13,7 @@ import ipaddress
 import json
 import os
 import ssl
+import stat
 import sys
 import urllib.error
 import urllib.request
@@ -156,6 +157,35 @@ def _read_optional_json(path: Path) -> Any:
     return json.loads(path.read_bytes())
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects on localhost capture health probes."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.URLError("Refusing redirect on local capture health probe")
+
+
+def _open_local_probe(
+    req: urllib.request.Request,
+    *,
+    timeout: float = 1.0,
+    context: ssl.SSLContext | None = None,
+) -> Any:
+    """Open localhost probe bypassing environment HTTP(S) proxies and redirects."""
+    handlers: list[Any] = [urllib.request.ProxyHandler({}), _NoRedirectHandler()]
+    if context is not None:
+        handlers.append(urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=timeout)
+
+
 def _probe_live_capture_idle(config: dict[str, Any]) -> None:
     """Best-effort live check blocking backup if staging or gateway reports active capture."""
     storage_cfg = config.get("storage")
@@ -228,7 +258,7 @@ def _probe_live_capture_idle(config: dict[str, Any]) -> None:
     url = f"{scheme}://{host_str}:{port}/api/v1/capture/status"
     try:
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=1.0, context=ssl_ctx) as resp:  # noqa: S310
+        with _open_local_probe(req, timeout=1.0, context=ssl_ctx) as resp:
             if 200 <= resp.status < 300:
                 doc = json.loads(resp.read(65536))
                 snap = doc.get("snapshot", doc) if isinstance(doc, dict) else {}
@@ -428,81 +458,198 @@ def _resolve_service_ids(
     return (uid, gid)
 
 
-def _file_target_mode(name: str) -> int:
+def _configured_service_readable_files(
+    etc_dir: Path,
+    *,
+    device_config_bytes: bytes | None = None,
+) -> frozenset[str]:
+    """Return configured ``security.*_file`` relative paths from ``device.json``."""
+    raw = device_config_bytes
+    if raw is None:
+        cfg_path = etc_dir / "device.json"
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(cfg_path, flags)
+        except OSError:
+            return frozenset()
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+                return frozenset()
+            with os.fdopen(fd, "rb") as src:
+                fd = -1
+                raw = src.read(1024 * 1024 + 1)
+        except OSError:
+            return frozenset()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    try:
+        cfg = json.loads(raw)
+        if not isinstance(cfg, dict):
+            return frozenset()
+        _mode, relpaths = _extract_security_files(cfg)
+        return frozenset(relpaths.values())
+    except Exception:
+        return frozenset()
+
+
+def _file_target_mode(
+    name: str,
+    *,
+    extra_group_readable: frozenset[str] = frozenset(),
+) -> int:
     if name.startswith(("etc/NetworkManager/system-connections/", "etc/netplan/")):
         return 0o600
     if name in _PUBLIC_FILES:
         return 0o644
     if (
         name in _GROUP_READABLE_CONFIG_FILES
-        or name.startswith("etc/miro-ego/")
+        or name in extra_group_readable
         or name.startswith("var/lib/miro-ego/")
     ):
         return 0o640
     return 0o600
 
 
-def _chown_if_root(path: Path, uid: int, gid: int, *, force: bool = False) -> None:
-    if not hasattr(os, "chown"):
+def _apply_fd_permissions(
+    path: Path,
+    mode: int,
+    owner: tuple[int, int] | None,
+    *,
+    is_dir: bool,
+    force_chown: bool = False,
+) -> None:
+    """Apply mode and optional ownership strictly via an ``O_NOFOLLOW`` file descriptor."""
+    if os.name != "posix":
         return
-    if not force and (not hasattr(os, "geteuid") or os.geteuid() != 0):
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | (getattr(os, "O_DIRECTORY", 0) if is_dir else getattr(os, "O_NONBLOCK", 0))
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError:
         return
-    os.chown(path, uid, gid, follow_symlinks=False)
+    try:
+        st = os.fstat(fd)
+        if is_dir and not stat.S_ISDIR(st.st_mode):
+            return
+        if not is_dir and not stat.S_ISREG(st.st_mode):
+            return
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+        if (
+            owner is not None
+            and hasattr(os, "fchown")
+            and (force_chown or (hasattr(os, "geteuid") and os.geteuid() == 0))
+        ):
+            os.fchown(fd, owner[0], owner[1])
+    finally:
+        os.close(fd)
 
 
 def apply_service_permissions(
     *,
     service_ids: tuple[int, int] | None = None,
 ) -> None:
-    """Enforce directory/file modes and ``miro-ego`` ownership on config and state trees."""
+    """Enforce strict allowlisted directory/file modes and ownership via ``O_NOFOLLOW`` fds."""
     force_chown = service_ids is not None
     ids = service_ids if service_ids is not None else _resolve_service_ids()
 
     etc_dir = Path("/", "etc/miro-ego")
     if etc_dir.exists() and not etc_dir.is_symlink() and etc_dir.is_dir():
-        etc_dir.chmod(0o750)
-        if ids is not None:
-            _chown_if_root(etc_dir, 0, ids[1], force=force_chown)
+        extra_readable = _configured_service_readable_files(etc_dir)
+        group_readable_dirs: set[Path] = set()
+        for rel_item in _GROUP_READABLE_CONFIG_FILES | extra_readable:
+            if rel_item.startswith("etc/miro-ego/"):
+                sub = Path("/", rel_item).parent
+                while sub != etc_dir and etc_dir in sub.parents:
+                    group_readable_dirs.add(sub)
+                    sub = sub.parent
+
+        _apply_fd_permissions(
+            etc_dir,
+            0o750,
+            (0, ids[1]) if ids is not None else None,
+            is_dir=True,
+            force_chown=force_chown,
+        )
         for child in etc_dir.rglob("*"):
             if child.is_symlink():
                 continue
             if child.is_dir():
-                child.chmod(0o750)
-                if ids is not None:
-                    _chown_if_root(child, 0, ids[1], force=force_chown)
+                if child in group_readable_dirs:
+                    _apply_fd_permissions(
+                        child,
+                        0o750,
+                        (0, ids[1]) if ids is not None else None,
+                        is_dir=True,
+                        force_chown=force_chown,
+                    )
+                else:
+                    _apply_fd_permissions(
+                        child,
+                        0o700,
+                        (0, 0) if ids is not None else None,
+                        is_dir=True,
+                        force_chown=force_chown,
+                    )
                 continue
             if not child.is_file():
                 continue
             rel = f"etc/miro-ego/{child.relative_to(etc_dir).as_posix()}"
-            mode = _file_target_mode(rel)
-            child.chmod(mode)
-            if ids is not None:
-                target_gid = ids[1] if mode == 0o640 else 0
-                _chown_if_root(child, 0, target_gid, force=force_chown)
+            mode = _file_target_mode(rel, extra_group_readable=extra_readable)
+            owner = (0, ids[1] if mode == 0o640 else 0) if ids is not None else None
+            _apply_fd_permissions(
+                child,
+                mode,
+                owner,
+                is_dir=False,
+                force_chown=force_chown,
+            )
 
     state_dir = Path("/", "var/lib/miro-ego")
     if state_dir.exists() and not state_dir.is_symlink() and state_dir.is_dir():
-        state_dir.chmod(0o750)
-        if ids is not None:
-            _chown_if_root(state_dir, ids[0], ids[1], force=force_chown)
+        _apply_fd_permissions(
+            state_dir,
+            0o750,
+            (ids[0], ids[1]) if ids is not None else None,
+            is_dir=True,
+            force_chown=force_chown,
+        )
         for child in state_dir.iterdir():
             if child.is_symlink() or not child.is_file():
                 continue
-            child.chmod(0o640)
-            if ids is not None:
-                _chown_if_root(child, ids[0], ids[1], force=force_chown)
+            _apply_fd_permissions(
+                child,
+                0o640,
+                (ids[0], ids[1]) if ids is not None else None,
+                is_dir=False,
+                force_chown=force_chown,
+            )
 
     net_dir = Path("/", "var/lib/miro-ego-network")
     if net_dir.exists() and not net_dir.is_symlink() and net_dir.is_dir():
-        net_dir.chmod(0o750)
-        if ids is not None:
-            _chown_if_root(net_dir, 0, 0, force=force_chown)
+        _apply_fd_permissions(
+            net_dir,
+            0o750,
+            (0, 0) if ids is not None else None,
+            is_dir=True,
+            force_chown=force_chown,
+        )
         for child in net_dir.iterdir():
             if child.is_symlink() or not child.is_file():
                 continue
-            child.chmod(0o600)
-            if ids is not None:
-                _chown_if_root(child, 0, 0, force=force_chown)
+            _apply_fd_permissions(
+                child,
+                0o600,
+                (0, 0) if ids is not None else None,
+                is_dir=False,
+                force_chown=force_chown,
+            )
 
     if force_chown or (hasattr(os, "geteuid") and os.geteuid() == 0):
         for private_net_dir_rel in ("etc/NetworkManager/system-connections", "etc/netplan"):
@@ -512,15 +659,23 @@ def apply_service_permissions(
                 and not private_net_dir.is_symlink()
                 and private_net_dir.is_dir()
             ):
-                private_net_dir.chmod(0o700)
-                if ids is not None:
-                    _chown_if_root(private_net_dir, 0, 0, force=force_chown)
+                _apply_fd_permissions(
+                    private_net_dir,
+                    0o700,
+                    (0, 0) if ids is not None else None,
+                    is_dir=True,
+                    force_chown=force_chown,
+                )
                 for child in private_net_dir.iterdir():
                     if child.is_symlink() or not child.is_file():
                         continue
-                    child.chmod(0o600)
-                    if ids is not None:
-                        _chown_if_root(child, 0, 0, force=force_chown)
+                    _apply_fd_permissions(
+                        child,
+                        0o600,
+                        (0, 0) if ids is not None else None,
+                        is_dir=False,
+                        force_chown=force_chown,
+                    )
 
 
 def write_files(
@@ -536,6 +691,10 @@ def write_files(
         if any(p.is_symlink() for p in (path, *path.parents)):
             raise RuntimeError("Unsafe configuration destination")
 
+    extra_group_readable = _configured_service_readable_files(
+        Path("/", "etc/miro-ego"),
+        device_config_bytes=files.get("etc/miro-ego/device.json"),
+    )
     for name, raw in files.items():
         path = Path("/", name)
         missing_dirs: list[Path] = []
@@ -557,7 +716,7 @@ def write_files(
         if name.startswith(("etc/NetworkManager/system-connections/", "etc/netplan/")):
             path.parent.chmod(0o700)
 
-        target_mode = _file_target_mode(name)
+        target_mode = _file_target_mode(name, extra_group_readable=extra_group_readable)
         temporary = path.with_name(path.name + ".miro-ego-restore-" + uuid.uuid4().hex)
         flags = (
             os.O_WRONLY

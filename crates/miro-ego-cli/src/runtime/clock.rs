@@ -192,21 +192,42 @@ impl ClockRuntimeInner {
         Some(now_ns.saturating_sub(synced_ns) / 1_000_000_000)
     }
 
-    fn issue_challenge(&mut self, principal_id: &str, from_check: bool) -> String {
+    /// Issue a 32-hex challenge token.
+    ///
+    /// `R2-API-08`:
+    /// - Read-only callers (`can_sync == false`) receive a schema-compliant ephemeral token that
+    ///   is never inserted into `self.challenges`, so they occupy zero slots and can never evict
+    ///   any write/operator sync challenge.
+    /// - Among write-capable principals (`can_sync == true`), eviction targets the earliest-expiring
+    ///   entry owned by the principal holding the highest active challenge count (fair per-principal
+    ///   protection), preserving single-principal FIFO eviction at cap 64 while preventing one
+    ///   principal from evicting another operator's pending challenge.
+    fn issue_challenge(&mut self, principal_id: &str, from_check: bool, can_sync: bool) -> String {
+        let token = new_uuid_v4().replace('-', "");
+        if !can_sync {
+            return token;
+        }
         let now = Instant::now();
         self.challenges.retain(|_, v| v.expires_at > now);
         while self.challenges.len() >= MAX_CLOCK_CHALLENGES {
-            let Some(earliest_key) = self
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for rec in self.challenges.values() {
+                *counts.entry(rec.principal_id.as_str()).or_insert(0) += 1;
+            }
+            let max_count = counts.values().copied().max().unwrap_or(0);
+            let Some(evict_key) = self
                 .challenges
                 .iter()
+                .filter(|(_, v)| {
+                    counts.get(v.principal_id.as_str()).copied().unwrap_or(0) == max_count
+                })
                 .min_by_key(|(_, v)| v.expires_at)
                 .map(|(k, _)| k.clone())
             else {
                 break;
             };
-            self.challenges.remove(&earliest_key);
+            self.challenges.remove(&evict_key);
         }
-        let token = new_uuid_v4().replace('-', "");
         self.challenges.insert(
             token.clone(),
             ClockChallenge {
@@ -616,11 +637,31 @@ impl ClockStateService {
         }
     }
 
-    fn local_source(&self, guard: &ClockRuntimeInner) -> ClockSyncSource {
-        self.local_source_with_ntp_probe(guard, is_kernel_ntp_synchronized)
+    pub fn status_blocking(&self, principal_id: &str, inspect: bool) -> ApiResult<Value> {
+        self.status_blocking_for_principal(principal_id, inspect, true)
     }
 
-    pub fn status_blocking(&self, principal_id: &str, inspect: bool) -> ApiResult<Value> {
+    pub fn status_blocking_for_principal(
+        &self,
+        principal_id: &str,
+        inspect: bool,
+        can_sync: bool,
+    ) -> ApiResult<Value> {
+        self.status_blocking_with_ntp_probe(
+            principal_id,
+            inspect,
+            can_sync,
+            is_kernel_ntp_synchronized,
+        )
+    }
+
+    fn status_blocking_with_ntp_probe(
+        &self,
+        principal_id: &str,
+        inspect: bool,
+        can_sync: bool,
+        ntp_probe: impl Fn() -> bool,
+    ) -> ApiResult<Value> {
         if let Some(ref rpc) = self.network_probe_client {
             match rpc.clock_status() {
                 Ok(snap) => {
@@ -630,12 +671,12 @@ impl ClockStateService {
                     self.update_rpc_sync_cache(&mut guard, &snap);
                     let (challenge, expires_in_ms) = if inspect {
                         (
-                            Value::String(guard.issue_challenge(principal_id, true)),
+                            Value::String(guard.issue_challenge(principal_id, true, can_sync)),
                             5000_u64,
                         )
                     } else if snap.source == "unsynchronized" {
                         (
-                            Value::String(guard.issue_challenge(principal_id, false)),
+                            Value::String(guard.issue_challenge(principal_id, false, can_sync)),
                             5000_u64,
                         )
                     } else {
@@ -659,7 +700,7 @@ impl ClockStateService {
                     })?;
                     match self.read_network_clock_state_fallback(&guard.boot_id) {
                         NetworkClockFileRead::Valid(net_st) => {
-                            let source = if self.allow_kernel_ntp && is_kernel_ntp_synchronized() {
+                            let source = if self.allow_kernel_ntp && ntp_probe() {
                                 ClockSyncSource::Ntp
                             } else {
                                 ClockSyncSource::Client
@@ -669,7 +710,11 @@ impl ClockStateService {
                                 / 1_000_000_000;
                             let (challenge, expires_in_ms) = if inspect {
                                 (
-                                    Value::String(guard.issue_challenge(principal_id, true)),
+                                    Value::String(guard.issue_challenge(
+                                        principal_id,
+                                        true,
+                                        can_sync,
+                                    )),
                                     5000_u64,
                                 )
                             } else {
@@ -694,12 +739,11 @@ impl ClockStateService {
                                 .filter(|c| c.boot_id == guard.boot_id)
                                 .cloned()
                             {
-                                let source =
-                                    if self.allow_kernel_ntp && is_kernel_ntp_synchronized() {
-                                        ClockSyncSource::Ntp
-                                    } else {
-                                        cached.source
-                                    };
+                                let source = if self.allow_kernel_ntp && ntp_probe() {
+                                    ClockSyncSource::Ntp
+                                } else {
+                                    cached.source
+                                };
                                 let age_seconds = cached.synchronized_mono_ns.map(|synced_ns| {
                                     monotonic_ns()
                                         .unwrap_or(synced_ns)
@@ -708,7 +752,11 @@ impl ClockStateService {
                                 });
                                 let (challenge, expires_in_ms) = if inspect {
                                     (
-                                        Value::String(guard.issue_challenge(principal_id, true)),
+                                        Value::String(guard.issue_challenge(
+                                            principal_id,
+                                            true,
+                                            can_sync,
+                                        )),
                                         5000_u64,
                                     )
                                 } else {
@@ -738,27 +786,32 @@ impl ClockStateService {
             .inner
             .lock()
             .map_err(|_| ApiError::internal("clock_poisoned", "clock state mutex poisoned"))?;
-        let source = self.local_source(&guard);
+        let source = self.local_source_with_ntp_probe(&guard, ntp_probe);
         let (challenge, expires_in_ms) = if inspect {
             (
-                Value::String(guard.issue_challenge(principal_id, true)),
+                Value::String(guard.issue_challenge(principal_id, true, can_sync)),
                 5000_u64,
             )
         } else if source == ClockSyncSource::Unsynchronized {
             (
-                Value::String(guard.issue_challenge(principal_id, false)),
+                Value::String(guard.issue_challenge(principal_id, false, can_sync)),
                 5000_u64,
             )
         } else {
             (Value::Null, 0_u64)
         };
+        let unix_time_ms = if source == ClockSyncSource::Ntp {
+            now_unix_ms()
+        } else {
+            guard.current_unix_ms()
+        };
         Ok(json!({
             "schema": "miro-ego.clock-status.v1",
             "source": source.as_str(),
-            "unix_time_ms": guard.current_unix_ms(),
+            "unix_time_ms": unix_time_ms,
             "challenge": challenge,
             "expires_in_ms": expires_in_ms,
-            "applied": source.is_synchronized(),
+            "applied": source == ClockSyncSource::Client,
             "boot_id": guard.boot_id,
             "synchronized_at_ms": guard.synchronized_at_ms,
             "age_seconds": guard.age_seconds(),
@@ -1443,6 +1496,87 @@ mod tests {
             .unwrap();
         assert_eq!(cli_res["source"], "client");
         assert_eq!(cli_res["applied"], true);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn standalone_ntp_status_reports_applied_false_matching_web_ui() {
+        // R2-API-04: In standalone mode (`network_probe_client = None`) with kernel NTP active,
+        // `status_blocking` must emit `source == "ntp"` and `applied == false` so Web UI's
+        // `validateClockStatus` (`doc.applied && doc.source !== "client"`) accepts it.
+        let svc = ClockStateService::new(None, None, None, true);
+        let st = svc
+            .status_blocking_with_ntp_probe("op-1", false, true, || true)
+            .unwrap();
+        assert_eq!(st["source"], "ntp");
+        assert_eq!(st["applied"], false);
+        assert!(st["unix_time_ms"].as_u64().unwrap() > 0);
+        assert!(st["challenge"].is_null());
+
+        let st_inspect = svc
+            .status_blocking_with_ntp_probe("op-1", true, true, || true)
+            .unwrap();
+        assert_eq!(st_inspect["source"], "ntp");
+        assert_eq!(st_inspect["applied"], false);
+        assert_eq!(st_inspect["challenge"].as_str().unwrap().len(), 32);
+    }
+
+    #[test]
+    fn clock_challenges_isolate_readonly_callers_and_prevent_cross_principal_eviction() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-cli-clock-r2-08-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let svc = ClockStateService::new(Some(root.clone()), None, None, false);
+
+        // 1. Operator `op-1` obtains a write-capable challenge.
+        let op1_status = svc
+            .status_blocking_for_principal("op-1", false, true)
+            .unwrap();
+        let op1_challenge = op1_status["challenge"].as_str().unwrap().to_owned();
+
+        // 2. Read-only caller (`can_sync = false`) floods 100 status/inspect requests:
+        //    must receive valid tokens without touching or evicting stored challenges.
+        for _ in 0..100 {
+            let ro = svc
+                .status_blocking_for_principal("viewer-ro", true, false)
+                .unwrap();
+            assert_eq!(ro["challenge"].as_str().unwrap().len(), 32);
+        }
+        assert_eq!(svc.inner.lock().unwrap().challenges.len(), 1);
+
+        // 3. Another write-capable operator (`op-2`) floods 100 challenges: fair max-holder-first
+        //    eviction must evict `op-2`'s own oldest challenges and preserve `op-1`'s challenge!
+        for _ in 0..100 {
+            let _ = svc
+                .status_blocking_for_principal("op-2", false, true)
+                .unwrap();
+        }
+        assert_eq!(
+            svc.inner.lock().unwrap().challenges.len(),
+            MAX_CLOCK_CHALLENGES
+        );
+
+        // `op-1`'s challenge must still be valid and accepted by `sync_blocking`!
+        let sync_res = svc
+            .sync_blocking_with_ntp_probe(
+                "op-1",
+                &op1_challenge,
+                1_766_500_000_000,
+                false,
+                || Ok(()),
+                || false,
+            )
+            .unwrap();
+        assert_eq!(sync_res["source"], "client");
+        assert_eq!(sync_res["applied"], true);
 
         fs::remove_dir_all(root).unwrap();
     }

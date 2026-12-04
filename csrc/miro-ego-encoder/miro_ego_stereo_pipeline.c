@@ -127,6 +127,8 @@ typedef struct {
     media_codec_context_t *codec;
     pthread_t thread;
     miro_ego_packet_queue_t packets;
+    miro_ego_video_ps_t ps;
+    int ps_complete;
     int codec_started;
     int output_started;
     int packets_initialized;
@@ -217,8 +219,9 @@ struct miro_ego_pipeline {
     atomic_ullong max_fdatasync_ns;
     atomic_ullong dir_sync_count;
 
-    atomic_int stopping;        /* no more frames will be submitted */
-    atomic_int abort_requested; /* immediate signal/abort stop */
+    atomic_int input_stop_requested; /* signal-safe graceful stop of input retries/submits */
+    atomic_int stopping;             /* producer EOF: no more frames will be submitted */
+    atomic_int abort_requested;      /* immediate signal/abort stop */
     atomic_int split_done;      /* the split thread fed the encoders everything */
     atomic_int failed;
     pthread_mutex_t error_lock;
@@ -1180,8 +1183,6 @@ static void *mux_combiner_thread_main(void *argument)
     miro_ego_pipeline_t *pipeline = (miro_ego_pipeline_t *)argument;
     miro_ego_fmp4_t mx;
     memset(&mx, 0, sizeof(mx));
-    miro_ego_video_ps_t ps[MIRO_EGO_EYES] = {{0}, {0}};
-    miro_ego_bbuf_t avcc[MIRO_EGO_EYES] = {{0}, {0}};
     miro_ego_bbuf_t tail_frag_buf = {0};
     miro_ego_bbuf_t mfra_buf = {0};
     uint8_t *flac_buf = NULL;
@@ -1233,51 +1234,24 @@ static void *mux_combiner_thread_main(void *argument)
         sync_item_t *sb = sync_pop(pipeline);
 
         if (writable && atomic_load(&pipeline->failed) == 0) {
-            int idr_l = 0;
-            int idr_r = 0;
-            int direct_video = mx_opened;
-            size_t prev_len_l = direct_video ? mx.tracks[0].payload.len : 0u;
-            size_t prev_len_r = direct_video ? mx.tracks[1].payload.len : 0u;
-            size_t avcc_len_l = 0u;
-            size_t avcc_len_r = 0u;
-            if (direct_video) {
-                if (miro_ego_annexb_append_avcc(pipeline->config.hevc, pkt_l->data, pkt_l->size,
-                                                &ps[0], &mx.tracks[0].payload, &idr_l,
-                                                &avcc_len_l) != 0 ||
-                    miro_ego_annexb_append_avcc(pipeline->config.hevc, pkt_r->data, pkt_r->size,
-                                                &ps[1], &mx.tracks[1].payload, &idr_r,
-                                                &avcc_len_r) != 0 ||
-                    avcc_len_l > UINT32_MAX || avcc_len_r > UINT32_MAX) {
-                    mx.tracks[0].payload.len = prev_len_l;
-                    mx.tracks[1].payload.len = prev_len_r;
-                    fail(pipeline, "video_annexb_parse_failed: frame=%llu", ordinal);
-                    writable = 0;
-                }
-            } else {
-                if (miro_ego_annexb_to_avcc(pipeline->config.hevc, pkt_l->data, pkt_l->size,
-                                            &ps[0], &avcc[0], &idr_l) != 0 ||
-                    miro_ego_annexb_to_avcc(pipeline->config.hevc, pkt_r->data, pkt_r->size,
-                                            &ps[1], &avcc[1], &idr_r) != 0 ||
-                    avcc[0].len > UINT32_MAX || avcc[1].len > UINT32_MAX) {
-                    fail(pipeline, "video_annexb_parse_failed: frame=%llu", ordinal);
-                    writable = 0;
-                }
-                avcc_len_l = avcc[0].len;
-                avcc_len_r = avcc[1].len;
+            int is_idr_l = pkt_l->key_frame;
+            int is_idr_r = pkt_r->key_frame;
+            if (!pkt_l->is_avcc || !pkt_r->is_avcc ||
+                pkt_l->size > UINT32_MAX || pkt_r->size > UINT32_MAX) {
+                fail(pipeline, "video_annexb_parse_failed: frame=%llu", ordinal);
+                writable = 0;
             }
-            int is_idr_l = pkt_l->key_frame || idr_l;
-            int is_idr_r = pkt_r->key_frame || idr_r;
             if (writable && ordinal == frag_start_frame && (!is_idr_l || !is_idr_r)) {
-                if (direct_video) {
-                    mx.tracks[0].payload.len = prev_len_l;
-                    mx.tracks[1].payload.len = prev_len_r;
-                }
                 fail(pipeline, "segment_missing_idr: frame=%llu", ordinal);
                 writable = 0;
             }
 
             if (writable && !mx_opened) {
                 miro_ego_bbuf_t hdr_buf = {0};
+                const miro_ego_video_ps_t eye_ps[MIRO_EGO_EYES] = {
+                    pipeline->eyes[0].ps,
+                    pipeline->eyes[1].ps,
+                };
                 do {
                     out_fd = open(abs_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
                                   0640);
@@ -1290,7 +1264,7 @@ static void *mux_combiner_thread_main(void *argument)
                                               pipeline->audio_tracks, pipeline->eye_width,
                                               pipeline->config.height,
                                               pipeline->timescale) != 0 ||
-                           miro_ego_fmp4_build_header(&mx, ps, &hdr_buf, 0) != 0 ||
+                           miro_ego_fmp4_build_header(&mx, eye_ps, &hdr_buf, 0) != 0 ||
                            write_all_fd(out_fd, hdr_buf.data, hdr_buf.len) != 0 ||
                            durable_sync_fd(out_fd) != 0) {
                     miro_ego_bbuf_free(&hdr_buf);
@@ -1375,22 +1349,11 @@ static void *mux_combiner_thread_main(void *argument)
                     uint32_t flags_r = is_idr_r ? 0x02000000u : 0x01010000u;
                     int meta_track = pipeline->audio_tracks > 0 ? 3 : 2;
                     int push_err = 0;
-                    if (direct_video) {
-                        if (miro_ego_fmp4_record_sample(&mx, 0, dur,
-                                                        (uint32_t)avcc_len_l, flags_l) != 0 ||
-                            miro_ego_fmp4_record_sample(&mx, 1, dur,
-                                                        (uint32_t)avcc_len_r, flags_r) != 0) {
-                            push_err = 1;
-                        }
-                    } else {
-                        if (miro_ego_fmp4_push_sample(&mx, 0, dur, avcc[0].data,
-                                                      (uint32_t)avcc[0].len, flags_l) != 0 ||
-                            miro_ego_fmp4_push_sample(&mx, 1, dur, avcc[1].data,
-                                                      (uint32_t)avcc[1].len, flags_r) != 0) {
-                            push_err = 1;
-                        }
-                        miro_ego_bbuf_free(&avcc[0]);
-                        miro_ego_bbuf_free(&avcc[1]);
+                    if (miro_ego_fmp4_push_sample(&mx, 0, dur, pkt_l->data,
+                                                  (uint32_t)pkt_l->size, flags_l) != 0 ||
+                        miro_ego_fmp4_push_sample(&mx, 1, dur, pkt_r->data,
+                                                  (uint32_t)pkt_r->size, flags_r) != 0) {
+                        push_err = 1;
                     }
                     if (!push_err && pipeline->audio_tracks > 0) {
                         if (miro_ego_fmp4_push_sample(&mx, 2, dur, flac_buf,
@@ -1407,14 +1370,13 @@ static void *mux_combiner_thread_main(void *argument)
                         fail(pipeline, "fmp4_push_sample_failed: frame=%llu", ordinal);
                         writable = 0;
                     }
-                } else if (direct_video) {
-                    mx.tracks[0].payload.len = prev_len_l;
-                    mx.tracks[1].payload.len = prev_len_r;
                 }
 
                 if (writable) {
-                    atomic_fetch_add(&pipeline->bytes[0], (unsigned long long)pkt_l->size);
-                    atomic_fetch_add(&pipeline->bytes[1], (unsigned long long)pkt_r->size);
+                    const size_t raw_l = pkt_l->raw_bytes ? pkt_l->raw_bytes : pkt_l->size;
+                    const size_t raw_r = pkt_r->raw_bytes ? pkt_r->raw_bytes : pkt_r->size;
+                    atomic_fetch_add(&pipeline->bytes[0], (unsigned long long)raw_l);
+                    atomic_fetch_add(&pipeline->bytes[1], (unsigned long long)raw_r);
                     ordinal += 1ULL;
                     total_ticks += (unsigned long long)dur;
                     atomic_store(&pipeline->muxed_frames, ordinal);
@@ -1599,10 +1561,6 @@ cleanup:
         close(out_fd);
     }
     miro_ego_fmp4_destroy(&mx);
-    for (int i = 0; i < MIRO_EGO_EYES; i += 1) {
-        miro_ego_video_ps_free(&ps[i]);
-        miro_ego_bbuf_free(&avcc[i]);
-    }
     miro_ego_bbuf_free(&tail_frag_buf);
     miro_ego_bbuf_free(&mfra_buf);
     free(flac_buf);
@@ -1701,7 +1659,8 @@ static int dequeue_input_with_retry(miro_ego_pipeline_t *pipeline,
         }
         if (atomic_load(&pipeline->failed) != 0 ||
             atomic_load(&pipeline->abort_requested) != 0 ||
-            (respect_stopping && atomic_load(&pipeline->stopping) != 0)) {
+            (respect_stopping && (atomic_load(&pipeline->stopping) != 0 ||
+                                  atomic_load(&pipeline->input_stop_requested) != 0))) {
             return ret;
         }
         const unsigned long long now_ns = monotonic_time_ns();
@@ -1857,13 +1816,60 @@ static void *encoder_output_thread(void *argument)
             }
             break;
         }
-        ion_invalidate_range(buffer.vstream_buf.vir_ptr, (uint64_t)buffer.vstream_buf.size);
-        /* IDR detection is already performed in a single pass by miro_ego_annexb_to_avcc() in
-         * mux_combiner_thread_main(); skip the redundant full-frame Annex-B scan here. */
-        int queued = miro_ego_packet_queue_push(&eye->packets, buffer.vstream_buf.vir_ptr,
-                                                (size_t)buffer.vstream_buf.size, 0);
-        /* Release the VPU buffer before any filesystem operation can block. */
+        const size_t raw_len = (size_t)buffer.vstream_buf.size;
+        ion_invalidate_range(buffer.vstream_buf.vir_ptr, (uint64_t)raw_len);
+        /* Convert Annex-B -> AVCC directly from the invalidated VPU ION buffer into a
+         * pooled packet in parallel per eye, eliminating steady-state malloc/free and
+         * offloading NAL parsing from the single-threaded muxer. */
+        const size_t reserve_len = raw_len <= SIZE_MAX - 16u ? raw_len + 16u : raw_len;
+        miro_ego_packet_t *pkt =
+            (raw_len <= eye->packets.max_bytes)
+                ? miro_ego_packet_queue_acquire(&eye->packets, reserve_len)
+                : NULL;
+        int parse_ret = -1;
+        if (pkt != NULL) {
+            miro_ego_bbuf_t avcc_view = {
+                .data = pkt->data,
+                .len = 0u,
+                .cap = pkt->cap,
+            };
+            miro_ego_video_ps_t *ps_target = eye->ps_complete ? NULL : &eye->ps;
+            int is_idr = 0;
+            parse_ret = miro_ego_annexb_to_avcc(pipeline->config.hevc,
+                                                buffer.vstream_buf.vir_ptr,
+                                                raw_len, ps_target,
+                                                &avcc_view, &is_idr);
+            pkt->data = avcc_view.data;
+            pkt->cap = avcc_view.cap;
+            pkt->size = avcc_view.len;
+            pkt->raw_bytes = raw_len;
+            pkt->key_frame = is_idr;
+            pkt->is_avcc = 1;
+            if (parse_ret == 0 && !eye->ps_complete) {
+                if (pipeline->config.hevc) {
+                    if (eye->ps.vps != NULL && eye->ps.sps != NULL && eye->ps.pps != NULL) {
+                        eye->ps_complete = 1;
+                    }
+                } else if (eye->ps.sps != NULL && eye->ps.pps != NULL) {
+                    eye->ps_complete = 1;
+                }
+            }
+        }
+        /* Release the VPU buffer before any queue or filesystem operation can block. */
         int qret = hb_mm_mc_queue_output_buffer(eye->codec, &buffer, ENCODER_OUTPUT_TIMEOUT_MS);
+        if (pkt == NULL) {
+            fail(pipeline, "video_write_backpressure: eye=%s capacity_bytes=%u capacity_frames=%u",
+                 EYE_NAMES[eye->eye], MUX_QUEUE_BYTES,
+                 (unsigned)pipeline->config.fps * MUX_QUEUE_SECONDS);
+            break;
+        }
+        if (parse_ret != 0 || pkt->size == 0u || pkt->size > UINT32_MAX) {
+            miro_ego_packet_queue_recycle(&eye->packets, pkt);
+            fail(pipeline, "video_annexb_parse_failed: eye=%s bytes=%zu",
+                 EYE_NAMES[eye->eye], raw_len);
+            break;
+        }
+        int queued = miro_ego_packet_queue_push_packet(&eye->packets, pkt);
         if (queued != 0) {
             fail(pipeline, "video_write_backpressure: eye=%s capacity_bytes=%u capacity_frames=%u",
                  EYE_NAMES[eye->eye], MUX_QUEUE_BYTES,
@@ -2446,7 +2452,7 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
     }
     atomic_fetch_add(&pipeline->offered, 1ULL);
     if (atomic_load(&pipeline->failed) != 0 || atomic_load(&pipeline->stopping) != 0 ||
-        pipeline->decoder == NULL) {
+        atomic_load(&pipeline->input_stop_requested) != 0 || pipeline->decoder == NULL) {
         return -1;
     }
     if (jpeg == NULL || length == 0) {
@@ -2505,6 +2511,11 @@ int miro_ego_pipeline_submit_bundle(miro_ego_pipeline_t *pipeline,
     int ret = dequeue_input_with_retry(pipeline, pipeline->decoder, &input, timeout, 1);
     if (ret != 0) {
         sync_item_recycle(pipeline, item);
+        if (atomic_load(&pipeline->input_stop_requested) != 0 &&
+            atomic_load(&pipeline->abort_requested) == 0 &&
+            is_transient_dequeue_timeout(ret)) {
+            return -1;
+        }
         atomic_fetch_add(&pipeline->drop_decoder_input, 1ULL);
         fail(pipeline, "decoder_input_dequeue_failed: ret=%d timeout_ms=%d bytes=%zu",
              ret, timeout, length);
@@ -2596,6 +2607,7 @@ void miro_ego_pipeline_abort(miro_ego_pipeline_t *pipeline, const char *reason)
     if (pipeline == NULL) {
         return;
     }
+    atomic_store(&pipeline->input_stop_requested, 1);
     atomic_store(&pipeline->stopping, 1);
     atomic_store(&pipeline->abort_requested, 1);
     if (pipeline->error_initialized) {
@@ -2614,6 +2626,7 @@ int miro_ego_pipeline_finish_detach_codecs(miro_ego_pipeline_t *pipeline,
     if (pipeline == NULL) {
         return -1;
     }
+    atomic_store(&pipeline->input_stop_requested, 1);
     atomic_store(&pipeline->stopping, 1);
     if (!pipeline->finish_lock_initialized) {
         return atomic_load(&pipeline->failed) == 0 ? 0 : -1;
@@ -2694,6 +2707,7 @@ void miro_ego_pipeline_close(miro_ego_pipeline_t *pipeline)
         if (pipeline->eyes[eye].packets_initialized) {
             miro_ego_packet_queue_destroy(&pipeline->eyes[eye].packets);
         }
+        miro_ego_video_ps_free(&pipeline->eyes[eye].ps);
     }
     while (pipeline->sync_head != NULL) {
         sync_item_t *item = pipeline->sync_head;
@@ -2815,8 +2829,10 @@ void miro_ego_pipeline_request_stop(miro_ego_pipeline_t *pipeline)
     if (pipeline == NULL) {
         return;
     }
-    /* Graceful stop sets `stopping` only; keep `abort_requested == 0` so split_thread_main's
-     * drain path (`respect_stopping = 0`) still retries transient VPU input backpressure instead
-     * of aborting mid-drain on SIGTERM. Hard abort uses miro_ego_pipeline_abort(). */
-    atomic_store(&pipeline->stopping, 1);
+    /* Signal-safe graceful input stop: interrupts bounded input backpressure retry
+     * loops and rejects new submit_bundle() calls, while leaving producer-EOF
+     * `stopping == 0` until miro_ego_pipeline_finish_detach_codecs() runs after the
+     * submit loop exits. This prevents a SIGTERM/SIGINT arriving mid-submit_bundle()
+     * from letting split_thread_main exit before decoding the final in-flight frame. */
+    atomic_store(&pipeline->input_stop_requested, 1);
 }

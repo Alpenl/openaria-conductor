@@ -539,6 +539,7 @@ struct ControllerCore {
 
 struct NetworkWorkerDropGuard {
     core: Arc<ControllerCore>,
+    held_lock: Option<FlockGuard>,
     completed_cleanly: bool,
 }
 
@@ -550,6 +551,10 @@ impl Drop for NetworkWorkerDropGuard {
                 .state
                 .recover_interrupted_transaction(false, utc_now_iso8601());
         }
+        // Release `network-operation.lock` BEFORE clearing `wguard.active` and
+        // notifying `idle_cv` so waking callers never hit `LockBusy` while
+        // `is_busy() == false` (which `map_lock_error` would misreport as `capture_active`).
+        drop(self.held_lock.take());
         let mut wguard = self
             .core
             .worker
@@ -1116,6 +1121,9 @@ impl AuthoritativeNetworkController {
     pub fn watchdog_mode(&self) -> NetworkResult<WatchdogMode> {
         let snap = self.core.state.snapshot()?;
         let mode = compute_watchdog_mode(&snap);
+        if snap.desired.mode == DesiredMode::WifiClient && self.core.is_busy()? {
+            return Ok(WatchdogMode::Defer);
+        }
         let needs_wlan_check = mode == WatchdogMode::WifiClient
             || (mode == WatchdogMode::Defer
                 && snap.desired.mode == DesiredMode::WifiClient
@@ -1329,9 +1337,9 @@ impl AuthoritativeNetworkController {
         let spawn_res = std::thread::Builder::new()
             .name("miro-ego-net-reconnect".to_owned())
             .spawn(move || {
-                let _held_lock = lock_guard;
                 let mut worker_guard = NetworkWorkerDropGuard {
                     core: Arc::clone(&core_clone),
+                    held_lock: Some(lock_guard),
                     completed_cleanly: false,
                 };
                 let _ = core_clone.execute_rescue_reconnect_locked(
@@ -1719,9 +1727,9 @@ impl AuthoritativeNetworkController {
         let spawn_res = std::thread::Builder::new()
             .name("miro-ego-net-tx".to_owned())
             .spawn(move || {
-                let _held_lock = lock_guard;
                 let mut worker_guard = NetworkWorkerDropGuard {
                     core: Arc::clone(&core_clone),
+                    held_lock: Some(lock_guard),
                     completed_cleanly: false,
                 };
                 // Wait up to 500ms for the HTTP gateway to flush the 202 Accepted reply over
@@ -4945,5 +4953,249 @@ mod tests {
         drop(ctrl_prod);
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(root_async).unwrap();
+    }
+
+    #[test]
+    fn r2_dep04_worker_drop_releases_flock_before_idle_wakeup() {
+        let root = temp_root("r2-dep04-lock-order");
+        let state = NetworkStateStore::open_or_init(root.join("state.json")).unwrap();
+        let runner = MockNmcli::new(false);
+        let backend = NmcliBackend::new(runner, root.join("profiles"), "wlan0", "eth0");
+        let ctrl = AuthoritativeNetworkController::new(
+            backend,
+            state,
+            ControllerConfig::new("rdk-x5-dep04", root.join("run")),
+        )
+        .unwrap();
+
+        // Direct deterministic drop-ordering verification: hold `network-operation.lock` inside
+        // `NetworkWorkerDropGuard` while a waiter sleeps on `idle_cv` for `!active`. The instant
+        // the waiter wakes, acquiring `network-operation.lock` non-blockingly MUST succeed (never
+        // seeing `LockBusy` / spurious `capture_active`).
+        for _ in 0..25 {
+            let lock = ctrl.core.acquire_op_lock().unwrap();
+            {
+                let mut wg = ctrl.core.worker.state.lock().unwrap();
+                wg.active = true;
+            }
+            let core_waiter = Arc::clone(&ctrl.core);
+            let waiter = std::thread::spawn(move || {
+                let mut wg = core_waiter.worker.state.lock().unwrap();
+                while wg.active {
+                    wg = core_waiter.worker.idle_cv.wait(wg).unwrap();
+                }
+                drop(wg);
+                core_waiter.acquire_op_lock().expect(
+                    "R2-DEP-04: flock must already be released before idle_cv wakes callers",
+                );
+            });
+            std::thread::sleep(Duration::from_millis(2));
+            let worker_guard = NetworkWorkerDropGuard {
+                core: Arc::clone(&ctrl.core),
+                held_lock: Some(lock),
+                completed_cleanly: true,
+            };
+            drop(worker_guard);
+            waiter.join().unwrap();
+        }
+
+        // End-to-end async mutation followed immediately by another op-lock acquisition after
+        // `wait_for_idle` must never spuriously report `capture_active`.
+        ctrl.apply(
+            "op",
+            "idem-dep04-1",
+            &ApplyDesiredState {
+                mode: DesiredMode::EthernetDhcp,
+                wifi_client: None,
+                ethernet: None,
+            },
+        )
+        .unwrap();
+        ctrl.wait_for_idle(Duration::from_secs(5)).unwrap();
+        let immediate_lock = ctrl.core.acquire_op_lock();
+        assert!(
+            immediate_lock.is_ok(),
+            "R2-DEP-04: op lock must be free immediately after wait_for_idle, got {:?}",
+            immediate_lock.err()
+        );
+        drop(immediate_lock);
+        drop(ctrl);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn r2_dep10_watchdog_mode_defers_while_async_rescue_reconnect_is_busy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct BlockingReconnectRunner {
+            arm_block: AtomicBool,
+            wlan_disconnected: AtomicBool,
+            active_profile: Mutex<String>,
+            entered_up: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            release_up: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        }
+        impl CommandRunner for BlockingReconnectRunner {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                if program == "iw" {
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+                if args.contains(&"up") {
+                    if let Some(pos) = args.iter().position(|a| *a == "id")
+                        && let Some(prof) = args.get(pos + 1)
+                    {
+                        *self.active_profile.lock().unwrap() = (*prof).to_owned();
+                    }
+                    if self.arm_block.swap(false, Ordering::SeqCst) {
+                        // Simulate tearing down rescue AP while probing upstream Wi-Fi!
+                        self.wlan_disconnected.store(true, Ordering::SeqCst);
+                        {
+                            let (lock, cv) = &*self.entered_up;
+                            *lock.lock().unwrap() = true;
+                            cv.notify_all();
+                        }
+                        let (lock, cv) = &*self.release_up;
+                        let mut released = lock.lock().unwrap();
+                        while !*released {
+                            released = cv.wait(released).unwrap();
+                        }
+                        self.wlan_disconnected.store(false, Ordering::SeqCst);
+                    }
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
+                if args.contains(&"show") && args.contains(&"wlan0") {
+                    if self.wlan_disconnected.load(Ordering::SeqCst) {
+                        return Ok(CommandOutput {
+                            exit_code: 0,
+                            stdout: "GENERAL.STATE:30 (disconnected)\nGENERAL.CONNECTION:--\n"
+                                .to_owned(),
+                            stderr: String::new(),
+                        });
+                    }
+                    let prof = self.active_profile.lock().unwrap().clone();
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: format!(
+                            "GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:{prof}\nIP4.ADDRESS[1]:192.0.2.55/24\nIP4.ROUTE[1]:dst = 0.0.0.0/0, nh = 192.0.2.1, mt = 600\n"
+                        ),
+                        stderr: String::new(),
+                    });
+                }
+                if args.contains(&"wifi") && args.contains(&"list") {
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: "yes:LabNet:80\n".to_owned(),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let root = temp_root("r2-dep10-watchdog-busy");
+        let entered_up = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let release_up = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let runner = Arc::new(BlockingReconnectRunner {
+            arm_block: AtomicBool::new(false),
+            wlan_disconnected: AtomicBool::new(false),
+            active_profile: Mutex::new("miro-ego-wifi-client".to_owned()),
+            entered_up: Arc::clone(&entered_up),
+            release_up: Arc::clone(&release_up),
+        });
+
+        // First commit a verified wifi-client LKG profile cleanly (synchronous setup).
+        {
+            let setup_state = NetworkStateStore::open_or_init(root.join("state.json")).unwrap();
+            let setup_backend = NmcliBackend::new(
+                MockNmcli::new(false),
+                root.join("profiles"),
+                "wlan0",
+                "eth0",
+            );
+            let setup_ctrl = AuthoritativeNetworkController::new(
+                setup_backend,
+                setup_state,
+                ControllerConfig::new("rdk-x5-dep10", root.join("run"))
+                    .with_synchronous_mutations(true),
+            )
+            .unwrap();
+            let cred = setup_ctrl.create_credential("StrongPass123!").unwrap();
+            setup_ctrl
+                .apply(
+                    "op",
+                    "idem-dep10-setup",
+                    &ApplyDesiredState {
+                        mode: DesiredMode::WifiClient,
+                        wifi_client: Some(ApplyWifiClient {
+                            ssid: "LabNet".to_owned(),
+                            security: WifiSecurity::Wpa2Personal,
+                            credential_ref: Some(cred.credential_ref),
+                        }),
+                        ethernet: None,
+                    },
+                )
+                .unwrap();
+            setup_ctrl
+                .state_store()
+                .record_startup_rescue_preserving_verified(true, utc_now_iso8601())
+                .unwrap();
+        }
+
+        // Start async controller cleanly, THEN set wlan0 disconnected and arm the reconnect barrier.
+        let state = NetworkStateStore::open_or_init(root.join("state.json")).unwrap();
+        let backend = NmcliBackend::new(runner.clone(), root.join("profiles"), "wlan0", "eth0");
+        let ctrl = AuthoritativeNetworkController::new(
+            backend,
+            state,
+            ControllerConfig::new("rdk-x5-dep10", root.join("run")),
+        )
+        .unwrap();
+        runner.wlan_disconnected.store(true, Ordering::SeqCst);
+        runner.arm_block.store(true, Ordering::SeqCst);
+
+        let resp = ctrl.try_rescue_reconnect().unwrap();
+        assert_eq!(resp["action"], "accepted");
+
+        // Wait until async worker is inside `nmcli connection up` (wlan0 disconnected, no AP).
+        {
+            let (lock, cv) = &*entered_up;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+        }
+        assert!(ctrl.core.is_busy().unwrap());
+        assert_eq!(
+            ctrl.watchdog_mode().unwrap(),
+            WatchdogMode::Defer,
+            "R2-DEP-10: watchdog_mode() must return Defer while async rescue_reconnect is busy"
+        );
+
+        // Release worker and verify it settles back to WifiClient.
+        {
+            let (lock, cv) = &*release_up;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        ctrl.wait_for_idle(Duration::from_secs(5)).unwrap();
+        assert_eq!(ctrl.watchdog_mode().unwrap(), WatchdogMode::WifiClient);
+
+        drop(ctrl);
+        fs::remove_dir_all(root).unwrap();
     }
 }

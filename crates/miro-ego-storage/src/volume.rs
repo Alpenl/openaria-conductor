@@ -8,16 +8,18 @@ use crate::{StorageError, StorageResult, VOLUME_METADATA_SCHEMA, VolumeInfo, Vol
 use miro_ego_core::ids::{is_valid_uuid_v4, new_uuid_v4};
 use miro_ego_core::paths::{DataVolumePaths, RECORDING_VOLUME_LABEL};
 use miro_ego_core::sys::fs::{
-    EXFAT_SUPER_MAGIC, fstat, fsync_directory, open_directory_safe, read_bounded_json,
-    set_exfat_hidden, write_bytes_atomic,
+    EXFAT_SUPER_MAGIC, fstat, fstatat_nofollow, fsync_directory, open_directory_safe, openat_retry,
+    parse_strict_json_value, read_bounded_json, read_retry, set_exfat_hidden, write_bytes_atomic,
 };
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::ffi::CString;
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -197,6 +199,9 @@ impl Default for VolumePolicy {
 pub enum ReleasedMountObservation {
     /// Mountpoint is present in `/proc/self/mountinfo` with this `mount:<id>:<maj>:<min>` identity.
     Mounted { mount_identity: String },
+    /// Mountpoint is present in `/proc/self/mountinfo` AND a kernel unmount/remount event was
+    /// observed since release (defending against Linux 6.1 `mnt_id` reuse on rapid card swaps).
+    Remounted { mount_identity: String },
     /// Mountpoint is absent from `/proc/self/mountinfo` (unmounted).
     Unmounted,
     /// Probe does not support passive mountinfo observation (e.g. unit-test mock probe).
@@ -219,6 +224,11 @@ pub trait VolumeProbe: Send + Sync {
     /// opening `mountpoint` itself. Used during `SafeSwap` release to avoid `umount` `EBUSY` races.
     fn observe_released_mount(&self, _mountpoint: &Path) -> ReleasedMountObservation {
         ReleasedMountObservation::Unsupported
+    }
+    /// Whether this probe inspects the host kernel's `/proc/self/mountinfo` table (so kernel
+    /// `poll(POLLPRI | POLLERR)` and `IN_UNMOUNT` notifications apply to it).
+    fn uses_kernel_mountinfo(&self) -> bool {
+        false
     }
 }
 
@@ -297,6 +307,10 @@ impl VolumeProbe for PosixVolumeProbe {
             },
             Err(_) => ReleasedMountObservation::Unsupported,
         }
+    }
+
+    fn uses_kernel_mountinfo(&self) -> bool {
+        true
     }
 }
 
@@ -503,13 +517,58 @@ pub(crate) fn escape_mountinfo_path(path: &str) -> String {
 }
 
 pub(crate) fn normalize_mountinfo_target(mountpoint: &Path) -> String {
-    let raw = mountpoint.to_string_lossy();
-    let trimmed = if raw == "/" {
+    let mut normalized = PathBuf::new();
+    let mut is_absolute = false;
+    for comp in mountpoint.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => {
+                is_absolute = true;
+                normalized.push("/");
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() && !is_absolute {
+                    normalized.push("..");
+                }
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+    let raw = normalized.to_string_lossy();
+    let trimmed = if raw.is_empty() {
+        if is_absolute { "/" } else { "." }
+    } else if raw == "/" {
         "/"
     } else {
         raw.trim_end_matches('/')
     };
     escape_mountinfo_path(trimmed)
+}
+
+/// Extract the full topmost `/proc/self/mountinfo` line for `mountpoint_escaped`.
+pub(crate) fn parse_mountinfo_entry_line<'a>(
+    mountinfo_text: &'a str,
+    mountpoint_escaped: &str,
+) -> Option<&'a str> {
+    let mut last_line: Option<&'a str> = None;
+    for line in mountinfo_text.lines() {
+        let mut fields = line.split_whitespace();
+        let _mnt_id = fields.next();
+        let _parent_id = fields.next();
+        let _maj_min = fields.next();
+        let _root = fields.next();
+        let Some(target) = fields.next() else {
+            continue;
+        };
+        let Some(_opts) = fields.next() else {
+            continue;
+        };
+        if target == mountpoint_escaped {
+            last_line = Some(line);
+        }
+    }
+    last_line
 }
 
 /// Extract the topmost `mount:<id>:<maj>:<min>` identity for `mountpoint_escaped` directly
@@ -518,14 +577,167 @@ pub(crate) fn parse_mountinfo_passive_identity(
     mountinfo_text: &str,
     mountpoint_escaped: &str,
 ) -> Option<String> {
-    let mut last_for_target: Option<(&str, &str)> = None;
-    for line in mountinfo_text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() >= 6 && fields[4] == mountpoint_escaped {
-            last_for_target = Some((fields[0], fields[2]));
+    let line = parse_mountinfo_entry_line(mountinfo_text, mountpoint_escaped)?;
+    let mut fields = line.split_whitespace();
+    let mount_id = fields.next()?;
+    let _parent_id = fields.next()?;
+    let maj_min = fields.next()?;
+    Some(format!("mount:{mount_id}:{maj_min}"))
+}
+
+/// Kernel passive mount watcher held ONLY while the volume is released for `SafeSwap`.
+///
+/// Uses `/proc/self/mountinfo` `poll(POLLPRI | POLLERR)` and a best-effort `inotify(IN_UNMOUNT)`
+/// watch so rapid `umount /data && mount /data` transitions between 1 Hz ticks are detected even
+/// when Linux 6.1's `mnt_alloc_id()` reuses the freed `mnt_id`, while holding ZERO `/data` FDs
+/// and ZERO `vfsmount` references.
+struct ReleasedMountMonitor {
+    mountinfo_fd: Option<File>,
+    inotify_fd: Option<File>,
+    baseline_line: Option<String>,
+    saw_remount_event: bool,
+}
+
+impl ReleasedMountMonitor {
+    fn open(target_mountpoint: &Path) -> Self {
+        let mountinfo_fd = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open("/proc/self/mountinfo")
+            .ok();
+        let target_escaped = normalize_mountinfo_target(target_mountpoint);
+        let baseline_line = fs::read_to_string("/proc/self/mountinfo")
+            .ok()
+            .and_then(|txt| parse_mountinfo_entry_line(&txt, &target_escaped).map(str::to_owned));
+
+        // Attach a best-effort `IN_UNMOUNT` inotify watch while `/data` is still mounted.
+        // Linux releases the `vfsmount` ref inside `inotify_add_watch` before returning, so
+        // `umount /data` never gets `EBUSY` and fires `IN_UNMOUNT` on superblock teardown.
+        let inotify_fd = attach_unmount_inotify(target_mountpoint);
+
+        Self {
+            mountinfo_fd,
+            inotify_fd,
+            baseline_line,
+            saw_remount_event: false,
         }
     }
-    last_for_target.map(|(mount_id, maj_min)| format!("mount:{mount_id}:{maj_min}"))
+
+    fn check_remount_event(&mut self, target_mountpoint: &Path) -> bool {
+        if self.saw_remount_event {
+            return true;
+        }
+        let inotify_unmounted = self
+            .inotify_fd
+            .as_ref()
+            .is_some_and(|fd| drain_inotify_unmount(fd.as_raw_fd()));
+        if inotify_unmounted {
+            self.saw_remount_event = true;
+            return true;
+        }
+
+        let mountinfo_changed = self
+            .mountinfo_fd
+            .as_ref()
+            .is_some_and(|fd| poll_mountinfo_pri_err(fd.as_raw_fd()));
+        if mountinfo_changed {
+            let target_escaped = normalize_mountinfo_target(target_mountpoint);
+            let current_line = fs::read_to_string("/proc/self/mountinfo")
+                .ok()
+                .and_then(|txt| {
+                    parse_mountinfo_entry_line(&txt, &target_escaped).map(str::to_owned)
+                });
+            // If the target's full mountinfo line changed (different mnt_id, parent_id, dev,
+            // root, peer group, fstype, source, or options), or if `inotify` wasn't active to
+            // rule out a rapid same-line superblock swap, flag a remount event.
+            if current_line != self.baseline_line || self.inotify_fd.is_none() {
+                self.baseline_line = current_line;
+                self.saw_remount_event = true;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn attach_unmount_inotify(target_mountpoint: &Path) -> Option<File> {
+    let c_path = CString::new(target_mountpoint.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `inotify_init1` takes flags only and returns a new owned fd or -1.
+    let raw_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if raw_fd < 0 {
+        return None;
+    }
+    // SAFETY: `raw_fd` is a valid newly opened inotify descriptor.
+    let file = unsafe { File::from_raw_fd(raw_fd) };
+    // `IN_UNMOUNT` is always delivered automatically on superblock unmount; subscribe to
+    // `IN_ATTRIB | IN_DELETE_SELF` as a minimal low-noise mask with `IN_DONT_FOLLOW`.
+    // SAFETY: `c_path` is NUL-terminated and `file` owns `raw_fd`.
+    let wd = unsafe {
+        libc::inotify_add_watch(
+            file.as_raw_fd(),
+            c_path.as_ptr(),
+            libc::IN_DELETE_SELF | libc::IN_DONT_FOLLOW | libc::IN_ONLYDIR,
+        )
+    };
+    if wd < 0 {
+        return None;
+    }
+    Some(file)
+}
+
+fn drain_inotify_unmount(fd: RawFd) -> bool {
+    let mut saw_unmount = false;
+    let mut buf = [0_u8; 512];
+    let hdr_size = std::mem::size_of::<libc::inotify_event>();
+    loop {
+        // SAFETY: `buf` is valid writable memory and `fd` is an open non-blocking inotify fd.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n <= 0 {
+            let err = io::Error::last_os_error();
+            if n < 0 && err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        let total = n as usize;
+        let mut off = 0_usize;
+        while off + hdr_size <= total {
+            // SAFETY: `buf[off..off + hdr_size]` is valid for unaligned read of `inotify_event`.
+            let ev = unsafe {
+                std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<libc::inotify_event>())
+            };
+            if (ev.mask & (libc::IN_UNMOUNT | libc::IN_IGNORED)) != 0 {
+                saw_unmount = true;
+            }
+            let step = hdr_size.saturating_add(ev.len as usize);
+            if step == 0 {
+                break;
+            }
+            off = off.saturating_add(step);
+        }
+    }
+    saw_unmount
+}
+
+fn poll_mountinfo_pri_err(fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLPRI | libc::POLLERR,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `pfd` points to one valid `pollfd` struct; timeout=0 is non-blocking.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc > 0 {
+            return (pfd.revents & (libc::POLLPRI | libc::POLLERR)) != 0;
+        }
+        if rc == 0 {
+            return false;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
 }
 
 pub(crate) fn parse_mountinfo_for_target(
@@ -623,32 +835,53 @@ struct CachedVolumeAdmission {
     partuuid: String,
 }
 
-fn stat_volume_metadata_sig(
-    meta_path: &Path,
+impl VolumeMetaFileSig {
+    fn from_stat(st: &libc::stat) -> StorageResult<Self> {
+        let len = u64::try_from(st.st_size).map_err(|_| StorageError::VolumeInvalid {
+            message: "volume metadata has negative size".to_owned(),
+        })?;
+        Ok(Self {
+            dev: st.st_dev,
+            ino: st.st_ino,
+            len,
+            mtime: st.st_mtime,
+            mtime_nsec: st.st_mtime_nsec,
+            ctime: st.st_ctime,
+            ctime_nsec: st.st_ctime_nsec,
+        })
+    }
+}
+
+fn validate_volume_meta_stat(
+    st: &libc::stat,
     expected_dev: u64,
 ) -> StorageResult<VolumeMetaFileSig> {
-    let meta_stat = fs::symlink_metadata(meta_path).map_err(|err| StorageError::VolumeInvalid {
-        message: format!("volume metadata unreadable or missing: {err}"),
-    })?;
-    if meta_stat.file_type().is_symlink() || !meta_stat.is_file() {
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(StorageError::VolumeInvalid {
             message: "volume metadata must be a non-symlink regular file".to_owned(),
         });
     }
-    if meta_stat.dev() != expected_dev {
+    #[allow(clippy::useless_conversion)]
+    let nlink = u64::from(st.st_nlink);
+    if nlink != 1 {
+        return Err(StorageError::VolumeInvalid {
+            message: "volume metadata must not have hardlinks".to_owned(),
+        });
+    }
+    if st.st_dev != expected_dev {
         return Err(StorageError::VolumeInvalid {
             message: "volume metadata crosses filesystem boundary".to_owned(),
         });
     }
-    Ok(VolumeMetaFileSig {
-        dev: meta_stat.dev(),
-        ino: meta_stat.ino(),
-        len: meta_stat.len(),
-        mtime: meta_stat.mtime(),
-        mtime_nsec: meta_stat.mtime_nsec(),
-        ctime: meta_stat.ctime(),
-        ctime_nsec: meta_stat.ctime_nsec(),
-    })
+    let sig = VolumeMetaFileSig::from_stat(st)?;
+    if sig.len > MAX_VOLUME_METADATA_BYTES as u64 {
+        return Err(StorageError::VolumeInvalid {
+            message: format!(
+                "volume metadata exceeds maximum size of {MAX_VOLUME_METADATA_BYTES} bytes"
+            ),
+        });
+    }
+    Ok(sig)
 }
 
 /// Concrete exFAT-only `MIRO-EGO` volume manager and reserve monitor.
@@ -662,6 +895,8 @@ pub struct ExfatVolumeManager {
     cached_admission: Arc<Mutex<Option<CachedVolumeAdmission>>>,
     writable_cache: Arc<Mutex<Option<(Instant, bool)>>>,
     volume_id_sig_cache: Arc<Mutex<Option<(VolumeMetaFileSig, String)>>>,
+    canonical_mountpoint: Arc<Mutex<Option<PathBuf>>>,
+    released_mount_monitor: Arc<Mutex<Option<ReleasedMountMonitor>>>,
 }
 
 impl std::fmt::Debug for ExfatVolumeManager {
@@ -685,6 +920,7 @@ impl ExfatVolumeManager {
         policy: VolumePolicy,
         probe: Arc<dyn VolumeProbe>,
     ) -> Self {
+        let canonical = fs::canonicalize(paths.mountpoint()).ok();
         Self {
             paths,
             policy,
@@ -694,11 +930,32 @@ impl ExfatVolumeManager {
             cached_admission: Arc::new(Mutex::new(None)),
             writable_cache: Arc::new(Mutex::new(None)),
             volume_id_sig_cache: Arc::new(Mutex::new(None)),
+            canonical_mountpoint: Arc::new(Mutex::new(canonical)),
+            released_mount_monitor: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn policy(&self) -> &VolumePolicy {
         &self.policy
+    }
+
+    fn refresh_canonical_mountpoint(&self) -> PathBuf {
+        if let Ok(canon) = fs::canonicalize(self.paths.mountpoint()) {
+            match self.canonical_mountpoint.lock() {
+                Ok(mut guard) => *guard = Some(canon.clone()),
+                Err(poisoned) => *poisoned.into_inner() = Some(canon.clone()),
+            }
+            return canon;
+        }
+        self.cached_canonical_mountpoint()
+    }
+
+    fn cached_canonical_mountpoint(&self) -> PathBuf {
+        let cached = match self.canonical_mountpoint.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        cached.unwrap_or_else(|| self.paths.mountpoint().to_path_buf())
     }
 
     /// Invalidate the short-lived `is_mounted_and_writable()` cache (e.g. on disk I/O error).
@@ -707,6 +964,7 @@ impl ExfatVolumeManager {
             Ok(mut guard) => *guard = None,
             Err(poisoned) => *poisoned.into_inner() = None,
         }
+        clear_mountinfo_cache();
     }
 
     fn update_writable_cache(&self, writable: bool) {
@@ -740,6 +998,21 @@ impl ExfatVolumeManager {
 
     /// Mark or clear the `SafeSwap` volume-released state across all handles to this manager.
     pub fn set_volume_released(&self, released: bool) {
+        if released {
+            let target = self.refresh_canonical_mountpoint();
+            if self.probe.uses_kernel_mountinfo() {
+                let monitor = ReleasedMountMonitor::open(&target);
+                match self.released_mount_monitor.lock() {
+                    Ok(mut guard) => *guard = Some(monitor),
+                    Err(poisoned) => *poisoned.into_inner() = Some(monitor),
+                }
+            }
+        } else {
+            match self.released_mount_monitor.lock() {
+                Ok(mut guard) => *guard = None,
+                Err(poisoned) => *poisoned.into_inner() = None,
+            }
+        }
         self.released.store(released, Ordering::SeqCst);
         self.invalidate_admission_cache();
     }
@@ -796,6 +1069,20 @@ impl ExfatVolumeManager {
         ok
     }
 
+    /// Uncached live mount & write-availability check (still honoring [`Self::is_volume_released`]).
+    ///
+    /// Bypasses `WRITABLE_CACHE_TTL` and `MOUNTINFO_CACHE_TTL` so capture/seal failure
+    /// `media_lost` classification never observes a stale cached `writable == true` (R2-STO-01).
+    pub fn is_mounted_and_writable_live(&self) -> bool {
+        if self.is_volume_released() {
+            return false;
+        }
+        self.invalidate_writable_cache();
+        let ok = self.inspect_capacity_checked().is_ok();
+        self.update_writable_cache(ok);
+        ok
+    }
+
     /// Raw physical mount & writability check ignoring [`Self::is_volume_released`],
     /// used by supervisor polling to detect card swap or remount after `SafeSwap`.
     pub fn is_raw_mounted_and_writable(&self) -> bool {
@@ -803,7 +1090,7 @@ impl ExfatVolumeManager {
     }
 
     /// Passively observe whether the released mountpoint is still mounted (and its mount ID)
-    /// via `/proc/self/mountinfo` without opening the mountpoint directory (`STO-06`).
+    /// via `/proc/self/mountinfo` without opening the mountpoint directory (`STO-06`, `R2-STO-02`).
     pub fn observe_released_mount(
         &self,
         released_mount_identity: Option<&str>,
@@ -813,7 +1100,20 @@ impl ExfatVolumeManager {
         if !expects_mountinfo_entry {
             return ReleasedMountObservation::Unsupported;
         }
-        self.probe.observe_released_mount(self.paths.mountpoint())
+        let target = self.cached_canonical_mountpoint();
+        let obs = self.probe.observe_released_mount(&target);
+        if self.probe.uses_kernel_mountinfo() {
+            let mut monitor_guard = match self.released_mount_monitor.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let monitor = monitor_guard.get_or_insert_with(|| ReleasedMountMonitor::open(&target));
+            let remount_event = monitor.check_remount_event(&target);
+            if remount_event && let ReleasedMountObservation::Mounted { mount_identity } = obs {
+                return ReleasedMountObservation::Remounted { mount_identity };
+            }
+        }
+        obs
     }
 
     /// Probe raw volume capacity/mount identity (ignoring `released` and policy writability errors)
@@ -833,50 +1133,153 @@ impl ExfatVolumeManager {
         self.probe.probe_volume(mountpoint).ok()
     }
 
-    /// Read and validate `/data/.miro-ego/volume.json`.
-    pub fn read_metadata(&self) -> StorageResult<VolumeMetadata> {
-        let meta_path = self.paths.volume_metadata_file();
-        let meta: VolumeMetadata = read_bounded_json(&meta_path, MAX_VOLUME_METADATA_BYTES, 8)
-            .map_err(|err| StorageError::VolumeInvalid {
+    fn open_hidden_meta_dir_pinned(&self, expected_dev: Option<u64>) -> StorageResult<(File, u64)> {
+        let mount_dir = open_directory_safe(self.paths.mountpoint()).map_err(|err| {
+            StorageError::VolumeInvalid {
+                message: format!("volume mountpoint unreadable or invalid: {err}"),
+            }
+        })?;
+        let mount_st = fstat(mount_dir.as_raw_fd()).map_err(|err| StorageError::VolumeInvalid {
+            message: format!("volume mountpoint stat failed: {err}"),
+        })?;
+        let mount_dev = mount_st.st_dev;
+        if let Some(exp) = expected_dev
+            && mount_dev != exp
+        {
+            return Err(StorageError::VolumeInvalid {
+                message: "volume mountpoint device changed during verification".to_owned(),
+            });
+        }
+        let meta_dir_name = self
+            .paths
+            .hidden_meta_dir()
+            .file_name()
+            .and_then(|n| CString::new(n.as_bytes()).ok())
+            .ok_or_else(|| StorageError::VolumeInvalid {
+                message: "invalid hidden metadata directory name".to_owned(),
+            })?;
+        let meta_dir = openat_retry(
+            mount_dir.as_raw_fd(),
+            &meta_dir_name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+        .map_err(|err| StorageError::VolumeInvalid {
+            message: format!("volume metadata directory unreadable or invalid: {err}"),
+        })?;
+        let meta_dir_st =
+            fstat(meta_dir.as_raw_fd()).map_err(|err| StorageError::VolumeInvalid {
+                message: format!("volume metadata directory stat failed: {err}"),
+            })?;
+        if meta_dir_st.st_dev != mount_dev {
+            return Err(StorageError::VolumeInvalid {
+                message: "volume metadata directory crosses filesystem boundary".to_owned(),
+            });
+        }
+        Ok((meta_dir, mount_dev))
+    }
+
+    fn stat_volume_metadata_sig_pinned(
+        &self,
+        expected_dev: Option<u64>,
+    ) -> StorageResult<(VolumeMetaFileSig, File, u64)> {
+        let (meta_dir, mount_dev) = self.open_hidden_meta_dir_pinned(expected_dev)?;
+        let st = fstatat_nofollow(meta_dir.as_raw_fd(), c"volume.json").map_err(|err| {
+            StorageError::VolumeInvalid {
+                message: format!("volume metadata unreadable or missing: {err}"),
+            }
+        })?;
+        let sig = validate_volume_meta_stat(&st, mount_dev)?;
+        Ok((sig, meta_dir, mount_dev))
+    }
+
+    fn read_metadata_from_dir_fd(
+        &self,
+        meta_dir_fd: RawFd,
+        mount_dev: u64,
+    ) -> StorageResult<(VolumeMetadata, VolumeMetaFileSig)> {
+        let mut file = openat_retry(
+            meta_dir_fd,
+            c"volume.json",
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+        .map_err(|err| StorageError::VolumeInvalid {
+            message: format!("volume metadata unreadable or invalid: {err}"),
+        })?;
+        let opened = fstat(file.as_raw_fd()).map_err(|err| StorageError::VolumeInvalid {
+            message: format!("volume metadata stat failed: {err}"),
+        })?;
+        let sig = validate_volume_meta_stat(&opened, mount_dev)?;
+
+        let limit = MAX_VOLUME_METADATA_BYTES + 1;
+        let mut payload = Vec::with_capacity((sig.len as usize).min(MAX_VOLUME_METADATA_BYTES));
+        let mut buf = [0_u8; 4096];
+        while payload.len() < limit {
+            let to_read = buf.len().min(limit - payload.len());
+            let read = read_retry(&mut file, &mut buf[..to_read]).map_err(|err| {
+                StorageError::VolumeInvalid {
+                    message: format!("volume metadata unreadable or invalid: {err}"),
+                }
+            })?;
+            if read == 0 {
+                break;
+            }
+            payload.extend_from_slice(&buf[..read]);
+        }
+        if payload.len() > MAX_VOLUME_METADATA_BYTES {
+            return Err(StorageError::VolumeInvalid {
+                message: format!(
+                    "volume metadata exceeds maximum size of {MAX_VOLUME_METADATA_BYTES} bytes"
+                ),
+            });
+        }
+        let after = fstat(file.as_raw_fd()).map_err(|err| StorageError::VolumeInvalid {
+            message: format!("volume metadata post-read stat failed: {err}"),
+        })?;
+        let after_sig = validate_volume_meta_stat(&after, mount_dev)?;
+        if after_sig != sig || payload.len() as u64 != sig.len {
+            return Err(StorageError::VolumeInvalid {
+                message: "volume metadata changed during read".to_owned(),
+            });
+        }
+        let strict_val =
+            parse_strict_json_value(&payload, 8).map_err(|err| StorageError::VolumeInvalid {
+                message: format!("volume metadata unreadable or invalid: {err}"),
+            })?;
+        let meta: VolumeMetadata =
+            serde_json::from_value(strict_val).map_err(|err| StorageError::VolumeInvalid {
                 message: format!("volume metadata unreadable or invalid: {err}"),
             })?;
         validate_volume_metadata(&meta, &self.policy)?;
-        Ok(meta)
+        Ok((meta, sig))
     }
 
-    /// Fast `volume_id` lookup guarded by `lstat` signature on `/data/.miro-ego/volume.json`
-    /// so hot idempotency checks avoid re-opening and strict-parsing JSON when unchanged (STO-15).
+    fn read_metadata_with_sig(
+        &self,
+        expected_dev: Option<u64>,
+    ) -> StorageResult<(VolumeMetadata, VolumeMetaFileSig)> {
+        let (meta_dir, mount_dev) = self.open_hidden_meta_dir_pinned(expected_dev)?;
+        self.read_metadata_from_dir_fd(meta_dir.as_raw_fd(), mount_dev)
+    }
+
+    /// Read and validate `/data/.miro-ego/volume.json` via fd-pinned `openat` + `fstat`/`st_dev`.
+    pub fn read_metadata(&self) -> StorageResult<VolumeMetadata> {
+        self.read_metadata_with_sig(None).map(|(meta, _)| meta)
+    }
+
+    /// Fast `volume_id` lookup guarded by fd-pinned `fstatat` + `st_dev` signature on
+    /// `/data/.miro-ego/volume.json` so hot idempotency checks avoid re-opening and strict-parsing
+    /// JSON when unchanged while preventing symlink or cross-device bypasses (`STO-15`, `R2-STO-08`).
     pub fn read_volume_id_cached(&self) -> StorageResult<String> {
-        let meta_path = self.paths.volume_metadata_file();
-        let meta_stat = match fs::symlink_metadata(&meta_path) {
-            Ok(st) => st,
-            Err(err) => {
-                match self.volume_id_sig_cache.lock() {
-                    Ok(mut guard) => *guard = None,
-                    Err(poisoned) => *poisoned.into_inner() = None,
-                }
-                return Err(StorageError::VolumeInvalid {
-                    message: format!("volume metadata unreadable or missing: {err}"),
-                });
-            }
+        let clear_cache = || match self.volume_id_sig_cache.lock() {
+            Ok(mut guard) => *guard = None,
+            Err(poisoned) => *poisoned.into_inner() = None,
         };
-        if meta_stat.file_type().is_symlink() || !meta_stat.is_file() {
-            match self.volume_id_sig_cache.lock() {
-                Ok(mut guard) => *guard = None,
-                Err(poisoned) => *poisoned.into_inner() = None,
+        let (sig, meta_dir, mount_dev) = match self.stat_volume_metadata_sig_pinned(None) {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                clear_cache();
+                return Err(err);
             }
-            return Err(StorageError::VolumeInvalid {
-                message: "volume metadata must be a non-symlink regular file".to_owned(),
-            });
-        }
-        let sig = VolumeMetaFileSig {
-            dev: meta_stat.dev(),
-            ino: meta_stat.ino(),
-            len: meta_stat.len(),
-            mtime: meta_stat.mtime(),
-            mtime_nsec: meta_stat.mtime_nsec(),
-            ctime: meta_stat.ctime(),
-            ctime_nsec: meta_stat.ctime_nsec(),
         };
         let cached = match self.volume_id_sig_cache.lock() {
             Ok(guard) => guard.clone(),
@@ -887,20 +1290,18 @@ impl ExfatVolumeManager {
         {
             return Ok(cached_vid);
         }
-        let meta = match self.read_metadata() {
-            Ok(m) => m,
-            Err(err) => {
-                match self.volume_id_sig_cache.lock() {
-                    Ok(mut guard) => *guard = None,
-                    Err(poisoned) => *poisoned.into_inner() = None,
+        let (meta, opened_sig) =
+            match self.read_metadata_from_dir_fd(meta_dir.as_raw_fd(), mount_dev) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    clear_cache();
+                    return Err(err);
                 }
-                return Err(err);
-            }
-        };
+            };
         let vid = meta.volume_id;
         match self.volume_id_sig_cache.lock() {
-            Ok(mut guard) => *guard = Some((sig, vid.clone())),
-            Err(poisoned) => *poisoned.into_inner() = Some((sig, vid.clone())),
+            Ok(mut guard) => *guard = Some((opened_sig, vid.clone())),
+            Err(poisoned) => *poisoned.into_inner() = Some((opened_sig, vid.clone())),
         }
         Ok(vid)
     }
@@ -1098,6 +1499,7 @@ impl ExfatVolumeManager {
             });
         }
         let root_ino = lstat.ino();
+        let _ = self.refresh_canonical_mountpoint();
 
         let cap = match self.probe.probe_volume(mountpoint) {
             Ok(cap) => cap,
@@ -1158,7 +1560,18 @@ impl ExfatVolumeManager {
         previous_binding: Option<(&str, u64, &str, &str)>,
     ) -> StorageResult<VolumeAdmission> {
         let (cap, root_ino) = self.inspect_capacity_checked_with_ino()?;
-        self.admit_with_capacity(cap, root_ino, previous_binding)
+        self.admit_with_capacity(cap, root_ino, previous_binding, false)
+    }
+
+    /// Admit the recording volume and clear `volume_released` ONLY IF admission succeeds,
+    /// keeping `cached_admission` warm for the next `start_capture` while never momentarily
+    /// un-releasing `/data` when a swapped-in card is rejected (`R2-STO-02`).
+    pub fn admit_and_clear_released(
+        &self,
+        previous_binding: Option<(&str, u64, &str, &str)>,
+    ) -> StorageResult<VolumeAdmission> {
+        let (cap, root_ino) = self.inspect_capacity_checked_with_ino()?;
+        self.admit_with_capacity(cap, root_ino, previous_binding, true)
     }
 
     /// Steady-state fast-path admission for `start_capture`: verifies live mountpoint, exFAT
@@ -1176,7 +1589,7 @@ impl ExfatVolumeManager {
         let (cap, root_ino) = self.inspect_capacity_checked_with_ino()?;
         if self.is_volume_released() {
             self.invalidate_admission_cache();
-            return self.admit_with_capacity(cap, root_ino, previous_binding);
+            return self.admit_with_capacity(cap, root_ino, previous_binding, false);
         }
         let cached_opt = match self.cached_admission.lock() {
             Ok(guard) => guard.clone(),
@@ -1186,8 +1599,7 @@ impl ExfatVolumeManager {
             && cached.mount_dev_id == cap.device_id
             && cached.mount_root_ino == root_ino
             && cached.mount_identity == cap.mount_identity
-            && let Ok(meta_sig) =
-                stat_volume_metadata_sig(&self.paths.volume_metadata_file(), cap.device_id)
+            && let Ok((meta_sig, _, _)) = self.stat_volume_metadata_sig_pinned(Some(cap.device_id))
             && meta_sig == cached.meta_sig
         {
             let generation_id = resolve_generation_id(
@@ -1213,7 +1625,7 @@ impl ExfatVolumeManager {
             });
         }
         self.invalidate_admission_cache();
-        self.admit_with_capacity(cap, root_ino, previous_binding)
+        self.admit_with_capacity(cap, root_ino, previous_binding, false)
     }
 
     fn admit_with_capacity(
@@ -1221,12 +1633,11 @@ impl ExfatVolumeManager {
         cap: FsCapacity,
         root_ino: u64,
         previous_binding: Option<(&str, u64, &str, &str)>,
+        clear_released_on_success: bool,
     ) -> StorageResult<VolumeAdmission> {
         let full_res: StorageResult<(VolumeAdmission, VolumeMetaFileSig)> = (|| {
             let phys = self.verify_physical_identity(cap.device_id)?;
-            let meta_path = self.paths.volume_metadata_file();
-            let meta_sig = stat_volume_metadata_sig(&meta_path, cap.device_id)?;
-            let meta = self.read_metadata()?;
+            let (meta, meta_sig) = self.read_metadata_with_sig(Some(cap.device_id))?;
 
             // Verify all canonical subdirectories (`recordings/`, `logs/`, `updates/`, `.miro-ego/*`)
             // do not escape the recording volume via symlinks or cross-device mounts.
@@ -1303,6 +1714,13 @@ impl ExfatVolumeManager {
 
         match full_res {
             Ok((admission, meta_sig)) => {
+                if clear_released_on_success && self.is_volume_released() {
+                    match self.released_mount_monitor.lock() {
+                        Ok(mut guard) => *guard = None,
+                        Err(poisoned) => *poisoned.into_inner() = None,
+                    }
+                    self.released.store(false, Ordering::SeqCst);
+                }
                 if !self.is_volume_released() {
                     let entry = CachedVolumeAdmission {
                         mount_dev_id: admission.device_id,
@@ -1317,6 +1735,12 @@ impl ExfatVolumeManager {
                     match self.cached_admission.lock() {
                         Ok(mut guard) => *guard = Some(entry),
                         Err(poisoned) => *poisoned.into_inner() = Some(entry),
+                    }
+                    match self.volume_id_sig_cache.lock() {
+                        Ok(mut guard) => *guard = Some((meta_sig, admission.volume_id.clone())),
+                        Err(poisoned) => {
+                            *poisoned.into_inner() = Some((meta_sig, admission.volume_id.clone()))
+                        }
                     }
                 }
                 Ok(admission)
@@ -2016,6 +2440,20 @@ mod tests {
             parse_mountinfo_passive_identity(
                 mountinfo,
                 &normalize_mountinfo_target(Path::new("/data/"))
+            ),
+            Some("mount:89:179:3".to_owned())
+        );
+        assert_eq!(
+            parse_mountinfo_passive_identity(
+                mountinfo,
+                &normalize_mountinfo_target(Path::new("/data//./"))
+            ),
+            Some("mount:89:179:3".to_owned())
+        );
+        assert_eq!(
+            parse_mountinfo_passive_identity(
+                mountinfo,
+                &normalize_mountinfo_target(Path::new("/mnt/../data/."))
             ),
             Some("mount:89:179:3".to_owned())
         );

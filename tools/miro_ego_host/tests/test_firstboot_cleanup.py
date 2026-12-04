@@ -248,14 +248,16 @@ class FirstbootAndCleanupTests(unittest.TestCase):
                 patch.object(firstboot, "run", side_effect=fake_run),
                 patch.object(os, "sync", create=True) as sync_mock,
             ):
-                # First run fails during deploy install; payload must remain intact for retry.
+                # First run fails during deploy install; non-secret payload remains for retry,
+                # while secret profile.bin is already evacuated and zero-wiped (R2-REL-05).
                 with self.assertRaisesRegex(RuntimeError, "simulated deploy"):
                     firstboot.execute()
                 self.assertEqual(
                     json.loads((state_root / "state.json").read_bytes())["phase"], "configured"
                 )
                 self.assertTrue((boot / "bundle.tar").exists())
-                self.assertTrue((boot / "profile.bin").exists())
+                self.assertFalse((boot / "profile.bin").exists())
+                self.assertFalse((state_root / "profile.bin").exists())
                 self.assertTrue(exfat_deb.exists())
 
                 # Retry completes installation and cleans up p1 CONFIG!
@@ -755,12 +757,17 @@ class FirstbootAndCleanupTests(unittest.TestCase):
                 self.assertTrue(firstboot.complete())
 
     def test_firstboot_zero_wipes_profile_bin_before_unlink_and_remounts_config(self) -> None:
-        # REL-09: zero-overwrite profile.bin in place before unlink & remount /boot/config 0077.
-        self.assertIn("ExecStartPre=-/bin/mount -o remount,umask=0077 /boot/config", firstboot.UNIT)
-        self.assertIn("mount -o remount,umask=0077 /boot/config", provision.HOOK)
+        # R2-REL-05: vfat ignores remount,umask=0077; firstboot must order before SSH,
+        # run full umount+mount with umask=0077, evacuate synchronously without --no-block,
+        # and ALWAYS zero-wipe profile.bin in finally even on failure.
+        self.assertIn("Before=ssh.service sshd.service", firstboot.UNIT)
+        self.assertNotIn("remount,umask=0077", firstboot.UNIT)
+        self.assertNotIn("remount,umask=0077", provision.HOOK)
+
         with tempfile.TemporaryDirectory() as folder:
-            boot = Path(folder) / "miro-ego"
-            boot.mkdir()
+            base = Path(folder)
+            boot = base / "boot_config" / "miro-ego"
+            boot.mkdir(parents=True)
             secret_bytes = b"MEB1" + b"\xab" * 256
             profile_path = boot / "profile.bin"
             profile_path.write_bytes(secret_bytes)
@@ -779,6 +786,115 @@ class FirstbootAndCleanupTests(unittest.TestCase):
             self.assertEqual(len(observed_before_unlink), 1)
             self.assertEqual(observed_before_unlink[0], bytes(len(secret_bytes)))
             self.assertFalse(profile_path.exists())
+
+            # register() synchronously evacuates BOOT/profile.bin into 0700 ROOT/profile.bin
+            # and starts systemd service synchronously (NO --no-block).
+            state_root = base / "state_reg"
+            unit_path = base / "unit" / "miro-ego-firstboot.service"
+            unit_path.parent.mkdir(parents=True)
+            boot_reg = base / "boot_reg" / "miro-ego"
+            boot_reg.mkdir(parents=True)
+            (boot_reg / "profile.bin").write_bytes(secret_bytes)
+            reg_calls: list[tuple[str, ...]] = []
+
+            def fake_reg_run(*args: str, **_kw: object) -> None:
+                reg_calls.append(args)
+
+            with (
+                patch.object(firstboot, "ROOT", state_root),
+                patch.object(firstboot, "BOOT", boot_reg),
+                patch.object(firstboot, "FIRSTBOOT_UNIT", unit_path),
+                patch.object(firstboot, "_mount_boot_vfat_private"),
+                patch.object(firstboot, "run", side_effect=fake_reg_run),
+            ):
+                firstboot.register()
+
+            self.assertFalse((boot_reg / "profile.bin").exists())
+            self.assertTrue((state_root / "profile.bin").is_file())
+            self.assertEqual((state_root / "profile.bin").read_bytes(), secret_bytes)
+            if os.name == "posix":
+                self.assertEqual(state_root.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((state_root / "profile.bin").stat().st_mode & 0o777, 0o600)
+            self.assertIn(("systemctl", "start", unit_path.name), reg_calls)
+            self.assertFalse(any("--no-block" in c for c in reg_calls))
+
+            # execute() finally block MUST zero-wipe profile.bin even on early hardware mismatch.
+            _, layout = partition_layout.plan(vendor_mbr(), 64 * 1024**3)
+            profile = factory_profile(board="a" * 64)
+            sealed = provision.seal_profile(profile)
+            boot_fail = base / "boot_fail" / "miro-ego"
+            boot_fail.mkdir(parents=True)
+            state_fail = base / "state_fail"
+            state_fail.mkdir(mode=0o700)
+            (boot_fail / "profile.bin").write_bytes(sealed)
+            (state_fail / "profile.bin").write_bytes(sealed)
+            archive = make_native_bundle(boot_fail / "bundle.tar")
+            (boot_fail / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema": provision.AUTOINSTALL_SCHEMA,
+                        "profile_sha256": hashlib.sha256(sealed).hexdigest(),
+                        "bundle_sha256": disks.sha256_file(archive),
+                        "bundle": {"allow_dev_signing_key": True},
+                        "storage": layout,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            from cryptography.exceptions import InvalidTag
+
+            with (
+                patch.object(firstboot, "ROOT", state_fail),
+                patch.object(firstboot, "BOOT", boot_fail),
+                patch.object(device, "hardware", return_value="b" * 64),
+                self.assertRaises(InvalidTag),
+            ):
+                firstboot.execute()
+            self.assertFalse((boot_fail / "profile.bin").exists())
+            self.assertFalse((state_fail / "profile.bin").exists())
+
+            # _mount_boot_vfat_private runs findmnt + umount + fresh mount -t vfat -o rw,umask=0077.
+            fake_boot = base / "vfat_mount"
+            fake_boot.mkdir(mode=0o700)
+            mount_cmds: list[tuple[str, ...]] = []
+
+            class FakeProc:
+                def __init__(self, rc: int = 0, stdout: str = "") -> None:
+                    self.returncode = rc
+                    self.stdout = stdout
+
+            def fake_subproc_run(args: tuple[str, ...] | list[str], **_kw: object) -> FakeProc:
+                cmd = tuple(args)
+                mount_cmds.append(cmd)
+                if cmd[0] == "findmnt":
+                    return FakeProc(0, "/dev/mmcblk0p1\n")
+                return FakeProc(0, "")
+
+            def fake_mount_run(*args: str, **_kw: object) -> None:
+                mount_cmds.append(args)
+
+            with (
+                patch.object(firstboot.subprocess, "run", side_effect=fake_subproc_run),
+                patch.object(firstboot, "run", side_effect=fake_mount_run),
+            ):
+                self.assertTrue(firstboot._mount_boot_vfat_private(fake_boot))
+
+            self.assertIn(("umount", str(fake_boot)), mount_cmds)
+            self.assertIn(
+                ("mount", "-t", "vfat", "-o", "rw,umask=0077", "/dev/mmcblk0p1", str(fake_boot)),
+                mount_cmds,
+            )
+            self.assertFalse(any("remount" in " ".join(c) for c in mount_cmds))
+
+            # If permissions remain world/group readable after mount, fail closed!
+            if os.name == "posix":
+                fake_boot.chmod(0o755)
+                with (
+                    patch.object(firstboot.subprocess, "run", side_effect=fake_subproc_run),
+                    patch.object(firstboot, "run", side_effect=fake_mount_run),
+                    self.assertRaisesRegex(RuntimeError, "0077"),
+                ):
+                    firstboot._mount_boot_vfat_private(fake_boot)
 
     def test_firstboot_env_key_precedence_and_strict_uncompressed_tar(self) -> None:
         from cryptography.hazmat.primitives import serialization
@@ -853,6 +969,37 @@ class FirstbootAndCleanupTests(unittest.TestCase):
                 tar.addfile(info, io.BytesIO(b"hi"))
             with self.assertRaises(tarfile.ReadError):
                 firstboot.extract_bundle(gz_archive, base / "extracted")
+
+    def test_firstboot_extract_bundle_rejects_pax_and_gnu_tar_headers(self) -> None:
+        # R2-REL-06: prevalidate_ustar_stream rejects PAX x/g and GNU L/K before tarfile.open.
+        def _ustar_hdr(name: bytes, size: int, typeflag: bytes) -> bytes:
+            hdr = bytearray(512)
+            hdr[0 : len(name)] = name
+            hdr[100:108] = b"0000644\x00"
+            hdr[108:116] = b"0000000\x00"
+            hdr[116:124] = b"0000000\x00"
+            hdr[124:136] = f"{size:011o}\x00".encode("ascii")
+            hdr[136:148] = b"00000000000\x00"
+            hdr[148:156] = b"        "
+            hdr[156:157] = typeflag
+            hdr[257:263] = b"ustar\x00"
+            hdr[263:265] = b"00"
+            chksum = sum(hdr)
+            hdr[148:156] = f"{chksum:06o}\x00 ".encode("ascii")
+            return bytes(hdr)
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            for label, payload in (
+                ("pax-x", _ustar_hdr(b"PaxHeader", 50 * 1024 * 1024, b"x") + b"\x00" * 1024),
+                ("pax-g-stack", _ustar_hdr(b"pax_global_header", 0, b"g") * 5000 + b"\x00" * 1024),
+                ("gnu-L", _ustar_hdr(b"././@LongLink", 512, b"L") + b"a" * 512 + b"\x00" * 1024),
+                ("gnu-K", _ustar_hdr(b"././@LongLink", 512, b"K") + b"b" * 512 + b"\x00" * 1024),
+            ):
+                bad_tar = base / f"{label}.tar"
+                bad_tar.write_bytes(payload)
+                with self.assertRaisesRegex(RuntimeError, "PAX/GNU", msg=label):
+                    firstboot.extract_bundle(bad_tar, base / f"out-{label}")
 
 
 if __name__ == "__main__":

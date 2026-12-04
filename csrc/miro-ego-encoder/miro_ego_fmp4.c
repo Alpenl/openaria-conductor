@@ -1094,9 +1094,10 @@ int miro_ego_fmp4_build_mfra(const miro_ego_fmp4_t *mx, miro_ego_bbuf_t *out_mfr
             err = 1;
         }
         for (size_t k = 0u; k < tr->n_mfra; k += 1u) {
+            /* ISO/IEC 14496-12 §8.8.10: traf_number is 1-based within moof (track 1 -> 1, track 2 -> 2). */
             if (bbuf_u64(out_mfra, tr->mfra_time[k]) != 0 ||
                 bbuf_u64(out_mfra, tr->mfra_moof_off[k]) != 0 ||
-                bbuf_u8(out_mfra, 1u) != 0 ||
+                bbuf_u8(out_mfra, (uint8_t)(t + 1)) != 0 ||
                 bbuf_u8(out_mfra, 1u) != 0 ||
                 bbuf_u8(out_mfra, 1u) != 0) {
                 err = 1;

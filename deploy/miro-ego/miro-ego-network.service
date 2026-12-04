@@ -22,7 +22,9 @@ StandardError=journal
 SyslogIdentifier=miro-ego-network
 Restart=on-failure
 RestartSec=2s
-TimeoutStopSec=15s
+# Worst-case Wi-Fi failover waits up to ~12s for candidate activation plus ~27s
+# for rescue AP activation (~39s total); keep stop timeout comfortably above it.
+TimeoutStopSec=50s
 UMask=0077
 NoNewPrivileges=yes
 PrivateDevices=yes

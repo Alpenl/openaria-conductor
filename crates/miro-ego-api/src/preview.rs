@@ -440,9 +440,20 @@ impl H264PreviewHub {
     }
 
     /// Broadcast one H.264 media fragment (`moof+mdat` or Annex-B frame) zero-copy across viewers.
-    /// Automatically detects Annex-B IDR/SPS keyframes to reset the current-GOP cache.
+    /// For `video/mp4` (fMP4 / AVCC) hubs, detects keyframes strictly via ISO/IEC 14496-12
+    /// `moof`/`traf`/`tfhd`/`trun` sample flags (never scanning AVCC lengths/payload for Annex-B
+    /// start codes, `R2-API-09`). For Annex-B hubs (`video/h264`), scans Annex-B IDR/SPS NALUs.
     pub fn publish_fragment(&self, fragment: Bytes) -> usize {
-        let is_idr = is_annex_b_idr_or_sps(&fragment);
+        let is_idr = if self
+            .content_type
+            .split(';')
+            .next()
+            .is_some_and(|ct| ct.trim().eq_ignore_ascii_case("video/mp4"))
+        {
+            is_fmp4_keyframe_fragment(&fragment)
+        } else {
+            is_annex_b_idr_or_sps(&fragment)
+        };
         self.publish_fragment_inner(fragment, is_idr)
     }
 
@@ -492,6 +503,130 @@ impl H264PreviewHub {
         }
         (None, Vec::new(), self.tx.subscribe())
     }
+}
+
+fn read_be_u32(buf: &[u8], off: usize) -> Option<u32> {
+    let bytes: [u8; 4] = buf.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+fn read_be_u64(buf: &[u8], off: usize) -> Option<u64> {
+    let bytes: [u8; 8] = buf.get(off..off.checked_add(8)?)?.try_into().ok()?;
+    Some(u64::from_be_bytes(bytes))
+}
+
+fn next_isobmff_box(buf: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
+    let sz32 = read_be_u32(buf, pos)?;
+    let fourcc: [u8; 4] = buf.get(pos + 4..pos + 8)?.try_into().ok()?;
+    let (hdr_len, total_len) = if sz32 == 1 {
+        let ext = usize::try_from(read_be_u64(buf, pos + 8)?).ok()?;
+        (16usize, ext)
+    } else if sz32 == 0 {
+        (8usize, buf.len().checked_sub(pos)?)
+    } else {
+        (8usize, usize::try_from(sz32).ok()?)
+    };
+    if total_len < hdr_len {
+        return None;
+    }
+    let end = pos.checked_add(total_len)?;
+    if end > buf.len() {
+        return None;
+    }
+    Some((fourcc, &buf[pos + hdr_len..end], end))
+}
+
+/// ISO/IEC 14496-12 §8.8.3.1 sample_flags keyframe classification:
+/// - bit 16 (`0x0001_0000`): `sample_is_non_sync_sample` must be 0
+/// - bits 25..24 (`sample_depends_on`): must not be 1 (depends on other samples)
+fn is_isobmff_sync_sample_flags(flags: u32) -> bool {
+    let non_sync = (flags & 0x0001_0000) != 0;
+    let depends_on = (flags >> 24) & 0x03;
+    !non_sync && depends_on != 1
+}
+
+/// Inspect ISO/IEC 14496-12 `moof` -> `traf` -> `tfhd`/`trun` sample flags to determine whether
+/// an fMP4 fragment begins on a sync (IDR) sample without falsely matching AVCC length prefixes
+/// or `mdat` payload bytes (`R2-API-09`).
+pub(crate) fn is_fmp4_keyframe_fragment(buf: &[u8]) -> bool {
+    let mut pos = 0;
+    while pos < buf.len() {
+        let Some((fourcc, payload, next_pos)) = next_isobmff_box(buf, pos) else {
+            return false;
+        };
+        if &fourcc == b"moof" {
+            let mut mpos = 0;
+            while mpos < payload.len() {
+                let Some((child_type, child_payload, next_mpos)) = next_isobmff_box(payload, mpos)
+                else {
+                    break;
+                };
+                if &child_type == b"traf" {
+                    let mut default_sample_flags: Option<u32> = None;
+                    let mut trun_first_sample_flags: Option<u32> = None;
+                    let mut tpos = 0;
+                    while tpos < child_payload.len() {
+                        let Some((leaf_type, leaf, next_tpos)) =
+                            next_isobmff_box(child_payload, tpos)
+                        else {
+                            break;
+                        };
+                        if &leaf_type == b"tfhd" {
+                            if let Some(vf) = read_be_u32(leaf, 0) {
+                                let tf_flags = vf & 0x00ff_ffff;
+                                // Skip version+flags (4B) + track_id (4B)
+                                let mut off = 8usize;
+                                if (tf_flags & 0x0000_0001) != 0 {
+                                    off = off.saturating_add(8);
+                                }
+                                if (tf_flags & 0x0000_0002) != 0 {
+                                    off = off.saturating_add(4);
+                                }
+                                if (tf_flags & 0x0000_0008) != 0 {
+                                    off = off.saturating_add(4);
+                                }
+                                if (tf_flags & 0x0000_0010) != 0 {
+                                    off = off.saturating_add(4);
+                                }
+                                if (tf_flags & 0x0000_0020) != 0 {
+                                    default_sample_flags = read_be_u32(leaf, off);
+                                }
+                            }
+                        } else if &leaf_type == b"trun"
+                            && trun_first_sample_flags.is_none()
+                            && let (Some(vf), Some(sample_count)) =
+                                (read_be_u32(leaf, 0), read_be_u32(leaf, 4))
+                            && sample_count > 0
+                        {
+                            let tr_flags = vf & 0x00ff_ffff;
+                            let mut off = 8usize;
+                            if (tr_flags & 0x0000_0001) != 0 {
+                                off = off.saturating_add(4);
+                            }
+                            if (tr_flags & 0x0000_0004) != 0 {
+                                trun_first_sample_flags = read_be_u32(leaf, off);
+                            } else if (tr_flags & 0x0000_0400) != 0 {
+                                if (tr_flags & 0x0000_0100) != 0 {
+                                    off = off.saturating_add(4);
+                                }
+                                if (tr_flags & 0x0000_0200) != 0 {
+                                    off = off.saturating_add(4);
+                                }
+                                trun_first_sample_flags = read_be_u32(leaf, off);
+                            }
+                        }
+                        tpos = next_tpos;
+                    }
+                    if let Some(flags) = trun_first_sample_flags.or(default_sample_flags) {
+                        return is_isobmff_sync_sample_flags(flags);
+                    }
+                }
+                mpos = next_mpos;
+            }
+        }
+        pos = next_pos;
+    }
+    false
 }
 
 fn is_annex_b_idr_or_sps(buf: &[u8]) -> bool {
@@ -807,5 +942,106 @@ mod tests {
         .expect("viewer guard must release after stream disconnect");
         assert_eq!(hub.active_stream_viewers(), 0);
         assert!(!hub.needs_full_rate_within(Duration::ZERO));
+    }
+
+    fn make_isobmff_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let total = u32::try_from(8 + payload.len()).unwrap();
+        let mut out = Vec::with_capacity(total as usize);
+        out.extend_from_slice(&total.to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_fmp4_fragment(
+        tfhd_default_flags: Option<u32>,
+        trun_first_flags: Option<u32>,
+        mdat_payload: &[u8],
+    ) -> Bytes {
+        let mut tfhd_payload = Vec::new();
+        let tf_flags: u32 = if tfhd_default_flags.is_some() {
+            0x0000_0020
+        } else {
+            0
+        };
+        tfhd_payload.extend_from_slice(&tf_flags.to_be_bytes());
+        tfhd_payload.extend_from_slice(&1_u32.to_be_bytes()); // track_id
+        if let Some(def) = tfhd_default_flags {
+            tfhd_payload.extend_from_slice(&def.to_be_bytes());
+        }
+        let tfhd = make_isobmff_box(b"tfhd", &tfhd_payload);
+
+        let mut trun_payload = Vec::new();
+        let tr_flags: u32 = if trun_first_flags.is_some() {
+            0x0000_0004
+        } else {
+            0
+        };
+        trun_payload.extend_from_slice(&tr_flags.to_be_bytes());
+        trun_payload.extend_from_slice(&1_u32.to_be_bytes()); // sample_count = 1
+        if let Some(first) = trun_first_flags {
+            trun_payload.extend_from_slice(&first.to_be_bytes());
+        }
+        let trun = make_isobmff_box(b"trun", &trun_payload);
+
+        let mut traf_payload = Vec::new();
+        traf_payload.extend_from_slice(&tfhd);
+        traf_payload.extend_from_slice(&trun);
+        let traf = make_isobmff_box(b"traf", &traf_payload);
+
+        let moof = make_isobmff_box(b"moof", &traf);
+        let mdat = make_isobmff_box(b"mdat", mdat_payload);
+        let mut frag = Vec::with_capacity(moof.len() + mdat.len());
+        frag.extend_from_slice(&moof);
+        frag.extend_from_slice(&mdat);
+        Bytes::from(frag)
+    }
+
+    #[test]
+    fn fmp4_hub_detects_keyframes_via_moof_sample_flags_and_ignores_avcc_payload_bytes() {
+        let hub = H264PreviewHub::with_content_type("video/mp4; codecs=\"avc1.640028\"", 16);
+        hub.set_init_segment_blocking(Bytes::from_static(b"\x00\x00\x00\x08ftyp"));
+
+        // 1. Keyframe via `trun` first-sample-flags (sample_depends_on=2, non_sync=0).
+        let idr_frag = make_fmp4_fragment(None, Some(0x0200_0000), b"avcc-idr-data");
+        assert!(is_fmp4_keyframe_fragment(&idr_frag));
+        hub.publish_fragment(idr_frag.clone());
+
+        // 2. Non-IDR delta fragment whose `mdat` contains AVCC 4-byte length `00 00 01 05` (261 B)
+        //    AND fake Annex-B `00 00 00 01 65`: MUST NOT reset the GOP buffer on a `video/mp4` hub!
+        let p_frag = make_fmp4_fragment(
+            None,
+            Some(0x0101_0000),
+            &[0x00, 0x00, 0x01, 0x05, 0x00, 0x00, 0x00, 0x01, 0x65, 0xaa],
+        );
+        assert!(!is_fmp4_keyframe_fragment(&p_frag));
+        hub.publish_fragment(p_frag.clone());
+
+        let (_init, gop, _rx) = hub.subscribe_with_gop();
+        assert_eq!(
+            gop.len(),
+            2,
+            "non-IDR fMP4 fragment with 00 00 01 05 bytes must append to GOP instead of clearing it"
+        );
+        assert_eq!(*gop[0], idr_frag);
+        assert_eq!(*gop[1], p_frag);
+
+        // 3. Keyframe via `tfhd` default-sample-flags when `trun` carries no sample flags.
+        let tfhd_idr = make_fmp4_fragment(Some(0x0200_0000), None, b"tfhd-idr");
+        assert!(is_fmp4_keyframe_fragment(&tfhd_idr));
+        let tfhd_non_sync = make_fmp4_fragment(Some(0x0101_0000), None, b"\x00\x00\x01\x05");
+        assert!(!is_fmp4_keyframe_fragment(&tfhd_non_sync));
+        hub.publish_fragment(tfhd_idr.clone());
+        let (_init2, gop2, _rx2) = hub.subscribe_with_gop();
+        assert_eq!(gop2.len(), 1);
+        assert_eq!(*gop2[0], tfhd_idr);
+
+        // 4. Non-fMP4 (`video/h264` Annex-B) hubs continue detecting Annex-B IDR/SPS start codes.
+        let annexb_hub = H264PreviewHub::new_annex_b(16);
+        annexb_hub.set_init_segment_blocking(Bytes::from_static(b"\x00\x00\x00\x01\x67sps"));
+        annexb_hub.publish_fragment(Bytes::from_static(b"\x00\x00\x00\x01\x65idr"));
+        annexb_hub.publish_fragment(Bytes::from_static(b"\x00\x00\x00\x01\x41slice"));
+        let (_a_init, a_gop, _a_rx) = annexb_hub.subscribe_with_gop();
+        assert_eq!(a_gop.len(), 2);
     }
 }

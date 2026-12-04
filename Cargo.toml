@@ -12,7 +12,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "MIT"
 rust-version = "1.85"
@@ -35,5 +35,14 @@ miro-ego-hw = { path = "crates/miro-ego-hw" }
 miro-ego-deploy = { path = "crates/miro-ego-deploy" }
 
 [profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = "symbols"
-lto = "thin"
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3

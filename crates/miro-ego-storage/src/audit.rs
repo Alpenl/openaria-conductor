@@ -408,6 +408,10 @@ struct AuditDiskState {
     last_write_at: Option<Instant>,
     last_flush_at: Option<Instant>,
     has_unflushed_bytes: bool,
+    /// Exact `(operation_id, line_bytes)` pairs currently buffered inside `active_file` for
+    /// live writes (capped at `<= AUDIT_BUFWRITER_CAPACITY`), salvaged into `AuditFallbackRing`
+    /// on any flush/close/rotate error so buffered lines are never silently dropped (`R2-STO-03`).
+    unflushed_live_lines: VecDeque<(String, Vec<u8>)>,
     enospc_backoff_until: Option<Instant>,
 }
 
@@ -452,6 +456,7 @@ impl AuditLogger {
                 last_write_at: None,
                 last_flush_at: None,
                 has_unflushed_bytes: false,
+                unflushed_live_lines: VecDeque::new(),
                 enospc_backoff_until: None,
             }),
             fallback,
@@ -513,6 +518,9 @@ impl AuditLogger {
     }
 
     /// Flush any coalesced in-memory `BufWriter` bytes to the OS file descriptor.
+    ///
+    /// On flush failure, any unwritten buffered lines are salvaged into `AuditFallbackRing`
+    /// before resetting the descriptor (`R2-STO-03`).
     pub fn flush(&self) -> StorageResult<()> {
         if !self.has_open_file() {
             return Ok(());
@@ -521,22 +529,11 @@ impl AuditLogger {
             .disk
             .lock()
             .map_err(|_| StorageError::Core(miro_ego_core::CoreError::poisoned("audit_disk")))?;
-        if !guard.has_unflushed_bytes {
+        if !guard.has_unflushed_bytes && guard.unflushed_live_lines.is_empty() {
             return Ok(());
         }
-        if let Some(writer) = guard.active_file.as_mut() {
-            if let Err(err) = writer.flush() {
-                self.reset_disk_state_on_error(&mut guard, &err);
-                return Err(StorageError::io(
-                    "audit_flush_failed",
-                    "flush active audit log",
-                    err,
-                ));
-            }
-            guard.has_unflushed_bytes = false;
-            guard.last_flush_at = Some(Instant::now());
-        }
-        Ok(())
+        self.flush_live_writer_locked(&mut guard)
+            .map_err(|err| StorageError::io("audit_flush_failed", "flush active audit log", err))
     }
 
     /// Flush, fsync, and close any open active audit file handle (invoked on `SafeSwap` release).
@@ -545,11 +542,11 @@ impl AuditLogger {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(mut writer) = guard.active_file.take() {
-            let _ = writer.flush();
-            if let Ok(file) = writer.into_inner() {
-                let _ = file.sync_all();
-            }
+        if self.flush_live_writer_locked(&mut guard).is_ok()
+            && let Some(writer) = guard.active_file.take()
+            && let Ok(file) = writer.into_inner()
+        {
+            let _ = file.sync_all();
         }
         self.open_flag.store(false, Ordering::Release);
         guard.active_bytes = 0;
@@ -572,11 +569,18 @@ impl AuditLogger {
             .last_write_at
             .is_some_and(|last| last.elapsed() >= self.idle_handle_timeout);
         if guard.active_file.is_some() && (expired || !self.is_volume_ready_fast()) {
-            if let Some(mut writer) = guard.active_file.take() {
-                let _ = writer.flush();
-                if let Ok(file) = writer.into_inner() {
-                    let _ = file.sync_all();
-                }
+            let released = self
+                .released_flag
+                .as_ref()
+                .is_some_and(|r| r.load(Ordering::SeqCst));
+            if released {
+                self.salvage_unflushed_live_lines_locked(&mut guard);
+                guard.active_file = None;
+            } else if self.flush_live_writer_locked(&mut guard).is_ok()
+                && let Some(writer) = guard.active_file.take()
+                && let Ok(file) = writer.into_inner()
+            {
+                let _ = file.sync_all();
             }
             self.open_flag.store(false, Ordering::Release);
             guard.active_bytes = 0;
@@ -604,36 +608,43 @@ impl AuditLogger {
             .map_err(|err| StorageError::invalid_input("audit_encode_failed", err.to_string()))?;
         line.push(b'\n');
 
-        match self.write_lines_to_disk_and_drain_fallback(std::slice::from_ref(&line)) {
+        let batch = [(event.operation_id.as_str(), line)];
+        match self.write_lines_to_disk_and_drain_fallback(&batch) {
             Ok(()) => Ok(AuditWriteTarget::Disk),
-            Err(_) => Ok(self.push_line_to_fallback(&event.operation_id, line)),
+            Err((_, start_idx)) => {
+                if start_idx == 0 {
+                    let [(_, line)] = batch;
+                    Ok(self.push_line_to_fallback(&event.operation_id, line))
+                } else {
+                    // Already salvaged by `flush_live_writer_locked` on flush failure.
+                    Ok(AuditWriteTarget::MemoryFallback)
+                }
+            }
         }
     }
 
     /// Record a batch of `miro-ego.api-audit-event.v1` events in one buffered disk write
-    /// (falling back atomically to the RAM ring if disk is unavailable).
+    /// (falling back cleanly to the RAM ring without duplicating already-committed lines).
     pub fn record_batch(&self, events: &[ApiAuditEvent]) -> StorageResult<AuditWriteTarget> {
         if events.is_empty() {
             return Ok(AuditWriteTarget::Disk);
         }
-        let mut lines = Vec::with_capacity(events.len());
+        let mut batch = Vec::with_capacity(events.len());
         for event in events {
             event.validate()?;
             let mut line = serde_json::to_vec(event).map_err(|err| {
                 StorageError::invalid_input("audit_encode_failed", err.to_string())
             })?;
             line.push(b'\n');
-            lines.push(line);
+            batch.push((event.operation_id.as_str(), line));
         }
 
-        match self.write_lines_to_disk_and_drain_fallback(&lines) {
+        match self.write_lines_to_disk_and_drain_fallback(&batch) {
             Ok(()) => Ok(AuditWriteTarget::Disk),
-            Err(_) => {
+            Err((_, start_idx)) => {
                 let mut target = AuditWriteTarget::MemoryFallback;
-                for (event, line) in events.iter().zip(lines) {
-                    if self.push_line_to_fallback(&event.operation_id, line)
-                        == AuditWriteTarget::Unavailable
-                    {
+                for (op_id, line) in batch.into_iter().skip(start_idx) {
+                    if self.push_line_to_fallback(op_id, line) == AuditWriteTarget::Unavailable {
                         target = AuditWriteTarget::Unavailable;
                     }
                 }
@@ -657,19 +668,10 @@ impl AuditLogger {
             return Ok(0);
         }
         if self.fallback.is_empty() {
-            if guard.has_unflushed_bytes
-                && let Some(writer) = guard.active_file.as_mut()
-            {
-                if let Err(err) = writer.flush() {
-                    self.reset_disk_state_on_error(&mut guard, &err);
-                    return Err(StorageError::io(
-                        "audit_flush_failed",
-                        "flush buffered audit log",
-                        err,
-                    ));
-                }
-                guard.has_unflushed_bytes = false;
-                guard.last_flush_at = Some(Instant::now());
+            if guard.has_unflushed_bytes || !guard.unflushed_live_lines.is_empty() {
+                self.flush_live_writer_locked(&mut guard).map_err(|err| {
+                    StorageError::io("audit_flush_failed", "flush buffered audit log", err)
+                })?;
             }
             return Ok(0);
         }
@@ -700,10 +702,64 @@ impl AuditLogger {
         self.fallback.snapshot().map_err(StorageError::from)
     }
 
-    fn close_disk_handle_locked(&self, guard: &mut AuditDiskState, clear_backoff: bool) {
-        if let Some(mut writer) = guard.active_file.take() {
-            let _ = writer.flush();
+    fn salvage_unflushed_live_lines_locked(&self, guard: &mut AuditDiskState) {
+        while let Some((op_id, line)) = guard.unflushed_live_lines.pop_front() {
+            let _ = self.push_line_to_fallback(&op_id, line);
         }
+    }
+
+    fn flush_live_writer_locked(&self, guard: &mut AuditDiskState) -> io::Result<()> {
+        if !guard.has_unflushed_bytes && guard.unflushed_live_lines.is_empty() {
+            return Ok(());
+        }
+        let Some(writer) = guard.active_file.as_mut() else {
+            self.salvage_unflushed_live_lines_locked(guard);
+            guard.has_unflushed_bytes = false;
+            return Ok(());
+        };
+        let total_buffered: usize = guard
+            .unflushed_live_lines
+            .iter()
+            .map(|(_, line)| line.len())
+            .sum();
+        match writer.flush() {
+            Ok(()) => {
+                guard.unflushed_live_lines.clear();
+                guard.has_unflushed_bytes = false;
+                guard.last_flush_at = Some(Instant::now());
+                Ok(())
+            }
+            Err(err) => {
+                let remaining = writer.buffer().len();
+                let written_to_fd = total_buffered.saturating_sub(remaining);
+                let mut acc = 0_usize;
+                while let Some((_, line)) = guard.unflushed_live_lines.front() {
+                    let next_acc = acc.saturating_add(line.len());
+                    if next_acc <= written_to_fd {
+                        acc = next_acc;
+                        guard.unflushed_live_lines.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                self.salvage_unflushed_live_lines_locked(guard);
+                self.reset_disk_state_on_error(guard, &err);
+                Err(err)
+            }
+        }
+    }
+
+    fn close_disk_handle_locked(&self, guard: &mut AuditDiskState, clear_backoff: bool) {
+        let released = self
+            .released_flag
+            .as_ref()
+            .is_some_and(|r| r.load(Ordering::SeqCst));
+        if released {
+            self.salvage_unflushed_live_lines_locked(guard);
+        } else {
+            let _ = self.flush_live_writer_locked(guard);
+        }
+        guard.active_file = None;
         self.open_flag.store(false, Ordering::Release);
         guard.active_bytes = 0;
         guard.last_write_at = None;
@@ -715,6 +771,7 @@ impl AuditLogger {
     }
 
     fn reset_disk_state_on_error(&self, guard: &mut AuditDiskState, err: &io::Error) {
+        self.salvage_unflushed_live_lines_locked(guard);
         guard.active_file = None;
         self.open_flag.store(false, Ordering::Release);
         guard.active_bytes = 0;
@@ -741,63 +798,161 @@ impl AuditLogger {
         }
     }
 
-    fn write_lines_to_disk_and_drain_fallback(&self, lines: &[Vec<u8>]) -> io::Result<()> {
+    fn write_lines_to_disk_and_drain_fallback(
+        &self,
+        lines: &[(&str, Vec<u8>)],
+    ) -> Result<(), (io::Error, usize)> {
         let mut guard = self
             .disk
             .lock()
-            .map_err(|_| io::Error::other("audit disk lock poisoned"))?;
+            .map_err(|_| (io::Error::other("audit disk lock poisoned"), 0))?;
 
         if !self.is_volume_ready_fast() {
             self.close_disk_handle_locked(&mut guard, true);
-            return Err(io::Error::other("recording volume unavailable"));
+            return Err((io::Error::other("recording volume unavailable"), 0));
         }
 
         if guard
             .enospc_backoff_until
             .is_some_and(|until| Instant::now() < until)
         {
-            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            return Err((io::Error::from_raw_os_error(libc::ENOSPC), 0));
         }
 
         // Drain any previously buffered RAM events first to preserve chronological order.
         if !self.fallback.is_empty() {
             if let Err(err) = self.flush_fallback_locked(&mut guard) {
                 self.reset_disk_state_on_error(&mut guard, &err);
-                return Err(err);
+                return Err((err, 0));
             }
         }
 
-        let res = (|| -> io::Result<()> {
-            for line in lines {
-                self.write_line_buffered_locked(&mut guard, line)?;
-            }
-            let should_flush = self.flush_interval.is_zero()
-                || guard
-                    .active_file
-                    .as_ref()
-                    .is_some_and(|w| w.buffer().len() >= COALESCED_FLUSH_THRESHOLD_BYTES)
-                || guard
-                    .last_flush_at
-                    .is_none_or(|last| last.elapsed() >= self.flush_interval);
-            if should_flush && guard.has_unflushed_bytes {
-                if let Some(writer) = guard.active_file.as_mut() {
-                    writer.flush()?;
-                    guard.has_unflushed_bytes = false;
-                    guard.last_flush_at = Some(Instant::now());
+        for (idx, (op_id, line)) in lines.iter().enumerate() {
+            let incoming = line.len() as u64;
+            let needs_rotate = guard.active_file.is_some()
+                && guard.active_bytes > 0
+                && guard.active_bytes.saturating_add(incoming) > self.config.max_file_bytes;
+            let would_overflow_buf = guard.active_file.as_ref().is_some_and(|w| {
+                !w.buffer().is_empty()
+                    && w.buffer().len().saturating_add(line.len()) > AUDIT_BUFWRITER_CAPACITY
+            });
+            if (needs_rotate || would_overflow_buf)
+                && (guard.has_unflushed_bytes || !guard.unflushed_live_lines.is_empty())
+            {
+                // Flush & commit prior buffered lines before exceeding `BufWriter` capacity or
+                // rotating so a mid-batch `ENOSPC`/`EIO` never duplicates already-written lines.
+                if let Err(err) = self.flush_live_writer_locked(&mut guard) {
+                    return Err((err, idx));
                 }
             }
-            Ok(())
-        })();
-        if let Err(err) = res {
-            self.reset_disk_state_on_error(&mut guard, &err);
-            return Err(err);
+
+            if line.len() > AUDIT_BUFWRITER_CAPACITY {
+                // Single oversized line exceeds buffer capacity; write and flush it directly.
+                let oversized_res = (|| -> io::Result<()> {
+                    self.write_line_buffered_locked(&mut guard, line)?;
+                    if let Some(writer) = guard.active_file.as_mut() {
+                        writer.flush()?;
+                        guard.has_unflushed_bytes = false;
+                        guard.last_flush_at = Some(Instant::now());
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = oversized_res {
+                    self.reset_disk_state_on_error(&mut guard, &err);
+                    return Err((err, idx));
+                }
+                continue;
+            }
+
+            if let Err(err) = self.write_line_buffered_locked(&mut guard, line) {
+                self.reset_disk_state_on_error(&mut guard, &err);
+                return Err((err, idx));
+            }
+            guard
+                .unflushed_live_lines
+                .push_back(((*op_id).to_owned(), line.clone()));
+        }
+
+        let should_flush = self.flush_interval.is_zero()
+            || guard
+                .active_file
+                .as_ref()
+                .is_some_and(|w| w.buffer().len() >= COALESCED_FLUSH_THRESHOLD_BYTES)
+            || guard
+                .last_flush_at
+                .is_none_or(|last| last.elapsed() >= self.flush_interval);
+        if should_flush && (guard.has_unflushed_bytes || !guard.unflushed_live_lines.is_empty()) {
+            if let Err(err) = self.flush_live_writer_locked(&mut guard) {
+                // Unwritten buffered lines from `lines` were already salvaged in exact order.
+                return Err((err, lines.len()));
+            }
         }
         guard.enospc_backoff_until = None;
         Ok(())
     }
 
+    fn flush_fallback_chunk_locked(
+        &self,
+        guard: &mut AuditDiskState,
+        chunk_lines: &mut Vec<(u64, usize)>,
+        chunk_bytes: &mut usize,
+        chunk_last_seq: &mut Option<u64>,
+        chunk_written: &mut usize,
+        flushed: &mut usize,
+    ) -> io::Result<()> {
+        let Some(last_seq) = chunk_last_seq.take() else {
+            return Ok(());
+        };
+        if guard.has_unflushed_bytes
+            && let Some(writer) = guard.active_file.as_mut()
+        {
+            if let Err(err) = writer.flush() {
+                // On partial-write ENOSPC, compute how many complete lines were actually written
+                // to the OS fd and pop those so retries never duplicate already-persisted lines.
+                let remaining = writer.buffer().len();
+                let written_to_fd = chunk_bytes.saturating_sub(remaining);
+                let mut acc = 0_usize;
+                let mut committed_seq: Option<u64> = None;
+                for &(seq, len) in chunk_lines.iter() {
+                    let next_acc = acc.saturating_add(len);
+                    if next_acc <= written_to_fd {
+                        acc = next_acc;
+                        committed_seq = Some(seq);
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(done_seq) = committed_seq {
+                    let _ = self.fallback.pop_up_to_seq(done_seq);
+                }
+                chunk_lines.clear();
+                *chunk_bytes = 0;
+                *chunk_written = 0;
+                return Err(err);
+            }
+            guard.has_unflushed_bytes = false;
+            guard.last_flush_at = Some(Instant::now());
+        }
+        let _ = self
+            .fallback
+            .pop_up_to_seq(last_seq)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        *flushed = flushed.saturating_add(*chunk_written);
+        chunk_lines.clear();
+        *chunk_bytes = 0;
+        *chunk_written = 0;
+        Ok(())
+    }
+
     fn flush_fallback_locked(&self, guard: &mut AuditDiskState) -> io::Result<usize> {
+        // Flush any pre-existing live coalesced lines first so `active_file` buffer holds
+        // strictly fallback lines inside the drain loop below.
+        if guard.has_unflushed_bytes || !guard.unflushed_live_lines.is_empty() {
+            self.flush_live_writer_locked(guard)?;
+        }
+
         let mut flushed = 0_usize;
+        let mut chunk_lines: Vec<(u64, usize)> = Vec::new();
         loop {
             let batch = self
                 .fallback
@@ -806,22 +961,38 @@ impl AuditLogger {
             if batch.is_empty() {
                 break;
             }
-            let mut batch_last_seq: Option<u64> = None;
-            let mut batch_written = 0_usize;
+            chunk_lines.clear();
+            let mut chunk_bytes = 0_usize;
+            let mut chunk_last_seq: Option<u64> = None;
+            let mut chunk_written = 0_usize;
             for (seq, maybe_line) in batch {
                 let Some(line) = maybe_line else {
                     // Truncated marker — skip writing to NDJSON and include in pop watermark.
-                    batch_last_seq = Some(seq);
+                    chunk_lines.push((seq, 0));
+                    chunk_last_seq = Some(seq);
                     continue;
                 };
-                // If this line triggers a rotation, flush & pop prior buffered entries first
-                // so a failure during/after rotation never duplicates already-rotated lines.
                 let incoming = line.len() as u64;
-                if guard.active_file.is_some()
+                let needs_rotate = guard.active_file.is_some()
                     && guard.active_bytes > 0
-                    && guard.active_bytes.saturating_add(incoming) > self.config.max_file_bytes
-                    && let Some(prev_seq) = batch_last_seq
-                {
+                    && guard.active_bytes.saturating_add(incoming) > self.config.max_file_bytes;
+                // Cap each drain+flush+pop chunk to `<= AUDIT_BUFWRITER_CAPACITY` (16 KiB) so
+                // `BufWriter` never auto-flushes lines before `pop_up_to_seq` (`R2-STO-03`).
+                let exceeds_chunk_cap = chunk_bytes > 0
+                    && chunk_bytes.saturating_add(line.len()) > AUDIT_BUFWRITER_CAPACITY;
+                if (needs_rotate || exceeds_chunk_cap) && chunk_last_seq.is_some() {
+                    self.flush_fallback_chunk_locked(
+                        guard,
+                        &mut chunk_lines,
+                        &mut chunk_bytes,
+                        &mut chunk_last_seq,
+                        &mut chunk_written,
+                        &mut flushed,
+                    )?;
+                }
+
+                if line.len() > AUDIT_BUFWRITER_CAPACITY {
+                    self.write_line_buffered_locked(guard, &line)?;
                     if guard.has_unflushed_bytes
                         && let Some(writer) = guard.active_file.as_mut()
                     {
@@ -831,29 +1002,26 @@ impl AuditLogger {
                     }
                     let _ = self
                         .fallback
-                        .pop_up_to_seq(prev_seq)
+                        .pop_up_to_seq(seq)
                         .map_err(|err| io::Error::other(err.to_string()))?;
-                    flushed += batch_written;
-                    batch_written = 0;
+                    flushed += 1;
+                    continue;
                 }
+
                 self.write_line_buffered_locked(guard, &line)?;
-                batch_last_seq = Some(seq);
-                batch_written += 1;
+                chunk_lines.push((seq, line.len()));
+                chunk_bytes = chunk_bytes.saturating_add(line.len());
+                chunk_last_seq = Some(seq);
+                chunk_written += 1;
             }
-            if guard.has_unflushed_bytes
-                && let Some(writer) = guard.active_file.as_mut()
-            {
-                writer.flush()?;
-                guard.has_unflushed_bytes = false;
-                guard.last_flush_at = Some(Instant::now());
-            }
-            if let Some(last_seq) = batch_last_seq {
-                let _ = self
-                    .fallback
-                    .pop_up_to_seq(last_seq)
-                    .map_err(|err| io::Error::other(err.to_string()))?;
-            }
-            flushed += batch_written;
+            self.flush_fallback_chunk_locked(
+                guard,
+                &mut chunk_lines,
+                &mut chunk_bytes,
+                &mut chunk_last_seq,
+                &mut chunk_written,
+                &mut flushed,
+            )?;
         }
         if flushed > 0 {
             guard.enospc_backoff_until = None;
@@ -908,10 +1076,19 @@ impl AuditLogger {
     }
 
     fn rotate_locked(&self, guard: &mut AuditDiskState, audit_dir: &Path) -> io::Result<()> {
-        if let Some(mut writer) = guard.active_file.take() {
-            let _ = writer.flush();
-            if let Ok(file) = writer.into_inner() {
-                let _ = file.sync_all();
+        // R2-STO-03: Flush & sync the active file BEFORE unlinking the oldest backup or renaming;
+        // propagate any flush error (after salvaging buffered lines) so rotation never truncates
+        // or destroys older backups on ENOSPC/EIO.
+        if guard.active_file.is_some() {
+            if guard.has_unflushed_bytes || !guard.unflushed_live_lines.is_empty() {
+                self.flush_live_writer_locked(guard)?;
+            }
+            if let Some(mut writer) = guard.active_file.take() {
+                writer.flush()?;
+                match writer.into_inner() {
+                    Ok(file) => file.sync_all()?,
+                    Err(into_err) => return Err(into_err.into_error()),
+                }
             }
         }
         self.open_flag.store(false, Ordering::Release);
@@ -1079,4 +1256,216 @@ fn repair_active_audit_tail(file: &File, initial_size: u64) -> io::Result<u64> {
     }
 
     Ok(clean_size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn make_event(req_id: &str, op: &str) -> ApiAuditEvent {
+        ApiAuditEvent::new(req_id, Some("op-1".to_owned()), op, None, "ok")
+    }
+
+    #[test]
+    fn r2_sto_03_salvages_buffered_lines_propagates_rotate_flush_and_avoids_duplication() {
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-audit-r2sto03-{}",
+            miro_ego_core::ids::new_uuid_v4()
+        ));
+        let paths = DataVolumePaths::new(&root);
+        fs::create_dir_all(paths.audit_dir()).unwrap();
+
+        let ready = Arc::new(AtomicBool::new(true));
+        let ready_cb = Arc::clone(&ready);
+        let logger = AuditLogger::new(
+            paths.clone(),
+            AuditConfig {
+                max_file_bytes: 2048,
+                max_generations: 2,
+                fallback_ring_bytes: 256 * 1024,
+                idle_close_after: Duration::from_secs(30),
+            },
+            Arc::new(move || ready_cb.load(Ordering::Acquire)),
+        )
+        .with_flush_interval(Duration::from_secs(60))
+        .with_enospc_backoff(Duration::ZERO);
+
+        // Prime `last_flush_at` with an initial flushed record so subsequent writes stay buffered
+        // inside `BufWriter` under `flush_interval = 60s`.
+        assert_eq!(
+            logger.record(&make_event("req-init", "opInit")).unwrap(),
+            AuditWriteTarget::Disk
+        );
+        // (a) Coalesced live lines buffered under `flush_interval > 0` MUST be salvaged into
+        // `AuditFallbackRing` when `flush()` hits a write error (zero silent audit loss).
+        assert_eq!(
+            logger.record(&make_event("req-buf-1", "opA")).unwrap(),
+            AuditWriteTarget::Disk
+        );
+        assert_eq!(
+            logger.record(&make_event("req-buf-2", "opB")).unwrap(),
+            AuditWriteTarget::Disk
+        );
+        {
+            // Swap underlying writer to a failing sink (`/dev/full` ENOSPC or read-only fd EBADF)
+            // while keeping the exact buffered bytes and `unflushed_live_lines` intact.
+            let mut guard = logger.disk.lock().unwrap();
+            let buffered_bytes = guard.active_file.as_ref().unwrap().buffer().to_vec();
+            assert!(!buffered_bytes.is_empty());
+            let failing_file = OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap_or_else(|_| {
+                    OpenOptions::new()
+                        .read(true)
+                        .open(logger.active_log_path())
+                        .unwrap()
+                });
+            let mut bw = io::BufWriter::with_capacity(AUDIT_BUFWRITER_CAPACITY, failing_file);
+            bw.write_all(&buffered_bytes).unwrap();
+            guard.active_file = Some(bw);
+        }
+        assert!(logger.flush().is_err());
+        let salvaged = logger.fallback_snapshot().unwrap();
+        let salvaged_ids: Vec<&str> = salvaged
+            .iter()
+            .map(|e| e.payload["request_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(salvaged_ids, vec!["req-buf-1", "req-buf-2"]);
+
+        // Now flush salvaged entries back to the real disk file cleanly.
+        let drained = logger.flush_fallback_to_disk().unwrap();
+        assert_eq!(drained, 2);
+        assert_eq!(logger.fallback_stats().unwrap().entry_count, 0);
+
+        // (b) `rotate_locked` MUST propagate `flush()` errors BEFORE unlinking the oldest backup!
+        let backup1 = logger.rotated_log_path(1);
+        fs::write(&backup1, b"precious-backup-gen1\n").unwrap();
+        assert_eq!(
+            logger.record(&make_event("req-rot-1", "opRot")).unwrap(),
+            AuditWriteTarget::Disk
+        );
+        {
+            let mut guard = logger.disk.lock().unwrap();
+            let buffered_bytes = guard.active_file.as_ref().unwrap().buffer().to_vec();
+            let failing_file = OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap_or_else(|_| {
+                    OpenOptions::new()
+                        .read(true)
+                        .open(logger.active_log_path())
+                        .unwrap()
+                });
+            let mut bw = io::BufWriter::with_capacity(AUDIT_BUFWRITER_CAPACITY, failing_file);
+            bw.write_all(&buffered_bytes).unwrap();
+            guard.active_file = Some(bw);
+            let rot_res = logger.rotate_locked(&mut guard, &paths.audit_dir());
+            assert!(
+                rot_res.is_err(),
+                "rotate_locked must propagate flush error instead of truncating"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(&backup1).unwrap(),
+            "precious-backup-gen1\n",
+            "oldest backup generation must NOT be deleted when pre-rotate flush fails"
+        );
+        assert_eq!(logger.fallback_stats().unwrap().entry_count, 1);
+        let _ = fs::remove_file(&backup1);
+        assert_eq!(logger.flush_fallback_to_disk().unwrap(), 1);
+
+        // (c) `flush_fallback_locked` drains > 16 KiB (> AUDIT_BUFWRITER_CAPACITY) across
+        // bounded `<= 16 KiB` chunks with ZERO duplicate lines!
+        let big_logger = AuditLogger::new(
+            paths.clone(),
+            AuditConfig {
+                max_file_bytes: 1024 * 1024,
+                max_generations: 2,
+                fallback_ring_bytes: 512 * 1024,
+                idle_close_after: Duration::from_secs(30),
+            },
+            Arc::new({
+                let r = Arc::clone(&ready);
+                move || r.load(Ordering::Acquire)
+            }),
+        )
+        .with_enospc_backoff(Duration::ZERO);
+        let _ = fs::remove_file(big_logger.active_log_path());
+
+        ready.store(false, Ordering::Release);
+        for i in 0..160_u32 {
+            assert_eq!(
+                big_logger
+                    .record(&make_event(&format!("req-bulk-{i:04}"), "bulkOp"))
+                    .unwrap(),
+                AuditWriteTarget::MemoryFallback
+            );
+        }
+        let bulk_bytes = big_logger.fallback_stats().unwrap().used_bytes;
+        assert!(
+            bulk_bytes > AUDIT_BUFWRITER_CAPACITY * 2,
+            "bulk fallback ({bulk_bytes} B) should exceed 2x BufWriter capacity"
+        );
+        ready.store(true, Ordering::Release);
+        let flushed = big_logger.flush_fallback_to_disk().unwrap();
+        assert_eq!(flushed, 160);
+        assert_eq!(big_logger.fallback_stats().unwrap().entry_count, 0);
+
+        let disk_text = fs::read_to_string(big_logger.active_log_path()).unwrap();
+        let mut seen_ids = HashSet::new();
+        for line in disk_text.lines() {
+            let ev: ApiAuditEvent = serde_json::from_str(line).unwrap();
+            assert!(
+                seen_ids.insert(ev.request_id.clone()),
+                "duplicate audit event {}",
+                ev.request_id
+            );
+        }
+        assert_eq!(seen_ids.len(), 160);
+
+        // (d) `record_batch` spanning a chunk boundary that fails mid-batch MUST NOT push
+        // already-flushed lines back into `AuditFallbackRing`.
+        let batch_logger = AuditLogger::new(
+            paths.clone(),
+            AuditConfig {
+                max_file_bytes: 600,
+                max_generations: 2,
+                fallback_ring_bytes: 256 * 1024,
+                idle_close_after: Duration::from_secs(30),
+            },
+            Arc::new(move || ready.load(Ordering::Acquire)),
+        )
+        .with_enospc_backoff(Duration::ZERO);
+        let _ = fs::remove_file(batch_logger.active_log_path());
+        let events: Vec<ApiAuditEvent> = (0..12_u32)
+            .map(|i| make_event(&format!("req-batch-{i:02}"), "batchOp"))
+            .collect();
+        assert_eq!(
+            batch_logger.record_batch(&events).unwrap(),
+            AuditWriteTarget::Disk
+        );
+        batch_logger.close_active_file();
+
+        // Count unique lines across active + rotated generation (no duplicates).
+        let mut batch_ids = HashSet::new();
+        let mut total_lines = 0_usize;
+        for path in [
+            batch_logger.active_log_path(),
+            batch_logger.rotated_log_path(1),
+        ] {
+            if let Ok(content) = fs::read_to_string(&path) {
+                for line in content.lines() {
+                    let ev: ApiAuditEvent = serde_json::from_str(line).unwrap();
+                    assert!(batch_ids.insert(ev.request_id));
+                    total_lines += 1;
+                }
+            }
+        }
+        assert!(total_lines > 0);
+        assert_eq!(batch_ids.len(), total_lines);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

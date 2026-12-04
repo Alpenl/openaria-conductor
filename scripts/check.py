@@ -452,6 +452,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip Rust workspace fmt/clippy/test checks (refused in CI/strict)",
     )
+    parser.add_argument(
+        "--stage",
+        choices=("all", "host", "rust-clippy", "rust-test"),
+        default="all",
+        help="Run all stages (default) or a single parallelizable CI stage",
+    )
     args = parser.parse_args(argv)
 
     strict = args.strict or os.environ.get("CI") == "true"
@@ -461,62 +467,70 @@ def main(argv: list[str] | None = None) -> int:
     if args.skip_rust and strict:
         print("ERROR: --skip-rust is forbidden under CI=true or --strict", file=sys.stderr)
         return 2
+    if args.skip_rust and args.stage in ("rust-clippy", "rust-test"):
+        print(f"ERROR: --skip-rust conflicts with --stage {args.stage}", file=sys.stderr)
+        return 2
 
     started = time.monotonic()
 
-    # Stage 1: Static analysis, contracts, and lint
-    print("=== Stage 1: Static Analysis, Contracts & Lint ===", flush=True)
-    _run(sys.executable, str(ROOT / "scripts" / "release_version.py"))
-    _run(sys.executable, "-m", "compileall", "-q", "tools", "scripts")
+    if args.stage in ("all", "host"):
+        # Stage 1: Static analysis, contracts, and lint
+        print("=== Stage 1: Static Analysis, Contracts & Lint ===", flush=True)
+        _run(sys.executable, str(ROOT / "scripts" / "release_version.py"))
+        _run(sys.executable, "-m", "compileall", "-q", "tools", "scripts")
 
-    if ruff_bin := _require_or_skip(
-        "ruff", strict=strict, install_hint="run `uv sync --frozen --extra dev`"
-    ):
-        _run(ruff_bin, "check", "tools", "scripts")
-        _run(ruff_bin, "format", "--check", "tools", "scripts")
+        if ruff_bin := _require_or_skip(
+            "ruff", strict=strict, install_hint="run `uv sync --frozen --extra dev`"
+        ):
+            _run(ruff_bin, "check", "tools", "scripts")
+            _run(ruff_bin, "format", "--check", "tools", "scripts")
 
-    cargo_bin: str | None = None
-    if not args.skip_rust:
+        if not args.skip_rust:
+            cargo_bin_fmt = _require_or_skip(
+                "cargo", strict=strict, install_hint="install Rust toolchain via rustup"
+            )
+            if cargo_bin_fmt is not None:
+                _run(cargo_bin_fmt, "fmt", "--all", "--", "--check")
+
+        _check_deploy_shell_scripts(require_shellcheck=args.require_shellcheck)
+        _check_contracts()
+        _check_zero_legacy_naming()
+        _check_zero_non_test_unwrap()
+        print("Stage 1 PASSED", flush=True)
+
+        # Stage 2: C Encoder & Host Tools
+        print("=== Stage 2: C Encoder & Host Tools ===", flush=True)
+        gcc_bin = _require_or_skip("gcc", strict=strict, install_hint="install gcc")
+        make_bin = _require_or_skip("make", strict=strict, install_hint="install make")
+        if gcc_bin is not None and make_bin is not None:
+            _run(make_bin, "-C", "csrc/miro-ego-encoder", "check")
+
+        _run(
+            sys.executable,
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "tools/miro_ego_host/tests",
+            extra_env={"PYTHONPATH": "tools"},
+        )
+        _check_native_bundle_builder()
+        print("Stage 2 PASSED", flush=True)
+
+    if args.stage in ("all", "rust-clippy", "rust-test") and not args.skip_rust:
+        # Stage 3: Rust Full Workspace
+        print("=== Stage 3: Rust Full Workspace ===", flush=True)
         cargo_bin = _require_or_skip(
             "cargo", strict=strict, install_hint="install Rust toolchain via rustup"
         )
         if cargo_bin is not None:
-            _run(cargo_bin, "fmt", "--all", "--", "--check")
-
-    _check_deploy_shell_scripts(require_shellcheck=args.require_shellcheck)
-    _check_contracts()
-    _check_zero_legacy_naming()
-    _check_zero_non_test_unwrap()
-    print("Stage 1 PASSED", flush=True)
-
-    # Stage 2: C Encoder & Host Tools
-    print("=== Stage 2: C Encoder & Host Tools ===", flush=True)
-    gcc_bin = _require_or_skip("gcc", strict=strict, install_hint="install gcc")
-    make_bin = _require_or_skip("make", strict=strict, install_hint="install make")
-    if gcc_bin is not None and make_bin is not None:
-        _run(make_bin, "-C", "csrc/miro-ego-encoder", "check")
-
-    _run(
-        sys.executable,
-        "-m",
-        "unittest",
-        "discover",
-        "-s",
-        "tools/miro_ego_host/tests",
-        extra_env={"PYTHONPATH": "tools"},
-    )
-    _check_native_bundle_builder()
-    print("Stage 2 PASSED", flush=True)
-
-    # Stage 3: Rust Full Workspace
-    print("=== Stage 3: Rust Full Workspace ===", flush=True)
-    if cargo_bin is not None:
-        if not args.fast:
-            _run(cargo_bin, "clippy", "--workspace", "--all-targets", "--", "-D", "warnings")
-        test_cmd = [cargo_bin, "test", "--workspace"]
-        if args.fast:
-            test_cmd.append("--lib")
-        _run(*test_cmd)
+            if args.stage in ("all", "rust-clippy") and not args.fast:
+                _run(cargo_bin, "clippy", "--workspace", "--all-targets", "--", "-D", "warnings")
+            if args.stage in ("all", "rust-test"):
+                test_cmd = [cargo_bin, "test", "--workspace"]
+                if args.fast:
+                    test_cmd.append("--lib")
+                _run(*test_cmd)
     print(f"ALL MIRO-EGO CHECKS PASSED in {time.monotonic() - started:.2f}s", flush=True)
     return 0
 

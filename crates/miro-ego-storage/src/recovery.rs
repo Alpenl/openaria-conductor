@@ -12,9 +12,10 @@ use miro_ego_core::config::{RecordingEncoding, VideoCodec};
 use miro_ego_core::ids::{is_valid_uuid_v4, is_valid_uuid_v7, new_uuid_v4, new_uuid_v7};
 use miro_ego_core::paths::DataVolumePaths;
 use miro_ego_core::sys::fs::{
-    fstat, fstatat_nofollow, fsync_directory, is_exfat_or_msdos, open_directory_safe,
-    open_readonly_safe, openat_retry, pread_retry, read_bounded_bytes, read_bounded_json_value,
-    renameat2_noreplace, write_bytes_atomic,
+    fstat, fstatat_nofollow, fsync_directory, is_exfat_or_msdos, list_dir_names_pinned,
+    open_directory_safe, open_readonly_safe, openat_retry, pread_retry, read_bounded_bytes,
+    read_bounded_json_value, remove_dir_tree_pinned, renameat2_noreplace, unlinkat_retry,
+    write_bytes_atomic,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -671,7 +672,11 @@ impl StagingRecoveryManager {
             }
         };
 
-        let _ = fsync_directory(partial_path);
+        // R2-STO-11: Skip redundant `fsync_directory(partial_path)` on exFAT where `file.sync_data()`
+        // already ran and `publish_staging_directory` commits the directory entry in one `syncfs`.
+        if !dir_is_exfat_or_msdos(partial_path) {
+            let _ = fsync_directory(partial_path);
+        }
         let media_digest = hash_file(session_mp4_path).map_err(|err| {
             StorageError::integrity(
                 "recovery_hash_failed",
@@ -679,8 +684,14 @@ impl StagingRecoveryManager {
             )
         })?;
 
-        let recovered_logs = collect_recovered_fmp4_calibration_logs(partial_path)?;
-        let planned_discarded_tail_files = count_fmp4_stray_files(partial_path)?
+        // R2-STO-11: Read and JSON-parse calibration logs ONCE and reuse the preserved set +
+        // collected stray file list across manifest sizing and tail quarantine.
+        let (recovered_logs, preserved_cal_names) =
+            collect_recovered_fmp4_calibration_logs_with_names(partial_path)?;
+        let stray_files =
+            collect_fmp4_stray_files_with_preserved(partial_path, &preserved_cal_names)?;
+        let planned_discarded_tail_files = stray_files
+            .len()
             .saturating_add(usize::from(scan.truncated_tail_bytes > 0));
 
         let now = now_rfc3339_utc();
@@ -864,8 +875,12 @@ impl StagingRecoveryManager {
             )
         })?;
 
-        let (moved_strays, _tail_dir) =
-            quarantine_fmp4_stray_files(&self.paths.quarantine_dir(), partial_path, partial_name)?;
+        let (moved_strays, _tail_dir) = quarantine_fmp4_stray_files_from_list(
+            &self.paths.quarantine_dir(),
+            partial_path,
+            partial_name,
+            stray_files,
+        )?;
         let discarded_tail_files =
             moved_strays.saturating_add(usize::from(scan.truncated_tail_bytes > 0));
 
@@ -1234,19 +1249,6 @@ fn remove_control_markers_pinned(
     Ok(())
 }
 
-fn unlinkat_retry(dir_fd: libc::c_int, name: &CString, flags: libc::c_int) -> io::Result<()> {
-    loop {
-        // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
-        if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), flags) } == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-}
-
 fn remove_pinned_control_entry(
     dir_fd: libc::c_int,
     root_dev: u64,
@@ -1370,42 +1372,56 @@ struct VerifiedStereoPair {
 
 /// Remove any half-unlinked session directories inside `/data/.miro-ego/deleting/` left behind
 /// if power failed after atomic trash staging during `deleteSessions`.
+///
+/// R2-STO-09: Anchors directory enumeration and recursive removal strictly to open directory
+/// descriptors (`hidden_meta_dir` -> `openat("deleting")` -> `remove_dir_tree_pinned`) with
+/// per-entry `st_dev` verification at every nested level.
 pub fn sweep_interrupted_deletions(paths: &DataVolumePaths) {
-    let deleting_dir = paths.deleting_dir();
-    let Ok(del_meta) = fs::symlink_metadata(&deleting_dir) else {
+    let Ok(meta_fd) = open_directory_safe(&paths.hidden_meta_dir()) else {
         return;
     };
-    if del_meta.file_type().is_symlink() || !del_meta.is_dir() {
-        return;
-    }
-    let Ok(meta_stat) = fs::symlink_metadata(paths.hidden_meta_dir()) else {
+    let Ok(meta_stat) = fstat(meta_fd.as_raw_fd()) else {
         return;
     };
-    if del_meta.dev() != meta_stat.dev() {
+    let expected_dev = meta_stat.st_dev;
+    let Ok(del_fd) = openat_retry(
+        meta_fd.as_raw_fd(),
+        c"deleting",
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    ) else {
+        return;
+    };
+    let Ok(del_stat) = fstat(del_fd.as_raw_fd()) else {
+        return;
+    };
+    if del_stat.st_dev != expected_dev {
         return;
     }
-    let Ok(entries) = fs::read_dir(&deleting_dir) else {
+    let Ok(names) = list_dir_names_pinned(del_fd.as_raw_fd()) else {
         return;
     };
     let mut removed_any = false;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let Ok(st) = fs::symlink_metadata(&p) else {
+    for name in names {
+        let Ok(st) = fstatat_nofollow(del_fd.as_raw_fd(), &name) else {
             continue;
         };
-        if st.dev() != del_meta.dev() || st.file_type().is_symlink() {
+        if st.st_dev != expected_dev {
             continue;
         }
-        if st.is_dir() {
-            if fs::remove_dir_all(&p).is_ok() {
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK {
+            continue;
+        }
+        if kind == libc::S_IFDIR {
+            if remove_dir_tree_pinned(del_fd.as_raw_fd(), &name, expected_dev).is_ok() {
                 removed_any = true;
             }
-        } else if st.is_file() && fs::remove_file(&p).is_ok() {
+        } else if kind == libc::S_IFREG && unlinkat_retry(del_fd.as_raw_fd(), &name, 0).is_ok() {
             removed_any = true;
         }
     }
     if removed_any {
-        let _ = fsync_directory(&deleting_dir);
+        let _ = fsync_directory(&paths.deleting_dir());
     }
 }
 
@@ -4108,12 +4124,15 @@ fn read_valid_fmp4_calibration_log(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn collect_recovered_fmp4_calibration_logs(partial_path: &Path) -> StorageResult<Vec<Value>> {
+fn collect_recovered_fmp4_calibration_logs_with_names(
+    partial_path: &Path,
+) -> StorageResult<(Vec<Value>, HashSet<String>)> {
     let logs_dir = partial_path.join("logs");
     if !fs::symlink_metadata(&logs_dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), HashSet::new()));
     }
     let mut entries: Vec<Value> = Vec::new();
+    let mut preserved_names: HashSet<String> = HashSet::new();
     for file_name in ["clock-calibration.json", "camera-calibration.json"] {
         let Some(role) = fmp4_calibration_log_role(file_name) else {
             continue;
@@ -4122,6 +4141,7 @@ fn collect_recovered_fmp4_calibration_logs(partial_path: &Path) -> StorageResult
         let Some(bytes) = read_valid_fmp4_calibration_log(&path) else {
             continue;
         };
+        preserved_names.insert(file_name.to_owned());
         let sha256 = sha256_hex(&bytes);
         entries.push(json!({
             "artifact_id": sha256,
@@ -4132,10 +4152,18 @@ fn collect_recovered_fmp4_calibration_logs(partial_path: &Path) -> StorageResult
             "sha256": sha256,
         }));
     }
-    Ok(entries)
+    Ok((entries, preserved_names))
 }
 
-fn collect_fmp4_stray_files(partial_path: &Path) -> StorageResult<Vec<(PathBuf, String)>> {
+#[cfg(test)]
+fn collect_recovered_fmp4_calibration_logs(partial_path: &Path) -> StorageResult<Vec<Value>> {
+    collect_recovered_fmp4_calibration_logs_with_names(partial_path).map(|(entries, _)| entries)
+}
+
+fn collect_fmp4_stray_files_with_preserved(
+    partial_path: &Path,
+    preserved_cal_names: &HashSet<String>,
+) -> StorageResult<Vec<(PathBuf, String)>> {
     let mut stray_files = Vec::new();
     for entry in fs::read_dir(partial_path)
         .map_err(|err| StorageError::io("recovery_readdir", "readdir fmp4 staging root", err))?
@@ -4159,9 +4187,8 @@ fn collect_fmp4_stray_files(partial_path: &Path) -> StorageResult<Vec<(PathBuf, 
                 .flatten()
             {
                 if let Ok(sname) = sub.file_name().into_string() {
-                    let is_preserved_cal_log = name == "logs"
-                        && fmp4_calibration_log_role(&sname).is_some()
-                        && read_valid_fmp4_calibration_log(&sub.path()).is_some();
+                    let is_preserved_cal_log =
+                        name == "logs" && preserved_cal_names.contains(&sname);
                     if !is_preserved_cal_log
                         && (name != "audio" || !is_audio_checkpoint_control_name(&sname))
                     {
@@ -4176,16 +4203,18 @@ fn collect_fmp4_stray_files(partial_path: &Path) -> StorageResult<Vec<(PathBuf, 
     Ok(stray_files)
 }
 
-fn count_fmp4_stray_files(partial_path: &Path) -> StorageResult<usize> {
-    Ok(collect_fmp4_stray_files(partial_path)?.len())
+#[cfg(test)]
+fn collect_fmp4_stray_files(partial_path: &Path) -> StorageResult<Vec<(PathBuf, String)>> {
+    let (_, preserved) = collect_recovered_fmp4_calibration_logs_with_names(partial_path)?;
+    collect_fmp4_stray_files_with_preserved(partial_path, &preserved)
 }
 
-fn quarantine_fmp4_stray_files(
+fn quarantine_fmp4_stray_files_from_list(
     quarantine_root: &Path,
     partial_path: &Path,
     partial_name: &str,
+    stray_files: Vec<(PathBuf, String)>,
 ) -> StorageResult<(usize, Option<PathBuf>)> {
-    let stray_files = collect_fmp4_stray_files(partial_path)?;
     if stray_files.is_empty() {
         return Ok((0, None));
     }

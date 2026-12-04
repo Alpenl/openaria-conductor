@@ -15,11 +15,11 @@ use crate::recovery::{
     publish_staging_directory, quarantine_session_directory, remove_control_markers_with_logs,
     write_manifest_for_publish,
 };
-use crate::util::{now_rfc3339_utc, sha256_hex};
+use crate::util::{is_canonical_session_relative_dir, now_rfc3339_utc, sha256_hex};
 use crate::{StorageError, StorageResult};
 use miro_ego_core::artifact_verify::{
     ExpectedArtifactIdentity, FileDigest, finalize_relative_artifact_with_digest,
-    open_relative_regular, verify_device_session_artifacts,
+    open_relative_regular, verify_device_session_artifacts_from_value,
 };
 use miro_ego_core::config::VideoCodec;
 use miro_ego_core::ids::new_uuid_v7;
@@ -50,6 +50,23 @@ impl CaptureCoordinator {
     }
 
     pub(super) fn seal_and_publish(
+        &self,
+        ctx: &SessionMetadata,
+        captured: &CapturedSessionArtifacts,
+    ) -> StorageResult<SealedPublishOutput> {
+        let res = self.seal_and_publish_inner(ctx, captured);
+        if let Err(ref err) = res
+            && matches!(
+                err,
+                StorageError::Io { .. } | StorageError::Unavailable { .. }
+            )
+        {
+            self.volume.invalidate_writable_cache();
+        }
+        res
+    }
+
+    fn seal_and_publish_inner(
         &self,
         ctx: &SessionMetadata,
         captured: &CapturedSessionArtifacts,
@@ -554,15 +571,17 @@ impl CaptureCoordinator {
         let manifest_sha256 = sha256_hex(&manifest_bytes);
 
         // Pre-validate manifest schema & pinned staging artifact identities BEFORE writing
-        // `manifest.json` or publishing into `/data/recordings/` (STO-05, matching recovery.rs).
-        let _ = parse_indexed_session_from_manifest(
+        // `manifest.json` or publishing into `/data/recordings/` (STO-05, R2-STO-11).
+        // Reuse the already-parsed `&manifest_value` and resulting `IndexedSession` so the
+        // stop/seal critical path neither re-parses `manifest_bytes` nor double-stats artifacts.
+        let mut indexed = parse_indexed_session_from_manifest(
             "2026-01-01/00-00-00",
             &manifest_value,
             &manifest_sha256,
         )?;
-        verify_device_session_artifacts(
+        verify_device_session_artifacts_from_value(
             staging_root,
-            &manifest_bytes,
+            &manifest_value,
             &ctx.session_id,
             &expected_identities,
         )
@@ -590,6 +609,12 @@ impl CaptureCoordinator {
         let final_root = self.volume.paths().recordings_dir().join(&relative_dir);
 
         let verify_published_res: StorageResult<IndexedSession> = (|| {
+            if !is_canonical_session_relative_dir(&relative_dir) {
+                return Err(StorageError::integrity(
+                    "post_publish_verify_failed",
+                    "published relative_dir is not canonical",
+                ));
+            }
             let _ = remove_control_markers_with_logs(&final_root, &declared_log_paths);
             if captured.synced_fmp4.is_some() {
                 let _ = fs::remove_dir(final_root.join("video"));
@@ -604,19 +629,10 @@ impl CaptureCoordinator {
                 let _ = fsync_directory(&final_root);
             }
 
-            verify_device_session_artifacts(
-                &final_root,
-                &manifest_bytes,
-                &ctx.session_id,
-                &expected_identities,
-            )
-            .map_err(|e| StorageError::integrity("post_publish_verify_failed", e.message))?;
-
-            let mut indexed = parse_indexed_session_from_manifest(
-                &relative_dir,
-                &manifest_value,
-                &manifest_sha256,
-            )?;
+            // `publish_staging_directory` is an atomic same-FS rename of the already-verified
+            // directory; bind the published `relative_dir` directly onto the pre-validated
+            // `IndexedSession` without re-parsing `manifest_bytes` or re-statting every artifact.
+            indexed.relative_dir = relative_dir.clone();
             let build_sha256 = sha256_hex(
                 format!(
                     "miro-ego:{}:{}",

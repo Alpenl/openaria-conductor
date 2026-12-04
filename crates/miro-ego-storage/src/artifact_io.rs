@@ -391,6 +391,16 @@ pub(crate) fn open_manifest_in_dir(
     exfat: bool,
     expected_session_id: Option<&str>,
 ) -> StorageResult<OpenedManifest> {
+    open_manifest_in_dir_with_stat(session_dir, root_dev, exfat, expected_session_id)
+        .map(|(manifest, _)| manifest)
+}
+
+pub(crate) fn open_manifest_in_dir_with_stat(
+    session_dir: &File,
+    root_dev: u64,
+    exfat: bool,
+    expected_session_id: Option<&str>,
+) -> StorageResult<(OpenedManifest, libc::stat)> {
     let manifest_c = CString::new("manifest.json")
         .map_err(|_| StorageError::invalid_input("invalid_path", "invalid manifest filename"))?;
     let mut file = openat_retry(
@@ -493,13 +503,16 @@ pub(crate) fn open_manifest_in_dir(
         }
     }
 
-    Ok(OpenedManifest {
-        raw_bytes,
-        sha256,
-        etag,
-        parsed,
-        is_exfat: exfat,
-    })
+    Ok((
+        OpenedManifest {
+            raw_bytes,
+            sha256,
+            etag,
+            parsed,
+            is_exfat: exfat,
+        },
+        before_raw,
+    ))
 }
 
 /// Safely open a verified artifact inside `recordings_root/<relative_dir>` addressed by its

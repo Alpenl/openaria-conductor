@@ -29,6 +29,7 @@ CAPTURE_AUDIT_SCHEMA = "miro-ego.capture-audit.v1"
 
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_NDJSON_LINE_BYTES = 1024 * 1024
+MAX_UNCOMPRESSED_METADATA_BYTES = 1024 * 1024 * 1024
 MAX_FMP4_TRUN_SAMPLES = 1_000_000
 MAX_FMP4_TOTAL_SAMPLES = 2_000_000
 READ_CHUNK_BYTES = 1024 * 1024
@@ -168,6 +169,8 @@ def _load_libzstd() -> ctypes.CDLL | None:
 class _CtypesZstdRawReader(io.RawIOBase):
     """Streaming Zstandard frame decoder backed by system libzstd without owning source fd."""
 
+    _BUF_SIZE = 65536
+
     def __init__(self, source: BinaryIO, lib: ctypes.CDLL) -> None:
         super().__init__()
         self._source = source
@@ -179,7 +182,12 @@ class _CtypesZstdRawReader(io.RawIOBase):
         if lib.ZSTD_isError(rc):
             self._free()
             raise CaptureValidationError("failed to initialize Zstandard decoder state")
-        self._in_buf: ctypes.Array[ctypes.c_ubyte] | None = None
+        self._in_buf = (ctypes.c_ubyte * self._BUF_SIZE)()
+        self._in_mv = memoryview(self._in_buf).cast("B")
+        self._in_addr = ctypes.addressof(self._in_buf)
+        self._out_buf = (ctypes.c_ubyte * self._BUF_SIZE)()
+        self._out_mv = memoryview(self._out_buf).cast("B")
+        self._out_addr = ctypes.addressof(self._out_buf)
         self._in_len = 0
         self._in_pos = 0
         self._in_frame = False
@@ -202,31 +210,39 @@ class _CtypesZstdRawReader(io.RawIOBase):
         if want == 0:
             return 0
 
-        out_cap = min(want, 65536)
-        out_arr = (ctypes.c_ubyte * out_cap)()
+        out_cap = min(want, self._BUF_SIZE)
 
         while True:
             if self._in_pos >= self._in_len and not self._eof:
-                chunk = self._source.read(65536)
-                if not chunk:
-                    self._eof = True
+                readinto_fn = getattr(self._source, "readinto", None)
+                if callable(readinto_fn):
+                    got = readinto_fn(self._in_mv)
+                    if not got:
+                        self._eof = True
+                    else:
+                        self._in_len = int(got)
+                        self._in_pos = 0
                 else:
-                    self._in_buf = (ctypes.c_ubyte * len(chunk)).from_buffer_copy(chunk)
-                    self._in_len = len(chunk)
-                    self._in_pos = 0
+                    chunk = self._source.read(self._BUF_SIZE)
+                    if not chunk:
+                        self._eof = True
+                    else:
+                        n = len(chunk)
+                        self._in_mv[:n] = chunk
+                        self._in_len = n
+                        self._in_pos = 0
 
             if self._eof and self._in_pos >= self._in_len:
                 if self._in_frame or self._frames_decoded == 0:
                     raise CaptureValidationError("incomplete or empty Zstandard metadata stream")
                 return 0
 
-            assert self._in_buf is not None
             in_struct = _ZstdInBuffer(
-                ctypes.addressof(self._in_buf),
+                self._in_addr,
                 self._in_len,
                 self._in_pos,
             )
-            out_struct = _ZstdOutBuffer(ctypes.addressof(out_arr), out_cap, 0)
+            out_struct = _ZstdOutBuffer(self._out_addr, out_cap, 0)
             ret = self._lib.ZSTD_decompressStream(
                 self._dstream,
                 ctypes.byref(out_struct),
@@ -247,7 +263,7 @@ class _CtypesZstdRawReader(io.RawIOBase):
 
             if out_struct.pos > 0:
                 produced = out_struct.pos
-                view[:produced] = memoryview(out_arr).cast("B")[:produced]
+                view[:produced] = self._out_mv[:produced]
                 return produced
 
             if not progressed and self._in_pos < self._in_len:
@@ -579,6 +595,7 @@ def _validate_storage_encoding(
             or se["block_bytes"] != ZSTD_BLOCK_BYTES
             or type(se["uncompressed_bytes"]) is not int
             or se["uncompressed_bytes"] < 0
+            or se["uncompressed_bytes"] > MAX_UNCOMPRESSED_METADATA_BYTES
             or not isinstance(se["uncompressed_sha256"], str)
             or _SHA256_RE.fullmatch(se["uncompressed_sha256"]) is None
         ):
@@ -1127,11 +1144,13 @@ def _iter_slice_child_boxes(
 ) -> Iterator[tuple[bytes, int, int]]:
     limit = len(data) if end is None else end
     cur = start
-    while cur + 8 <= limit:
+    while cur < limit:
+        if cur + 8 > limit:
+            raise CaptureValidationError("truncated ISO-BMFF child box header")
         sz32, tag = struct.unpack_from(">I4s", data, cur)
         if sz32 == 1:
             if cur + 16 > limit:
-                break
+                raise CaptureValidationError("truncated extended ISO-BMFF child box header")
             sz = struct.unpack_from(">Q", data, cur + 8)[0]
             hdr = 16
         elif sz32 == 0:
@@ -1141,7 +1160,7 @@ def _iter_slice_child_boxes(
             sz = sz32
             hdr = 8
         if sz < hdr or cur + sz > limit:
-            break
+            raise CaptureValidationError("malformed or truncated ISO-BMFF child box size")
         yield tag, cur + hdr, cur + sz
         cur += sz
 
@@ -1193,7 +1212,10 @@ def _parse_fmp4_mett_metadata(
         if moov is None or moov[0] != b"moov" or moov[2] > MAX_MANIFEST_BYTES:
             raise CaptureValidationError("session.mp4 missing valid moov box")
         stream.seek(pos + moov[1])
-        moov_bytes = stream.read(moov[2] - moov[1])
+        moov_expected_len = moov[2] - moov[1]
+        moov_bytes = stream.read(moov_expected_len)
+        if len(moov_bytes) != moov_expected_len:
+            raise CaptureValidationError("short read reading session.mp4 moov box")
         pos += moov[2]
 
         track_handlers: dict[int, bytes] = {}
@@ -1218,7 +1240,11 @@ def _parse_fmp4_mett_metadata(
                         tid = struct.unpack_from(">I", moov_bytes, ts + (20 if ver == 1 else 12))[0]
                     elif ttag == b"mdia":
                         for mtag, ms, me in _iter_slice_child_boxes(moov_bytes, ts, te):
-                            if mtag == b"hdlr" and me - ms >= 12:
+                            if mtag == b"hdlr":
+                                if me - ms < 12:
+                                    raise CaptureValidationError(
+                                        "truncated hdlr box in session.mp4"
+                                    )
                                 handler = moov_bytes[ms + 8 : ms + 12]
                 if tid is not None and handler is not None:
                     track_handlers[tid] = handler
@@ -1240,7 +1266,7 @@ def _parse_fmp4_mett_metadata(
         while pos < file_len:
             hdr = _read_stream_box_header(stream, pos, file_len)
             if hdr is None:
-                break
+                raise CaptureValidationError("session.mp4 has trailing truncated box header")
             tag, hlen, total = hdr
             if tag == b"mfra":
                 if pos + total != file_len:
@@ -1250,7 +1276,10 @@ def _parse_fmp4_mett_metadata(
                 raise CaptureValidationError(f"session.mp4 unexpected top-level box {tag!r}")
             moof_off = pos
             stream.seek(moof_off + hlen)
-            moof_bytes = stream.read(total - hlen)
+            moof_expected_len = total - hlen
+            moof_bytes = stream.read(moof_expected_len)
+            if len(moof_bytes) != moof_expected_len:
+                raise CaptureValidationError("short read reading session.mp4 moof box")
             pos = moof_off + total
 
             mdat = _read_stream_box_header(stream, pos, file_len)
@@ -1267,9 +1296,10 @@ def _parse_fmp4_mett_metadata(
                     if traf_tag != b"traf":
                         continue
                     tid = None
+                    base_data_offset: int | None = None
                     def_dur = 0
                     def_size = 0
-                    trun_entry: tuple[int, list[int]] | None = None
+                    trun_entries: list[tuple[bool, int, list[int]]] = []
                     for btag, bs, be in _iter_slice_child_boxes(moof_bytes, ts, te):
                         if btag == b"tfhd":
                             if be - bs < 8:
@@ -1280,6 +1310,7 @@ def _parse_fmp4_mett_metadata(
                             if flags & 0x01:
                                 if off + 8 > be:
                                     raise CaptureValidationError("truncated tfhd base_data_offset")
+                                base_data_offset = struct.unpack_from(">Q", moof_bytes, off)[0]
                                 off += 8
                             if flags & 0x02:
                                 if off + 4 > be:
@@ -1305,8 +1336,9 @@ def _parse_fmp4_mett_metadata(
                                     f"session.mp4 trun sample_count {sample_count} exceeds limit"
                                 )
                             off = bs + 8
+                            has_data_offset = bool(flags & 0x01)
                             data_offset = 0
-                            if flags & 0x01:
+                            if has_data_offset:
                                 if off + 4 > be:
                                     raise CaptureValidationError("truncated trun data_offset")
                                 data_offset = struct.unpack_from(">i", moof_bytes, off)[0]
@@ -1351,25 +1383,30 @@ def _parse_fmp4_mett_metadata(
                                 if flags & 0x800:
                                     off += 4
                                 sizes.append(sz)
-                            trun_entry = (data_offset, sizes)
-                    if tid == expected_meta_track_id and trun_entry is not None:
-                        if len(frames) + len(trun_entry[1]) > MAX_FMP4_TOTAL_SAMPLES:
+                            trun_entries.append((has_data_offset, data_offset, sizes))
+                    if tid == expected_meta_track_id and trun_entries:
+                        total_trun_samples = sum(len(s) for _, _, s in trun_entries)
+                        if len(frames) + total_trun_samples > MAX_FMP4_TOTAL_SAMPLES:
                             raise CaptureValidationError(
                                 "session.mp4 cumulative mett sample count exceeds limit"
                             )
-                        cur = moof_off + trun_entry[0]
+                        anchor = base_data_offset if base_data_offset is not None else moof_off
+                        cur = anchor
                         meta_slices = []
-                        for sz in trun_entry[1]:
-                            if (
-                                cur < mdat_payload_start
-                                or cur + sz > mdat_end
-                                or sz > MAX_NDJSON_LINE_BYTES
-                            ):
-                                raise CaptureValidationError(
-                                    "session.mp4 mett sample offset out of bounds"
-                                )
-                            meta_slices.append((cur, sz))
-                            cur += sz
+                        for has_data_offset, data_offset, sizes in trun_entries:
+                            if has_data_offset:
+                                cur = anchor + data_offset
+                            for sz in sizes:
+                                if (
+                                    cur < mdat_payload_start
+                                    or cur + sz > mdat_end
+                                    or sz > MAX_NDJSON_LINE_BYTES
+                                ):
+                                    raise CaptureValidationError(
+                                        "session.mp4 mett sample offset out of bounds"
+                                    )
+                                meta_slices.append((cur, sz))
+                                cur += sz
                         break
             except struct.error as exc:
                 raise CaptureValidationError(f"truncated ISO-BMFF moof box: {exc}") from exc
@@ -1383,6 +1420,11 @@ def _parse_fmp4_mett_metadata(
                 if len(raw_json) != ssz:
                     raise CaptureValidationError("short read reading session.mp4 mett sample")
                 rec = _mapping(_loads_json(raw_json, "mett sample"), "mett sample")
+                for req_key in ("seq", "vseq", "mono_ns"):
+                    if req_key not in rec:
+                        raise CaptureValidationError(
+                            f"session.mp4 mett sample missing required field {req_key!r}"
+                        )
                 fidx = _integer(rec["seq"], "mett.seq")
                 vseq = _integer(rec["vseq"], "mett.vseq")
                 mono_ns = _integer(rec["mono_ns"], "mett.mono_ns", minimum=1)
@@ -1557,8 +1599,14 @@ def _load_device_session(
 
     frames_block = _mapping(manifest["frames"], "Device Session frames")
     imu_block = _mapping(manifest["imu"], "Device Session IMU")
+    if "units" not in imu_block or "coordinate_frame" not in imu_block:
+        raise CaptureValidationError("Device Session IMU missing units or coordinate_frame")
     if imu_block["units"] != "raw_int16" or imu_block["coordinate_frame"] != "raw_device_axes":
         raise CaptureValidationError("Device Session IMU units or coordinate_frame invalid")
+    if "count" not in frames_block:
+        raise CaptureValidationError("Device Session frames missing count")
+    if "sample_count" not in imu_block:
+        raise CaptureValidationError("Device Session IMU missing sample_count")
     expected_frame_count = _integer(frames_block["count"], "frames.count", minimum=1)
     expected_imu_count = _integer(imu_block["sample_count"], "imu.sample_count", minimum=1)
 

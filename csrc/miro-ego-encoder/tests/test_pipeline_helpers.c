@@ -283,10 +283,122 @@ static void test_nv12_split_and_preview(void)
     r_f.size = sizeof(r_buf);
     assert(miro_ego_split_stereo_nv12(&s_overlap, &l_f, &r_f) == -1 &&
            l_f.size == 0 && r_f.size == 0);
-    miro_ego_nv12_frame_t l_overlap = l_padded;
-    l_overlap.uv = padded_l + 8 * 4;
-    p_f.size = sizeof(p_buf);
-    assert(miro_ego_downscale_nv12_half(&l_overlap, &p_f) == -1 && p_f.size == 0);
+    /* R2-CAP-07: aligned (64B), src-unaligned (dst 16B-aligned), and dst-unaligned
+     * streaming split + non-uniform 2x2 NV12 preview downscale bit-exact verification. */
+    {
+        const int sbs_w = 320;
+        const int eye_w = 160;
+        const int h = 120;
+        const size_t src_stride = 320u;
+        const size_t dst_stride = 160u;
+        const size_t src_y_sz = src_stride * (size_t)h;
+        const size_t src_uv_sz = src_stride * (size_t)(h / 2);
+        const size_t dst_y_sz = dst_stride * (size_t)h;
+        const size_t dst_uv_sz = dst_stride * (size_t)(h / 2);
+        const size_t prev_w = (size_t)(eye_w / 2);
+        const size_t prev_h = (size_t)(h / 2);
+        const size_t prev_y_sz = prev_w * prev_h;
+        const size_t prev_uv_sz = prev_w * (prev_h / 2u);
+
+        uint8_t *raw_src = calloc(1, src_y_sz + src_uv_sz + 64u);
+        uint8_t *raw_l = calloc(1, dst_y_sz + dst_uv_sz + 64u);
+        uint8_t *raw_r = calloc(1, dst_y_sz + dst_uv_sz + 64u);
+        uint8_t *raw_p = calloc(1, prev_y_sz + prev_uv_sz + 64u);
+        assert(raw_src && raw_l && raw_r && raw_p);
+
+        /* Test 3 alignment combinations: (0,0) -> ldnp/stnp, (2,0) -> ld1/stnp, (0,2) -> fallback */
+        const size_t src_aligns[3] = {0u, 2u, 0u};
+        const size_t dst_aligns[3] = {0u, 0u, 2u};
+        for (int mode = 0; mode < 3; mode += 1) {
+            uint8_t *s_base = (uint8_t *)(((uintptr_t)raw_src + 63u) & ~(uintptr_t)63u) + src_aligns[mode];
+            uint8_t *l_base = (uint8_t *)(((uintptr_t)raw_l + 63u) & ~(uintptr_t)63u) + dst_aligns[mode];
+            uint8_t *r_base = (uint8_t *)(((uintptr_t)raw_r + 63u) & ~(uintptr_t)63u) + dst_aligns[mode];
+            uint8_t *p_base = (uint8_t *)(((uintptr_t)raw_p + 63u) & ~(uintptr_t)63u);
+
+            for (int y = 0; y < h; y += 1) {
+                for (int x = 0; x < sbs_w; x += 1) {
+                    s_base[(size_t)y * src_stride + (size_t)x] =
+                        (uint8_t)((x * 37 + y * 53 + mode * 19 + 7) & 0xff);
+                }
+            }
+            uint8_t *s_uv = s_base + src_y_sz;
+            for (int y = 0; y < h / 2; y += 1) {
+                for (int x = 0; x < sbs_w; x += 2) {
+                    s_uv[(size_t)y * src_stride + (size_t)x] =
+                        (uint8_t)((x * 13 + y * 29 + mode * 11 + 3) & 0xff);
+                    s_uv[(size_t)y * src_stride + (size_t)x + 1u] =
+                        (uint8_t)((x * 41 + y * 17 + mode * 23 + 9) & 0xff);
+                }
+            }
+
+            memset(l_base, 0xee, dst_y_sz + dst_uv_sz);
+            memset(r_base, 0xdd, dst_y_sz + dst_uv_sz);
+            memset(p_base, 0xcc, prev_y_sz + prev_uv_sz);
+
+            miro_ego_nv12_frame_t sf = {
+                .y = s_base, .uv = s_uv, .width = sbs_w, .height = h,
+                .stride = (int)src_stride, .size = (uint32_t)(src_y_sz + src_uv_sz),
+            };
+            miro_ego_nv12_frame_t lf = {
+                .y = l_base, .uv = l_base + dst_y_sz, .width = eye_w, .height = h,
+                .stride = (int)dst_stride, .size = (uint32_t)(dst_y_sz + dst_uv_sz),
+            };
+            miro_ego_nv12_frame_t rf = {
+                .y = r_base, .uv = r_base + dst_y_sz, .width = eye_w, .height = h,
+                .stride = (int)dst_stride, .size = (uint32_t)(dst_y_sz + dst_uv_sz),
+            };
+            miro_ego_nv12_frame_t pf = {
+                .y = p_base, .uv = p_base + prev_y_sz, .width = (int)prev_w, .height = (int)prev_h,
+                .stride = (int)prev_w, .size = (uint32_t)(prev_y_sz + prev_uv_sz),
+            };
+            assert(miro_ego_split_ops_cpu()->split_stereo(NULL, &sf, &lf, &rf, &pf) == 0);
+            assert(lf.size == (uint32_t)(dst_y_sz + dst_uv_sz));
+            assert(rf.size == (uint32_t)(dst_y_sz + dst_uv_sz));
+            assert(pf.size == (uint32_t)(prev_y_sz + prev_uv_sz));
+
+            /* Verify exact L/R split */
+            for (int y = 0; y < h; y += 1) {
+                assert(memcmp(lf.y + (size_t)y * dst_stride,
+                              sf.y + (size_t)y * src_stride, (size_t)eye_w) == 0);
+                assert(memcmp(rf.y + (size_t)y * dst_stride,
+                              sf.y + (size_t)y * src_stride + (size_t)eye_w, (size_t)eye_w) == 0);
+            }
+            for (int y = 0; y < h / 2; y += 1) {
+                assert(memcmp(lf.uv + (size_t)y * dst_stride,
+                              sf.uv + (size_t)y * src_stride, (size_t)eye_w) == 0);
+                assert(memcmp(rf.uv + (size_t)y * dst_stride,
+                              sf.uv + (size_t)y * src_stride + (size_t)eye_w, (size_t)eye_w) == 0);
+            }
+
+            /* Verify bit-exact 2x2 box filter match against scalar formula on Y and UV */
+            for (size_t y = 0; y < prev_h; y += 1u) {
+                const uint8_t *r0 = sf.y + (y * 2u) * src_stride;
+                const uint8_t *r1 = r0 + src_stride;
+                for (size_t x = 0; x < prev_w; x += 1u) {
+                    unsigned expected = ((unsigned)r0[x * 2u] + (unsigned)r0[x * 2u + 1u] +
+                                         (unsigned)r1[x * 2u] + (unsigned)r1[x * 2u + 1u] + 2u) >> 2;
+                    assert(pf.y[y * prev_w + x] == (uint8_t)expected);
+                }
+            }
+            for (size_t y = 0; y < prev_h / 2u; y += 1u) {
+                const uint8_t *r0 = sf.uv + (y * 2u) * src_stride;
+                const uint8_t *r1 = r0 + src_stride;
+                for (size_t p = 0; p < prev_w / 2u; p += 1u) {
+                    size_t sx = p * 4u;
+                    unsigned eu = ((unsigned)r0[sx] + (unsigned)r0[sx + 2u] +
+                                   (unsigned)r1[sx] + (unsigned)r1[sx + 2u] + 2u) >> 2;
+                    unsigned ev = ((unsigned)r0[sx + 1u] + (unsigned)r0[sx + 3u] +
+                                   (unsigned)r1[sx + 1u] + (unsigned)r1[sx + 3u] + 2u) >> 2;
+                    assert(pf.uv[y * prev_w + p * 2u] == (uint8_t)eu);
+                    assert(pf.uv[y * prev_w + p * 2u + 1u] == (uint8_t)ev);
+                }
+            }
+        }
+        free(raw_src);
+        free(raw_l);
+        free(raw_r);
+        free(raw_p);
+    }
 }
 
 /* ------------------------------------------------------- FLAC & fMP4 --- */
@@ -300,38 +412,167 @@ static size_t read_file_bytes(const char *path, uint8_t *buf, size_t cap)
     return n;
 }
 
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    size_t byte_pos;
+    int bit_pos;
+} test_flac_bitr_t;
+
+static uint32_t test_br_read(test_flac_bitr_t *br, int nbits)
+{
+    uint32_t out = 0u;
+    for (int i = 0; i < nbits; i += 1) {
+        assert(br->byte_pos < br->len);
+        uint8_t bit = (uint8_t)((br->data[br->byte_pos] >> (7 - br->bit_pos)) & 1u);
+        out = (out << 1) | bit;
+        br->bit_pos += 1;
+        if (br->bit_pos == 8) {
+            br->bit_pos = 0;
+            br->byte_pos += 1u;
+        }
+    }
+    return out;
+}
+
+static void test_flac_decode_subframe(test_flac_bitr_t *br, int16_t *out, uint32_t n)
+{
+    uint32_t hdr = test_br_read(br, 8);
+    if (hdr == 0x02u) {
+        for (uint32_t i = 0; i < n; i += 1u) {
+            out[i] = (int16_t)test_br_read(br, 16);
+        }
+        return;
+    }
+    assert(hdr == 0x12u); /* FIXED order-1, no wasted bits */
+    out[0] = (int16_t)test_br_read(br, 16);
+    assert(test_br_read(br, 2) == 0u); /* 4-bit Rice */
+    assert(test_br_read(br, 4) == 0u); /* partition order 0 */
+    int k = (int)test_br_read(br, 4);
+    assert(k >= 0 && k <= 14);
+    for (uint32_t i = 1u; i < n; i += 1u) {
+        uint32_t q = 0u;
+        while (test_br_read(br, 1) == 0u) {
+            q += 1u;
+            assert(q <= 2048u);
+        }
+        uint32_t rem = k > 0 ? test_br_read(br, k) : 0u;
+        uint32_t u = (q << k) | rem;
+        int32_t r = (u & 1u) ? -((int32_t)((u + 1u) >> 1)) : (int32_t)(u >> 1);
+        int32_t sample = (int32_t)out[i - 1u] + r;
+        assert(sample >= -32768 && sample <= 32767);
+        out[i] = (int16_t)sample;
+    }
+}
+
+static void verify_flac_roundtrip(uint8_t **buf, size_t *cap, const int16_t *pcm,
+                                  uint32_t n, uint64_t sample_number,
+                                  int16_t *scratch_l, int16_t *scratch_r,
+                                  int16_t *dec_l, int16_t *dec_r)
+{
+    size_t len = 0u;
+    assert(miro_ego_flac_encode_frame(buf, cap, &len, pcm, n, sample_number,
+                                      scratch_l, scratch_r) == 0);
+    assert(len >= 10u);
+    const uint8_t *b = *buf;
+    assert(b[0] == 0xffu && b[1] == 0xf9u && b[2] == 0x7au && b[3] == 0x18u);
+    /* Decode UTF-8 sample number */
+    size_t pos = 4u;
+    uint8_t lead = b[pos++];
+    uint64_t decoded_sn = 0ULL;
+    if ((lead & 0x80u) == 0u) {
+        decoded_sn = lead;
+    } else {
+        int extra = 0;
+        uint8_t mask = 0x40u;
+        while ((lead & mask) != 0u) {
+            extra += 1;
+            mask >>= 1;
+        }
+        decoded_sn = lead & (mask - 1u);
+        for (int j = 0; j < extra; j += 1) {
+            assert((b[pos] & 0xc0u) == 0x80u);
+            decoded_sn = (decoded_sn << 6) | (b[pos++] & 0x3fu);
+        }
+    }
+    assert(decoded_sn == sample_number);
+    uint32_t decoded_bs = (uint32_t)(((uint32_t)b[pos] << 8) | b[pos + 1u]) + 1u;
+    pos += 2u;
+    assert(decoded_bs == n);
+    assert(miro_ego_flac_crc8(b, pos) == b[pos]);
+    pos += 1u;
+    assert(miro_ego_flac_crc16(b, len - 2u) ==
+           (uint16_t)(((uint16_t)b[len - 2u] << 8) | b[len - 1u]));
+
+    test_flac_bitr_t br = { .data = b, .len = len - 2u, .byte_pos = pos, .bit_pos = 0 };
+    test_flac_decode_subframe(&br, dec_l, n);
+    test_flac_decode_subframe(&br, dec_r, n);
+    if (br.bit_pos != 0) {
+        assert(test_br_read(&br, 8 - br.bit_pos) == 0u);
+    }
+    assert(br.byte_pos == len - 2u);
+    for (uint32_t i = 0; i < n; i += 1u) {
+        assert(dec_l[i] == pcm[i * 2u]);
+        assert(dec_r[i] == pcm[i * 2u + 1u]);
+    }
+}
+
 static void test_flac_frame_encoding(void)
 {
+    const uint32_t max_n = 5000u; /* > FLAC_ZIGZAG_STACK_CAP (4096) */
     uint8_t *buf = NULL;
     size_t cap = 0u;
     size_t len = 0u;
-    int16_t *scratch_l = calloc(2048u, sizeof(int16_t));
-    int16_t *scratch_r = calloc(2048u, sizeof(int16_t));
-    int16_t *pcm = calloc(2048u * 2u, sizeof(int16_t));
-    assert(scratch_l != NULL && scratch_r != NULL && pcm != NULL);
+    int16_t *scratch_l = calloc(max_n, sizeof(int16_t));
+    int16_t *scratch_r = calloc(max_n, sizeof(int16_t));
+    int16_t *dec_l = calloc(max_n, sizeof(int16_t));
+    int16_t *dec_r = calloc(max_n, sizeof(int16_t));
+    int16_t *pcm = calloc((size_t)max_n * 2u, sizeof(int16_t));
+    assert(scratch_l && scratch_r && dec_l && dec_r && pcm);
 
-    /* Smooth audio signal exercises FIXED order-1 + Rice coding */
+    /* 1. Smooth audio signal exercises FIXED order-1 + integer CLZ Rice coding */
     for (uint32_t i = 0; i < 1603u; i += 1u) {
         pcm[i * 2u] = (int16_t)((i * 19u) & 0x1fff);
         pcm[i * 2u + 1u] = (int16_t)(-3000 + (int32_t)((i * 23u) & 0x0fff));
     }
-    assert(miro_ego_flac_encode_frame(&buf, &cap, &len, pcm, 1603u, 96000ULL,
-                                      scratch_l, scratch_r) == 0);
-    assert(len > 12u && len < 1603u * 4u);
-    assert(buf[0] == 0xffu && buf[1] == 0xf9u);
-    assert(miro_ego_flac_crc16(buf, len - 2u) ==
-           (uint16_t)(((uint16_t)buf[len - 2u] << 8) | buf[len - 1u]));
+    verify_flac_roundtrip(&buf, &cap, pcm, 1603u, 96000ULL, scratch_l, scratch_r, dec_l, dec_r);
 
-    /* High-entropy noise + small blocksize triggers Verbatim cleanly */
-    for (uint32_t i = 0; i < 16u; i += 1u) {
-        pcm[i * 2u] = (int16_t)((i & 1u) ? 30000 : -30000);
-        pcm[i * 2u + 1u] = (int16_t)((i & 1u) ? -29000 : 29000);
+    /* 2. Constant silence (k=0) and tiny blocksizes (< 8 verbatim) */
+    memset(pcm, 0, 1600u * 2u * sizeof(int16_t));
+    verify_flac_roundtrip(&buf, &cap, pcm, 1600u, 0ULL, scratch_l, scratch_r, dec_l, dec_r);
+    pcm[0] = -12345;
+    pcm[1] = 23456;
+    pcm[2] = 32767;
+    pcm[3] = -32768;
+    verify_flac_roundtrip(&buf, &cap, pcm, 1u, 1ULL, scratch_l, scratch_r, dec_l, dec_r);
+    verify_flac_roundtrip(&buf, &cap, pcm, 7u, 128ULL, scratch_l, scratch_r, dec_l, dec_r);
+
+    /* 3. Extreme alternating full-scale (+32767 / -32768) exercises max 17-bit zigzag + verbatim */
+    for (uint32_t i = 0; i < 64u; i += 1u) {
+        pcm[i * 2u] = (i & 1u) ? 32767 : -32768;
+        pcm[i * 2u + 1u] = (i & 1u) ? -32768 : 32767;
     }
-    assert(miro_ego_flac_encode_frame(&buf, &cap, &len, pcm, 16u, 1ULL,
-                                      scratch_l, scratch_r) == 0);
-    assert(buf[0] == 0xffu && buf[1] == 0xf9u);
-    assert(miro_ego_flac_crc16(buf, len - 2u) ==
-           (uint16_t)(((uint16_t)buf[len - 2u] << 8) | buf[len - 1u]));
+    verify_flac_roundtrip(&buf, &cap, pcm, 64u, 1000000ULL, scratch_l, scratch_r, dec_l, dec_r);
+
+    /* 4. Large blocksize (> 4096 stack buffer) + high-entropy PRNG noise (borderline/verbatim) */
+    uint32_t rng = 0x12345678u;
+    for (uint32_t i = 0; i < max_n; i += 1u) {
+        rng = rng * 1664525u + 1013904223u;
+        pcm[i * 2u] = (int16_t)(rng >> 16);
+        rng = rng * 1664525u + 1013904223u;
+        pcm[i * 2u + 1u] = (int16_t)(rng >> 16);
+    }
+    verify_flac_roundtrip(&buf, &cap, pcm, max_n, (1ULL << 35) - 7ULL,
+                          scratch_l, scratch_r, dec_l, dec_r);
+
+    /* 5. Steady-state buffer capacity reuse: re-encoding 1600 samples does not grow cap */
+    const size_t steady_cap = cap;
+    for (uint32_t i = 0; i < 1600u; i += 1u) {
+        pcm[i * 2u] = (int16_t)((int32_t)i * 7 - 5000);
+        pcm[i * 2u + 1u] = (int16_t)(5000 - (int32_t)i * 5);
+    }
+    verify_flac_roundtrip(&buf, &cap, pcm, 1600u, 2048ULL, scratch_l, scratch_r, dec_l, dec_r);
+    assert(cap == steady_cap);
 
     /* Invalid blocksize rejected */
     assert(miro_ego_flac_encode_frame(&buf, &cap, &len, pcm, 0u, 0ULL,
@@ -342,6 +583,8 @@ static void test_flac_frame_encoding(void)
     free(buf);
     free(scratch_l);
     free(scratch_r);
+    free(dec_l);
+    free(dec_r);
     free(pcm);
 }
 
@@ -409,6 +652,36 @@ static void test_fmp4_writer_h264_and_hevc(void)
 
         miro_ego_bbuf_t mfra = {0};
         assert(miro_ego_fmp4_build_mfra(&mx, &mfra) == 0);
+        /* R2-CAP-03: ISO 14496-12 §8.8.10 requires traf_number to be 1-based within moof:
+         * Track 1 (left eye) -> traf_number = 1, Track 2 (right eye) -> traf_number = 2. */
+        {
+            assert(mfra.len >= 16u && memcmp(mfra.data + 4u, "mfra", 4) == 0);
+            size_t off = 8u;
+            int saw_tfra[2] = {0, 0};
+            while (off + 8u <= mfra.len) {
+                uint32_t bsz = get_be32(mfra.data + off);
+                assert(bsz >= 8u && off + bsz <= mfra.len);
+                if (memcmp(mfra.data + off + 4u, "tfra", 4) == 0) {
+                    assert(bsz >= 24u);
+                    uint32_t ver_flags = get_be32(mfra.data + off + 8u);
+                    uint32_t tid = get_be32(mfra.data + off + 12u);
+                    uint32_t len_sizes = get_be32(mfra.data + off + 16u);
+                    uint32_t n_entries = get_be32(mfra.data + off + 20u);
+                    assert(ver_flags == 0x01000000u && len_sizes == 0u && n_entries == 1u);
+                    assert(tid == 1u || tid == 2u);
+                    size_t entry_off = off + 24u;
+                    assert(entry_off + 19u <= off + bsz);
+                    uint8_t traf_num = mfra.data[entry_off + 16u];
+                    uint8_t trun_num = mfra.data[entry_off + 17u];
+                    uint8_t sample_num = mfra.data[entry_off + 18u];
+                    assert(traf_num == (uint8_t)tid);
+                    assert(trun_num == 1u && sample_num == 1u);
+                    saw_tfra[tid - 1u] += 1;
+                }
+                off += bsz;
+            }
+            assert(saw_tfra[0] == 1 && saw_tfra[1] == 1);
+        }
         assert(write(fd, mfra.data, mfra.len) == (ssize_t)mfra.len);
         assert(miro_ego_fmp4_patch_moov_durations(&mx, fd, 3200u) == 0);
         close(fd);
@@ -654,6 +927,61 @@ static void test_packet_queue(void)
     assert(miro_ego_packet_queue_pop(&q) == NULL);
     assert(q.bytes == 0u && q.frames == 0u);
     miro_ego_packet_queue_destroy(&q);
+
+    /* R2-CAP-06: packet queue freelist recycling eliminates steady-state malloc/free,
+     * grows capacity monotonically, and caps recycled count cleanly. */
+    miro_ego_packet_queue_t pool_q;
+    assert(miro_ego_packet_queue_init(&pool_q, 4u * 1024u * 1024u, 32u) == 0);
+
+    uint8_t small_pkt[64];
+    memset(small_pkt, 0x33, sizeof(small_pkt));
+    assert(miro_ego_packet_queue_push(&pool_q, small_pkt, sizeof(small_pkt), 1) == 0);
+    miro_ego_packet_t *first = miro_ego_packet_queue_pop(&pool_q);
+    assert(first != NULL && first->cap >= sizeof(small_pkt));
+    miro_ego_packet_queue_done(&pool_q, first);
+    assert(pool_q.free_count == 1u);
+
+    /* Grow buffer to 128 KiB and verify subsequent 32 KiB pushes reuse the exact same buffer! */
+    uint8_t *big = calloc(1, 128u * 1024u);
+    assert(big != NULL);
+    memset(big, 0x77, 128u * 1024u);
+    assert(miro_ego_packet_queue_push(&pool_q, big, 128u * 1024u, 1) == 0);
+    miro_ego_packet_t *grown = miro_ego_packet_queue_pop(&pool_q);
+    assert(grown == first && grown->cap >= 128u * 1024u);
+    unsigned char *steady_data_ptr = grown->data;
+    size_t steady_cap = grown->cap;
+    miro_ego_packet_queue_done(&pool_q, grown);
+
+    for (int i = 0; i < 64; i += 1) {
+        miro_ego_packet_t *pkt = miro_ego_packet_queue_acquire(&pool_q, 32u * 1024u);
+        assert(pkt == first && pkt->data == steady_data_ptr && pkt->cap == steady_cap);
+        memcpy(pkt->data, big, 32u * 1024u);
+        pkt->size = 32u * 1024u;
+        pkt->raw_bytes = 33u * 1024u;
+        pkt->key_frame = (i == 0);
+        pkt->is_avcc = 1;
+        assert(miro_ego_packet_queue_push_packet(&pool_q, pkt) == 0);
+        miro_ego_packet_t *out = miro_ego_packet_queue_pop(&pool_q);
+        assert(out == first && out->is_avcc == 1 && out->raw_bytes == 33u * 1024u);
+        miro_ego_packet_queue_done(&pool_q, out);
+    }
+    assert(pool_q.free_count == 1u);
+
+    /* Burst > MIRO_EGO_PACKET_QUEUE_MAX_RECYCLED caps freelist cleanly with zero ASan leaks */
+    miro_ego_packet_t *burst[24];
+    for (int i = 0; i < 24; i += 1) {
+        assert(miro_ego_packet_queue_push(&pool_q, small_pkt, sizeof(small_pkt), 0) == 0);
+    }
+    for (int i = 0; i < 24; i += 1) {
+        burst[i] = miro_ego_packet_queue_pop(&pool_q);
+        assert(burst[i] != NULL);
+    }
+    for (int i = 0; i < 24; i += 1) {
+        miro_ego_packet_queue_done(&pool_q, burst[i]);
+    }
+    assert(pool_q.free_count == MIRO_EGO_PACKET_QUEUE_MAX_RECYCLED);
+    free(big);
+    miro_ego_packet_queue_destroy(&pool_q);
 }
 
 static void test_streaming_fmp4_sha256_matches_disk(void)

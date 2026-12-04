@@ -489,6 +489,103 @@ class HostDisksTests(unittest.TestCase):
                 )
             self.assertEqual(card.read_bytes(), payload)
 
+    def test_r2_canonical_path_ntfs_junction_rejection_and_linux_multi_mountpoints(self) -> None:
+        # R2-REL-11(1): Relative paths and symlinks are canonicalized before findmnt.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            real_target = root / "real-mount"
+            real_target.mkdir()
+            link_target = root / "link-mount"
+            link_target.symlink_to(real_target)
+            seen_linux: list[tuple[str, ...]] = []
+
+            def fake_linux_run(*args: str) -> bytes:
+                seen_linux.append(args)
+                return b"/dev/sda1\n"
+
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                with (
+                    patch.object(disks.platform, "system", return_value="Linux"),
+                    patch.object(disks, "run", side_effect=fake_linux_run),
+                ):
+                    disks.check_path_not_on_disk(
+                        "/dev/sdb",
+                        Path("link-mount/missing-subdir/out.img"),
+                        message="on target",
+                    )
+            finally:
+                os.chdir(orig_cwd)
+            self.assertEqual(
+                seen_linux,
+                [("findmnt", "-n", "-o", "SOURCE", "--target", str(real_target))],
+            )
+
+            # R2-REL-11(2): Windows NTFS junction/symlink in path is rejected before PowerShell.
+            self.assertIn("ReparsePoint", disks._WINDOWS_PROBE_DISK_SCRIPT)
+            with (
+                patch.object(disks.platform, "system", return_value="Windows"),
+                patch.object(
+                    disks,
+                    "powershell",
+                    side_effect=AssertionError("junction must be rejected before PowerShell"),
+                ),
+                self.assertRaisesRegex(RuntimeError, "NTFS junction or symlink"),
+            ):
+                disks.check_path_not_on_disk(
+                    r"\\.\PhysicalDrive3",
+                    link_target / "out.img",
+                    message="on target",
+                )
+
+        # R2-REL-11(3): Linux unmount() unmounts EVERY mountpoint on multi-mounted partitions.
+        d = disks.Disk("/dev/sdb", 64 * 1024**3, "SER", "SD Reader")
+        lsblk_payload = json.dumps(
+            {
+                "blockdevices": [
+                    {
+                        "path": "/dev/sdb",
+                        "type": "disk",
+                        "mountpoints": [None],
+                        "children": [
+                            {
+                                "path": "/dev/sdb1",
+                                "type": "part",
+                                "mountpoints": ["/mnt/boot-a", "/mnt/boot-b"],
+                            },
+                            {
+                                "path": "/dev/sdb3",
+                                "type": "part",
+                                "mountpoints": ["/mnt/data-1", "/mnt/data-2"],
+                            },
+                        ],
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        unmount_calls: list[tuple[str, ...]] = []
+
+        def fake_unmount_run(*args: str) -> bytes:
+            unmount_calls.append(args)
+            if args[0] == "lsblk":
+                return lsblk_payload
+            return b""
+
+        with (
+            patch.object(disks.platform, "system", return_value="Linux"),
+            patch.object(disks, "select", return_value=d),
+            patch.object(disks, "run", side_effect=fake_unmount_run),
+        ):
+            disks.unmount(d)
+
+        umount_targets = [c[1] for c in unmount_calls if c[0] == "umount"]
+        self.assertEqual(
+            set(umount_targets),
+            {"/mnt/boot-a", "/mnt/boot-b", "/mnt/data-1", "/mnt/data-2"},
+        )
+        self.assertEqual(len(umount_targets), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

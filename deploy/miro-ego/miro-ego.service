@@ -26,9 +26,14 @@ TimeoutStopSec=60s
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
-ProtectSystem=strict
+# Use ProtectSystem=full (not strict + ReadWritePaths=-/data) so systemd never
+# creates a private bind-mount over /data that blocks host SafeSwap / RO->RW
+# `umount /data` with EBUSY or shadows late /data mounts. Lock down /var
+# explicitly while keeping /var/lib/miro-ego writable.
+ProtectSystem=full
 ProtectKernelTunables=no
 ReadOnlyPaths=/proc/sys -/proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/proc/timer_stats -/proc/fs -/proc/irq
+ReadOnlyPaths=/var
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 # Keep ProtectClock=no: on systemd 249 (Ubuntu 22.04 / RDK X5), ProtectClock=yes
@@ -40,7 +45,6 @@ ProtectKernelLogs=yes
 ProtectHostname=yes
 CapabilityBoundingSet=
 ReadWritePaths=/var/lib/miro-ego
-ReadWritePaths=-/data
 ReadWritePaths=-/sys/class/leds
 ReadWritePaths=/run/miro-ego
 RestrictSUIDSGID=yes

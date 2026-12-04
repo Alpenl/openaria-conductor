@@ -1073,6 +1073,151 @@ class SpectacularTests(unittest.TestCase):
         with self.assertRaisesRegex(CaptureValidationError, "truncated tkhd"):
             _parse_fmp4_mett_metadata(bad_tkhd_mp4, expected_meta_track_id=3, frame_decimation=1)
 
+    def test_r2_fmp4_and_manifest_boundary_validation_and_zstd_buffer_reuse(self) -> None:
+        import struct
+
+        from miro_ego_host.spectacular.adapter import (
+            MAX_UNCOMPRESSED_METADATA_BYTES,
+            _CtypesZstdRawReader,
+            _parse_fmp4_mett_metadata,
+        )
+
+        def box(tag: bytes, payload: bytes) -> bytes:
+            return struct.pack(">I", len(payload) + 8) + tag + payload
+
+        ftyp = box(b"ftyp", b"isom\x00\x00\x02\x00isomiso6")
+        valid_traks = b"".join(
+            box(
+                b"trak",
+                box(b"tkhd", struct.pack(">IIII", 3, 0, 0, tid) + b"\x00" * 68)
+                + box(b"mdia", box(b"hdlr", b"\x00" * 8 + handler + b"\x00" * 16)),
+            )
+            for tid, handler in ((1, b"vide"), (2, b"vide"), (3, b"meta"))
+        )
+        valid_moov = box(b"moov", valid_traks)
+
+        # R2-REL-13(1): Truncated/malformed child boxes must raise CaptureValidationError.
+        bad_child_moov = box(b"moov", b"\x00\x00\x00\x20trak" + b"\x00" * 4)
+        bad_child_mp4 = self.root / "bad-child.mp4"
+        bad_child_mp4.write_bytes(ftyp + bad_child_moov)
+        with self.assertRaisesRegex(CaptureValidationError, "truncated|malformed"):
+            _parse_fmp4_mett_metadata(bad_child_mp4, expected_meta_track_id=3, frame_decimation=1)
+
+        trailing_moov = box(b"moov", valid_traks + b"\x01\x02\x03")
+        trailing_mp4 = self.root / "trailing.mp4"
+        trailing_mp4.write_bytes(ftyp + trailing_moov)
+        with self.assertRaisesRegex(CaptureValidationError, "truncated|trailing"):
+            _parse_fmp4_mett_metadata(trailing_mp4, expected_meta_track_id=3, frame_decimation=1)
+
+        bad_hdlr_moov = box(
+            b"moov",
+            box(
+                b"trak",
+                box(b"tkhd", struct.pack(">IIII", 3, 0, 0, 3) + b"\x00" * 68)
+                + box(b"mdia", box(b"hdlr", b"\x00" * 6)),
+            ),
+        )
+        bad_hdlr_mp4 = self.root / "bad-hdlr.mp4"
+        bad_hdlr_mp4.write_bytes(ftyp + bad_hdlr_moov)
+        with self.assertRaisesRegex(CaptureValidationError, "truncated hdlr"):
+            _parse_fmp4_mett_metadata(bad_hdlr_mp4, expected_meta_track_id=3, frame_decimation=1)
+
+        # R2-REL-13(2): Honor tfhd base_data_offset (flags & 0x01) + multiple trun boxes per traf.
+        p0 = json.dumps({"seq": 0, "vseq": 0, "mono_ns": 1_000_000_000, "imu": []}).encode("utf-8")
+        p1 = json.dumps({"seq": 1, "vseq": 1, "mono_ns": 1_033_333_333, "imu": []}).encode("utf-8")
+        trun_a = box(b"trun", struct.pack(">IIiIII", 0x0701, 1, 0, 3000, len(p0), 0))
+        trun_b = box(b"trun", struct.pack(">IIiIII", 0x0701, 1, len(p0), 3000, len(p1), 0))
+        # Compute exact absolute file offset of mdat payload for tfhd base_data_offset!
+        tfhd_placeholder = box(b"tfhd", struct.pack(">IIQ", 0x000001, 3, 0))
+        moof_placeholder = box(b"moof", box(b"traf", tfhd_placeholder + trun_a + trun_b))
+        mdat_data_start = len(ftyp) + len(valid_moov) + len(moof_placeholder) + 8
+        tfhd_real = box(b"tfhd", struct.pack(">IIQ", 0x000001, 3, mdat_data_start))
+        moof_real = box(b"moof", box(b"traf", tfhd_real + trun_a + trun_b))
+        multi_trun_mp4 = self.root / "multi-trun.mp4"
+        multi_trun_mp4.write_bytes(ftyp + valid_moov + moof_real + box(b"mdat", p0 + p1))
+        frames, imus = _parse_fmp4_mett_metadata(
+            multi_trun_mp4, expected_meta_track_id=3, frame_decimation=1
+        )
+        self.assertEqual([f["frame_index"] for f in frames], [0, 1])
+        self.assertEqual(
+            [f["callback_monotonic_ns"] for f in frames], [1_000_000_000, 1_033_333_333]
+        )
+        self.assertEqual(imus, ())
+
+        # R2-REL-13(3): Missing keys in mett payload raise CaptureValidationError (not KeyError).
+        bad_mett = json.dumps({"seq": 0, "mono_ns": 1_000_000_000}).encode("utf-8")
+        trun_bad = box(b"trun", struct.pack(">IIiIII", 0x0701, 1, 0, 3000, len(bad_mett), 0))
+        tfhd_bad_ph = box(b"tfhd", struct.pack(">IIQ", 0x000001, 3, 0))
+        moof_bad_ph = box(b"moof", box(b"traf", tfhd_bad_ph + trun_bad))
+        bad_off = len(ftyp) + len(valid_moov) + len(moof_bad_ph) + 8
+        moof_bad = box(
+            b"moof",
+            box(b"traf", box(b"tfhd", struct.pack(">IIQ", 0x000001, 3, bad_off)) + trun_bad),
+        )
+        bad_mett_mp4 = self.root / "bad-mett.mp4"
+        bad_mett_mp4.write_bytes(ftyp + valid_moov + moof_bad + box(b"mdat", bad_mett))
+        with self.assertRaisesRegex(CaptureValidationError, "vseq"):
+            _parse_fmp4_mett_metadata(bad_mett_mp4, expected_meta_track_id=3, frame_decimation=1)
+
+        # R2-REL-13(4): Missing manifest keys & huge uncompressed_bytes raise validation errors.
+        for bad_mut in (
+            lambda m: m["imu"].pop("units"),
+            lambda m: m["imu"].pop("coordinate_frame"),
+            lambda m: m["imu"].pop("sample_count"),
+            lambda m: m["frames"].pop("count"),
+        ):
+            s_dir = _make_calibration_session(
+                self.root, name=f"missing-key-{hashlib.sha256(os.urandom(8)).hexdigest()[:8]}"
+            )
+            m = _read_manifest(s_dir)
+            bad_mut(m)
+            _write_manifest(s_dir, m)
+            with self.assertRaises(CaptureValidationError):
+                load_capture(s_dir)
+
+        s_huge = _make_calibration_session(self.root, name="huge-zstd-meta")
+        (s_huge / "frames/frames.ndjson").rename(s_huge / "frames/frames.ndjson.zst")
+        m_huge = _read_manifest(s_huge)
+        m_huge["frames"]["artifact"]["path"] = "frames/frames.ndjson.zst"
+        m_huge["frames"]["artifact"]["media_type"] = "application/zstd"
+        m_huge["frames"]["artifact"]["storage_encoding"] = {
+            "codec": "zstd",
+            "level": 1,
+            "block_bytes": ZSTD_BLOCK_BYTES,
+            "uncompressed_bytes": MAX_UNCOMPRESSED_METADATA_BYTES + 1,
+            "uncompressed_sha256": "0" * 64,
+        }
+        _write_manifest(s_huge, m_huge)
+        with self.assertRaisesRegex(CaptureValidationError, "storage_encoding metadata is invalid"):
+            load_capture(s_huge)
+
+        # R2-REL-16: _CtypesZstdRawReader reuses pre-allocated _in_buf and _out_buf across chunks.
+        lib = _load_libzstd()
+        raw_big = (b"0123456789abcdef" * 16 + b"\n") * 600  # ~154 KiB > 2 * 64 KiB
+        zst_big = _compress_zstd_or_none(raw_big)
+        if lib is not None and zst_big is not None:
+            reader = _CtypesZstdRawReader(io.BytesIO(zst_big), lib)
+            in_id = id(reader._in_buf)
+            out_id = id(reader._out_buf)
+            in_addr = reader._in_addr
+            out_addr = reader._out_addr
+            chunks: list[bytes] = []
+            buf = bytearray(16384)
+            try:
+                while True:
+                    n = reader.readinto(buf)
+                    if not n:
+                        break
+                    chunks.append(bytes(buf[:n]))
+                    self.assertEqual(id(reader._in_buf), in_id)
+                    self.assertEqual(id(reader._out_buf), out_id)
+                    self.assertEqual(reader._in_addr, in_addr)
+                    self.assertEqual(reader._out_addr, out_addr)
+            finally:
+                reader.close()
+            self.assertEqual(b"".join(chunks), raw_big)
+            self.assertGreater(len(chunks), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

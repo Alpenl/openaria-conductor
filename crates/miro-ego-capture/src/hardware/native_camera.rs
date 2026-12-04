@@ -1,5 +1,6 @@
 use crate::hardware::bounded::{self, Consumer, Producer};
 use crate::hardware::jpeg;
+use crate::hardware::preview::LatestBuffer;
 use crate::hardware::turbojpeg::{TransformHandle, TurboJpegError};
 use crate::hardware::v4l2::{
     Capture, CaptureError, ExposureConfig, FocusStatus, MAX_CONSECUTIVE_BAD_FRAMES,
@@ -58,6 +59,7 @@ pub struct Frame {
     pub producer_max_interval_ns: u64,
     pub producer_max_control_ns: u64,
     pub producer_max_read_ns: u64,
+    pub jpeg_bounds: Option<(usize, usize)>,
     pub left: Vec<u8>,
     pub right: Vec<u8>,
     pub raw_side_by_side: Arc<[u8]>,
@@ -237,6 +239,32 @@ pub struct StreamConfig<'a> {
     pub split_eyes: bool,
 }
 
+pub(crate) const RECORD_PHASE_UNSET: u64 = u64::MAX;
+
+struct ProducerSkipHint {
+    sensor_fps: AtomicU64,
+    frame_decimation: AtomicU64,
+    record_phase: AtomicU64,
+    recording_active: AtomicBool,
+    recording_paused: AtomicBool,
+    preview_gen: AtomicU64,
+    preview: Mutex<Option<Arc<LatestBuffer>>>,
+}
+
+impl ProducerSkipHint {
+    fn new(sensor_fps: u32) -> Self {
+        Self {
+            sensor_fps: AtomicU64::new(u64::from(sensor_fps.max(1))),
+            frame_decimation: AtomicU64::new(1),
+            record_phase: AtomicU64::new(RECORD_PHASE_UNSET),
+            recording_active: AtomicBool::new(false),
+            recording_paused: AtomicBool::new(false),
+            preview_gen: AtomicU64::new(0),
+            preview: Mutex::new(None),
+        }
+    }
+}
+
 pub struct Stream {
     lifecycle: Mutex<Lifecycle>,
     lifecycle_changed: Condvar,
@@ -248,6 +276,8 @@ pub struct Stream {
     corrupt_frames_dropped: Arc<AtomicU64>,
     drop_callback: Arc<Mutex<Option<DropCallback>>>,
     full_rate_predicate: Arc<Mutex<Option<FullRatePredicate>>>,
+    full_rate_predicate_gen: Arc<AtomicU64>,
+    skip_hint: Arc<ProducerSkipHint>,
 }
 
 impl Stream {
@@ -272,7 +302,43 @@ impl Stream {
     pub fn set_full_rate_predicate(&self, predicate: Option<FullRatePredicate>) {
         if let Ok(mut guard) = self.full_rate_predicate.lock() {
             *guard = predicate;
+            self.full_rate_predicate_gen.fetch_add(1, Ordering::Release);
         }
+    }
+
+    pub(crate) fn attach_runtime_hint(&self, preview: Arc<LatestBuffer>, frame_decimation: u64) {
+        self.skip_hint
+            .frame_decimation
+            .store(frame_decimation.max(1), Ordering::Release);
+        if let Ok(mut guard) = self.skip_hint.preview.lock() {
+            *guard = Some(preview);
+            self.skip_hint.preview_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn set_recording_state(&self, active: bool, paused: bool, phase: u64) {
+        self.skip_hint.record_phase.store(phase, Ordering::Release);
+        self.skip_hint
+            .recording_paused
+            .store(paused, Ordering::Release);
+        self.skip_hint
+            .recording_active
+            .store(active, Ordering::Release);
+    }
+
+    pub(crate) fn set_recording_paused(&self, paused: bool) {
+        if !paused {
+            self.skip_hint
+                .record_phase
+                .store(RECORD_PHASE_UNSET, Ordering::Release);
+        }
+        self.skip_hint
+            .recording_paused
+            .store(paused, Ordering::Release);
+    }
+
+    pub(crate) fn set_recording_phase(&self, phase: u64) {
+        self.skip_hint.record_phase.store(phase, Ordering::Release);
     }
 
     pub fn open(config: StreamConfig<'_>) -> Result<Self, StreamError> {
@@ -305,20 +371,33 @@ impl Stream {
         } else {
             None
         };
-        Self::from_parts(
+        Self::from_parts_with_fps(
             capture,
             splitter,
             config.width,
             config.height,
+            config.fps,
             config.queue_capacity,
         )
     }
 
+    #[cfg(test)]
     fn from_parts(
         capture: Capture,
         splitter: Option<TransformHandle>,
         width: u32,
         height: u32,
+        queue_capacity: usize,
+    ) -> Result<Self, StreamError> {
+        Self::from_parts_with_fps(capture, splitter, width, height, 60, queue_capacity)
+    }
+
+    fn from_parts_with_fps(
+        capture: Capture,
+        splitter: Option<TransformHandle>,
+        width: u32,
+        height: u32,
+        fps: u32,
         queue_capacity: usize,
     ) -> Result<Self, StreamError> {
         // Absorb short codec/storage stalls without allowing large MJPEG frames
@@ -353,6 +432,8 @@ impl Stream {
             corrupt_frames_dropped: Arc::new(AtomicU64::new(0)),
             drop_callback: Arc::new(Mutex::new(None)),
             full_rate_predicate: Arc::new(Mutex::new(None)),
+            full_rate_predicate_gen: Arc::new(AtomicU64::new(0)),
+            skip_hint: Arc::new(ProducerSkipHint::new(fps)),
         })
     }
 
@@ -387,6 +468,8 @@ impl Stream {
         let corrupt_counter = Arc::clone(&self.corrupt_frames_dropped);
         let drop_callback = Arc::clone(&self.drop_callback);
         let full_rate_predicate = Arc::clone(&self.full_rate_predicate);
+        let full_rate_predicate_gen = Arc::clone(&self.full_rate_predicate_gen);
+        let skip_hint = Arc::clone(&self.skip_hint);
         let slot = Arc::new(Mutex::new(Some(resources)));
         let worker_slot = Arc::clone(&slot);
         let worker = thread::Builder::new()
@@ -411,6 +494,8 @@ impl Stream {
                     &corrupt_counter,
                     &drop_callback,
                     &full_rate_predicate,
+                    &full_rate_predicate_gen,
+                    &skip_hint,
                 );
                 if let Some(controls) = resources.controls.as_ref() {
                     drain_pending_controls(controls);
@@ -706,6 +791,8 @@ impl Stream {
             corrupt_frames_dropped: Arc::new(AtomicU64::new(0)),
             drop_callback: Arc::new(Mutex::new(None)),
             full_rate_predicate: Arc::new(Mutex::new(None)),
+            full_rate_predicate_gen: Arc::new(AtomicU64::new(0)),
+            skip_hint: Arc::new(ProducerSkipHint::new(60)),
         }
     }
 
@@ -735,14 +822,19 @@ fn notify_corrupt_drop(
     }
 }
 
-fn needs_full_rate(full_rate_predicate: &Mutex<Option<FullRatePredicate>>) -> bool {
-    let pred = full_rate_predicate
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone());
-    pred.is_none_or(|check| check())
+enum ZeroCopyReadOutcome {
+    Valid {
+        source_sequence: u64,
+        host_monotonic_ns: u64,
+        jpeg_bounds: Option<(usize, usize)>,
+        raw_side_by_side: Arc<[u8]>,
+    },
+    Corrupt {
+        host_monotonic_ns: u64,
+    },
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_producer(
     resources: &mut Resources,
     producer: &Producer<Frame>,
@@ -751,6 +843,8 @@ fn run_producer(
     corrupt_counter: &AtomicU64,
     drop_callback: &Mutex<Option<DropCallback>>,
     full_rate_predicate: &Mutex<Option<FullRatePredicate>>,
+    full_rate_predicate_gen: &AtomicU64,
+    skip_hint: &ProducerSkipHint,
 ) {
     let mut pending_rejected = 0_u64;
     let mut pending_corrupt_drops = 0_u64;
@@ -761,6 +855,10 @@ fn run_producer(
     let mut emitted_once = false;
     let mut timings = [(0_u64, 0_u64, 0_u64); 64];
     let mut timing_index = 0;
+    let mut cached_pred_gen = u64::MAX;
+    let mut cached_pred: Option<FullRatePredicate> = None;
+    let mut cached_preview_gen = u64::MAX;
+    let mut cached_preview: Option<Arc<LatestBuffer>> = None;
     while !stop.load(Ordering::Acquire) {
         let control_started = Instant::now();
         process_control_commands(resources);
@@ -775,9 +873,41 @@ fn run_producer(
                 return;
             }
         }
-        let should_emit = !emitted_once
-            || needs_full_rate(full_rate_predicate)
-            || last_emitted.elapsed() >= IDLE_KEEPALIVE_INTERVAL;
+        let pred_gen = full_rate_predicate_gen.load(Ordering::Acquire);
+        if pred_gen != cached_pred_gen {
+            cached_pred = full_rate_predicate
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
+            cached_pred_gen = pred_gen;
+        }
+        let preview_gen = skip_hint.preview_gen.load(Ordering::Acquire);
+        if preview_gen != cached_preview_gen {
+            cached_preview = skip_hint
+                .preview
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
+            cached_preview_gen = preview_gen;
+        }
+        let full_rate_pred_active = cached_pred.as_ref().is_none_or(|check| check());
+        let recording_active = skip_hint.recording_active.load(Ordering::Acquire);
+        let recording_paused = skip_hint.recording_paused.load(Ordering::Acquire);
+        let decimation = skip_hint.frame_decimation.load(Ordering::Acquire).max(1);
+        let record_phase = skip_hint.record_phase.load(Ordering::Acquire);
+        let sensor_fps = skip_hint.sensor_fps.load(Ordering::Acquire).max(1);
+        let preview_active = cached_preview
+            .as_ref()
+            .is_some_and(|preview| preview.has_active_consumers());
+
+        // While paused with no active preview viewer, throttle to ~3 Hz keepalive zero-copy.
+        let want_full_rate = if recording_paused {
+            full_rate_pred_active && preview_active
+        } else {
+            full_rate_pred_active
+        };
+        let should_emit =
+            !emitted_once || want_full_rate || last_emitted.elapsed() >= IDLE_KEEPALIVE_INTERVAL;
         if !should_emit {
             match resources.capture.skip_ready_frame() {
                 Ok(_seq) => {
@@ -812,21 +942,83 @@ fn run_producer(
                 }
             }
         }
+
+        // During decimated recording (e.g. 60 fps sensor -> 30 fps recording with frame_decimation=2),
+        // skip contiguous non-recording frames zero-copy at V4L2 whenever no preview consumer needs
+        // higher than the decimated cadence.
+        let can_decimate_at_source = emitted_once
+            && (recording_active || recording_paused)
+            && decimation > 1
+            && record_phase != RECORD_PHASE_UNSET
+            && cached_preview.as_ref().is_none_or(|preview| {
+                !preview.has_active_consumers()
+                    || (sensor_fps / decimation) >= u64::from(preview.stream_fps())
+            });
+
         let read_started = Instant::now();
-        let read_res =
-            resources
-                .capture
-                .read_ready_with(|source_sequence, host_monotonic_ns, payload| {
-                    // Own the V4L2 bytes before requeueing its buffer. Recording
-                    // and latest preview then share this immutable allocation.
-                    Ok((
-                        source_sequence,
-                        host_monotonic_ns,
-                        Arc::<[u8]>::from(payload),
-                    ))
-                });
-        let (source_sequence, host_monotonic_ns, raw_side_by_side) = match read_res {
-            Ok(tuple) => tuple,
+        let read_res = resources.capture.read_or_skip_ready_with(
+            |seq| can_decimate_at_source && (seq % decimation) != record_phase,
+            |source_sequence, host_monotonic_ns, payload| {
+                // Validate complete MJPEG SOI..EOI framing directly on the zero-copy V4L2 mmap
+                // slice before allocating/copying into `Arc<[u8]>`, and forward exact bounds to
+                // eliminate the duplicate downstream header scan.
+                let jpeg_bounds = if let Some(bounds) = jpeg::fast_single_frame_range(payload) {
+                    Some(bounds)
+                } else {
+                    let found = jpeg::ranges(payload);
+                    if found.is_empty() {
+                        return Ok(ZeroCopyReadOutcome::Corrupt { host_monotonic_ns });
+                    }
+                    if found.len() == 1 {
+                        Some(found[0])
+                    } else {
+                        None
+                    }
+                };
+                Ok(ZeroCopyReadOutcome::Valid {
+                    source_sequence,
+                    host_monotonic_ns,
+                    jpeg_bounds,
+                    raw_side_by_side: Arc::<[u8]>::from(payload),
+                })
+            },
+        );
+        let (source_sequence, host_monotonic_ns, jpeg_bounds, raw_side_by_side) = match read_res {
+            Ok(None) => {
+                consecutive_bad_frames = 0;
+                pending_idle_skipped = pending_idle_skipped.saturating_add(1);
+                previous_frame = Instant::now();
+                continue;
+            }
+            Ok(Some(ZeroCopyReadOutcome::Valid {
+                source_sequence,
+                host_monotonic_ns,
+                jpeg_bounds,
+                raw_side_by_side,
+            })) => (
+                source_sequence,
+                host_monotonic_ns,
+                jpeg_bounds,
+                raw_side_by_side,
+            ),
+            Ok(Some(ZeroCopyReadOutcome::Corrupt { host_monotonic_ns })) => {
+                notify_corrupt_drop(corrupt_counter, drop_callback, 1, host_monotonic_ns);
+                pending_corrupt_drops = pending_corrupt_drops.saturating_add(1);
+                consecutive_bad_frames = consecutive_bad_frames.saturating_add(1);
+                if consecutive_bad_frames >= MAX_CONSECUTIVE_BAD_FRAMES {
+                    resources.capture.close();
+                    *terminal_error
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(StreamError::new(
+                        "bad_frame",
+                        format!(
+                            "camera produced {consecutive_bad_frames} consecutive truncated/corrupt MJPEG frames"
+                        ),
+                    ));
+                    return;
+                }
+                continue;
+            }
             Err(error) if error.code == "frame_timeout" => continue,
             Err(error) if error.code == "bad_frame" => {
                 let ts = resources.capture.last_dequeue_monotonic_ns;
@@ -852,26 +1044,6 @@ fn run_producer(
                 return;
             }
         };
-
-        // Validate complete MJPEG SOI..EOI framing before splitting or forwarding downstream.
-        if !jpeg::has_complete_frame(&raw_side_by_side) {
-            notify_corrupt_drop(corrupt_counter, drop_callback, 1, host_monotonic_ns);
-            pending_corrupt_drops = pending_corrupt_drops.saturating_add(1);
-            consecutive_bad_frames = consecutive_bad_frames.saturating_add(1);
-            if consecutive_bad_frames >= MAX_CONSECUTIVE_BAD_FRAMES {
-                resources.capture.close();
-                *terminal_error
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(StreamError::new(
-                    "bad_frame",
-                    format!(
-                        "camera produced {consecutive_bad_frames} consecutive truncated/corrupt MJPEG frames"
-                    ),
-                ));
-                return;
-            }
-            continue;
-        }
 
         let split_res = if let Some(splitter) = resources.splitter.as_mut() {
             splitter
@@ -920,6 +1092,7 @@ fn run_producer(
             producer_max_interval_ns: timings.iter().map(|value| value.0).max().unwrap_or(0),
             producer_max_control_ns: timings.iter().map(|value| value.1).max().unwrap_or(0),
             producer_max_read_ns: timings.iter().map(|value| value.2).max().unwrap_or(0),
+            jpeg_bounds,
             left,
             right,
             raw_side_by_side,
@@ -1265,5 +1438,99 @@ mod tests {
         // Fake capture has no delay between frames, so frames 2..=12 were skipped without queuing.
         assert_eq!(stream.queue_stats().0, 0);
         stream.close().unwrap();
+    }
+
+    #[test]
+    fn r2_cap05_zero_copy_jpeg_bounds_decimated_skip_and_pause_skip() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        // Build a valid standard single-frame JPEG with APP0 + SOS + EOI + trailing zero pad.
+        let mut standard_jpeg = vec![
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x06, b'A', b'V', b'I', b'1', 0xff, 0xda, 0x00, 0x04,
+            0x01, 0x00, 0x11, 0x22, 0xff, 0xd9, 0x00, 0x00,
+        ];
+        let expected_eoi_end = standard_jpeg.len() - 2;
+        assert_eq!(
+            crate::hardware::jpeg::fast_single_frame_range(&standard_jpeg),
+            Some((0, expected_eoi_end))
+        );
+
+        // 1. Active recording with frame_decimation=2 and record_phase=1 (odd sequences recorded):
+        // contiguous even frames 2, 4, 6 are skipped zero-copy at V4L2, while a non-contiguous
+        // USB gap (seq=8 after seq=6 -> skips 7) is NOT skipped so gap accounting stays exact!
+        let frames = vec![
+            (1_u32, 16_000_000_u64, standard_jpeg.clone(), 0x2000),
+            (2, 32_000_000, standard_jpeg.clone(), 0x2000),
+            (3, 48_000_000, standard_jpeg.clone(), 0x2000),
+            (4, 64_000_000, standard_jpeg.clone(), 0x2000),
+            (5, 80_000_000, standard_jpeg.clone(), 0x2000),
+            (6, 96_000_000, standard_jpeg.clone(), 0x2000),
+            // Gap: seq 7 missing! Even though 8 % 2 == 0 != phase(1), non-contiguous seq 8 MUST emit.
+            (8, 128_000_000, standard_jpeg.clone(), 0x2000),
+        ];
+        let capture = crate::hardware::v4l2::Capture::test_fake_with_frames(frames).unwrap();
+        let stream = super::Stream::from_parts_with_fps(capture, None, 3840, 1080, 60, 16).unwrap();
+        let preview = std::sync::Arc::new(crate::hardware::preview::LatestBuffer::new(30).unwrap());
+        stream.attach_runtime_hint(preview, 2);
+        stream.set_recording_state(true, false, 1);
+        stream.start().unwrap();
+
+        let f1 = stream.read(Duration::from_secs(1)).unwrap();
+        assert_eq!(f1.source_sequence, 1);
+        assert_eq!(f1.idle_skipped_before, 0);
+        assert_eq!(f1.jpeg_bounds, Some((0, expected_eoi_end)));
+
+        let f3 = stream.read(Duration::from_secs(1)).unwrap();
+        assert_eq!(f3.source_sequence, 3);
+        assert_eq!(f3.idle_skipped_before, 1);
+        assert_eq!(f3.jpeg_bounds, Some((0, expected_eoi_end)));
+
+        let f5 = stream.read(Duration::from_secs(1)).unwrap();
+        assert_eq!(f5.source_sequence, 5);
+        assert_eq!(f5.idle_skipped_before, 1);
+
+        let f8 = stream.read(Duration::from_secs(1)).unwrap();
+        assert_eq!(f8.source_sequence, 8);
+        assert_eq!(f8.idle_skipped_before, 1);
+        stream.close().unwrap();
+
+        // 2. Paused recording with 0 preview consumers skips frames zero-copy even when
+        //    full_rate_predicate returns true!
+        let paused_frames: Vec<_> = (1_u32..=10)
+            .map(|seq| {
+                (
+                    seq,
+                    u64::from(seq) * 16_000_000,
+                    standard_jpeg.clone(),
+                    0x2000,
+                )
+            })
+            .collect();
+        standard_jpeg.clear();
+        let capture_p =
+            crate::hardware::v4l2::Capture::test_fake_with_frames(paused_frames).unwrap();
+        let stream_p =
+            super::Stream::from_parts_with_fps(capture_p, None, 3840, 1080, 60, 16).unwrap();
+        let preview_p =
+            std::sync::Arc::new(crate::hardware::preview::LatestBuffer::new(30).unwrap());
+        stream_p.attach_runtime_hint(preview_p, 2);
+        let always_true = std::sync::Arc::new(AtomicBool::new(true));
+        let flag = std::sync::Arc::clone(&always_true);
+        stream_p.set_full_rate_predicate(Some(std::sync::Arc::new(move || {
+            flag.load(Ordering::Acquire)
+        })));
+        stream_p.set_recording_state(true, true, super::RECORD_PHASE_UNSET);
+        stream_p.start().unwrap();
+
+        let first_p = stream_p.read(Duration::from_secs(1)).unwrap();
+        assert_eq!(first_p.source_sequence, 1);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            stream_p.queue_stats().0,
+            0,
+            "paused frames with 0 preview consumers must be skipped zero-copy"
+        );
+        stream_p.close().unwrap();
     }
 }

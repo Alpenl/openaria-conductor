@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs::File;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -34,6 +35,10 @@ const DELETE_REPLAY_CACHE_CAPACITY: usize = 512;
 const DELETE_REPLAY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const DOWNLOAD_CHANNEL_DEPTH: usize = 4;
 const DOWNLOAD_BUFFER_POOL_SLOTS: usize = 6;
+/// Global retained slab ceiling across all HTTP download streams (`32 × 256 KiB = 8 MiB` max
+/// warm idle RAM, sized for `max_concurrent_downloads (8) × 4` slabs, `R2-API-12`).
+const GLOBAL_DOWNLOAD_SLAB_POOL_CAPACITY: usize = 32;
+const DOWNLOAD_SLAB_BYTES: usize = DEFAULT_IO_BUFFER_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LogEtagCacheKey {
@@ -789,7 +794,11 @@ fn stream_download_body_inner(
                 .div_ceil(chunk_size as u64)
                 .min(DOWNLOAD_BUFFER_POOL_SLOTS as u64)
                 .max(1) as usize;
-            let buf_cap = length.min(chunk_size as u64) as usize;
+            let buf_cap = if chunk_size <= DOWNLOAD_SLAB_BYTES {
+                DOWNLOAD_SLAB_BYTES
+            } else {
+                length.min(chunk_size as u64) as usize
+            };
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let _delete_lease = delete_lease;
@@ -800,7 +809,10 @@ fn stream_download_body_inner(
                 if let (Ok(off_i64), Ok(len_i64)) = (i64::try_from(offset), i64::try_from(length)) {
                     let _ = fadvise_sequential(file.as_raw_fd(), off_i64, len_i64);
                 }
-                let pool = Arc::new(DownloadBufferPool::new(pool_slots));
+                let pool = Arc::new(DownloadBufferPool::new(
+                    pool_slots,
+                    global_download_slab_pool(),
+                ));
                 let mut allocated_buffers: usize = 0;
                 let mut cursor = offset;
                 let mut remaining = length;
@@ -830,7 +842,7 @@ fn stream_download_body_inner(
                         return;
                     };
                     if buf.len() < want {
-                        buf.resize(want, 0);
+                        buf.resize_with(want, MaybeUninit::uninit);
                     }
                     let mut filled = 0;
                     while filled < want {
@@ -844,7 +856,8 @@ fn stream_download_body_inner(
                             )));
                             return;
                         };
-                        match pread_retry(file.as_raw_fd(), &mut buf[filled..want], cur_off) {
+                        match pread_uninit_retry(file.as_raw_fd(), &mut buf[filled..want], cur_off)
+                        {
                             Ok(0) => break,
                             Ok(n) => filled += n,
                             Err(err) => {
@@ -887,29 +900,145 @@ fn stream_download_body_inner(
     }
 }
 
+/// Process-wide bounded slab cache of pre-sized `256 KiB` uninitialized download buffers
+/// shared across all active and sequential HTTP download / Range streams (`R2-API-12`).
+struct GlobalDownloadSlabPool {
+    max_retained: usize,
+    slab_bytes: usize,
+    free: Mutex<Vec<Vec<MaybeUninit<u8>>>>,
+    hits: AtomicU64,
+    allocs: AtomicU64,
+}
+
+impl GlobalDownloadSlabPool {
+    fn new(max_retained: usize, slab_bytes: usize) -> Self {
+        Self {
+            max_retained,
+            slab_bytes,
+            free: Mutex::new(Vec::with_capacity(max_retained)),
+            hits: AtomicU64::new(0),
+            allocs: AtomicU64::new(0),
+        }
+    }
+
+    fn checkout(&self, min_cap: usize) -> Vec<MaybeUninit<u8>> {
+        if min_cap <= self.slab_bytes
+            && let Ok(mut guard) = self.free.lock()
+            && let Some(buf) = guard.pop()
+        {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return buf;
+        }
+        self.allocs.fetch_add(1, Ordering::Relaxed);
+        let target = min_cap.max(self.slab_bytes);
+        let mut buf = Vec::<MaybeUninit<u8>>::with_capacity(target);
+        // SAFETY: `MaybeUninit<u8>` requires no initialization; `pread_uninit_retry` initializes
+        // `0..filled` before any slice is exposed as `&[u8]`.
+        unsafe {
+            buf.set_len(target);
+        }
+        buf
+    }
+
+    fn checkin_batch(&self, buffers: Vec<Vec<MaybeUninit<u8>>>) {
+        let Ok(mut guard) = self.free.lock() else {
+            return;
+        };
+        for buf in buffers {
+            if buf.capacity() == self.slab_bytes
+                && buf.len() == self.slab_bytes
+                && guard.len() < self.max_retained
+            {
+                guard.push(buf);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (u64, u64, usize) {
+        let retained = self.free.lock().map(|g| g.len()).unwrap_or(0);
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.allocs.load(Ordering::Relaxed),
+            retained,
+        )
+    }
+}
+
+fn global_download_slab_pool() -> &'static GlobalDownloadSlabPool {
+    static POOL: OnceLock<GlobalDownloadSlabPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        GlobalDownloadSlabPool::new(GLOBAL_DOWNLOAD_SLAB_POOL_CAPACITY, DOWNLOAD_SLAB_BYTES)
+    })
+}
+
+fn pread_uninit_retry(
+    fd: std::os::fd::RawFd,
+    buf: &mut [MaybeUninit<u8>],
+    offset: libc::off_t,
+) -> io::Result<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        // SAFETY: `fd` is a valid open regular file descriptor owned by `Arc<File>`, and
+        // `buf.as_mut_ptr()` points to `buf.len()` writable bytes. The kernel writes `rc`
+        // bytes starting at `buf.as_mut_ptr()`, initializing `buf[..rc]` on success.
+        let rc = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), buf.len(), offset) };
+        if rc >= 0 {
+            return Ok(rc as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
 struct DownloadBufferPool {
-    free: Mutex<Vec<Vec<u8>>>,
+    free: Mutex<Vec<Vec<MaybeUninit<u8>>>>,
     available: Condvar,
+    global: &'static GlobalDownloadSlabPool,
 }
 
 impl DownloadBufferPool {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, global: &'static GlobalDownloadSlabPool) -> Self {
         Self {
             free: Mutex::new(Vec::with_capacity(capacity)),
             available: Condvar::new(),
+            global,
+        }
+    }
+}
+
+impl Drop for DownloadBufferPool {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.free.lock() {
+            let drained = std::mem::take(&mut *guard);
+            drop(guard);
+            self.global.checkin_batch(drained);
         }
     }
 }
 
 struct RecycledDownloadBuf {
-    buf: Option<Vec<u8>>,
+    buf: Option<Vec<MaybeUninit<u8>>>,
     len: usize,
     pool: Arc<DownloadBufferPool>,
 }
 
 impl AsRef<[u8]> for RecycledDownloadBuf {
     fn as_ref(&self) -> &[u8] {
-        self.buf.as_deref().map_or(&[], |v| &v[..self.len])
+        match self.buf.as_deref() {
+            Some(slice) => {
+                let len = self.len.min(slice.len());
+                // SAFETY: `pread_uninit_retry` initialized `slice[..self.len]` before
+                // constructing `RecycledDownloadBuf`.
+                unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), len) }
+            }
+            None => &[],
+        }
     }
 }
 
@@ -930,7 +1059,7 @@ fn acquire_recycled_buffer(
     max_slots: usize,
     buf_cap: usize,
     tx: &tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>,
-) -> Option<Vec<u8>> {
+) -> Option<Vec<MaybeUninit<u8>>> {
     loop {
         if tx.is_closed() {
             return None;
@@ -942,7 +1071,7 @@ fn acquire_recycled_buffer(
         if *allocated < max_slots {
             *allocated += 1;
             drop(guard);
-            return Some(vec![0_u8; buf_cap]);
+            return Some(pool.global.checkout(buf_cap));
         }
         let (next_guard, _) = pool
             .available
@@ -1391,6 +1520,88 @@ mod tests {
             unique_ptrs.len() <= DOWNLOAD_BUFFER_POOL_SLOTS,
             "expected recycled buffers <= {DOWNLOAD_BUFFER_POOL_SLOTS}, got {} distinct pointers across {chunk_count} chunks",
             unique_ptrs.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn global_download_slab_pool_reuses_slabs_across_sequential_downloads_within_cap() {
+        use futures_util::StreamExt;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "miro-ego-global-slab-{}-{unique}.bin",
+            std::process::id()
+        ));
+        let chunk_bytes = 256 * 1024;
+        let total_len = chunk_bytes * 4;
+        let expected: Vec<u8> = (0..total_len).map(|i| ((i * 31) % 251) as u8).collect();
+        std::fs::write(&path, &expected).unwrap();
+
+        let sem = Arc::new(Semaphore::new(2));
+
+        // First download warms the global 256 KiB slab pool and returns slabs on stream Drop.
+        {
+            let file = Arc::new(File::open(&path).unwrap());
+            let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+            let body = stream_download_body(
+                DownloadSource::File(file),
+                0,
+                total_len as u64,
+                chunk_bytes,
+                permit,
+            );
+            let mut stream = body.into_data_stream();
+            let mut got = Vec::with_capacity(total_len);
+            while let Some(chunk) = stream.next().await {
+                got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, expected);
+        }
+
+        // Wait briefly for the reader blocking task to drop its local pool and return slabs.
+        for _ in 0..40 {
+            if global_download_slab_pool().stats().2 > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (hits_before, _misses_before, idle_after_first) = global_download_slab_pool().stats();
+        assert!(
+            idle_after_first > 0 && idle_after_first <= GLOBAL_DOWNLOAD_SLAB_POOL_CAPACITY,
+            "expected warm idle slabs in 1..={GLOBAL_DOWNLOAD_SLAB_POOL_CAPACITY}, got {idle_after_first}"
+        );
+
+        // Second independent download must hit the global reusable slab pool!
+        {
+            let file = Arc::new(File::open(&path).unwrap());
+            let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+            let body = stream_download_body(
+                DownloadSource::File(file),
+                0,
+                total_len as u64,
+                chunk_bytes,
+                permit,
+            );
+            let mut stream = body.into_data_stream();
+            let mut got = Vec::with_capacity(total_len);
+            while let Some(chunk) = stream.next().await {
+                got.extend_from_slice(&chunk.unwrap());
+            }
+            assert_eq!(got, expected);
+        }
+
+        let (hits_after, _misses_after, idle_after_second) = global_download_slab_pool().stats();
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            hits_after > hits_before,
+            "second download must reuse warm global slabs (hits {hits_before} -> {hits_after})"
+        );
+        assert!(
+            idle_after_second <= GLOBAL_DOWNLOAD_SLAB_POOL_CAPACITY,
+            "global slab pool must stay bounded <= {GLOBAL_DOWNLOAD_SLAB_POOL_CAPACITY}"
         );
     }
 }

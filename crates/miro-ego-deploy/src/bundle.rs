@@ -1161,6 +1161,158 @@ pub(crate) fn copy_and_verify_into_staging_direct(
     copy_res
 }
 
+/// Move (same filesystem) or stream-copy (cross-device fallback) an already SHA-256-verified file
+/// from a private root-owned `0700` OTA extraction directory directly into `stage_dir`, avoiding
+/// redundant 2nd SHA-256 hashing and 2nd eMMC writes (`R2-DEP-05`).
+pub(crate) fn stage_verified_ota_file_direct(
+    bundle_root: &Path,
+    src_rel: &Path,
+    dst: &Path,
+    mode: u32,
+    expected_bytes: u64,
+    same_fs: bool,
+) -> DeployResult<u64> {
+    let resolved_src = resolve_no_symlinks(bundle_root, src_rel)?;
+    let mut src_file =
+        open_readonly_safe(&resolved_src).map_err(|err| DeployError::InvalidBundle {
+            message: format!("cannot safely open {}: {err}", resolved_src.display()),
+        })?;
+    let meta = src_file
+        .metadata()
+        .map_err(|err| DeployError::InvalidBundle {
+            message: format!("cannot stat {}: {err}", resolved_src.display()),
+        })?;
+    if !meta.file_type().is_file() || meta.len() != expected_bytes {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "size or type mismatch while moving verified {} (expected {expected_bytes} bytes, got {})",
+                resolved_src.display(),
+                meta.len()
+            ),
+        });
+    }
+
+    let parent = dst.parent().ok_or_else(|| DeployError::Failed {
+        message: format!("destination path has no parent: {}", dst.display()),
+    })?;
+    let parent_dir = open_or_create_dir_tree_nofollow(parent)?;
+
+    if same_fs {
+        src_file
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|err| DeployError::Failed {
+                message: format!("failed chmod on {}: {err}", resolved_src.display()),
+            })?;
+        drop(src_file);
+        match fs::rename(&resolved_src, dst) {
+            Ok(()) => return Ok(expected_bytes),
+            Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
+                // Re-open and fall through to cross-device copy below.
+                src_file =
+                    open_readonly_safe(&resolved_src).map_err(|e| DeployError::InvalidBundle {
+                        message: format!("cannot re-open {}: {e}", resolved_src.display()),
+                    })?;
+            }
+            Err(err) => {
+                return Err(DeployError::Failed {
+                    message: format!(
+                        "failed moving verified {} -> {}: {err}",
+                        resolved_src.display(),
+                        dst.display()
+                    ),
+                });
+            }
+        }
+    }
+
+    let file_name = dst
+        .file_name()
+        .ok_or_else(|| DeployError::Failed {
+            message: format!("destination path has no file name: {}", dst.display()),
+        })?
+        .as_bytes();
+    let dst_name_c = CString::new(file_name).map_err(|_| DeployError::Failed {
+        message: format!("destination file name contains NUL byte: {}", dst.display()),
+    })?;
+
+    let out_fd = loop {
+        // SAFETY: `parent_dir` is an open `O_DIRECTORY` fd and `dst_name_c` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                parent_dir.as_raw_fd(),
+                dst_name_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                mode as libc::mode_t,
+            )
+        };
+        if fd >= 0 {
+            break fd;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(DeployError::Failed {
+                message: format!("failed creating staged file {}: {err}", dst.display()),
+            });
+        }
+    };
+    // SAFETY: `out_fd` is a newly opened owned descriptor.
+    let mut out_file = unsafe { File::from_raw_fd(out_fd) };
+    let copy_res = (|| -> DeployResult<u64> {
+        let mut buf = [0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            let n = src_file
+                .read(&mut buf)
+                .map_err(|err| DeployError::InvalidBundle {
+                    message: format!("failed reading {}: {err}", resolved_src.display()),
+                })?;
+            if n == 0 {
+                break;
+            }
+            out_file
+                .write_all(&buf[..n])
+                .map_err(|err| DeployError::Failed {
+                    message: format!("failed writing {}: {err}", dst.display()),
+                })?;
+            total = total
+                .checked_add(n as u64)
+                .ok_or_else(|| DeployError::InvalidBundle {
+                    message: "copied file byte length overflow".to_owned(),
+                })?;
+            if total > expected_bytes {
+                return Err(DeployError::InvalidBundle {
+                    message: format!(
+                        "size mismatch while staging verified {} (expected {expected_bytes}, exceeded)",
+                        resolved_src.display()
+                    ),
+                });
+            }
+        }
+        if total != expected_bytes {
+            return Err(DeployError::InvalidBundle {
+                message: format!(
+                    "size mismatch while staging verified {} (expected {expected_bytes}, got {total})",
+                    resolved_src.display()
+                ),
+            });
+        }
+        out_file
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|err| DeployError::Failed {
+                message: format!("failed chmod on {}: {err}", dst.display()),
+            })?;
+        Ok(total)
+    })();
+    drop(out_file);
+    if copy_res.is_err() {
+        // SAFETY: `parent_dir` is an open directory fd and `dst_name_c` is NUL-terminated.
+        unsafe {
+            let _ = libc::unlinkat(parent_dir.as_raw_fd(), dst_name_c.as_ptr(), 0);
+        }
+    }
+    copy_res
+}
+
 fn read_prefix_safe(path: &Path, max_len: usize) -> DeployResult<Vec<u8>> {
     let mut file = open_readonly_safe(path).map_err(|err| DeployError::InvalidBundle {
         message: format!("cannot safely open {}: {err}", path.display()),

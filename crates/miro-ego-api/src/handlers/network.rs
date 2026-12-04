@@ -3,7 +3,7 @@
 
 use crate::backend::IdempotentCommand;
 use crate::error::ApiError;
-use crate::handlers::truncate_untrusted_field;
+use crate::handlers::{run_with_pinned_permit, truncate_untrusted_field};
 use crate::idempotency::NETWORK_MUTATION_SCOPE;
 use crate::middleware::{
     GatewayState, HeaderExtract, RequestCtx, read_strict_json_object_with_timeout,
@@ -126,10 +126,17 @@ pub async fn stream_network_events(
     let buffer = state.backend.network_event_buffer();
     let sub = buffer.subscribe();
 
-    let current_status = match state.backend.network_status().await {
-        Ok(s) => s,
-        Err(err) => return ctx.error_response(err),
-    };
+    let backend_for_status = Arc::clone(&state.backend);
+    let (permit, current_status) =
+        match run_with_pinned_permit(
+            permit,
+            async move { backend_for_status.network_status().await },
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => return ctx.error_response(err),
+        };
     let initial_events = match buffer.replay_or_snapshot(cursor, current_status) {
         Ok(evs) => evs,
         Err(err) => return ctx.error_response(err),
@@ -322,7 +329,7 @@ pub async fn apply_network_desired_state(
             .idempotency_coalescer
             .execute_inflight_only(
                 &principal_id,
-                "applyNetworkDesiredState",
+                NETWORK_MUTATION_SCOPE,
                 "applyNetworkDesiredState",
                 &key,
                 &canonical,
@@ -424,7 +431,7 @@ pub async fn retry_network_transaction(
             .idempotency_coalescer
             .execute_inflight_only(
                 &principal_id,
-                "retryNetworkTransaction",
+                NETWORK_MUTATION_SCOPE,
                 "retryNetworkTransaction",
                 &key,
                 &canonical,
@@ -526,7 +533,7 @@ pub async fn forget_network_client_profile(
             .idempotency_coalescer
             .execute_inflight_only(
                 &principal_id,
-                "forgetNetworkClientProfile",
+                NETWORK_MUTATION_SCOPE,
                 "forgetNetworkClientProfile",
                 &key,
                 &canonical,
@@ -620,9 +627,9 @@ fn validate_network_apply_body(body: &Value) -> Result<(), ApiError> {
         let Some(ssid) = w.get("ssid").and_then(Value::as_str) else {
             return Err(ApiError::bad_request("missing wifi_client.ssid"));
         };
-        if ssid.is_empty() || ssid.len() > 32 {
+        if ssid.is_empty() || ssid.len() > 32 || ssid.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(ApiError::bad_request(
-                "wifi_client.ssid must be 1..=32 UTF-8 bytes",
+                "wifi_client.ssid must be 1..=32 UTF-8 bytes without ASCII control characters",
             ));
         }
         let Some(sec) = w.get("security").and_then(Value::as_str) else {

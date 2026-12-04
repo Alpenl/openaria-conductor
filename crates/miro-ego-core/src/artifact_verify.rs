@@ -301,7 +301,25 @@ pub fn verify_device_session_artifacts(
     expected_session_id: &str,
     expected_identities: &[ExpectedArtifactIdentity],
 ) -> Result<u64, SessionIoError> {
-    let artifacts = device_session_path_artifacts(manifest_payload, expected_session_id)?;
+    let root = parse_device_session_manifest(manifest_payload, expected_session_id)?;
+    verify_device_session_artifacts_from_value(
+        session_root,
+        &root,
+        expected_session_id,
+        expected_identities,
+    )
+}
+
+/// Verify all artifacts declared by an already-parsed `manifest_root` JSON [`Value`]
+/// against `expected_identities` inside `session_root`, avoiding redundant `serde_json`
+/// parsing when callers already hold the constructed manifest tree (`R2-STO-11`).
+pub fn verify_device_session_artifacts_from_value(
+    session_root: &Path,
+    manifest_root: &Value,
+    expected_session_id: &str,
+    expected_identities: &[ExpectedArtifactIdentity],
+) -> Result<u64, SessionIoError> {
+    let artifacts = device_session_path_artifacts_from_value(manifest_root, expected_session_id)?;
     let expected = expected_identity_map(expected_identities)?;
     if expected.len() != artifacts.len() {
         return Err(SessionIoError::new(
@@ -365,12 +383,12 @@ pub fn identities_match(
     }
 }
 
-fn device_session_path_artifacts(
-    payload: &[u8],
+fn device_session_path_artifacts_from_value(
+    root: &Value,
     expected_session_id: &str,
 ) -> Result<Vec<ArtifactDescriptor>, SessionIoError> {
-    let root = parse_device_session_manifest(payload, expected_session_id)?;
-    let object = manifest_object(&root)?;
+    validate_device_session_manifest_value(root, expected_session_id)?;
+    let object = manifest_object(root)?;
     let schema = string_field(object, "schema")?;
     let mut collector = ArtifactCollector::default();
     if schema == "miro-ego.device-session.v2" {
@@ -391,7 +409,15 @@ fn parse_device_session_manifest(
             format!("invalid manifest JSON: {error}"),
         )
     })?;
-    let object = manifest_object(&root)?;
+    validate_device_session_manifest_value(&root, expected_session_id)?;
+    Ok(root)
+}
+
+fn validate_device_session_manifest_value(
+    root: &Value,
+    expected_session_id: &str,
+) -> Result<(), SessionIoError> {
+    let object = manifest_object(root)?;
     let schema = string_field(object, "schema")?;
     if schema != "miro-ego.device-session.v1" && schema != "miro-ego.device-session.v2" {
         return Err(SessionIoError::new(
@@ -411,7 +437,7 @@ fn parse_device_session_manifest(
             "manifest session_id mismatch",
         ));
     }
-    Ok(root)
+    Ok(())
 }
 
 fn manifest_object(root: &Value) -> Result<&Map<String, Value>, SessionIoError> {

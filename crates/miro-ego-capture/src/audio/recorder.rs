@@ -1546,11 +1546,17 @@ struct SyncedAudioBridge {
     slope_samples_per_ns: f64,
     max_residual_ns: u64,
     error: Option<AudioError>,
+    has_error: Arc<AtomicBool>,
     stopped: bool,
 }
 
 impl SyncedAudioBridge {
+    #[cfg(test)]
     fn new(sample_rate_hz: u32, channels: u16) -> Self {
+        Self::with_error_flag(sample_rate_hz, channels, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn with_error_flag(sample_rate_hz: u32, channels: u16, has_error: Arc<AtomicBool>) -> Self {
         Self {
             sample_rate_hz,
             channels,
@@ -1566,7 +1572,15 @@ impl SyncedAudioBridge {
             slope_samples_per_ns: f64::from(sample_rate_hz) / 1_000_000_000.0,
             max_residual_ns: 0,
             error: None,
+            has_error,
             stopped: false,
+        }
+    }
+
+    fn set_error(&mut self, error: AudioError) {
+        if self.error.is_none() {
+            self.error = Some(error);
+            self.has_error.store(true, Ordering::Release);
         }
     }
 
@@ -1801,6 +1815,7 @@ impl Drop for DoneSignal {
 pub struct SyncedAudioCapture {
     config: RecorderConfig,
     stop: Arc<AtomicBool>,
+    has_error: Arc<AtomicBool>,
     state: Arc<Mutex<SyncedAudioBridge>>,
     changed: Arc<Condvar>,
     worker: Mutex<SyncedWorkerSlot>,
@@ -1815,6 +1830,7 @@ impl SyncedAudioCapture {
                 "synced audio capture parameters are invalid",
             ));
         }
+        let has_error = Arc::new(AtomicBool::new(false));
         Ok(Self {
             config: RecorderConfig {
                 session_root: PathBuf::new(),
@@ -1824,7 +1840,12 @@ impl SyncedAudioCapture {
                 segment_seconds: 1.0,
             },
             stop: Arc::new(AtomicBool::new(false)),
-            state: Arc::new(Mutex::new(SyncedAudioBridge::new(sample_rate_hz, channels))),
+            has_error: Arc::clone(&has_error),
+            state: Arc::new(Mutex::new(SyncedAudioBridge::with_error_flag(
+                sample_rate_hz,
+                channels,
+                has_error,
+            ))),
             changed: Arc::new(Condvar::new()),
             worker: Mutex::new(SyncedWorkerSlot {
                 starting: false,
@@ -1844,7 +1865,7 @@ impl SyncedAudioCapture {
                     Ok(pcm) => pcm,
                     Err(error) => {
                         if let Ok(mut guard) = state.lock() {
-                            guard.error = Some(error.clone());
+                            guard.set_error(error.clone());
                             guard.stopped = true;
                             changed.notify_all();
                         }
@@ -1901,9 +1922,7 @@ impl SyncedAudioCapture {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     guard.stopped = true;
                     if let Err(err) = &final_res {
-                        if guard.error.is_none() {
-                            guard.error = Some(err.clone());
-                        }
+                        guard.set_error(err.clone());
                     }
                     changed.notify_all();
                     (guard.max_residual_ns, guard.effective_rate_hz())
@@ -2105,6 +2124,9 @@ impl SyncedAudioCapture {
     }
 
     pub fn check_health(&self) -> Result<(), AudioError> {
+        if !self.has_error.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let guard = self
             .state
             .lock()
@@ -2113,6 +2135,15 @@ impl SyncedAudioCapture {
             return Err(err.clone());
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_inject_error(&self, error: AudioError) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.set_error(error);
+            guard.stopped = true;
+            self.changed.notify_all();
+        }
     }
 
     pub fn sample_count(&self) -> u64 {
@@ -2283,5 +2314,20 @@ mod synced_bridge_tests {
         assert!(scratch[..56 * 4].iter().all(|&b| b == 0x5a));
         assert!(scratch[56 * 4..].iter().all(|&b| b == 0));
         assert_eq!(scratch.capacity(), initial_cap);
+    }
+
+    #[test]
+    fn synced_audio_check_health_lock_free_fast_path_and_error_visibility() {
+        let capture = SyncedAudioCapture::new("hw:0,0", 48_000, 2).unwrap();
+        // Holding `capture.state` on the same thread proves `check_health()` takes the
+        // lock-free AtomicBool fast path when healthy (locking `state` would deadlock).
+        {
+            let _guard = capture.state.lock().unwrap();
+            assert!(capture.check_health().is_ok());
+        }
+        capture.test_inject_error(AudioError::new("alsa_read_failed", "device disconnected"));
+        let err = capture.check_health().unwrap_err();
+        assert_eq!(err.code, "alsa_read_failed");
+        assert_eq!(err.message, "device disconnected");
     }
 }

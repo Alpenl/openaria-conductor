@@ -1,4 +1,6 @@
-//! Build script populating `MIRO_EGO_GIT_COMMIT` when unset in the build environment.
+//! Build script populating `MIRO_EGO_GIT_COMMIT` when unset in the build environment
+//! and pre-compressing embedded Web Console assets with `gzip -9 -n -c` (falling back
+//! cleanly to identity bytes if `gzip` is absent, `R2-API-13`).
 
 use std::env;
 use std::fs;
@@ -29,14 +31,38 @@ fn watch_git_head(repo_root: &Path) {
     }
 }
 
-fn main() {
-    println!("cargo:rerun-if-env-changed=MIRO_EGO_GIT_COMMIT");
-
-    if let Some(manifest_dir) = env::var_os("CARGO_MANIFEST_DIR") {
-        let manifest_path = Path::new(&manifest_dir);
-        if let Some(repo_root) = manifest_path.parent().and_then(Path::parent) {
-            watch_git_head(repo_root);
+fn precompress_web_assets(manifest_dir: &Path, out_dir: &Path) {
+    let web_dir = manifest_dir.join("web");
+    for asset_name in ["index.html", "app.js", "styles.css"] {
+        let src_path = web_dir.join(asset_name);
+        println!("cargo:rerun-if-changed={}", src_path.display());
+        let out_path = out_dir.join(format!("{asset_name}.gz"));
+        let raw_len = fs::metadata(&src_path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        let compressed = Command::new("gzip")
+            .args(["-9", "-n", "-c"])
+            .arg(&src_path)
+            .output()
+            .ok()
+            .filter(|out| {
+                out.status.success() && !out.stdout.is_empty() && out.stdout.len() < raw_len
+            })
+            .map(|out| out.stdout)
+            .unwrap_or_default();
+        if let Err(err) = fs::write(&out_path, &compressed) {
+            panic!(
+                "failed to write precompressed web asset {}: {err}",
+                out_path.display()
+            );
         }
+    }
+}
+
+fn resolve_git_commit(manifest_path: &Path) {
+    println!("cargo:rerun-if-env-changed=MIRO_EGO_GIT_COMMIT");
+    if let Some(repo_root) = manifest_path.parent().and_then(Path::parent) {
+        watch_git_head(repo_root);
     }
 
     if let Ok(existing) = env::var("MIRO_EGO_GIT_COMMIT") {
@@ -59,4 +85,12 @@ fn main() {
             println!("cargo:rustc-env=MIRO_EGO_GIT_COMMIT={sha}");
         }
     }
+}
+
+fn main() {
+    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
+    let manifest_path = Path::new(&manifest_dir);
+    let out_dir = env::var_os("OUT_DIR").expect("OUT_DIR not set");
+    precompress_web_assets(manifest_path, Path::new(&out_dir));
+    resolve_git_commit(manifest_path);
 }

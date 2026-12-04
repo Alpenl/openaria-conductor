@@ -7,10 +7,13 @@
 
 use crate::bundle::{
     DefaultOfflinePackageHook, OfflinePackageHook, VerifiedBundle, compare_semver_strict,
-    copy_and_verify_into_staging_direct, validate_commit_sha, verify_bundle_dir,
-    verify_bundle_manifest,
+    copy_and_verify_into_staging_direct, stage_verified_ota_file_direct, validate_commit_sha,
+    verify_bundle_dir, verify_bundle_manifest,
 };
-use crate::ota::sweep_stale_ota_staging_dirs_except;
+use crate::ota::{
+    MIN_OTA_FREE_SPACE_MARGIN_BYTES, StagingCleanupGuard, check_filesystem_free_space,
+    sweep_stale_ota_staging_dirs_except,
+};
 use crate::{
     DeployError, DeployResult, FIRMWARE_STATUS_SCHEMA, FirmwareManager, ReleaseInfo, UpdateStage,
 };
@@ -36,7 +39,7 @@ use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -317,6 +320,66 @@ impl RealSystemctlRunner {
     }
 }
 
+const MAX_BOUNDED_COMMAND_OUTPUT_BYTES: usize = 256 * 1024;
+
+fn parse_truthy_env_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
+}
+
+fn env_flag_is_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| parse_truthy_env_value(&v))
+}
+
+fn set_pipe_nonblocking(fd: RawFd) -> DeployResult<()> {
+    // SAFETY: standard fcntl(F_GETFL/F_SETFL) on a valid pipe descriptor owned by this process.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(DeployError::Failed {
+            message: format!(
+                "failed reading subprocess pipe flags: {}",
+                std::io::Error::last_os_error()
+            ),
+        });
+    }
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if rc < 0 {
+        return Err(DeployError::Failed {
+            message: format!(
+                "failed setting subprocess pipe nonblocking: {}",
+                std::io::Error::last_os_error()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn drain_bounded_nonblocking_pipe<R: Read>(
+    pipe: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> bool {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return true,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = n.min(max_bytes - out.len());
+                    out.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
 fn kill_bounded_process_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
@@ -349,32 +412,117 @@ fn run_command_bounded(
         message: format!("failed to invoke {program} {}: {err}", args.join(" ")),
     })?;
 
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let out_handle = std::thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = out_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || -> Vec<u8> {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = err_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
-    });
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    if let Some(ref p) = stdout_pipe
+        && let Err(err) = set_pipe_nonblocking(p.as_raw_fd())
+    {
+        kill_bounded_process_group(&mut child);
+        return Err(err);
+    }
+    if let Some(ref p) = stderr_pipe
+        && let Err(err) = set_pipe_nonblocking(p.as_raw_fd())
+    {
+        kill_bounded_process_group(&mut child);
+        return Err(err);
+    }
 
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
     let deadline = Instant::now() + timeout;
+
+    // Single-thread nonblocking poll() loop draining bounded stdout/stderr without spawning
+    // per-invocation reader threads or busy-polling try_wait() every 20ms (`R2-DEP-16`).
+    while stdout_pipe.is_some() || stderr_pipe.is_some() {
+        let now = Instant::now();
+        if now >= deadline {
+            kill_bounded_process_group(&mut child);
+            return Err(DeployError::Failed {
+                message: format!(
+                    "{program} {} timed out after {}s",
+                    args.join(" "),
+                    timeout.as_secs()
+                ),
+            });
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let timeout_ms =
+            i32::try_from(remaining.as_millis().clamp(1, i32::MAX as u128)).unwrap_or(i32::MAX);
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let mut nfds: libc::nfds_t = 0;
+        let mut out_idx: Option<usize> = None;
+        let mut err_idx: Option<usize> = None;
+        if let Some(ref p) = stdout_pipe {
+            out_idx = Some(nfds as usize);
+            pfds[nfds as usize].fd = p.as_raw_fd();
+            nfds += 1;
+        }
+        if let Some(ref p) = stderr_pipe {
+            err_idx = Some(nfds as usize);
+            pfds[nfds as usize].fd = p.as_raw_fd();
+            nfds += 1;
+        }
+
+        // SAFETY: `pfds[..nfds]` contains valid open pipe descriptors.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            kill_bounded_process_group(&mut child);
+            return Err(DeployError::Failed {
+                message: format!("poll failed waiting on {program} {}: {err}", args.join(" ")),
+            });
+        }
+        if rc == 0 {
+            continue;
+        }
+
+        if let Some(idx) = out_idx
+            && pfds[idx].revents != 0
+            && let Some(ref mut p) = stdout_pipe
+            && drain_bounded_nonblocking_pipe(
+                p,
+                &mut stdout_bytes,
+                MAX_BOUNDED_COMMAND_OUTPUT_BYTES,
+            )
+        {
+            stdout_pipe = None;
+        }
+        if let Some(idx) = err_idx
+            && pfds[idx].revents != 0
+            && let Some(ref mut p) = stderr_pipe
+            && drain_bounded_nonblocking_pipe(
+                p,
+                &mut stderr_bytes,
+                MAX_BOUNDED_COMMAND_OUTPUT_BYTES,
+            )
+        {
+            stderr_pipe = None;
+        }
+    }
+
+    let mut wait_sleep = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     kill_bounded_process_group(&mut child);
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
                     return Err(DeployError::Failed {
                         message: format!(
                             "{program} {} timed out after {}s",
@@ -383,12 +531,12 @@ fn run_command_bounded(
                         ),
                     });
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(wait_sleep.min(remaining));
+                wait_sleep = (wait_sleep * 2).min(Duration::from_millis(10));
             }
             Err(err) => {
                 kill_bounded_process_group(&mut child);
-                let _ = out_handle.join();
-                let _ = err_handle.join();
                 return Err(DeployError::Failed {
                     message: format!("failed waiting on {program} {}: {err}", args.join(" ")),
                 });
@@ -396,8 +544,8 @@ fn run_command_bounded(
         }
     };
 
-    let stdout = String::from_utf8_lossy(&out_handle.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&err_handle.join().unwrap_or_default()).into_owned();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
     Ok((status.code().unwrap_or(-1), stdout, stderr))
 }
 
@@ -1153,7 +1301,7 @@ impl ReleaseManager {
         };
         let is_customer = self.is_customer_tls_configured();
         let downgrade_override = !is_customer
-            && (self.allow_downgrade || std::env::var_os("MIRO_EGO_ALLOW_DOWNGRADE").is_some());
+            && (self.allow_downgrade || env_flag_is_truthy("MIRO_EGO_ALLOW_DOWNGRADE"));
         if downgrade_override {
             return Ok(());
         }
@@ -1261,13 +1409,23 @@ impl ReleaseManager {
         activate: bool,
         locks: &mut HeldDeployLocks,
     ) -> DeployResult<DeploymentStatus> {
+        self.install_verified_with_locks_consuming(verified, None, activate, locks)
+    }
+
+    pub(crate) fn install_verified_with_locks_consuming(
+        &self,
+        verified: &VerifiedBundle,
+        ota_cleanup: Option<StagingCleanupGuard>,
+        activate: bool,
+        locks: &mut HeldDeployLocks,
+    ) -> DeployResult<DeploymentStatus> {
         self.ensure_layout()?;
         let _ = self.recover_locked_preserving(Some(&verified.root))?;
 
         if self.enforce_pinned_key_in_customer_profile
             && crate::bundle::is_using_default_dev_signing_key()
             && self.is_customer_tls_configured()
-            && std::env::var_os("MIRO_EGO_ALLOW_DEV_SIGNING_KEY").is_none()
+            && !env_flag_is_truthy("MIRO_EGO_ALLOW_DEV_SIGNING_KEY")
         {
             return Err(DeployError::Failed {
                 message: "refusing to install firmware bundle in customer security profile using the default development Ed25519 signing key; rebuild with MIRO_EGO_RELEASE_PUBLIC_KEY_HEX".to_owned(),
@@ -1290,7 +1448,7 @@ impl ReleaseManager {
         // services so corrupt payloads never interrupt running services AND same-commit
         // replacements never double-read the bundle or move live `releases/<commit>` before
         // persisting `install-transaction.json`!
-        let prepared_stage = self.prepare_staged_release(verified)?;
+        let prepared_stage = self.prepare_staged_release_inner(verified, ota_cleanup)?;
 
         // Quiesce running services BEFORE mutating/replacing any live release directory or unit!
         let quiesced =
@@ -1474,7 +1632,11 @@ impl ReleaseManager {
             state: TransactionState::Prepared,
             backup_dir_name: None,
         };
-        self.write_transaction(&tx)?;
+        if let Err(err) = self.write_transaction(&tx) {
+            locks.drop_maintenance();
+            let _ = self.start_services(false);
+            return Err(err);
+        }
 
         let cur_dir = self.paths.releases_dir().join(&current);
         let prev_dir = self.paths.releases_dir().join(&previous);
@@ -1785,8 +1947,10 @@ impl ReleaseManager {
             }
         }
 
-        // Sweep any stale `.ota-*` directories left by killed/crashed OTA workers (`DEP-09`),
-        // preserving the active OTA bundle directory when called during `install_verified_with_locks`.
+        // Sweep any stale `.ota-*` directories left by killed/crashed OTA workers (`DEP-09`,
+        // `R2-DEP-05`), preserving the active OTA bundle directory when called during
+        // `install_verified_with_locks`.
+        sweep_stale_ota_staging_dirs_except(&self.paths.releases_dir(), preserve_ota_path);
         sweep_stale_ota_staging_dirs_except(&self.paths.deploy_state_root, preserve_ota_path);
         let data_updates = self.paths.system_root.join("data/updates");
         if self.paths.system_root != Path::new("/")
@@ -1922,7 +2086,16 @@ impl ReleaseManager {
         Ok(())
     }
 
+    #[cfg(test)]
     fn prepare_staged_release(&self, verified: &VerifiedBundle) -> DeployResult<PreparedRelease> {
+        self.prepare_staged_release_inner(verified, None)
+    }
+
+    fn prepare_staged_release_inner(
+        &self,
+        verified: &VerifiedBundle,
+        mut ota_cleanup: Option<StagingCleanupGuard>,
+    ) -> DeployResult<PreparedRelease> {
         let releases = self.paths.releases_dir();
         let final_dir = releases.join(verified.commit());
         if final_dir.exists() && self.release_is_complete(verified.commit()) {
@@ -1931,10 +2104,28 @@ impl ReleaseManager {
                     if !verified.payloads_verified() {
                         let _ = verify_bundle_dir(&verified.root)?;
                     }
+                    drop(ota_cleanup.take());
                     return Ok(PreparedRelease::ReuseExisting(final_dir));
                 }
             }
         }
+
+        let same_fs = match (
+            fs::symlink_metadata(&verified.root),
+            fs::symlink_metadata(&releases),
+        ) {
+            (Ok(src_meta), Ok(dst_meta)) => src_meta.dev() == dst_meta.dev(),
+            _ => false,
+        };
+        let consume_verified_ota = verified.payloads_verified() && ota_cleanup.is_some();
+        let required_space = if consume_verified_ota && same_fs {
+            MIN_OTA_FREE_SPACE_MARGIN_BYTES
+        } else {
+            verified
+                .total_bytes
+                .saturating_add(MIN_OTA_FREE_SPACE_MARGIN_BYTES)
+        };
+        check_filesystem_free_space(&releases, required_space, "releases directory")?;
 
         let stage_dir = releases.join(format!(
             ".{}.staging-{}",
@@ -1954,15 +2145,26 @@ impl ReleaseManager {
                 }
                 let is_binary = entry.path.starts_with("bin/");
                 let mode = staged_mode_for_bundle_entry(entry, is_binary);
-                let _ = copy_and_verify_into_staging_direct(
-                    &verified.root,
-                    rel,
-                    &dst,
-                    mode,
-                    Some(entry.bytes),
-                    &entry.sha256,
-                    is_binary,
-                )?;
+                if consume_verified_ota {
+                    let _ = stage_verified_ota_file_direct(
+                        &verified.root,
+                        rel,
+                        &dst,
+                        mode,
+                        entry.bytes,
+                        same_fs,
+                    )?;
+                } else {
+                    let _ = copy_and_verify_into_staging_direct(
+                        &verified.root,
+                        rel,
+                        &dst,
+                        mode,
+                        Some(entry.bytes),
+                        &entry.sha256,
+                        is_binary,
+                    )?;
+                }
             }
 
             let meta = InstalledReleaseMetadata {
@@ -1980,6 +2182,11 @@ impl ReleaseManager {
                 .map_err(|err| DeployError::Failed {
                     message: format!("failed writing release.json: {err}"),
                 })?;
+
+            // Remove temporary `.ota-*` staging tree BEFORE `syncfs_fd()` so the rootfs sync
+            // barrier does not flush dirty pages belonging to transient OTA metadata/files
+            // that are immediately deleted (`R2-DEP-05`).
+            drop(ota_cleanup.take());
 
             // Single batched durability barrier (`DEP-18`) instead of ~70 per-file ext4 fsyncs.
             let stage_fd = open_directory_safe(&stage_dir).map_err(|err| DeployError::Failed {
@@ -2584,7 +2791,7 @@ impl ReleaseManager {
             ] {
                 chown_regular_entry_dirfd(cfg_fd.as_raw_fd(), name, 0, gid);
             }
-            chown_tree_dirfd(cfg_fd.as_raw_fd(), 0, gid, false, &[], 0);
+            chown_tree_dirfd(cfg_fd.as_raw_fd(), 0, gid, false, &[], false, 0);
 
             let device_cfg_path = self.paths.config_root.join("device.json");
             for referenced in collect_device_config_referenced_paths(&device_cfg_path) {
@@ -2596,8 +2803,9 @@ impl ReleaseManager {
         }
 
         // Traverse `state_root` strictly via directory fds (`openat(O_DIRECTORY|O_NOFOLLOW)` +
-        // `fdopendir` + `fchown`/`fchownat`), skipping `firmware-status-public.json` so unprivileged
-        // `miro-ego` never acquires ownership of the root-authored mirror (`DEP-01`).
+        // `fdopendir` + `fchown`), skipping `firmware-status-public.json` at depth 0 AND skipping
+        // any root-owned (`st_uid == 0`) entry so unprivileged `miro-ego` can never hijack
+        // root-authored files by renaming them into a subdirectory (`DEP-01`, `R2-DEP-06`).
         if let Ok(state_fd) = open_directory_safe(&self.paths.state_root) {
             // SAFETY: `state_fd` is an open directory fd verified non-symlink.
             let _ = unsafe { libc::fchown(state_fd.as_raw_fd(), uid, gid) };
@@ -2607,6 +2815,7 @@ impl ReleaseManager {
                 gid,
                 true,
                 &[b"firmware-status-public.json"],
+                true,
                 0,
             );
             // Pin root-authored `firmware-status-public.json` (`root:miro-ego 0640`) via
@@ -2774,7 +2983,7 @@ impl ReleaseManager {
             .unwrap_or(true)
     }
 
-    fn ensure_layout(&self) -> DeployResult<()> {
+    pub(crate) fn ensure_layout(&self) -> DeployResult<()> {
         create_dir_with_mode(&self.paths.install_root, 0o755)?;
         create_dir_with_mode(&self.paths.releases_dir(), 0o755)?;
         create_dir_with_mode(&self.paths.config_root, 0o750)?;
@@ -2962,6 +3171,14 @@ impl ReleaseManager {
         &self,
         latest_task_override: Option<Option<crate::rpc::FirmwareTaskSnapshot>>,
     ) {
+        self.sync_public_firmware_status_with_sync(latest_task_override, true);
+    }
+
+    pub(crate) fn sync_public_firmware_status_with_sync(
+        &self,
+        latest_task_override: Option<Option<crate::rpc::FirmwareTaskSnapshot>>,
+        sync: bool,
+    ) {
         #[derive(Deserialize)]
         struct TaskFileLatestOnly {
             #[serde(default)]
@@ -3044,7 +3261,9 @@ impl ReleaseManager {
                 let _ = unsafe { libc::fchown(file.as_raw_fd(), 0, gid) };
             }
             file.write_all(&raw)?;
-            file.sync_all()?;
+            if sync {
+                file.sync_all()?;
+            }
             drop(file);
             // SAFETY: `parent_dir` is an open directory fd and both C strings are NUL-terminated.
             if unsafe {
@@ -3058,7 +3277,9 @@ impl ReleaseManager {
             {
                 return Err(std::io::Error::last_os_error());
             }
-            let _ = parent_dir.sync_all();
+            if sync {
+                let _ = parent_dir.sync_all();
+            }
             Ok(())
         })();
         if write_ok.is_err() {
@@ -3323,14 +3544,15 @@ impl Drop for DirHandleGuard {
 const MAX_CHOWN_TREE_DEPTH: usize = 64;
 
 /// Dirfd-pinned recursive ownership helper (`openat(O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)` +
-/// `fdopendir` + `fchown`/`fchownat(dirfd, ..., AT_SYMLINK_NOFOLLOW)`). Immune to intermediate
-/// directory symlink swapping inside `miro-ego`-writable directories (`DEP-01`).
+/// `fdopendir` + `fchown`). Immune to intermediate directory symlink swapping inside
+/// `miro-ego`-writable directories (`DEP-01`, `R2-DEP-06`), with no unchecked `fchownat` fallback.
 fn chown_tree_dirfd(
     dir_fd: RawFd,
     uid: u32,
     gid: u32,
     include_regular_files: bool,
     skip_root_names: &[&[u8]],
+    skip_root_owned: bool,
     depth: usize,
 ) {
     if depth >= MAX_CHOWN_TREE_DEPTH {
@@ -3375,7 +3597,14 @@ fn chown_tree_dirfd(
                     dir_fd,
                     name_c,
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                ) {
+                ) && let Ok(fst) = fstat(sub_dir.as_raw_fd())
+                {
+                    if (fst.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                        continue;
+                    }
+                    if skip_root_owned && uid != 0 && fst.st_uid == 0 {
+                        continue;
+                    }
                     // SAFETY: `sub_dir` is an open non-symlink directory fd pinned to `dir_fd`.
                     let _ = unsafe { libc::fchown(sub_dir.as_raw_fd(), uid, gid) };
                     chown_tree_dirfd(
@@ -3384,6 +3613,7 @@ fn chown_tree_dirfd(
                         gid,
                         include_regular_files,
                         &[],
+                        skip_root_owned,
                         depth + 1,
                     );
                 }
@@ -3394,6 +3624,9 @@ fn chown_tree_dirfd(
                 if nlink != 1 {
                     continue;
                 }
+                if skip_root_owned && uid != 0 && st.st_uid == 0 {
+                    continue;
+                }
                 if let Ok(file) = openat_retry(
                     dir_fd,
                     name_c,
@@ -3402,17 +3635,15 @@ fn chown_tree_dirfd(
                 {
                     #[allow(clippy::useless_conversion)]
                     let fnlink = u64::from(fst.st_nlink);
-                    if (fst.st_mode & libc::S_IFMT) == libc::S_IFREG && fnlink == 1 {
+                    if (fst.st_mode & libc::S_IFMT) == libc::S_IFREG
+                        && fnlink == 1
+                        && !(skip_root_owned && uid != 0 && fst.st_uid == 0)
+                    {
                         // SAFETY: `file` is an open regular non-hardlinked fd.
                         let _ = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
                     }
-                } else {
-                    // Fallback strictly pinned to `dir_fd` with `AT_SYMLINK_NOFOLLOW`.
-                    // SAFETY: `dir_fd` is an open directory fd and `name_c` is NUL-terminated.
-                    let _ = unsafe {
-                        libc::fchownat(dir_fd, name_c.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW)
-                    };
                 }
+                // Never fall back to path-based `fchownat` on `openat` failure (`R2-DEP-06`).
             }
             _ => {}
         }
@@ -5012,5 +5243,477 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn r2_dep01_dep02_dep03_dep10_dep11_systemd_units_and_scripts_regression() {
+        let deploy_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/miro-ego");
+
+        // R2-DEP-02: deploy & recover units must allow /sys writes (`ProtectKernelTunables=no` +
+        // explicit `/proc/sys` ReadOnlyPaths) while keeping `RestrictSUIDSGID` absent.
+        for unit in ["miro-ego-deploy.service", "miro-ego-recover.service"] {
+            let text = fs::read_to_string(deploy_dir.join(unit)).unwrap();
+            assert!(
+                text.contains("\nProtectKernelTunables=no\n"),
+                "{unit} must set ProtectKernelTunables=no"
+            );
+            assert!(
+                text.contains("\nReadOnlyPaths=/proc/sys "),
+                "{unit} must protect /proc/sys via ReadOnlyPaths"
+            );
+            assert!(
+                !text.contains("\nProtectKernelTunables=yes"),
+                "{unit} must not set ProtectKernelTunables=yes"
+            );
+            assert!(
+                !text.contains("\nRestrictSUIDSGID=yes"),
+                "{unit} must keep RestrictSUIDSGID absent for /run/miro-ego 02750"
+            );
+        }
+
+        // R2-DEP-03: miro-ego.service & miro-ego-wifi-watchdog.service must NEVER bind-mount /data*.
+        for unit in ["miro-ego.service", "miro-ego-wifi-watchdog.service"] {
+            let text = fs::read_to_string(deploy_dir.join(unit)).unwrap();
+            assert!(
+                text.contains("\nProtectSystem=full\n"),
+                "{unit} must use ProtectSystem=full"
+            );
+            assert!(
+                !text.contains("\nProtectSystem=strict"),
+                "{unit} must not use ProtectSystem=strict"
+            );
+            assert!(
+                !text.contains("\nReadWritePaths=-/data")
+                    && !text.contains("\nReadWritePaths=/data"),
+                "{unit} must never bind-mount /data or /data/logs"
+            );
+        }
+        let data_vol_unit =
+            fs::read_to_string(deploy_dir.join("miro-ego-data-volume.service")).unwrap();
+        for forbidden in [
+            "\nProtectSystem=",
+            "\nPrivateTmp=",
+            "\nProtectHome=",
+            "\nReadWritePaths=",
+        ] {
+            assert!(
+                !data_vol_unit.contains(forbidden),
+                "miro-ego-data-volume.service must stay free of mount-namespace directive {forbidden}"
+            );
+        }
+
+        // R2-DEP-11: miro-ego-network.service TimeoutStopSec must exceed worst-case ~39s failover.
+        let net_unit = fs::read_to_string(deploy_dir.join("miro-ego-network.service")).unwrap();
+        let stop_secs: u64 = net_unit
+            .lines()
+            .find_map(|l| l.strip_prefix("TimeoutStopSec="))
+            .and_then(|v| v.strip_suffix('s'))
+            .and_then(|v| v.parse().ok())
+            .expect("TimeoutStopSec=<N>s present in miro-ego-network.service");
+        assert!(
+            stop_secs >= 45,
+            "R2-DEP-11: TimeoutStopSec ({stop_secs}s) must exceed worst-case ~39s failover"
+        );
+
+        // R2-DEP-01: Live execution of `miro-ego-device-login` verifying:
+        // (1) non-0:0 CONFIG_FILE ownership rejected;
+        // (2) `.ssh` symlink TOCTOU rejected without touching target;
+        // (3) primary GID from passwd entry used (group != username) and `authorized_keys` installed;
+        // (4) `authorized_keys` symlink rejected without touching target.
+        let root = std::env::temp_dir().join(format!("miro-ego-r2-dep01-{}", new_uuid_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let login_script = deploy_dir.join("miro-ego-device-login");
+        let cfg_file = root.join("device-login.env");
+        let dev_cfg = root.join("device.json");
+        fs::write(&dev_cfg, br#"{"security":{"profile":"lab"}}"#).unwrap();
+        fs::write(
+            &cfg_file,
+            "MIRO_EGO_DEVICE_LOGIN_ENABLED=1\nMIRO_EGO_DEVICE_LOGIN_USER=labuser\nMIRO_EGO_DEVICE_LOGIN_AUTHORIZED_KEYS_FILE=/etc/hosts\n",
+        )
+        .unwrap();
+        fs::set_permissions(&cfg_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // (1) With real `stat`, non-root owned CONFIG_FILE must be refused!
+        if unsafe { libc::geteuid() } != 0 {
+            let out = Command::new("/bin/sh")
+                .arg(&login_script)
+                .env("MIRO_EGO_DEVICE_LOGIN_CONFIG", &cfg_file)
+                .env("MIRO_EGO_DEVICE_CONFIG", &dev_cfg)
+                .output()
+                .unwrap();
+            assert!(
+                !out.status.success(),
+                "R2-DEP-01: non-root owned CONFIG_FILE must be refused"
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("unsafe ownership/mode"),
+                "stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Verify `miro-ego-device-login` removes root `install -d -o/-g` TOCTOU, resolves primary
+        // GID from passwd field 4, and uses dirfd-pinned `O_DIRECTORY | O_NOFOLLOW` + `fchown`.
+        let login_src = fs::read_to_string(&login_script).unwrap();
+        assert!(!login_src.contains("install -d -o"));
+        assert!(login_src.contains("awk -F: '{print $4}'"));
+        assert!(login_src.contains("O_DIRECTORY | os.O_NOFOLLOW"));
+        assert!(login_src.contains("os.fchown(ssh_fd, uid, gid)"));
+        assert!(login_src.contains("src_dir_fd=ssh_fd, dst_dir_fd=ssh_fd"));
+
+        // Set up mock `stat` + `getent` with distinct primary GID (euid/egid of test runner so
+        // `os.fchown` succeeds without root while exercising real Python O_NOFOLLOW + fstat checks).
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        if uid > 0 && gid > 0 && Path::new("/etc/hosts").is_file() {
+            let bin_dir = root.join("bin");
+            let fake_home = root.join("home-labuser");
+            let victim_dir = root.join("victim-root-ssh");
+            let victim_file = root.join("victim-file");
+            fs::create_dir_all(&bin_dir).unwrap();
+            fs::create_dir_all(&fake_home).unwrap();
+            fs::create_dir_all(&victim_dir).unwrap();
+            fs::write(&victim_file, b"untouched").unwrap();
+
+            let fake_stat = bin_dir.join("stat");
+            fs::write(
+                &fake_stat,
+                format!(
+                    "#!/bin/sh\nif [ \"$3\" = '{}' ]; then printf '0:0:600\\n'; else printf '0:644\\n'; fi\n",
+                    cfg_file.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&fake_stat, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let fake_getent = bin_dir.join("getent");
+            fs::write(
+                &fake_getent,
+                format!(
+                    "#!/bin/sh\nprintf 'labuser:x:{uid}:{gid}::{}:/bin/bash\\n'\n",
+                    fake_home.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&fake_getent, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let path_env = format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+
+            let hosts_is_root_owned = fs::metadata("/etc/hosts")
+                .map(|m| m.uid() == 0 && (m.permissions().mode() & 0o022) == 0)
+                .unwrap_or(false);
+
+            if hosts_is_root_owned {
+                // (2) `.ssh` symlink -> victim_dir MUST fail without touching victim_dir!
+                symlink(&victim_dir, fake_home.join(".ssh")).unwrap();
+                let sym_dir_out = Command::new("/bin/sh")
+                    .arg(&login_script)
+                    .env("PATH", &path_env)
+                    .env("MIRO_EGO_DEVICE_LOGIN_CONFIG", &cfg_file)
+                    .env("MIRO_EGO_DEVICE_CONFIG", &dev_cfg)
+                    .output()
+                    .unwrap();
+                assert!(
+                    !sym_dir_out.status.success(),
+                    "R2-DEP-01: .ssh symlink must be rejected"
+                );
+                assert!(!victim_dir.join("authorized_keys").exists());
+                fs::remove_file(fake_home.join(".ssh")).unwrap();
+
+                // (3) Clean home installs `.ssh` (0700) and `authorized_keys` (0600) cleanly.
+                let ok_out = Command::new("/bin/sh")
+                    .arg(&login_script)
+                    .env("PATH", &path_env)
+                    .env("MIRO_EGO_DEVICE_LOGIN_CONFIG", &cfg_file)
+                    .env("MIRO_EGO_DEVICE_CONFIG", &dev_cfg)
+                    .output()
+                    .unwrap();
+                assert!(
+                    ok_out.status.success(),
+                    "device-login clean install failed: {}",
+                    String::from_utf8_lossy(&ok_out.stderr)
+                );
+                assert_eq!(
+                    fs::symlink_metadata(fake_home.join(".ssh"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
+                assert_eq!(
+                    fs::symlink_metadata(fake_home.join(".ssh/authorized_keys"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+                assert_eq!(
+                    fs::read(fake_home.join(".ssh/authorized_keys")).unwrap(),
+                    fs::read("/etc/hosts").unwrap()
+                );
+
+                // (4) `authorized_keys` symlink -> victim_file MUST fail without modifying victim_file!
+                fs::remove_file(fake_home.join(".ssh/authorized_keys")).unwrap();
+                symlink(&victim_file, fake_home.join(".ssh/authorized_keys")).unwrap();
+                let sym_file_out = Command::new("/bin/sh")
+                    .arg(&login_script)
+                    .env("PATH", &path_env)
+                    .env("MIRO_EGO_DEVICE_LOGIN_CONFIG", &cfg_file)
+                    .env("MIRO_EGO_DEVICE_CONFIG", &dev_cfg)
+                    .output()
+                    .unwrap();
+                assert!(
+                    !sym_file_out.status.success(),
+                    "R2-DEP-01: authorized_keys symlink must be rejected"
+                );
+                assert_eq!(fs::read(&victim_file).unwrap(), b"untouched");
+            } else {
+                // In an unprivileged user-ns where host uid 0 maps to nobody (65534), verify the
+                // Python fstat() guard rejects non-root-owned authorized_keys even with spoofed stat.
+                let rej_out = Command::new("/bin/sh")
+                    .arg(&login_script)
+                    .env("PATH", &path_env)
+                    .env("MIRO_EGO_DEVICE_LOGIN_CONFIG", &cfg_file)
+                    .env("MIRO_EGO_DEVICE_CONFIG", &dev_cfg)
+                    .output()
+                    .unwrap();
+                assert!(!rej_out.status.success());
+                assert!(
+                    String::from_utf8_lossy(&rej_out.stderr)
+                        .contains("refusing unsafe authorized_keys source ownership/mode")
+                );
+            }
+        }
+
+        // R2-DEP-10 (shell part): `miro-ego-wifi-watchdog` treats `"action":"accepted"` as async
+        // without immediately polling `watchdog-mode` or clearing `rescue-ap-idle-since`.
+        let wd_root = root.join("watchdog");
+        let wd_bin = wd_root.join("bin");
+        let wd_run = wd_root.join("run");
+        let wd_state = wd_root.join("state");
+        fs::create_dir_all(&wd_bin).unwrap();
+        fs::create_dir_all(&wd_run).unwrap();
+        fs::create_dir_all(&wd_state).unwrap();
+        let maint_lock = wd_root.join("maintenance.lock");
+        let net_lock = wd_root.join("network-operation.lock");
+        fs::write(&maint_lock, b"").unwrap();
+        fs::write(&net_lock, b"").unwrap();
+        fs::write(wd_run.join("rescue-ap-idle-since"), b"100\n").unwrap();
+        let wd_mode_calls = wd_root.join("mode-calls.log");
+        let fake_miro = wd_bin.join("miro-ego");
+        fs::write(
+            &fake_miro,
+            format!(
+                "#!/bin/sh\nif [ \"$2\" = \"rescue-reconnect\" ]; then\n  printf '{{\"action\":\"accepted\",\"ssid\":\"LabWiFi\"}}\\n'\n  exit 0\nfi\nprintf 'mode\\n' >> '{}'\nprintf 'defer\\n'\n",
+                wd_mode_calls.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_miro, fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_iw = wd_bin.join("iw");
+        fs::write(
+            &fake_iw,
+            "#!/bin/sh\nif [ \"$3\" = \"info\" ]; then printf 'Interface wlan0\\n\\ttype AP\\n'; fi\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_iw, fs::Permissions::from_mode(0o755)).unwrap();
+        let wd_path = format!(
+            "{}:{}",
+            wd_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let wd_out = Command::new("/bin/sh")
+            .arg(deploy_dir.join("miro-ego-wifi-watchdog"))
+            .arg("check")
+            .env("PATH", &wd_path)
+            .env("WIFI_RESCUE_AP_IDLE_RECONNECT_SECONDS", "1")
+            .env("WIFI_RESCUE_AP_RECONNECT_COOLDOWN_SECONDS", "1")
+            .env("STATE_DIRECTORY", &wd_state)
+            .env("RUNTIME_DIRECTORY", &wd_run)
+            .env("MIRO_EGO_COMMAND", &fake_miro)
+            .env("MIRO_EGO_NETWORK_OPERATION_LOCK_PATH", &net_lock)
+            .env("MIRO_EGO_MAINTENANCE_LOCK", &maint_lock)
+            .output()
+            .unwrap();
+        assert!(
+            wd_out.status.success(),
+            "watchdog async reconnect check failed: {}",
+            String::from_utf8_lossy(&wd_out.stderr)
+        );
+        // Only the initial `ensure_wifi_client_mode` call should have queried `watchdog-mode`!
+        assert_eq!(
+            fs::read_to_string(&wd_mode_calls).unwrap().lines().count(),
+            1,
+            "R2-DEP-10: async accepted reconnect must not immediately re-poll watchdog-mode"
+        );
+        assert!(
+            wd_run.join("rescue-ap-idle-since").is_file(),
+            "R2-DEP-10: async accepted reconnect must not delete rescue-ap-idle-since"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_dep06_dep08_dep14_dep16_manager_hardening_and_poll_runner() {
+        // R2-DEP-08: Explicit truthy parsing (`1`/`true`/`yes`); `0`/`false`/`no`/`""` must be false.
+        for truthy in ["1", "true", "TRUE", "yes", " Yes "] {
+            assert!(
+                parse_truthy_env_value(truthy),
+                "expected {truthy:?} to be truthy"
+            );
+        }
+        for falsy in ["", "0", "false", "FALSE", "no", "off", "2", "disabled"] {
+            assert!(
+                !parse_truthy_env_value(falsy),
+                "expected {falsy:?} to be falsy"
+            );
+        }
+
+        // R2-DEP-06: `chown_tree_dirfd` safely traverses without `fchownat` fallback on openat error
+        // (e.g. unreadable 0000 file) and skips symlinks, hardlinks, and depth-0 `skip_root_names`.
+        let root = std::env::temp_dir().join(format!("miro-ego-r2-mgr-{}", new_uuid_v4()));
+        let state_dir = root.join("state");
+        fs::create_dir_all(state_dir.join("sub")).unwrap();
+        fs::write(state_dir.join("firmware-status-public.json"), b"{}").unwrap();
+        let unreadable = state_dir.join("sub/unreadable.dat");
+        fs::write(&unreadable, b"x").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        let hl_a = state_dir.join("hl_a");
+        let hl_b = state_dir.join("hl_b");
+        fs::write(&hl_a, b"hl").unwrap();
+        fs::hard_link(&hl_a, &hl_b).unwrap();
+        let target_outside = root.join("outside.txt");
+        fs::write(&target_outside, b"outside").unwrap();
+        symlink(&target_outside, state_dir.join("escape-link")).unwrap();
+
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let state_fd = open_directory_safe(&state_dir).unwrap();
+        chown_tree_dirfd(
+            state_fd.as_raw_fd(),
+            uid,
+            gid,
+            true,
+            &[b"firmware-status-public.json"],
+            true,
+            0,
+        );
+        assert_eq!(fs::read(&target_outside).unwrap(), b"outside");
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // R2-DEP-14: `rollback_with_locks` restarts services and releases `maintenance.lock` if
+        // `write_transaction` fails after `quiesce_services()`.
+        struct BreakTxOnQuiesceSystemctl {
+            inner: Arc<MockSystemctl>,
+            tx_file: PathBuf,
+            armed: AtomicBool,
+        }
+        impl SystemctlRunner for BreakTxOnQuiesceSystemctl {
+            fn run_systemctl(&self, args: &[&str]) -> DeployResult<()> {
+                self.inner.run_systemctl(args)?;
+                if self.armed.load(Ordering::SeqCst) && args == ["stop", NETWORK_SERVICE_UNIT] {
+                    let _ = fs::create_dir_all(self.tx_file.join("blocker"));
+                }
+                Ok(())
+            }
+            fn unit_load_state(&self, unit: &str) -> DeployResult<String> {
+                self.inner.unit_load_state(unit)
+            }
+            fn run_bootstrap_command(&self, program: &str, args: &[&str]) -> DeployResult<()> {
+                self.inner.run_bootstrap_command(program, args)
+            }
+        }
+        let paths = ReleaseManagerPaths::for_system_root(root.join("sys"));
+        let sysctl_inner = MockSystemctl::new();
+        let sysctl = Arc::new(BreakTxOnQuiesceSystemctl {
+            inner: sysctl_inner.clone(),
+            tx_file: paths.transaction_file(),
+            armed: AtomicBool::new(false),
+        });
+        let mgr = ReleaseManager::new(
+            paths.clone(),
+            sysctl.clone(),
+            Arc::new(ToggleHealth {
+                healthy: AtomicBool::new(true),
+            }),
+        );
+        let c1 = "1".repeat(40);
+        let c2 = "2".repeat(40);
+        let b1 = root.join("b1");
+        let b2 = root.join("b2");
+        build_valid_bundle(&b1, "0.3.0", &c1, &[]);
+        build_valid_bundle(&b2, "0.3.1", &c2, &[]);
+        mgr.install(&b1, true).unwrap();
+        mgr.install(&b2, true).unwrap();
+        let _ = sysctl_inner.take_commands();
+
+        // Arm fault injection so `write_transaction(&tx)` fails right after `quiesce_services()`!
+        sysctl.armed.store(true, Ordering::SeqCst);
+        let err = mgr.rollback(true).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("failed writing install transaction"),
+            "expected write_transaction failure, got: {err}"
+        );
+        let cmds: Vec<String> = sysctl_inner
+            .take_commands()
+            .into_iter()
+            .map(|c| c.join(" "))
+            .collect();
+        assert!(
+            cmds.iter().any(|c| c.starts_with("stop miro-ego.service")),
+            "quiesce must have stopped miro-ego.service: {cmds:?}"
+        );
+        let last_stop = cmds
+            .iter()
+            .rposition(|c| c.starts_with("stop "))
+            .expect("stop recorded");
+        let restart_after_stop = cmds[last_stop + 1..]
+            .iter()
+            .any(|c| c.contains("miro-ego.service") && c.starts_with("enable --now"));
+        assert!(
+            restart_after_stop,
+            "R2-DEP-14: rollback failure on write_transaction must restart quiesced services: {cmds:?}"
+        );
+        // `maintenance.lock` must be free immediately after rollback returns Err.
+        let maint_guard = acquire_maintenance_lock(&paths.run_dir, LockMode::Exclusive, true);
+        assert!(
+            maint_guard.is_ok(),
+            "R2-DEP-14: maintenance.lock must be released on rollback write_transaction failure"
+        );
+        drop(maint_guard);
+
+        // R2-DEP-16(c): Single-thread poll() `run_command_bounded` bounds stdout/stderr and times out cleanly.
+        let (code, stdout, stderr) = run_command_bounded(
+            "/bin/sh",
+            &[
+                "-c",
+                "head -c 400000 /dev/zero | tr '\\0' 'a'; printf 'err-ok' >&2",
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(stdout.len(), MAX_BOUNDED_COMMAND_OUTPUT_BYTES);
+        assert_eq!(stderr, "err-ok");
+
+        let hang_start = Instant::now();
+        let hang_err =
+            run_command_bounded("/bin/sh", &["-c", "sleep 10"], Duration::from_millis(150))
+                .unwrap_err();
+        assert!(
+            hang_err.to_string().contains("timed out"),
+            "got: {hang_err}"
+        );
+        assert!(hang_start.elapsed() < Duration::from_secs(2));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

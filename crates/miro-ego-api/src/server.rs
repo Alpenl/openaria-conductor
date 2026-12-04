@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::io::BufReader;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -346,6 +346,20 @@ fn canonicalize_peer_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// Bucket non-loopback IPv6 peers by `/64` prefix so a single SLAAC LAN host cannot bypass
+/// `max_per_ip` by rotating interface identifiers across the same `/64` subnet (`R2-API-11`).
+fn bucket_external_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(
+                segs[0], segs[1], segs[2], segs[3], 0, 0, 0, 0,
+            ))
+        }
+    }
+}
+
 /// Admission limiter isolating loopback (`127.0.0.1` / `::1`) clients from external connection
 /// floods while enforcing a global external cap and per-non-loopback-IP connection cap.
 pub(crate) struct ConnectionLimiter {
@@ -396,21 +410,22 @@ impl ConnectionLimiter {
                 tracked_external_ip: None,
             });
         }
+        let bucket = bucket_external_peer_ip(ip);
         let permit = Arc::clone(&self.external_semaphore)
             .try_acquire_owned()
             .ok()?;
         let mut counts = self.per_ip_counts.lock().ok()?;
-        let active = counts.entry(ip).or_insert(0);
+        let active = counts.entry(bucket).or_insert(0);
         if *active >= self.max_per_ip {
             if *active == 0 {
-                counts.remove(&ip);
+                counts.remove(&bucket);
             }
             return None;
         }
         *active += 1;
         Some(ConnectionPermit {
             _semaphore_permit: permit,
-            tracked_external_ip: Some((Arc::clone(self), ip)),
+            tracked_external_ip: Some((Arc::clone(self), bucket)),
         })
     }
 }
@@ -937,5 +952,43 @@ mod tests {
             .expect("dropping p_a1 frees slot for ext_a");
         drop((p_a2, p_a3, p_b1, p_b2, p_lo1, p_lo2));
         assert!(limiter.try_acquire(ext_c).is_some());
+    }
+
+    #[test]
+    fn connection_limiter_buckets_external_ipv6_by_64_prefix_and_preserves_loopback() {
+        let limiter = Arc::new(ConnectionLimiter::new(4, 2, 2));
+        let v6_a1: std::net::IpAddr = "2001:db8:abcd:0001::10".parse().unwrap();
+        let v6_a2: std::net::IpAddr = "2001:db8:abcd:0001:dead:beef:1234:5678".parse().unwrap();
+        let v6_a3: std::net::IpAddr = "2001:db8:abcd:0001::9999".parse().unwrap();
+        let v6_b1: std::net::IpAddr = "2001:db8:abcd:0002::10".parse().unwrap();
+        let loopback_v6: std::net::IpAddr = "::1".parse().unwrap();
+
+        // R2-API-11: Distinct SLAAC addresses in the same /64 share one per-IP bucket (cap 2).
+        let p_a1 = limiter.try_acquire(v6_a1).expect("first /64 conn");
+        let p_a2 = limiter.try_acquire(v6_a2).expect("second /64 conn");
+        assert!(
+            limiter.try_acquire(v6_a3).is_none(),
+            "3rd distinct host ID in same /64 must be rejected by per-/64 cap"
+        );
+
+        // Different /64 prefix gets its own independent bucket.
+        let p_b1 = limiter.try_acquire(v6_b1).expect("different /64 conn");
+        let p_b2 = limiter.try_acquire(v6_b1).expect("different /64 conn #2");
+
+        // ::1 loopback remains isolated in the reserved loopback pool.
+        let p_lo1 = limiter
+            .try_acquire(loopback_v6)
+            .expect("::1 loopback must remain available when external pool is full");
+        assert_eq!(
+            bucket_external_peer_ip(v6_a1),
+            bucket_external_peer_ip(v6_a2)
+        );
+        assert_ne!(
+            bucket_external_peer_ip(v6_a1),
+            bucket_external_peer_ip(v6_b1)
+        );
+
+        drop((p_a1, p_a2, p_b1, p_b2, p_lo1));
+        assert!(limiter.try_acquire(v6_a3).is_some());
     }
 }

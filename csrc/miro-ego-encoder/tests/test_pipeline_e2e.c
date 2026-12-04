@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2656,6 +2657,186 @@ static void test_audit_regressions_cap02_cap03_cap05_cap09_cap13_cap16(void)
     cleanup_dir(root);
 }
 
+typedef struct {
+    miro_ego_pipeline_t *pipeline;
+    int fired;
+} r2_cap02_hook_ctx_t;
+
+static void r2_cap02_mid_submit_stop_hook(void *user)
+{
+    r2_cap02_hook_ctx_t *ctx = (r2_cap02_hook_ctx_t *)user;
+    ctx->fired += 1;
+    /* Simulate SIGTERM arriving right after dequeue_input_with_retry() returns
+     * and BEFORE submit_bundle() increments `submitted` and queues into JPU.
+     * Sleep 60 ms (> DECODER_OUTPUT_TIMEOUT_MS = 35 ms) so split_thread_main
+     * wakes up while decoded == submitted == 2 and checks `pipeline->stopping`. */
+    miro_ego_pipeline_request_stop(ctx->pipeline);
+    struct timespec req = { .tv_sec = 0, .tv_nsec = 60L * 1000000L };
+    while (nanosleep(&req, &req) == -1 && errno == EINTR) {
+    }
+}
+
+typedef struct {
+    miro_ego_pipeline_t *pipeline;
+} r2_cap02_stopper_arg_t;
+
+static void *r2_cap02_delayed_request_stop_thread(void *arg)
+{
+    r2_cap02_stopper_arg_t *a = (r2_cap02_stopper_arg_t *)arg;
+    struct timespec req = { .tv_sec = 0, .tv_nsec = 40L * 1000000L };
+    while (nanosleep(&req, &req) == -1 && errno == EINTR) {
+    }
+    miro_ego_pipeline_request_stop(a->pipeline);
+    return NULL;
+}
+
+static void test_r2_cap02_request_stop_mid_submit_preserves_last_frame(void)
+{
+    char dir[] = "/tmp/miro_ego_r2_cap02_XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+
+    /* Case 1: SIGTERM/request_stop arrives inside submit_bundle() between
+     * dequeue_input_with_retry() returning and `submitted` being incremented.
+     * split_thread_main must NOT exit early; frame #3 must decode and seal! */
+    {
+        r2_cap02_hook_ctx_t hook_ctx = { .pipeline = NULL, .fired = 0 };
+        mock_hobot_config_t mock = {
+            .sbs_width = 64,
+            .height = 32,
+            .intra_period = 3,
+            .on_decoder_dequeue_input_call = 3,
+            .on_decoder_dequeue_input = r2_cap02_mid_submit_stop_hook,
+            .on_decoder_dequeue_input_user = &hook_ctx,
+        };
+        mock_hobot_reset(&mock);
+
+        miro_ego_pipeline_config_t cfg = {
+            .sbs_width = 64,
+            .height = 32,
+            .fps = 30,
+            .bitrate_kbps = 2000,
+            .hevc = 0,
+            .rate_control = 0,
+            .intra_period = 3,
+            .min_qp = 18,
+            .max_qp = 40,
+            .intra_qp = 28,
+            .initial_qp = 28,
+            .vbv_ms = 1000,
+            .fragment_frames = 3,
+            .timescale = 48000,
+            .audio_tracks = 0,
+            .out_dir = dir,
+            .output_file = "mid_submit.mp4",
+            .skip_dir_sync = 1,
+        };
+        frag_collector_t col;
+        memset(&col, 0, sizeof(col));
+        miro_ego_pipeline_t *p = NULL;
+        char err[256] = {0};
+        assert(miro_ego_pipeline_open(&cfg, collect_fragment, collect_sealed,
+                                      &col, &p, err, sizeof(err)) == 0);
+        hook_ctx.pipeline = p;
+
+        uint8_t fake_jpeg[64];
+        memset(fake_jpeg, 0xab, sizeof(fake_jpeg));
+        assert(miro_ego_pipeline_submit(p, fake_jpeg, sizeof(fake_jpeg), 500) == 0);
+        assert(miro_ego_pipeline_submit(p, fake_jpeg, sizeof(fake_jpeg), 500) == 0);
+        /* Wait briefly so frames 1 & 2 decode (decoded == submitted == 2) before frame 3! */
+        for (int i = 0; i < 100; i += 1) {
+            miro_ego_pipeline_stats_t s;
+            miro_ego_pipeline_stats(p, &s);
+            if (s.decoded >= 2ULL) {
+                break;
+            }
+            struct timespec req = { .tv_sec = 0, .tv_nsec = 5L * 1000000L };
+            nanosleep(&req, NULL);
+        }
+        /* Frame 3 triggers request_stop() inside the 2505..2546 window! */
+        assert(miro_ego_pipeline_submit(p, fake_jpeg, sizeof(fake_jpeg), 500) == 0);
+        assert(hook_ctx.fired == 1);
+        /* Any subsequent submit after request_stop() is rejected immediately. */
+        assert(miro_ego_pipeline_submit(p, fake_jpeg, sizeof(fake_jpeg), 500) == -1);
+        assert(!miro_ego_pipeline_failed(p));
+
+        assert(miro_ego_pipeline_finish(p) == 0);
+        assert(!miro_ego_pipeline_failed(p));
+        miro_ego_pipeline_stats_t st;
+        miro_ego_pipeline_stats(p, &st);
+        assert(st.submitted == 3ULL);
+        assert(st.decoded == 3ULL);
+        assert(st.encoded[0] == 3ULL && st.encoded[1] == 3ULL);
+        assert(st.muxed_frames == 3ULL);
+        assert(col.sealed_count == 1 && col.sealed_frames == 3ULL);
+        miro_ego_pipeline_close(p);
+    }
+
+    /* Case 2: request_stop() during JPU input backpressure unblocks dequeue_input_with_retry()
+     * promptly WITHOUT marking the pipeline failed, so previously submitted frames seal cleanly! */
+    {
+        mock_hobot_config_t mock = {
+            .sbs_width = 64,
+            .height = 32,
+            .intra_period = 3,
+        };
+        mock_hobot_reset(&mock);
+
+        miro_ego_pipeline_config_t cfg = {
+            .sbs_width = 64,
+            .height = 32,
+            .fps = 30,
+            .bitrate_kbps = 2000,
+            .hevc = 0,
+            .rate_control = 0,
+            .intra_period = 3,
+            .min_qp = 18,
+            .max_qp = 40,
+            .intra_qp = 28,
+            .initial_qp = 28,
+            .vbv_ms = 1000,
+            .fragment_frames = 3,
+            .timescale = 48000,
+            .audio_tracks = 0,
+            .out_dir = dir,
+            .output_file = "bp_stop.mp4",
+            .input_stall_timeout_ms = 5000,
+            .skip_dir_sync = 1,
+        };
+        frag_collector_t col;
+        memset(&col, 0, sizeof(col));
+        miro_ego_pipeline_t *p = NULL;
+        char err[256] = {0};
+        assert(miro_ego_pipeline_open(&cfg, collect_fragment, collect_sealed,
+                                      &col, &p, err, sizeof(err)) == 0);
+
+        uint8_t fake_jpeg[64];
+        memset(fake_jpeg, 0xcd, sizeof(fake_jpeg));
+        assert(miro_ego_pipeline_submit(p, fake_jpeg, sizeof(fake_jpeg), 500) == 0);
+        mock_hobot_set_permanent_input_timeout(1);
+
+        r2_cap02_stopper_arg_t stopper_arg = { .pipeline = p };
+        pthread_t stopper_tid;
+        assert(pthread_create(&stopper_tid, NULL, r2_cap02_delayed_request_stop_thread,
+                              &stopper_arg) == 0);
+        unsigned long long t0 = test_monotonic_ms();
+        assert(miro_ego_pipeline_submit(p, fake_jpeg, sizeof(fake_jpeg), 50) == -1);
+        unsigned long long elapsed_ms = test_monotonic_ms() - t0;
+        pthread_join(stopper_tid, NULL);
+        mock_hobot_set_permanent_input_timeout(0);
+
+        assert(elapsed_ms < 500ULL);
+        assert(!miro_ego_pipeline_failed(p));
+        assert(miro_ego_pipeline_finish(p) == 0);
+        miro_ego_pipeline_stats_t st;
+        miro_ego_pipeline_stats(p, &st);
+        assert(st.submitted == 1ULL && st.decoded == 1ULL && st.muxed_frames == 1ULL);
+        assert(col.sealed_count == 1 && col.sealed_frames == 1ULL);
+        miro_ego_pipeline_close(p);
+    }
+
+    cleanup_dir(dir);
+}
+
 int main(void)
 {
     test_pipeline_multi_fragment(0, 0, NULL);
@@ -2684,6 +2865,7 @@ int main(void)
     test_cli_persistent_multisession_param_change_and_abort();
     test_cli_persistent_deferred_teardown_zero_frame_and_1x_peak();
     test_audit_regressions_cap02_cap03_cap05_cap09_cap13_cap16();
+    test_r2_cap02_request_stop_mid_submit_preserves_last_frame();
     printf("test_pipeline_e2e: PASS (fMP4 H.264/HEVC 3/4-track + tail+mfra merge + deferred codec teardown + 0-frame safety + 1x peak + CLI SHM/stdin/persistent E2E + CAP regressions)\n");
     return 0;
 }

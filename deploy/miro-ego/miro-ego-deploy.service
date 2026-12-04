@@ -28,7 +28,11 @@ PrivateTmp=yes
 # this OS-updater unit writes system units/config under /etc and /usr, supports opt-in lab
 # device-login under /home, and must not bind-mount /data/updates (which breaks SafeSwap
 # umount with EBUSY or leaves /data/updates read-only when /data mounts later).
-ProtectKernelTunables=yes
+# Keep ProtectKernelTunables=no so bootstrap_system_for() can run
+# `udevadm trigger --subsystem-match=leds` and write `/sys/module/uvcvideo/parameters/hwtimestamps`
+# without EROFS; protect /proc kernel tunables explicitly via ReadOnlyPaths.
+ProtectKernelTunables=no
+ReadOnlyPaths=/proc/sys -/proc/sysrq-trigger -/proc/latency_stats -/proc/acpi -/proc/timer_stats -/proc/fs -/proc/irq
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 ProtectClock=yes

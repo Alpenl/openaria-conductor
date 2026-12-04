@@ -15,7 +15,6 @@ use crate::runtime::{
     CaptureModeKind, DaemonServeOptions, NoopHealthChecker, NoopSystemctlRunner, bind_daemon,
     run_bound_daemon_with_shutdown, wait_for_termination_signal,
 };
-use crate::{DEVICE_SESSION_V1_SCHEMA, DEVICE_SESSION_V2_SCHEMA};
 use miro_ego_api::API_V1_PREFIX;
 use miro_ego_capture::audio;
 use miro_ego_capture::session::shm_ring::SHM_VERSION;
@@ -24,12 +23,11 @@ use miro_ego_core::config::{
     ListenConfig, RecordingEncoding, SecurityConfig, Settings, StorageConfig, load_device_config,
     load_settings,
 };
-use miro_ego_core::ids::new_uuid_v4;
+use miro_ego_core::ids::{is_valid_uuid_v4, is_valid_uuid_v7, new_uuid_v4};
 use miro_ego_core::paths::{
     DataVolumePaths, RECORDING_MOUNTPOINT, RECORDING_VOLUME_LABEL, SYSTEM_CONFIG_DIR,
     SYSTEM_ENCODER_BIN, SYSTEM_INSTALL_ROOT, SYSTEM_RUN_DIR, SYSTEM_STATE_DIR,
 };
-use miro_ego_core::schema_validation::SchemaValidator;
 use miro_ego_core::sys::fs::{read_bounded_bytes, set_exfat_hidden, write_bytes_atomic};
 use miro_ego_deploy::{
     DEFAULT_ALLOWED_UPDATES_ROOT, DEFAULT_DEPLOY_SOCKET_PATH, DeployRpcClient, DeployRpcServer,
@@ -1945,28 +1943,9 @@ pub fn validate_session_dir(session_dir: &Path) -> Result<Value, String> {
     let opened = open_manifest(parent, leaf, None)
         .map_err(|err| format!("failed to open sealed manifest: {err}"))?;
 
-    let raw_str = std::str::from_utf8(&opened.raw_bytes)
+    let _raw_str = std::str::from_utf8(&opened.raw_bytes)
         .map_err(|err| format!("manifest.json is not valid UTF-8: {err}"))?;
-    let schema_name = opened
-        .parsed
-        .get("schema")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "manifest.json missing schema discriminator".to_owned())?;
-    let schema_src = match schema_name {
-        "miro-ego.device-session.v1" => DEVICE_SESSION_V1_SCHEMA,
-        "miro-ego.device-session.v2" => DEVICE_SESSION_V2_SCHEMA,
-        other => return Err(format!("unsupported manifest schema: {other}")),
-    };
-    let validator = SchemaValidator::new(schema_src)
-        .map_err(|err| format!("failed to compile {schema_name} schema: {err}"))?;
-    let schema_valid = validator
-        .is_valid(raw_str)
-        .map_err(|err| format!("schema validation error: {err}"))?;
-    if !schema_valid {
-        return Err(format!(
-            "manifest.json failed {schema_name} JSON Schema validation"
-        ));
-    }
+    let schema_name = validate_device_session_manifest(&opened.parsed)?;
 
     let session_id = opened
         .parsed
@@ -2010,6 +1989,1311 @@ pub fn validate_session_dir(session_dir: &Path) -> Result<Value, String> {
         "total_bytes": total_bytes,
         "artifacts": verified_artifacts,
     }))
+}
+
+/// Strict typed/structural validator enforcing the full `miro-ego.device-session.v1` and
+/// `miro-ego.device-session.v2` JSON Schema contracts without pulling runtime `jsonschema`
+/// crates into the `miro-ego` release binary (`R2-REL-14`).
+pub(crate) fn validate_device_session_manifest(manifest: &Value) -> Result<&'static str, String> {
+    let obj = manifest
+        .as_object()
+        .ok_or_else(|| "manifest.json must be a JSON object".to_owned())?;
+    let schema_str = obj
+        .get("schema")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "manifest.json missing schema discriminator".to_owned())?;
+    let is_v2 = match schema_str {
+        "miro-ego.device-session.v1" => false,
+        "miro-ego.device-session.v2" => true,
+        other => return Err(format!("unsupported manifest schema: {other}")),
+    };
+    let schema_name = if is_v2 {
+        "miro-ego.device-session.v2"
+    } else {
+        "miro-ego.device-session.v1"
+    };
+
+    const V1_KEYS: &[&str] = &[
+        "schema",
+        "manifest_id",
+        "sealed",
+        "sealed_at",
+        "session_id",
+        "volume_id",
+        "capture_mode",
+        "display_name",
+        "device",
+        "time",
+        "take",
+        "camera",
+        "video",
+        "imu",
+        "frames",
+        "audio",
+        "logs",
+        "integrity",
+        "capture_audit",
+    ];
+    const V2_KEYS: &[&str] = &[
+        "schema",
+        "manifest_id",
+        "sealed",
+        "sealed_at",
+        "session_id",
+        "volume_id",
+        "capture_mode",
+        "display_name",
+        "device",
+        "time",
+        "take",
+        "camera",
+        "media",
+        "video",
+        "imu",
+        "frames",
+        "audio",
+        "logs",
+        "integrity",
+        "capture_audit",
+    ];
+    check_allowed_keys(obj, if is_v2 { V2_KEYS } else { V1_KEYS }, "manifest")?;
+
+    req_uuid_v7(obj, "manifest_id", "manifest")?;
+    if obj.get("sealed").and_then(Value::as_bool) != Some(true) {
+        return Err("manifest.sealed must be true".to_owned());
+    }
+    req_rfc3339(obj, "sealed_at", "manifest")?;
+    req_uuid_v7(obj, "session_id", "manifest")?;
+    req_uuid_v4(obj, "volume_id", "manifest")?;
+    req_enum_str(
+        obj,
+        "capture_mode",
+        &["production", "calibration"],
+        "manifest",
+    )?;
+    req_bounded_str(obj, "display_name", 1, 160, "manifest")?;
+
+    validate_manifest_device(req_obj(obj, "device", "manifest")?)?;
+    validate_manifest_time(req_obj(obj, "time", "manifest")?, is_v2)?;
+    validate_manifest_take(req_obj(obj, "take", "manifest")?)?;
+    validate_manifest_camera(req_obj(obj, "camera", "manifest")?)?;
+
+    if is_v2 {
+        validate_manifest_media_v2(req_obj(obj, "media", "manifest")?)?;
+        validate_manifest_video_v2(req_obj(obj, "video", "manifest")?)?;
+        validate_manifest_imu_v2(req_obj(obj, "imu", "manifest")?)?;
+        validate_manifest_frames_v2(req_obj(obj, "frames", "manifest")?)?;
+        validate_manifest_audio_v2(req_obj(obj, "audio", "manifest")?)?;
+    } else {
+        validate_manifest_video_v1(req_obj(obj, "video", "manifest")?)?;
+        validate_manifest_imu_v1(req_obj(obj, "imu", "manifest")?)?;
+        validate_manifest_frames_v1(req_obj(obj, "frames", "manifest")?)?;
+        validate_manifest_audio_v1(req_obj(obj, "audio", "manifest")?)?;
+    }
+
+    let logs = req_arr(obj, "logs", "manifest")?;
+    for (idx, item) in logs.iter().enumerate() {
+        let log_ctx = format!("manifest.logs[{idx}]");
+        let log_obj = item
+            .as_object()
+            .ok_or_else(|| format!("{log_ctx} must be an object"))?;
+        validate_manifest_artifact(log_obj, !is_v2, &log_ctx)?;
+        let role = req_str(log_obj, "role", &log_ctx)?;
+        if !is_valid_log_role(role) {
+            return Err(format!(
+                "{log_ctx}.role must match ^log(?:[._-][a-z0-9]+)+$"
+            ));
+        }
+    }
+
+    validate_manifest_integrity(req_obj(obj, "integrity", "manifest")?)?;
+
+    if let Some(ca_val) = obj.get("capture_audit") {
+        let ca_obj = ca_val
+            .as_object()
+            .ok_or_else(|| "manifest.capture_audit must be an object".to_owned())?;
+        if ca_obj.get("schema").and_then(Value::as_str) != Some("miro-ego.capture-audit.v1") {
+            return Err(
+                "manifest.capture_audit.schema must be miro-ego.capture-audit.v1".to_owned(),
+            );
+        }
+    }
+
+    Ok(schema_name)
+}
+
+type JsonObj = serde_json::Map<String, Value>;
+
+fn check_allowed_keys(obj: &JsonObj, allowed: &[&str], ctx: &str) -> Result<(), String> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("{ctx} contains disallowed property '{key}'"));
+        }
+    }
+    Ok(())
+}
+
+fn req_obj<'a>(obj: &'a JsonObj, key: &str, ctx: &str) -> Result<&'a JsonObj, String> {
+    obj.get(key)
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{ctx}.{key} must be an object"))
+}
+
+fn req_arr<'a>(obj: &'a JsonObj, key: &str, ctx: &str) -> Result<&'a Vec<Value>, String> {
+    obj.get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{ctx}.{key} must be an array"))
+}
+
+fn req_str<'a>(obj: &'a JsonObj, key: &str, ctx: &str) -> Result<&'a str, String> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{ctx}.{key} must be a string"))
+}
+
+fn req_const_str(obj: &JsonObj, key: &str, expected: &str, ctx: &str) -> Result<(), String> {
+    let actual = req_str(obj, key, ctx)?;
+    if actual != expected {
+        return Err(format!("{ctx}.{key} must equal '{expected}'"));
+    }
+    Ok(())
+}
+
+fn req_enum_str<'a>(
+    obj: &'a JsonObj,
+    key: &str,
+    allowed: &[&str],
+    ctx: &str,
+) -> Result<&'a str, String> {
+    let actual = req_str(obj, key, ctx)?;
+    if !allowed.contains(&actual) {
+        return Err(format!("{ctx}.{key} has invalid value '{actual}'"));
+    }
+    Ok(actual)
+}
+
+fn req_bounded_str<'a>(
+    obj: &'a JsonObj,
+    key: &str,
+    min_chars: usize,
+    max_chars: usize,
+    ctx: &str,
+) -> Result<&'a str, String> {
+    let s = req_str(obj, key, ctx)?;
+    let n = s.chars().count();
+    if !(min_chars..=max_chars).contains(&n) {
+        return Err(format!(
+            "{ctx}.{key} length must be within {min_chars}..={max_chars}"
+        ));
+    }
+    Ok(s)
+}
+
+fn req_u64(obj: &JsonObj, key: &str, min: u64, max: Option<u64>, ctx: &str) -> Result<u64, String> {
+    let val = obj
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("{ctx}.{key} must be a non-negative integer"))?;
+    if val < min || max.is_some_and(|m| val > m) {
+        return Err(format!("{ctx}.{key} integer out of allowed bounds"));
+    }
+    Ok(val)
+}
+
+fn req_num_ge(obj: &JsonObj, key: &str, min: f64, ctx: &str) -> Result<f64, String> {
+    let val = obj
+        .get(key)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("{ctx}.{key} must be a finite number"))?;
+    if val < min {
+        return Err(format!("{ctx}.{key} must be >= {min}"));
+    }
+    Ok(val)
+}
+
+fn req_num_gt(obj: &JsonObj, key: &str, min: f64, ctx: &str) -> Result<f64, String> {
+    let val = obj
+        .get(key)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| format!("{ctx}.{key} must be a finite number"))?;
+    if val <= min {
+        return Err(format!("{ctx}.{key} must be > {min}"));
+    }
+    Ok(val)
+}
+
+fn is_lower_hex_exact(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_lower_hex_range(s: &str, min_len: usize, max_len: usize) -> bool {
+    (min_len..=max_len).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn req_sha256(obj: &JsonObj, key: &str, ctx: &str) -> Result<(), String> {
+    let s = req_str(obj, key, ctx)?;
+    if !is_lower_hex_exact(s, 64) {
+        return Err(format!("{ctx}.{key} must be 64 lowercase hex characters"));
+    }
+    Ok(())
+}
+
+fn req_uuid_v4(obj: &JsonObj, key: &str, ctx: &str) -> Result<(), String> {
+    let s = req_str(obj, key, ctx)?;
+    if !is_valid_uuid_v4(s) || s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(format!("{ctx}.{key} must be a lowercase UUIDv4"));
+    }
+    Ok(())
+}
+
+fn req_uuid_v7(obj: &JsonObj, key: &str, ctx: &str) -> Result<(), String> {
+    let s = req_str(obj, key, ctx)?;
+    if !is_valid_uuid_v7(s) || s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err(format!("{ctx}.{key} must be a lowercase UUIDv7"));
+    }
+    Ok(())
+}
+
+fn is_valid_rfc3339_datetime(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 20 {
+        return false;
+    }
+    let parse2 = |off: usize| -> Option<u32> {
+        let d0 = b.get(off)?.checked_sub(b'0')?;
+        let d1 = b.get(off + 1)?.checked_sub(b'0')?;
+        if d0 > 9 || d1 > 9 {
+            return None;
+        }
+        Some(u32::from(d0) * 10 + u32::from(d1))
+    };
+    let (Some(y_hi), Some(y_lo), Some(month), Some(day), Some(hour), Some(min), Some(sec)) = (
+        parse2(0),
+        parse2(2),
+        parse2(5),
+        parse2(8),
+        parse2(11),
+        parse2(14),
+        parse2(17),
+    ) else {
+        return false;
+    };
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return false;
+    }
+    let year = y_hi * 100 + y_lo;
+    if !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 60 {
+        return false;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    if day < 1 || day > max_day {
+        return false;
+    }
+    let mut pos = 19;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == frac_start {
+            return false;
+        }
+    }
+    match b.get(pos) {
+        Some(b'Z' | b'z') => pos + 1 == b.len(),
+        Some(b'+' | b'-') => {
+            if pos + 6 != b.len() || b[pos + 3] != b':' {
+                return false;
+            }
+            let (Some(oh), Some(om)) = (parse2(pos + 1), parse2(pos + 4)) else {
+                return false;
+            };
+            oh <= 23 && om <= 59
+        }
+        _ => false,
+    }
+}
+
+fn req_rfc3339(obj: &JsonObj, key: &str, ctx: &str) -> Result<(), String> {
+    let s = req_str(obj, key, ctx)?;
+    if !is_valid_rfc3339_datetime(s) {
+        return Err(format!("{ctx}.{key} must be a valid RFC 3339 date-time"));
+    }
+    Ok(())
+}
+
+fn is_valid_iana_timezone(s: &str) -> bool {
+    let mut segs = s.split('/');
+    let Some(first) = segs.next() else {
+        return false;
+    };
+    if first.is_empty() || !first.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_') {
+        return false;
+    }
+    let mut rest_count = 0usize;
+    for seg in segs {
+        if seg.is_empty()
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'.' | b'-'))
+        {
+            return false;
+        }
+        rest_count += 1;
+    }
+    rest_count >= 1
+}
+
+fn is_valid_relative_path(s: &str) -> bool {
+    let char_len = s.chars().count();
+    if !(1..=1024).contains(&char_len) {
+        return false;
+    }
+    if s.starts_with('/') || s.ends_with('/') || s.contains('\\') {
+        return false;
+    }
+    if s.chars().any(|c| {
+        let code = c as u32;
+        code <= 0x1f || (0x7f..=0x9f).contains(&code)
+    }) {
+        return false;
+    }
+    let mut first = true;
+    for seg in s.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        if first && matches!(seg, "manifest.json" | "recording.json") {
+            return false;
+        }
+        first = false;
+        if seg.ends_with(".tmp")
+            || seg.contains(".tmp.")
+            || seg.contains(".tmp_")
+            || seg.contains(".tmp-")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_role(s: &str) -> bool {
+    if s.is_empty() || s.chars().count() > 96 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    let mut i = 1;
+    while i < bytes.len() && (bytes[i].is_ascii_lowercase() || bytes[i].is_ascii_digit()) {
+        i += 1;
+    }
+    let mut groups = 0usize;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'.' | b'_' | b'-') {
+            return false;
+        }
+        i += 1;
+        let seg_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_lowercase() || bytes[i].is_ascii_digit()) {
+            i += 1;
+        }
+        if i == seg_start {
+            return false;
+        }
+        groups += 1;
+    }
+    groups >= 1
+}
+
+fn is_valid_log_role(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("log") else {
+        return false;
+    };
+    if rest.is_empty() || s.chars().count() > 96 {
+        return false;
+    }
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    let mut groups = 0usize;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'.' | b'_' | b'-') {
+            return false;
+        }
+        i += 1;
+        let seg_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_lowercase() || bytes[i].is_ascii_digit()) {
+            i += 1;
+        }
+        if i == seg_start {
+            return false;
+        }
+        groups += 1;
+    }
+    groups >= 1
+}
+
+fn is_valid_media_type(s: &str) -> bool {
+    let Some((t, sub)) = s.split_once('/') else {
+        return false;
+    };
+    let valid_token = |tok: &str| {
+        !tok.is_empty()
+            && tok.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                    )
+            })
+    };
+    valid_token(t) && valid_token(sub)
+}
+
+fn check_unique_values(items: &[Value], ctx: &str) -> Result<(), String> {
+    for i in 0..items.len() {
+        for j in (i + 1)..items.len() {
+            if items[i] == items[j] {
+                return Err(format!("{ctx} contains duplicate items"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_manifest_device(dev: &JsonObj) -> Result<(), String> {
+    check_allowed_keys(
+        dev,
+        &[
+            "device_id",
+            "device_label",
+            "hardware_fingerprint",
+            "platform",
+            "software_version",
+            "commit",
+        ],
+        "manifest.device",
+    )?;
+    req_uuid_v4(dev, "device_id", "manifest.device")?;
+    let label = req_str(dev, "device_label", "manifest.device")?;
+    let label_suffix = label.strip_prefix("Miro-Ego-").ok_or_else(|| {
+        "manifest.device.device_label must match ^Miro-Ego-[0-9A-F]{8}$".to_owned()
+    })?;
+    if label_suffix.len() != 8
+        || !label_suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+    {
+        return Err("manifest.device.device_label must match ^Miro-Ego-[0-9A-F]{8}$".to_owned());
+    }
+    let fp = req_str(dev, "hardware_fingerprint", "manifest.device")?;
+    let fp_hex = fp
+        .strip_prefix("sha256:")
+        .ok_or_else(|| "manifest.device.hardware_fingerprint must start with sha256:".to_owned())?;
+    if !is_lower_hex_exact(fp_hex, 64) {
+        return Err(
+            "manifest.device.hardware_fingerprint must match ^sha256:[0-9a-f]{64}$".to_owned(),
+        );
+    }
+    req_bounded_str(dev, "platform", 1, 128, "manifest.device")?;
+    req_bounded_str(dev, "software_version", 1, 64, "manifest.device")?;
+    let commit = req_str(dev, "commit", "manifest.device")?;
+    if !is_lower_hex_range(commit, 40, 64) {
+        return Err("manifest.device.commit must match ^[0-9a-f]{40,64}$".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_manifest_time(time: &JsonObj, is_v2: bool) -> Result<(), String> {
+    check_allowed_keys(
+        time,
+        &[
+            "started_at",
+            "ended_at",
+            "timezone",
+            "duration_seconds",
+            "duration_clock",
+        ],
+        "manifest.time",
+    )?;
+    req_rfc3339(time, "started_at", "manifest.time")?;
+    req_rfc3339(time, "ended_at", "manifest.time")?;
+    let tz = req_str(time, "timezone", "manifest.time")?;
+    if !is_valid_iana_timezone(tz) {
+        return Err("manifest.time.timezone must be a valid IANA timezone".to_owned());
+    }
+    req_num_ge(time, "duration_seconds", 0.0, "manifest.time")?;
+    if time.contains_key("duration_clock") {
+        let allowed: &[&str] = if is_v2 {
+            &["host_monotonic", "audio_hardware_samples"]
+        } else {
+            &["host_monotonic"]
+        };
+        req_enum_str(time, "duration_clock", allowed, "manifest.time")?;
+    }
+    Ok(())
+}
+
+fn validate_manifest_take(take: &JsonObj) -> Result<(), String> {
+    check_allowed_keys(
+        take,
+        &["take_id", "sequence", "continuation_of"],
+        "manifest.take",
+    )?;
+    req_uuid_v7(take, "take_id", "manifest.take")?;
+    let seq = req_u64(take, "sequence", 1, None, "manifest.take")?;
+    let cont = take
+        .get("continuation_of")
+        .ok_or_else(|| "manifest.take missing continuation_of".to_owned())?;
+    if seq == 1 {
+        if !cont.is_null() {
+            return Err("manifest.take.continuation_of must be null when sequence == 1".to_owned());
+        }
+    } else {
+        let Some(s) = cont.as_str() else {
+            return Err(
+                "manifest.take.continuation_of must be UUIDv7 when sequence >= 2".to_owned(),
+            );
+        };
+        if !is_valid_uuid_v7(s) || s.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Err(
+                "manifest.take.continuation_of must be lowercase UUIDv7 when sequence >= 2"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_manifest_camera(cam: &JsonObj) -> Result<(), String> {
+    check_allowed_keys(
+        cam,
+        &[
+            "width",
+            "height",
+            "eye_width",
+            "sensor_fps",
+            "frame_decimation",
+            "nominal_fps",
+            "effective_fps",
+            "coordinate_frame",
+        ],
+        "manifest.camera",
+    )?;
+    req_u64(cam, "width", 1, None, "manifest.camera")?;
+    req_u64(cam, "height", 1, None, "manifest.camera")?;
+    req_u64(cam, "eye_width", 1, None, "manifest.camera")?;
+    req_num_gt(cam, "sensor_fps", 0.0, "manifest.camera")?;
+    req_u64(cam, "frame_decimation", 1, None, "manifest.camera")?;
+    if cam.contains_key("nominal_fps") {
+        req_num_gt(cam, "nominal_fps", 0.0, "manifest.camera")?;
+    }
+    req_num_ge(cam, "effective_fps", 0.0, "manifest.camera")?;
+    req_const_str(cam, "coordinate_frame", "opencv_optical", "manifest.camera")?;
+    Ok(())
+}
+
+fn validate_manifest_artifact(
+    art: &JsonObj,
+    allow_storage_encoding: bool,
+    ctx: &str,
+) -> Result<(), String> {
+    if allow_storage_encoding {
+        check_allowed_keys(
+            art,
+            &[
+                "artifact_id",
+                "role",
+                "path",
+                "media_type",
+                "bytes",
+                "sha256",
+                "storage_encoding",
+            ],
+            ctx,
+        )?;
+    } else {
+        check_allowed_keys(
+            art,
+            &[
+                "artifact_id",
+                "role",
+                "path",
+                "media_type",
+                "bytes",
+                "sha256",
+            ],
+            ctx,
+        )?;
+    }
+    req_sha256(art, "artifact_id", ctx)?;
+    let role = req_str(art, "role", ctx)?;
+    if !is_valid_role(role) {
+        return Err(format!("{ctx}.role has invalid format"));
+    }
+    let path = req_str(art, "path", ctx)?;
+    if !is_valid_relative_path(path) {
+        return Err(format!("{ctx}.path is not a valid relative artifact path"));
+    }
+    let media_type = req_str(art, "media_type", ctx)?;
+    if !is_valid_media_type(media_type) {
+        return Err(format!("{ctx}.media_type has invalid format"));
+    }
+    req_u64(art, "bytes", 0, None, ctx)?;
+    req_sha256(art, "sha256", ctx)?;
+
+    if allow_storage_encoding {
+        let mut codec_opt: Option<&str> = None;
+        if let Some(se_val) = art.get("storage_encoding") {
+            let se_ctx = format!("{ctx}.storage_encoding");
+            let se = se_val
+                .as_object()
+                .ok_or_else(|| format!("{se_ctx} must be an object"))?;
+            check_allowed_keys(
+                se,
+                &[
+                    "codec",
+                    "level",
+                    "block_bytes",
+                    "uncompressed_bytes",
+                    "uncompressed_sha256",
+                    "pcm_bytes",
+                    "pcm_sha256",
+                ],
+                &se_ctx,
+            )?;
+            let codec = req_enum_str(se, "codec", &["zstd", "flac"], &se_ctx)?;
+            codec_opt = Some(codec);
+            if se.contains_key("level") {
+                req_u64(se, "level", 1, Some(1), &se_ctx)?;
+            }
+            if se.contains_key("block_bytes") {
+                req_u64(se, "block_bytes", 1_048_576, Some(1_048_576), &se_ctx)?;
+            }
+            if se.contains_key("uncompressed_bytes") {
+                req_u64(se, "uncompressed_bytes", 0, None, &se_ctx)?;
+            }
+            if se.contains_key("uncompressed_sha256") {
+                req_sha256(se, "uncompressed_sha256", &se_ctx)?;
+            }
+            if se.contains_key("pcm_bytes") {
+                req_u64(se, "pcm_bytes", 0, None, &se_ctx)?;
+            }
+            if se.contains_key("pcm_sha256") {
+                req_sha256(se, "pcm_sha256", &se_ctx)?;
+            }
+            match codec {
+                "zstd" => {
+                    req_u64(se, "level", 1, Some(1), &se_ctx)?;
+                    req_u64(se, "block_bytes", 1_048_576, Some(1_048_576), &se_ctx)?;
+                    req_u64(se, "uncompressed_bytes", 0, None, &se_ctx)?;
+                    req_sha256(se, "uncompressed_sha256", &se_ctx)?;
+                }
+                "flac" => {
+                    req_u64(se, "pcm_bytes", 0, None, &se_ctx)?;
+                    req_sha256(se, "pcm_sha256", &se_ctx)?;
+                }
+                _ => {}
+            }
+        }
+        if media_type == "application/zstd" {
+            if codec_opt != Some("zstd") || !path.ends_with(".ndjson.zst") {
+                return Err(format!(
+                    "{ctx} with application/zstd requires storage_encoding.codec=zstd and .ndjson.zst suffix"
+                ));
+            }
+        } else if media_type == "audio/flac"
+            && (codec_opt != Some("flac") || !path.ends_with(".flac"))
+        {
+            return Err(format!(
+                "{ctx} with audio/flac requires storage_encoding.codec=flac and .flac suffix"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_manifest_video_encoding(enc: &JsonObj, expected_codec: &str) -> Result<(), String> {
+    let ctx = "manifest.video.encoding";
+    check_allowed_keys(
+        enc,
+        &[
+            "schema",
+            "codec",
+            "rate_control",
+            "profile",
+            "pixel_format",
+            "bit_depth",
+            "b_frames",
+            "bitrate_kbps",
+            "min_qp",
+            "max_qp",
+            "intra_qp",
+            "initial_qp",
+            "gop_frames",
+            "vbv_ms",
+        ],
+        ctx,
+    )?;
+    req_const_str(enc, "schema", "miro-ego.recording-encoding.v1", ctx)?;
+    let codec = req_enum_str(enc, "codec", &["h264", "hevc"], ctx)?;
+    if codec != expected_codec {
+        return Err(format!("{ctx}.codec must match manifest.video.codec"));
+    }
+    let rc = req_enum_str(enc, "rate_control", &["cbr", "vbr", "avbr", "fixqp"], ctx)?;
+    let profile = req_enum_str(enc, "profile", &["high", "main"], ctx)?;
+    if (codec == "h264" && profile != "high") || (codec == "hevc" && profile != "main") {
+        return Err(format!(
+            "{ctx}.profile '{profile}' does not match codec '{codec}'"
+        ));
+    }
+    req_const_str(enc, "pixel_format", "yuv420p", ctx)?;
+    req_u64(enc, "bit_depth", 8, Some(8), ctx)?;
+    req_u64(enc, "b_frames", 0, Some(0), ctx)?;
+    req_u64(enc, "intra_qp", 0, Some(51), ctx)?;
+    req_u64(enc, "gop_frames", 1, Some(300), ctx)?;
+
+    let check_nullable_int =
+        |key: &str, min: u64, max: u64, must_be_int: bool| -> Result<(), String> {
+            let val = enc.get(key).ok_or_else(|| format!("{ctx} missing {key}"))?;
+            if must_be_int {
+                let n = val.as_u64().ok_or_else(|| {
+                    format!("{ctx}.{key} must be an integer for rate_control={rc}")
+                })?;
+                if !(min..=max).contains(&n) {
+                    return Err(format!("{ctx}.{key} must be within {min}..={max}"));
+                }
+            } else if !val.is_null() {
+                return Err(format!("{ctx}.{key} must be null for rate_control={rc}"));
+            }
+            Ok(())
+        };
+
+    let cbr_or_avbr = matches!(rc, "cbr" | "avbr");
+    check_nullable_int("bitrate_kbps", 1, 100_000, cbr_or_avbr)?;
+    check_nullable_int("min_qp", 0, 51, cbr_or_avbr)?;
+    check_nullable_int("max_qp", 0, 51, cbr_or_avbr)?;
+    check_nullable_int("vbv_ms", 1, 3_000, cbr_or_avbr)?;
+    check_nullable_int("initial_qp", 0, 51, rc != "vbr")?;
+    Ok(())
+}
+
+fn validate_manifest_video_v1(video: &JsonObj) -> Result<(), String> {
+    let ctx = "manifest.video";
+    check_allowed_keys(
+        video,
+        &["layout", "codec", "container", "segments", "encoding"],
+        ctx,
+    )?;
+    req_const_str(video, "layout", "split-eyes", ctx)?;
+    let codec = req_enum_str(video, "codec", &["h264", "hevc"], ctx)?;
+    req_const_str(video, "container", "mp4", ctx)?;
+    let segments = req_arr(video, "segments", ctx)?;
+    if segments.is_empty() {
+        return Err("manifest.video.segments must contain at least 1 segment".to_owned());
+    }
+    check_unique_values(segments, "manifest.video.segments")?;
+    for (idx, item) in segments.iter().enumerate() {
+        let sctx = format!("manifest.video.segments[{idx}]");
+        let seg = item
+            .as_object()
+            .ok_or_else(|| format!("{sctx} must be an object"))?;
+        check_allowed_keys(
+            seg,
+            &[
+                "index",
+                "start_frame",
+                "end_frame",
+                "start_time_seconds",
+                "end_time_seconds",
+                "artifacts",
+            ],
+            &sctx,
+        )?;
+        req_u64(seg, "index", 0, None, &sctx)?;
+        req_u64(seg, "start_frame", 0, None, &sctx)?;
+        req_u64(seg, "end_frame", 1, None, &sctx)?;
+        req_num_ge(seg, "start_time_seconds", 0.0, &sctx)?;
+        req_num_gt(seg, "end_time_seconds", 0.0, &sctx)?;
+        let arts = req_obj(seg, "artifacts", &sctx)?;
+        check_allowed_keys(arts, &["left", "right"], &format!("{sctx}.artifacts"))?;
+        let left = req_obj(arts, "left", &format!("{sctx}.artifacts"))?;
+        validate_manifest_artifact(left, true, &format!("{sctx}.artifacts.left"))?;
+        req_const_str(
+            left,
+            "role",
+            "video.left",
+            &format!("{sctx}.artifacts.left"),
+        )?;
+        req_const_str(
+            left,
+            "media_type",
+            "video/mp4",
+            &format!("{sctx}.artifacts.left"),
+        )?;
+        let right = req_obj(arts, "right", &format!("{sctx}.artifacts"))?;
+        validate_manifest_artifact(right, true, &format!("{sctx}.artifacts.right"))?;
+        req_const_str(
+            right,
+            "role",
+            "video.right",
+            &format!("{sctx}.artifacts.right"),
+        )?;
+        req_const_str(
+            right,
+            "media_type",
+            "video/mp4",
+            &format!("{sctx}.artifacts.right"),
+        )?;
+    }
+    validate_manifest_video_encoding(req_obj(video, "encoding", ctx)?, codec)
+}
+
+fn validate_manifest_media_v2(media: &JsonObj) -> Result<(), String> {
+    let ctx = "manifest.media";
+    check_allowed_keys(
+        media,
+        &[
+            "container",
+            "layout",
+            "timescale",
+            "duration_ticks",
+            "fragment_count",
+            "artifact",
+        ],
+        ctx,
+    )?;
+    req_const_str(media, "container", "fmp4", ctx)?;
+    req_const_str(media, "layout", "synced-fmp4", ctx)?;
+    req_u64(media, "timescale", 1, None, ctx)?;
+    req_u64(media, "duration_ticks", 1, None, ctx)?;
+    req_u64(media, "fragment_count", 1, None, ctx)?;
+    let art = req_obj(media, "artifact", ctx)?;
+    validate_manifest_artifact(art, false, "manifest.media.artifact")?;
+    req_const_str(art, "role", "media.session", "manifest.media.artifact")?;
+    req_const_str(art, "media_type", "video/mp4", "manifest.media.artifact")?;
+    Ok(())
+}
+
+fn validate_manifest_video_v2(video: &JsonObj) -> Result<(), String> {
+    let ctx = "manifest.video";
+    check_allowed_keys(
+        video,
+        &[
+            "layout",
+            "codec",
+            "container",
+            "frame_count",
+            "tracks",
+            "encoding",
+        ],
+        ctx,
+    )?;
+    req_const_str(video, "layout", "split-eyes", ctx)?;
+    let codec = req_enum_str(video, "codec", &["h264", "hevc"], ctx)?;
+    req_const_str(video, "container", "fmp4", ctx)?;
+    req_u64(video, "frame_count", 1, None, ctx)?;
+    let tracks = req_obj(video, "tracks", ctx)?;
+    check_allowed_keys(
+        tracks,
+        &["left_track_id", "right_track_id"],
+        "manifest.video.tracks",
+    )?;
+    req_u64(tracks, "left_track_id", 1, Some(1), "manifest.video.tracks")?;
+    req_u64(
+        tracks,
+        "right_track_id",
+        2,
+        Some(2),
+        "manifest.video.tracks",
+    )?;
+    validate_manifest_video_encoding(req_obj(video, "encoding", ctx)?, codec)
+}
+
+fn validate_manifest_imu_v1(imu: &JsonObj) -> Result<(), String> {
+    let ctx = "manifest.imu";
+    check_allowed_keys(
+        imu,
+        &["artifact", "sample_count", "units", "coordinate_frame"],
+        ctx,
+    )?;
+    let art = req_obj(imu, "artifact", ctx)?;
+    validate_manifest_artifact(art, true, "manifest.imu.artifact")?;
+    req_const_str(art, "role", "imu.samples", "manifest.imu.artifact")?;
+    req_enum_str(
+        art,
+        "media_type",
+        &["application/x-ndjson", "application/zstd"],
+        "manifest.imu.artifact",
+    )?;
+    req_u64(imu, "sample_count", 0, None, ctx)?;
+    req_const_str(imu, "units", "raw_int16", ctx)?;
+    req_const_str(imu, "coordinate_frame", "raw_device_axes", ctx)?;
+    Ok(())
+}
+
+fn validate_manifest_imu_v2(imu: &JsonObj) -> Result<(), String> {
+    let ctx = "manifest.imu";
+    check_allowed_keys(
+        imu,
+        &[
+            "embedded_in",
+            "track_id",
+            "mime_type",
+            "sample_count",
+            "units",
+            "coordinate_frame",
+        ],
+        ctx,
+    )?;
+    req_const_str(imu, "embedded_in", "media.session", ctx)?;
+    req_u64(imu, "track_id", 3, Some(4), ctx)?;
+    req_const_str(imu, "mime_type", "application/x-miro-ego-sync+json", ctx)?;
+    req_u64(imu, "sample_count", 0, None, ctx)?;
+    req_const_str(imu, "units", "raw_int16", ctx)?;
+    req_const_str(imu, "coordinate_frame", "raw_device_axes", ctx)?;
+    Ok(())
+}
+
+fn validate_manifest_frames_v1(frames: &JsonObj) -> Result<(), String> {
+    let ctx = "manifest.frames";
+    check_allowed_keys(frames, &["artifact", "count"], ctx)?;
+    let art = req_obj(frames, "artifact", ctx)?;
+    validate_manifest_artifact(art, true, "manifest.frames.artifact")?;
+    req_const_str(art, "role", "frames.index", "manifest.frames.artifact")?;
+    req_enum_str(
+        art,
+        "media_type",
+        &["application/x-ndjson", "application/zstd"],
+        "manifest.frames.artifact",
+    )?;
+    req_u64(frames, "count", 0, None, ctx)?;
+    Ok(())
+}
+
+fn validate_manifest_frames_v2(frames: &JsonObj) -> Result<(), String> {
+    let ctx = "manifest.frames";
+    check_allowed_keys(
+        frames,
+        &["embedded_in", "track_id", "mime_type", "count"],
+        ctx,
+    )?;
+    req_const_str(frames, "embedded_in", "media.session", ctx)?;
+    req_u64(frames, "track_id", 3, Some(4), ctx)?;
+    req_const_str(frames, "mime_type", "application/x-miro-ego-sync+json", ctx)?;
+    req_u64(frames, "count", 1, None, ctx)?;
+    Ok(())
+}
+
+fn validate_not_recorded_audio(audio: &JsonObj) -> Result<(), String> {
+    let ctx = "manifest.audio";
+    check_allowed_keys(
+        audio,
+        &["state", "requested_mode", "resolved_mode", "reason"],
+        ctx,
+    )?;
+    req_const_str(audio, "state", "not_recorded", ctx)?;
+    req_enum_str(
+        audio,
+        "requested_mode",
+        &["device_default", "disabled", "enabled"],
+        ctx,
+    )?;
+    req_const_str(audio, "resolved_mode", "disabled", ctx)?;
+    req_enum_str(
+        audio,
+        "reason",
+        &[
+            "user_disabled",
+            "device_default_disabled",
+            "recording_interrupted",
+            "audio_open_failed",
+        ],
+        ctx,
+    )?;
+    Ok(())
+}
+
+fn validate_optional_audio_capture_clock(audio: &JsonObj) -> Result<(), String> {
+    if let Some(cc_val) = audio.get("capture_clock") {
+        let cc = cc_val
+            .as_object()
+            .ok_or_else(|| "manifest.audio.capture_clock must be an object".to_owned())?;
+        if cc.get("schema").and_then(Value::as_str) != Some("miro-ego.audio-clock.v1") {
+            return Err(
+                "manifest.audio.capture_clock.schema must be miro-ego.audio-clock.v1".to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_manifest_audio_v1(audio: &JsonObj) -> Result<(), String> {
+    let ctx = "manifest.audio";
+    match req_str(audio, "state", ctx)? {
+        "not_recorded" => validate_not_recorded_audio(audio),
+        "recorded" => {
+            check_allowed_keys(
+                audio,
+                &[
+                    "state",
+                    "requested_mode",
+                    "resolved_mode",
+                    "codec",
+                    "container",
+                    "sample_format",
+                    "sample_rate",
+                    "channels",
+                    "sample_count",
+                    "sync",
+                    "segments",
+                    "capture_clock",
+                ],
+                ctx,
+            )?;
+            req_enum_str(audio, "requested_mode", &["device_default", "enabled"], ctx)?;
+            req_const_str(audio, "resolved_mode", "enabled", ctx)?;
+            req_const_str(audio, "codec", "pcm_s16le", ctx)?;
+            req_const_str(audio, "container", "wav", ctx)?;
+            req_const_str(audio, "sample_format", "S16_LE", ctx)?;
+            req_u64(audio, "sample_rate", 8_000, Some(384_000), ctx)?;
+            req_u64(audio, "channels", 1, Some(8), ctx)?;
+            req_u64(audio, "sample_count", 1, None, ctx)?;
+            let sync = req_obj(audio, "sync", ctx)?;
+            check_allowed_keys(
+                sync,
+                &[
+                    "time_base",
+                    "start_time_seconds",
+                    "end_time_seconds",
+                    "video_time_reference",
+                ],
+                "manifest.audio.sync",
+            )?;
+            req_const_str(sync, "time_base", "host_monotonic", "manifest.audio.sync")?;
+            req_num_ge(sync, "start_time_seconds", 0.0, "manifest.audio.sync")?;
+            req_num_gt(sync, "end_time_seconds", 0.0, "manifest.audio.sync")?;
+            req_const_str(
+                sync,
+                "video_time_reference",
+                "session_time_seconds",
+                "manifest.audio.sync",
+            )?;
+            let segments = req_arr(audio, "segments", ctx)?;
+            if segments.is_empty() {
+                return Err("manifest.audio.segments must contain at least 1 segment".to_owned());
+            }
+            check_unique_values(segments, "manifest.audio.segments")?;
+            for (idx, item) in segments.iter().enumerate() {
+                let sctx = format!("manifest.audio.segments[{idx}]");
+                let seg = item
+                    .as_object()
+                    .ok_or_else(|| format!("{sctx} must be an object"))?;
+                check_allowed_keys(
+                    seg,
+                    &[
+                        "index",
+                        "start_sample",
+                        "end_sample",
+                        "start_time_seconds",
+                        "end_time_seconds",
+                        "pcm_payload_bytes",
+                        "wav_header_bytes",
+                        "artifact",
+                    ],
+                    &sctx,
+                )?;
+                req_u64(seg, "index", 0, None, &sctx)?;
+                req_u64(seg, "start_sample", 0, None, &sctx)?;
+                req_u64(seg, "end_sample", 1, None, &sctx)?;
+                req_num_ge(seg, "start_time_seconds", 0.0, &sctx)?;
+                req_num_gt(seg, "end_time_seconds", 0.0, &sctx)?;
+                req_u64(seg, "pcm_payload_bytes", 1, None, &sctx)?;
+                req_u64(seg, "wav_header_bytes", 44, Some(65_536), &sctx)?;
+                let art = req_obj(seg, "artifact", &sctx)?;
+                validate_manifest_artifact(art, true, &format!("{sctx}.artifact"))?;
+                req_const_str(art, "role", "audio.wav", &format!("{sctx}.artifact"))?;
+                req_enum_str(
+                    art,
+                    "media_type",
+                    &["audio/wav", "audio/flac"],
+                    &format!("{sctx}.artifact"),
+                )?;
+            }
+            validate_optional_audio_capture_clock(audio)
+        }
+        other => Err(format!("manifest.audio.state has invalid value '{other}'")),
+    }
+}
+
+fn validate_manifest_audio_v2(audio: &JsonObj) -> Result<(), String> {
+    let ctx = "manifest.audio";
+    match req_str(audio, "state", ctx)? {
+        "not_recorded" => validate_not_recorded_audio(audio),
+        "recorded" => {
+            check_allowed_keys(
+                audio,
+                &[
+                    "state",
+                    "requested_mode",
+                    "resolved_mode",
+                    "codec",
+                    "container",
+                    "track_id",
+                    "sample_format",
+                    "sample_rate",
+                    "channels",
+                    "sample_count",
+                    "sync",
+                    "capture_clock",
+                ],
+                ctx,
+            )?;
+            req_enum_str(audio, "requested_mode", &["device_default", "enabled"], ctx)?;
+            req_const_str(audio, "resolved_mode", "enabled", ctx)?;
+            req_const_str(audio, "codec", "flac", ctx)?;
+            req_const_str(audio, "container", "fmp4", ctx)?;
+            req_u64(audio, "track_id", 3, Some(3), ctx)?;
+            req_const_str(audio, "sample_format", "S16_LE", ctx)?;
+            req_u64(audio, "sample_rate", 8_000, Some(384_000), ctx)?;
+            req_u64(audio, "channels", 1, Some(8), ctx)?;
+            req_u64(audio, "sample_count", 1, None, ctx)?;
+            let sync = req_obj(audio, "sync", ctx)?;
+            check_allowed_keys(
+                sync,
+                &["time_base", "timescale", "boundary_gap_samples"],
+                "manifest.audio.sync",
+            )?;
+            req_const_str(
+                sync,
+                "time_base",
+                "audio_hardware_samples",
+                "manifest.audio.sync",
+            )?;
+            req_u64(sync, "timescale", 1, None, "manifest.audio.sync")?;
+            req_u64(
+                sync,
+                "boundary_gap_samples",
+                0,
+                Some(0),
+                "manifest.audio.sync",
+            )?;
+            validate_optional_audio_capture_clock(audio)
+        }
+        other => Err(format!("manifest.audio.state has invalid value '{other}'")),
+    }
+}
+
+fn validate_manifest_integrity(integrity: &JsonObj) -> Result<(), String> {
+    let ctx = "manifest.integrity";
+    check_allowed_keys(
+        integrity,
+        &[
+            "verified_at",
+            "dropped_frames",
+            "drop_events",
+            "quality_policy",
+            "media_write_throughput_bytes_per_second",
+            "fatal_errors",
+        ],
+        ctx,
+    )?;
+    req_rfc3339(integrity, "verified_at", ctx)?;
+    req_u64(integrity, "dropped_frames", 0, None, ctx)?;
+    let drop_events = req_arr(integrity, "drop_events", ctx)?;
+    for (idx, item) in drop_events.iter().enumerate() {
+        let dctx = format!("{ctx}.drop_events[{idx}]");
+        let ev = item
+            .as_object()
+            .ok_or_else(|| format!("{dctx} must be an object"))?;
+        check_allowed_keys(
+            ev,
+            &[
+                "start_frame",
+                "end_frame",
+                "at_time_seconds",
+                "reason",
+                "dropped",
+            ],
+            &dctx,
+        )?;
+        req_u64(ev, "start_frame", 0, None, &dctx)?;
+        req_u64(ev, "end_frame", 1, None, &dctx)?;
+        req_num_ge(ev, "at_time_seconds", 0.0, &dctx)?;
+        req_const_str(ev, "reason", "write_backpressure", &dctx)?;
+        req_u64(ev, "dropped", 1, None, &dctx)?;
+    }
+    if let Some(qp_val) = integrity.get("quality_policy") {
+        let qp_ctx = format!("{ctx}.quality_policy");
+        let qp = qp_val
+            .as_object()
+            .ok_or_else(|| format!("{qp_ctx} must be an object"))?;
+        check_allowed_keys(
+            qp,
+            &[
+                "policy_id",
+                "max_contiguous_dropped_frames",
+                "max_total_dropped_frames",
+                "max_drop_fraction",
+                "window_seconds",
+                "max_dropped_frames_per_window",
+            ],
+            &qp_ctx,
+        )?;
+        req_const_str(qp, "policy_id", "rdk-x5-lossless-v1", &qp_ctx)?;
+        req_u64(qp, "max_contiguous_dropped_frames", 0, Some(0), &qp_ctx)?;
+        req_u64(qp, "max_total_dropped_frames", 0, Some(0), &qp_ctx)?;
+        let max_drop_frac = qp
+            .get("max_drop_fraction")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| format!("{qp_ctx}.max_drop_fraction must be 0"))?;
+        if max_drop_frac != 0.0 {
+            return Err(format!("{qp_ctx}.max_drop_fraction must equal 0"));
+        }
+        req_num_gt(qp, "window_seconds", 0.0, &qp_ctx)?;
+        req_u64(qp, "max_dropped_frames_per_window", 0, Some(0), &qp_ctx)?;
+    }
+    if integrity.contains_key("media_write_throughput_bytes_per_second") {
+        req_u64(
+            integrity,
+            "media_write_throughput_bytes_per_second",
+            0,
+            None,
+            ctx,
+        )?;
+    }
+    let fatal = req_arr(integrity, "fatal_errors", ctx)?;
+    if !fatal.is_empty() {
+        return Err("manifest.integrity.fatal_errors must be empty []".to_owned());
+    }
+    Ok(())
 }
 
 fn validate_fmp4_box_structure(mut file: &fs::File, display_path: &str) -> Result<(), String> {
@@ -2455,5 +3739,246 @@ mod tests {
         assert!(validate_fmp4_box_structure(&swapped_file, "session.mp4").is_err());
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn validate_device_session_manifest_strictly_validates_v1_and_v2_without_jsonschema() {
+        let sha = "a".repeat(64);
+        let uuid4 = "11111111-2222-4333-8444-555555555555";
+        let uuid7 = "0193d000-0000-7000-8000-000000000001";
+        let make_artifact = |path: &str, role: &str, media_type: &str| {
+            serde_json::json!({
+                "artifact_id": sha,
+                "role": role,
+                "path": path,
+                "media_type": media_type,
+                "bytes": 128,
+                "sha256": sha
+            })
+        };
+
+        // 1. Valid `device-session.v2` manifest (synced fMP4 + embedded FLAC audio + CBR encoding).
+        let valid_v2 = serde_json::json!({
+            "schema": "miro-ego.device-session.v2",
+            "manifest_id": uuid7,
+            "sealed": true,
+            "sealed_at": "2026-12-04T05:01:02Z",
+            "session_id": uuid7,
+            "volume_id": uuid4,
+            "capture_mode": "production",
+            "display_name": "Test Take",
+            "device": {
+                "device_id": uuid4,
+                "device_label": "Miro-Ego-00ABCDEF",
+                "hardware_fingerprint": format!("sha256:{sha}"),
+                "platform": "rdk-x5",
+                "software_version": "0.3.1",
+                "commit": "0123456789abcdef0123456789abcdef01234567"
+            },
+            "time": {
+                "started_at": "2026-12-04T05:00:00Z",
+                "ended_at": "2026-12-04T05:01:00Z",
+                "timezone": "Asia/Shanghai",
+                "duration_seconds": 60.0,
+                "duration_clock": "audio_hardware_samples"
+            },
+            "take": {
+                "take_id": uuid7,
+                "sequence": 1,
+                "continuation_of": null
+            },
+            "camera": {
+                "width": 2560,
+                "height": 720,
+                "eye_width": 1280,
+                "sensor_fps": 30.0,
+                "frame_decimation": 1,
+                "nominal_fps": 30.0,
+                "effective_fps": 30.0,
+                "coordinate_frame": "opencv_optical"
+            },
+            "media": {
+                "container": "fmp4",
+                "layout": "synced-fmp4",
+                "timescale": 90000,
+                "duration_ticks": 5400000,
+                "fragment_count": 60,
+                "artifact": make_artifact("media/session.mp4", "media.session", "video/mp4")
+            },
+            "video": {
+                "layout": "split-eyes",
+                "codec": "h264",
+                "container": "fmp4",
+                "frame_count": 1800,
+                "tracks": { "left_track_id": 1, "right_track_id": 2 },
+                "encoding": {
+                    "schema": "miro-ego.recording-encoding.v1",
+                    "codec": "h264",
+                    "rate_control": "cbr",
+                    "profile": "high",
+                    "pixel_format": "yuv420p",
+                    "bit_depth": 8,
+                    "b_frames": 0,
+                    "bitrate_kbps": 8000,
+                    "min_qp": 18,
+                    "max_qp": 42,
+                    "intra_qp": 26,
+                    "initial_qp": 28,
+                    "gop_frames": 30,
+                    "vbv_ms": 1000
+                }
+            },
+            "imu": {
+                "embedded_in": "media.session",
+                "track_id": 4,
+                "mime_type": "application/x-miro-ego-sync+json",
+                "sample_count": 6000,
+                "units": "raw_int16",
+                "coordinate_frame": "raw_device_axes"
+            },
+            "frames": {
+                "embedded_in": "media.session",
+                "track_id": 4,
+                "mime_type": "application/x-miro-ego-sync+json",
+                "count": 1800
+            },
+            "audio": {
+                "state": "recorded",
+                "requested_mode": "enabled",
+                "resolved_mode": "enabled",
+                "codec": "flac",
+                "container": "fmp4",
+                "track_id": 3,
+                "sample_format": "S16_LE",
+                "sample_rate": 48000,
+                "channels": 2,
+                "sample_count": 2880000,
+                "sync": {
+                    "time_base": "audio_hardware_samples",
+                    "timescale": 48000,
+                    "boundary_gap_samples": 0
+                }
+            },
+            "logs": [],
+            "integrity": {
+                "verified_at": "2026-12-04T05:01:02Z",
+                "dropped_frames": 0,
+                "drop_events": [],
+                "fatal_errors": []
+            }
+        });
+        validate_device_session_manifest(&valid_v2).expect("valid v2 manifest must pass");
+
+        // 2. Reject unknown top-level field (`additionalProperties: false`).
+        let mut bad_extra = valid_v2.clone();
+        bad_extra["unexpected_field"] = serde_json::json!(true);
+        assert!(validate_device_session_manifest(&bad_extra).is_err());
+
+        // 3. Reject path traversal in relativePath.
+        let mut bad_path = valid_v2.clone();
+        bad_path["media"]["artifact"]["path"] = serde_json::json!("../escape.mp4");
+        assert!(validate_device_session_manifest(&bad_path).is_err());
+
+        // 4. Reject invalid conditional encoding (`vbr` with non-null `bitrate_kbps`).
+        let mut bad_enc = valid_v2.clone();
+        bad_enc["video"]["encoding"]["rate_control"] = serde_json::json!("vbr");
+        assert!(validate_device_session_manifest(&bad_enc).is_err());
+
+        // 5. Reject non-empty `integrity.fatal_errors`.
+        let mut bad_fatal = valid_v2.clone();
+        bad_fatal["integrity"]["fatal_errors"] = serde_json::json!(["encoder_failed"]);
+        assert!(validate_device_session_manifest(&bad_fatal).is_err());
+
+        // 6. Valid `device-session.v1` manifest (`audio: not_recorded`, `fixqp`, zstd imu/frames).
+        let valid_v1 = serde_json::json!({
+            "schema": "miro-ego.device-session.v1",
+            "manifest_id": uuid7,
+            "sealed": true,
+            "sealed_at": "2026-12-04T05:01:02Z",
+            "session_id": uuid7,
+            "volume_id": uuid4,
+            "capture_mode": "production",
+            "display_name": "V1 Take",
+            "device": valid_v2["device"],
+            "time": {
+                "started_at": "2026-12-04T05:00:00Z",
+                "ended_at": "2026-12-04T05:01:00Z",
+                "timezone": "Etc/UTC",
+                "duration_seconds": 60.0,
+                "duration_clock": "host_monotonic"
+            },
+            "take": valid_v2["take"],
+            "camera": valid_v2["camera"],
+            "video": {
+                "layout": "split-eyes",
+                "codec": "hevc",
+                "container": "mp4",
+                "segments": [{
+                    "index": 0,
+                    "start_frame": 0,
+                    "end_frame": 1800,
+                    "start_time_seconds": 0.0,
+                    "end_time_seconds": 60.0,
+                    "artifacts": {
+                        "left": make_artifact("video/left_0000.mp4", "video.left", "video/mp4"),
+                        "right": make_artifact("video/right_0000.mp4", "video.right", "video/mp4")
+                    }
+                }],
+                "encoding": {
+                    "schema": "miro-ego.recording-encoding.v1",
+                    "codec": "hevc",
+                    "rate_control": "fixqp",
+                    "profile": "main",
+                    "pixel_format": "yuv420p",
+                    "bit_depth": 8,
+                    "b_frames": 0,
+                    "bitrate_kbps": null,
+                    "min_qp": null,
+                    "max_qp": null,
+                    "intra_qp": 24,
+                    "initial_qp": 24,
+                    "gop_frames": 30,
+                    "vbv_ms": null
+                }
+            },
+            "imu": {
+                "artifact": {
+                    "artifact_id": sha,
+                    "role": "imu.samples",
+                    "path": "imu/imu.ndjson.zst",
+                    "media_type": "application/zstd",
+                    "bytes": 64,
+                    "sha256": sha,
+                    "storage_encoding": {
+                        "codec": "zstd",
+                        "level": 1,
+                        "block_bytes": 1048576,
+                        "uncompressed_bytes": 256,
+                        "uncompressed_sha256": sha
+                    }
+                },
+                "sample_count": 100,
+                "units": "raw_int16",
+                "coordinate_frame": "raw_device_axes"
+            },
+            "frames": {
+                "artifact": make_artifact("frames/frames.ndjson", "frames.index", "application/x-ndjson"),
+                "count": 1800
+            },
+            "audio": {
+                "state": "not_recorded",
+                "requested_mode": "disabled",
+                "resolved_mode": "disabled",
+                "reason": "user_disabled"
+            },
+            "logs": [],
+            "integrity": valid_v2["integrity"]
+        });
+        validate_device_session_manifest(&valid_v1).expect("valid v1 manifest must pass");
+
+        // 7. Reject `device-session.v2` missing required `media` object.
+        let mut bad_v2_no_media = valid_v1.clone();
+        bad_v2_no_media["schema"] = serde_json::json!("miro-ego.device-session.v2");
+        assert!(validate_device_session_manifest(&bad_v2_no_media).is_err());
     }
 }

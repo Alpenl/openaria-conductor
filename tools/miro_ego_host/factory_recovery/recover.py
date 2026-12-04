@@ -14,8 +14,10 @@ import getpass
 import hashlib
 import json
 import os
+import select
 import shlex
 import sys
+import threading
 import time
 import uuid
 from dataclasses import asdict
@@ -119,6 +121,125 @@ def connection(host: str, user: str) -> tuple[Any, str]:
     return client, password
 
 
+def _drain_stream_bounded(
+    stream: Any, max_bytes: int, out: list[bytes], err: list[Exception]
+) -> None:
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            first = stream.read(65536)
+        except TypeError:
+            # Compatibility with simple 0-arg mock streams in unit tests.
+            first = stream.read()
+            if len(first) > max_bytes:
+                raise RuntimeError("Unexpected remote response size") from None
+            out.append(first)
+            return
+        while first:
+            total += len(first)
+            if total > max_bytes:
+                raise RuntimeError("Unexpected remote response size")
+            chunks.append(first)
+            first = stream.read(65536)
+        out.append(b"".join(chunks))
+    except Exception as exc:
+        err.append(exc)
+
+
+def _drain_ssh_channel(
+    stdout: Any,
+    stderr: Any,
+    *,
+    max_stdout: int,
+    max_stderr: int,
+    timeout: float = 900.0,
+) -> tuple[bytes, bytes, int]:
+    """Drain SSH stdout and stderr concurrently with strict incremental byte caps."""
+    channel = getattr(stdout, "channel", None)
+    has_paramiko_channel = (
+        channel is not None
+        and callable(getattr(channel, "recv_ready", None))
+        and callable(getattr(channel, "recv_stderr_ready", None))
+        and callable(getattr(channel, "recv", None))
+        and callable(getattr(channel, "recv_stderr", None))
+        and callable(getattr(channel, "exit_status_ready", None))
+    )
+    if not has_paramiko_channel:
+        out_res: list[bytes] = []
+        err_res: list[bytes] = []
+        out_exc: list[Exception] = []
+        err_exc: list[Exception] = []
+        t_out = threading.Thread(
+            target=_drain_stream_bounded, args=(stdout, max_stdout, out_res, out_exc)
+        )
+        t_err = threading.Thread(
+            target=_drain_stream_bounded, args=(stderr, max_stderr, err_res, err_exc)
+        )
+        t_out.start()
+        t_err.start()
+        t_out.join()
+        t_err.join()
+        if out_exc:
+            raise out_exc[0]
+        if err_exc:
+            raise err_exc[0]
+        exit_code = channel.recv_exit_status() if channel is not None else 0
+        return (out_res[0] if out_res else b"", err_res[0] if err_res else b"", exit_code)
+
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    out_total = 0
+    err_total = 0
+    deadline = time.monotonic() + timeout
+    can_select = callable(getattr(channel, "fileno", None))
+    while True:
+        progressed = False
+        while channel.recv_ready():
+            chunk = channel.recv(65536)
+            if not chunk:
+                break
+            out_total += len(chunk)
+            if out_total > max_stdout:
+                if callable(getattr(channel, "close", None)):
+                    channel.close()
+                raise RuntimeError("Unexpected remote response size")
+            out_chunks.append(chunk)
+            progressed = True
+        while channel.recv_stderr_ready():
+            chunk = channel.recv_stderr(65536)
+            if not chunk:
+                break
+            err_total += len(chunk)
+            if err_total > max_stderr:
+                if callable(getattr(channel, "close", None)):
+                    channel.close()
+                raise RuntimeError("Unexpected remote response size")
+            err_chunks.append(chunk)
+            progressed = True
+        if (
+            channel.exit_status_ready()
+            and not channel.recv_ready()
+            and not channel.recv_stderr_ready()
+        ):
+            break
+        if time.monotonic() > deadline:
+            if callable(getattr(channel, "close", None)):
+                channel.close()
+            raise RuntimeError("Remote SSH command timed out")
+        if not progressed:
+            if can_select:
+                try:
+                    select.select([channel], [], [], 0.05)
+                except (OSError, TypeError, ValueError):
+                    can_select = False
+                    time.sleep(0.01)
+            else:
+                time.sleep(0.01)
+    exit_code = channel.recv_exit_status()
+    return b"".join(out_chunks), b"".join(err_chunks), exit_code
+
+
 def remote(
     client: Any,
     password: str,
@@ -147,13 +268,16 @@ def remote(
     stdin.write(framed)
     stdin.flush()
     stdin.channel.shutdown_write()
-    out = stdout.read()
-    err = stderr.read()
-    if stdout.channel.recv_exit_status():
+    out, _err, exit_status = _drain_ssh_channel(
+        stdout,
+        stderr,
+        max_stdout=MAX_ENCRYPTED_PROFILE_BYTES,
+        max_stderr=1024**2,
+        timeout=900.0,
+    )
+    if exit_status:
         # Never echo remote configuration, passwords, or untrusted tracebacks.
         raise RuntimeError("Device operation failed (remote details suppressed to protect secrets)")
-    if len(out) > MAX_ENCRYPTED_PROFILE_BYTES or len(err) > 1024**2:
-        raise RuntimeError("Unexpected remote response size")
     return out
 
 
@@ -205,122 +329,194 @@ else:
 os.chmod(persistent, 0o700)
 target = persistent / stage.name
 target.mkdir(mode=0o700, exist_ok=False)
-if hasattr(os, 'chown') and os.geteuid() == 0:
-    os.chown(target, 0, 0, follow_symlinks=False)
-
-expected_hashes = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {'bundle.tar': sys.argv[2]}
-if not isinstance(expected_hashes, dict) or expected_hashes.get('bundle.tar') != sys.argv[2]:
-    raise RuntimeError('invalid expected file manifest')
-
-copy_flags_in = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
-copy_flags_out = (
-    os.O_WRONLY
-    | os.O_CREAT
-    | os.O_EXCL
-    | getattr(os, 'O_NOFOLLOW', 0)
-    | getattr(os, 'O_CLOEXEC', 0)
-)
-for rel_name, expected_sha in sorted(expected_hashes.items()):
-    if (
-        not isinstance(rel_name, str)
-        or '/' in rel_name
-        or '\\' in rel_name
-        or rel_name in ('', '.', '..')
-    ):
-        raise RuntimeError('invalid staged filename')
-    src_path = stage / rel_name
-    dst_path = target / rel_name
-    sfd = os.open(src_path, copy_flags_in)
-    try:
-        if not stat.S_ISREG(os.fstat(sfd).st_mode):
-            raise RuntimeError('staged entry is not a regular file: ' + rel_name)
-        dfd = os.open(dst_path, copy_flags_out, 0o600)
-        try:
-            with (
-                os.fdopen(sfd, 'rb', closefd=False) as src_f,
-                os.fdopen(dfd, 'wb', closefd=False) as dst_f,
-            ):
-                h = hashlib.sha256()
-                for chunk in iter(lambda: src_f.read(1024 * 1024), b''):
-                    h.update(chunk)
-                    dst_f.write(chunk)
-                if h.hexdigest() != expected_sha:
-                    raise RuntimeError('staged file digest mismatch: ' + rel_name)
-                if hasattr(os, 'fchown') and os.geteuid() == 0:
-                    os.fchown(dfd, 0, 0)
-                if hasattr(os, 'fchmod'):
-                    os.fchmod(dfd, 0o600)
-                dst_f.flush()
-                os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    finally:
-        os.close(sfd)
-
-dir_fd = os.open(target, os.O_RDONLY)
 try:
-    os.fsync(dir_fd)
-finally:
-    os.close(dir_fd)
+    if hasattr(os, 'chown') and os.geteuid() == 0:
+        os.chown(target, 0, 0, follow_symlinks=False)
 
-for entry in list(stage.iterdir()):
+    expected_hashes = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {'bundle.tar': sys.argv[2]}
+    if not isinstance(expected_hashes, dict) or expected_hashes.get('bundle.tar') != sys.argv[2]:
+        raise RuntimeError('invalid expected file manifest')
+
+    copy_flags_in = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    copy_flags_out = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, 'O_NOFOLLOW', 0)
+        | getattr(os, 'O_CLOEXEC', 0)
+    )
+    for rel_name, expected_sha in sorted(expected_hashes.items()):
+        if (
+            not isinstance(rel_name, str)
+            or '/' in rel_name
+            or '\\' in rel_name
+            or rel_name in ('', '.', '..')
+        ):
+            raise RuntimeError('invalid staged filename')
+        src_path = stage / rel_name
+        dst_path = target / rel_name
+        sfd = os.open(src_path, copy_flags_in)
+        try:
+            if not stat.S_ISREG(os.fstat(sfd).st_mode):
+                raise RuntimeError('staged entry is not a regular file: ' + rel_name)
+            dfd = os.open(dst_path, copy_flags_out, 0o600)
+            try:
+                with (
+                    os.fdopen(sfd, 'rb', closefd=False) as src_f,
+                    os.fdopen(dfd, 'wb', closefd=False) as dst_f,
+                ):
+                    h = hashlib.sha256()
+                    for chunk in iter(lambda: src_f.read(1024 * 1024), b''):
+                        h.update(chunk)
+                        dst_f.write(chunk)
+                    if h.hexdigest() != expected_sha:
+                        raise RuntimeError('staged file digest mismatch: ' + rel_name)
+                    if hasattr(os, 'fchown') and os.geteuid() == 0:
+                        os.fchown(dfd, 0, 0)
+                    if hasattr(os, 'fchmod'):
+                        os.fchmod(dfd, 0o600)
+                    dst_f.flush()
+                    os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        finally:
+            os.close(sfd)
+
+    dir_fd = os.open(target, os.O_RDONLY)
     try:
-        if not stat.S_ISDIR(os.lstat(entry).st_mode):
-            entry.unlink(missing_ok=True)
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+    for entry in list(stage.iterdir()):
+        try:
+            if not stat.S_ISDIR(os.lstat(entry).st_mode):
+                entry.unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        stage.rmdir()
     except OSError:
         pass
-try:
-    stage.rmdir()
-except OSError:
-    pass
 
-root = target
-archive = root / 'bundle.tar'
-bundle = root / 'bundle'
-bundle.mkdir(mode=0o700)
-with tarfile.open(archive, mode='r:') as tar:
-    members = []
-    seen = set()
-    total_bytes = 0
-    for m in tar:
-        if m.size < 0:
-            raise RuntimeError('invalid archive member size')
-        total_bytes += m.size
-        if len(members) + 1 > 10000 or total_bytes > 4 * 1024**3:
-            raise RuntimeError('archive too large')
-        if m.name in ('.', './') and m.isdir():
-            continue
-        p = pathlib.PurePosixPath(m.name[2:] if m.name.startswith('./') else m.name)
-        if p.is_absolute() or '..' in p.parts or not p.parts or p in seen:
-            raise RuntimeError('invalid archive path')
-        seen.add(p)
-        if not (m.isfile() or m.isdir()):
-            raise RuntimeError('invalid archive member')
-        members.append(m)
-    for m in members:
-        rel = pathlib.PurePosixPath(m.name[2:] if m.name.startswith('./') else m.name)
-        p = bundle / rel
-        if m.isdir():
-            p.mkdir(parents=True, exist_ok=True)
-        else:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            mode = 0o755 if m.mode & 0o111 else 0o600
-            fd = os.open(p, copy_flags_out, 0o600)
-            with tar.extractfile(m) as src, os.fdopen(fd, 'wb') as dst:
-                remaining = m.size
-                while remaining > 0:
-                    chunk = src.read(min(64 * 1024, remaining))
-                    if not chunk:
-                        raise RuntimeError('short read extracting archive member')
-                    dst.write(chunk)
-                    remaining -= len(chunk)
-                dst.flush()
-                if hasattr(os, 'fchmod'):
-                    os.fchmod(dst.fileno(), mode)
-            if not hasattr(os, 'fchmod'):
-                p.chmod(mode)
-subprocess.run(['sha256sum', '-c', 'SHA256SUMS'], cwd=bundle, check=True, stdout=subprocess.DEVNULL)
-print(json.dumps({'root': str(root)}))
+    root = target
+    archive = root / 'bundle.tar'
+    bundle = root / 'bundle'
+    bundle.mkdir(mode=0o700)
+
+    FORBIDDEN_TYPES = frozenset(
+        (
+            tarfile.XHDTYPE,
+            tarfile.XGLTYPE,
+            tarfile.GNUTYPE_LONGNAME,
+            tarfile.GNUTYPE_LONGLINK,
+            tarfile.GNUTYPE_SPARSE,
+        )
+    )
+    ALLOWED_TYPES = frozenset((b'0', b'\x00', b'5'))
+
+    class _StrictUstarTarInfo(tarfile.TarInfo):
+        @classmethod
+        def frombuf(cls, buf, encoding, errors):
+            obj = super().frombuf(buf, encoding, errors)
+            if obj.type in FORBIDDEN_TYPES:
+                raise RuntimeError('PAX/GNU extended tar headers are forbidden')
+            return obj
+
+    def _parse_oct(field):
+        if not field or (field[0] & 0x80):
+            raise RuntimeError('non-ustar numeric field')
+        trimmed = field.split(b'\x00', 1)[0].strip()
+        if not trimmed:
+            return 0
+        if any(b < 48 or b > 55 for b in trimmed):
+            raise RuntimeError('invalid octal tar header field')
+        return int(trimmed, 8)
+
+    afd = os.open(archive, copy_flags_in)
+    with os.fdopen(afd, 'rb') as raw_tar:
+        mc = 0
+        tb = 0
+        end_pos = raw_tar.seek(0, os.SEEK_END)
+        raw_tar.seek(0)
+        while True:
+            hdr = raw_tar.read(512)
+            if not hdr:
+                break
+            if len(hdr) != 512:
+                raise RuntimeError('truncated tar header')
+            if hdr == b'\x00' * 512:
+                break
+            if sum(hdr[:148]) + (8 * 32) + sum(hdr[156:]) != _parse_oct(hdr[148:156]):
+                raise RuntimeError('invalid tar header checksum')
+            tf = hdr[156:157]
+            if tf in FORBIDDEN_TYPES:
+                raise RuntimeError('PAX/GNU extended tar headers are forbidden')
+            if tf not in ALLOWED_TYPES:
+                raise RuntimeError('invalid archive member')
+            if hdr[257:263] != b'ustar\x00' and any(hdr[345:500]):
+                raise RuntimeError('non-ustar header prefix bytes forbidden')
+            msz = _parse_oct(hdr[124:136])
+            mc += 1
+            tb += msz
+            if mc > 10000 or msz < 0 or tb > 4 * 1024**3:
+                raise RuntimeError('archive too large')
+            pad = ((msz + 511) // 512) * 512
+            if raw_tar.tell() + pad > end_pos:
+                raise RuntimeError('truncated tar member payload')
+            raw_tar.seek(pad, os.SEEK_CUR)
+        raw_tar.seek(0)
+        with tarfile.open(fileobj=raw_tar, mode='r:', tarinfo=_StrictUstarTarInfo) as tar:
+            members = []
+            seen = set()
+            total_bytes = 0
+            for m in tar:
+                if m.size < 0:
+                    raise RuntimeError('invalid archive member size')
+                total_bytes += m.size
+                if len(members) + 1 > 10000 or total_bytes > 4 * 1024**3:
+                    raise RuntimeError('archive too large')
+                if m.name in ('.', './') and m.isdir():
+                    continue
+                p = pathlib.PurePosixPath(m.name[2:] if m.name.startswith('./') else m.name)
+                if p.is_absolute() or '..' in p.parts or not p.parts or p in seen:
+                    raise RuntimeError('invalid archive path')
+                seen.add(p)
+                if not (m.isfile() or m.isdir()):
+                    raise RuntimeError('invalid archive member')
+                members.append(m)
+            for m in members:
+                rel = pathlib.PurePosixPath(m.name[2:] if m.name.startswith('./') else m.name)
+                p = bundle / rel
+                if m.isdir():
+                    p.mkdir(parents=True, exist_ok=True)
+                else:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    mode = 0o755 if m.mode & 0o111 else 0o600
+                    fd = os.open(p, copy_flags_out, 0o600)
+                    with tar.extractfile(m) as src, os.fdopen(fd, 'wb') as dst:
+                        remaining = m.size
+                        while remaining > 0:
+                            chunk = src.read(min(64 * 1024, remaining))
+                            if not chunk:
+                                raise RuntimeError('short read extracting archive member')
+                            dst.write(chunk)
+                            remaining -= len(chunk)
+                        dst.flush()
+                        if hasattr(os, 'fchmod'):
+                            os.fchmod(dst.fileno(), mode)
+                    if not hasattr(os, 'fchmod'):
+                        p.chmod(mode)
+    subprocess.run(
+        ['sha256sum', '-c', 'SHA256SUMS'],
+        cwd=bundle,
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    print(json.dumps({'root': str(root)}))
+except BaseException:
+    shutil.rmtree(target, ignore_errors=True)
+    raise
 """
 
 ACTIVATE = r"""
@@ -585,6 +781,47 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def _wizard_bundle_args(*, announce_commit: bool = False) -> list[str]:
+    """Collect bundle path, SHA-256, and trusted Ed25519 public key for wizard flows."""
+    args: list[str] = []
+    pub_key: str | None = None
+    bundled = Path(__file__).with_name("firmware.json")
+    if bundled.is_file():
+        info = json.loads(bundled.read_bytes())
+        if announce_commit and "commit" in info:
+            print("Using bundled firmware:", info["commit"])
+        args += [
+            "--bundle",
+            str(bundled.parent / "bundle.tar"),
+            "--bundle-sha256",
+            info["sha256"],
+        ]
+        raw_pub = info.get("public_key_hex")
+        if isinstance(raw_pub, str) and raw_pub.strip():
+            pub_key = raw_pub.strip()
+    else:
+        args += [
+            "--bundle",
+            input("原生 Miro-Ego 离线软件 bundle.tar 路径: ").strip(),
+            "--bundle-sha256",
+            input("可信软件包 SHA-256: ").strip(),
+        ]
+    if not pub_key:
+        env_pub = os.environ.get("MIRO_EGO_RELEASE_PUBLIC_KEY_HEX", "").strip()
+        if env_pub:
+            pub_key = env_pub
+        else:
+            prompted_pub = input(
+                "可信发布 Ed25519 公钥（64 位十六进制，见 latest.json public_key_hex，"
+                "留空使用环境变量）: "
+            ).strip()
+            if prompted_pub:
+                pub_key = prompted_pub
+    if pub_key:
+        args += ["--trusted-public-key-hex", pub_key]
+    return args
+
+
 def wizard() -> list[str]:
     """Interactive menu when ``recover.py`` is launched without CLI arguments."""
     print("Miro-Ego 整卡恢复工具")
@@ -619,22 +856,7 @@ def wizard() -> list[str]:
                 "--sha256",
                 input("可信镜像 SHA-256（见 image.json）: ").strip(),
             ]
-        bundled = Path(__file__).with_name("firmware.json")
-        if bundled.is_file():
-            info = json.loads(bundled.read_bytes())
-            args += [
-                "--bundle",
-                str(bundled.parent / "bundle.tar"),
-                "--bundle-sha256",
-                info["sha256"],
-            ]
-        else:
-            args += [
-                "--bundle",
-                input("原生 Miro-Ego 离线软件 bundle.tar 路径: ").strip(),
-                "--bundle-sha256",
-                input("可信软件包 SHA-256: ").strip(),
-            ]
+        args += _wizard_bundle_args(announce_commit=False)
         return args
     if choice == "0":
         archive_sha = input("官方镜像 .img.xz SHA-256（必填，或留空以环境变量提供）: ").strip()
@@ -652,23 +874,7 @@ def wizard() -> list[str]:
             input("电脑上的加密配置备份 .mer 路径: ").strip(),
         ]
         if choice == "4":
-            bundled = Path(__file__).with_name("firmware.json")
-            if bundled.is_file():
-                info = json.loads(bundled.read_bytes())
-                print("Using bundled firmware:", info["commit"])
-                args += [
-                    "--bundle",
-                    str(bundled.parent / "bundle.tar"),
-                    "--bundle-sha256",
-                    info["sha256"],
-                ]
-            else:
-                args += [
-                    "--bundle",
-                    input("原生 Miro-Ego 离线软件 bundle.tar 路径: ").strip(),
-                    "--bundle-sha256",
-                    input("可信 bundle SHA-256: ").strip(),
-                ]
+            args += _wizard_bundle_args(announce_commit=True)
         return args
     if choice in {"2", "3"}:
         for d in disks.discover():

@@ -31,6 +31,7 @@ static mc_video_codec_enc_params_t g_last_enc_params[2];
 static int g_jpu_timeouts_left = 0;
 static int g_vpu_timeouts_left = 0;
 static int g_start_call_seq = 0;
+static int g_decoder_dequeue_input_seq = 0;
 static atomic_ullong g_jpu_timeouts_injected = 0;
 static atomic_ullong g_vpu_timeouts_injected = 0;
 static atomic_ullong g_codec_init_count = 0;
@@ -134,6 +135,7 @@ void mock_hobot_reset(const mock_hobot_config_t *cfg)
     g_jpu_timeouts_left = g_cfg.transient_jpu_input_timeouts;
     g_vpu_timeouts_left = g_cfg.transient_vpu_input_timeouts;
     g_start_call_seq = 0;
+    g_decoder_dequeue_input_seq = 0;
     atomic_store(&g_jpu_timeouts_injected, 0ULL);
     atomic_store(&g_vpu_timeouts_injected, 0ULL);
     atomic_store(&g_codec_init_count, 0ULL);
@@ -149,6 +151,13 @@ void mock_hobot_reset(const mock_hobot_config_t *cfg)
     atomic_store(&g_zero_frame_pause_count, 0ULL);
     atomic_store(&g_invalid_transition_count, 0ULL);
     atomic_store(&g_last_decoder_output_queue_timeout_ms, -1);
+    pthread_mutex_unlock(&g_mock_lock);
+}
+
+void mock_hobot_set_permanent_input_timeout(int enabled)
+{
+    pthread_mutex_lock(&g_mock_lock);
+    g_cfg.permanent_input_timeout = enabled;
     pthread_mutex_unlock(&g_mock_lock);
 }
 
@@ -570,6 +579,19 @@ hb_s32 hb_mm_mc_dequeue_input_buffer(media_codec_context_t *context,
         buffer->vstream_buf.size = g_cfg.force_decoder_capacity > 0
                                        ? (uint32_t)g_cfg.force_decoder_capacity
                                        : (uint32_t)mc->in_buf_size;
+        void (*hook)(void *) = NULL;
+        void *hook_user = NULL;
+        pthread_mutex_lock(&g_mock_lock);
+        g_decoder_dequeue_input_seq += 1;
+        if (g_cfg.on_decoder_dequeue_input != NULL &&
+            g_decoder_dequeue_input_seq == g_cfg.on_decoder_dequeue_input_call) {
+            hook = g_cfg.on_decoder_dequeue_input;
+            hook_user = g_cfg.on_decoder_dequeue_input_user;
+        }
+        pthread_mutex_unlock(&g_mock_lock);
+        if (hook != NULL) {
+            hook(hook_user);
+        }
     } else {
         const size_t y_size = (size_t)mc->width * (size_t)mc->height;
         buffer->type = MC_VIDEO_FRAME_BUFFER;

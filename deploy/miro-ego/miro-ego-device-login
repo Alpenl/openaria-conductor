@@ -21,18 +21,20 @@ if [ ! -L "$DEVICE_CONFIG" ] && [ -f "$DEVICE_CONFIG" ] && [ -r "$DEVICE_CONFIG"
     fi
 fi
 
-# Refuse config files that are group/world-writable or world-readable when stat is available.
-if command -v stat >/dev/null 2>&1; then
-    cfg_mode=$(stat -c '%a' "$CONFIG_FILE" 2>/dev/null || printf '')
-    case "$cfg_mode" in
-        600|400) ;;
-        *)
-            printf 'miro-ego-device-login: refusing %s with unsafe mode %s (require 0600 or 0400)\n' \
-                "$CONFIG_FILE" "${cfg_mode:-unknown}" >&2
-            exit 1
-            ;;
-    esac
+# Refuse config files that are not owned by root:root or have unsafe mode.
+if ! command -v stat >/dev/null 2>&1; then
+    printf 'miro-ego-device-login: stat command is required to verify %s\n' "$CONFIG_FILE" >&2
+    exit 1
 fi
+cfg_meta=$(stat -c '%u:%g:%a' "$CONFIG_FILE" 2>/dev/null || printf '')
+case "$cfg_meta" in
+    0:0:600|0:0:400) ;;
+    *)
+        printf 'miro-ego-device-login: refusing %s with unsafe ownership/mode %s (require 0:0 0600 or 0400)\n' \
+            "$CONFIG_FILE" "${cfg_meta:-unknown}" >&2
+        exit 1
+        ;;
+esac
 
 LOGIN_ENABLED=0
 LOGIN_USER=MiroEgo
@@ -79,11 +81,27 @@ if [ "${#LOGIN_USER}" -gt 32 ]; then
     exit 1
 fi
 
-# Require explicit non-symlink SSH authorized_keys file (no password backdoors).
-if [ -z "$AUTHORIZED_KEYS_FILE" ] || [ -L "$AUTHORIZED_KEYS_FILE" ] || [ ! -f "$AUTHORIZED_KEYS_FILE" ] || [ ! -s "$AUTHORIZED_KEYS_FILE" ]; then
+# Require explicit absolute, non-symlink, root-owned, non-group/world-writable SSH authorized_keys file (no password backdoors).
+case "$AUTHORIZED_KEYS_FILE" in
+    /*) ;;
+    *)
+        printf 'miro-ego-device-login: MIRO_EGO_DEVICE_LOGIN_AUTHORIZED_KEYS_FILE must be an absolute path\n' >&2
+        exit 1
+        ;;
+esac
+if [ -L "$AUTHORIZED_KEYS_FILE" ] || [ ! -f "$AUTHORIZED_KEYS_FILE" ] || [ ! -s "$AUTHORIZED_KEYS_FILE" ]; then
     printf 'miro-ego-device-login: missing or invalid MIRO_EGO_DEVICE_LOGIN_AUTHORIZED_KEYS_FILE\n' >&2
     exit 1
 fi
+keys_meta=$(stat -c '%u:%a' "$AUTHORIZED_KEYS_FILE" 2>/dev/null || printf '')
+case "$keys_meta" in
+    0:[4567][0145][0145]) ;;
+    *)
+        printf 'miro-ego-device-login: refusing %s with unsafe ownership/mode %s (require uid 0 and non-group/world-writable mode)\n' \
+            "$AUTHORIZED_KEYS_FILE" "${keys_meta:-unknown}" >&2
+        exit 1
+        ;;
+esac
 
 if ! passwd_entry=$(getent passwd "$LOGIN_USER"); then
     if [ "$GRANT_SUDO" = "1" ]; then
@@ -98,18 +116,150 @@ fi
 # Existing account shell is intentionally never modified so operator lockouts
 # (e.g. /usr/sbin/nologin or /bin/false) persist across upgrades.
 
+login_uid=$(printf '%s\n' "$passwd_entry" | awk -F: '{print $3}')
+login_gid=$(printf '%s\n' "$passwd_entry" | awk -F: '{print $4}')
 home_dir=$(printf '%s\n' "$passwd_entry" | awk -F: '{print $6}')
-if [ -z "$home_dir" ] || [ -L "$home_dir" ] || [ ! -d "$home_dir" ]; then
+case "$login_uid" in
+    ''|*[!0-9]*|0)
+        printf 'miro-ego-device-login: invalid uid for %s: %s\n' "$LOGIN_USER" "${login_uid:-empty}" >&2
+        exit 1
+        ;;
+esac
+case "$login_gid" in
+    ''|*[!0-9]*|0)
+        printf 'miro-ego-device-login: invalid primary gid for %s: %s\n' "$LOGIN_USER" "${login_gid:-empty}" >&2
+        exit 1
+        ;;
+esac
+if [ -z "$home_dir" ] || [ "$home_dir" = "/" ] || [ -L "$home_dir" ] || [ ! -d "$home_dir" ]; then
     printf 'miro-ego-device-login: invalid home directory for %s\n' "$LOGIN_USER" >&2
     exit 1
 fi
 
-ssh_dir="$home_dir/.ssh"
-auth_keys="$ssh_dir/authorized_keys"
-if [ -L "$ssh_dir" ] || [ -L "$auth_keys" ]; then
-    printf 'miro-ego-device-login: refusing symlink under %s\n' "$ssh_dir" >&2
+if ! command -v python3 >/dev/null 2>&1; then
+    printf 'miro-ego-device-login: python3 is required for O_NOFOLLOW SSH key installation\n' >&2
     exit 1
 fi
 
-install -d -o "$LOGIN_USER" -g "$LOGIN_USER" -m 0700 "$ssh_dir"
-install -o "$LOGIN_USER" -g "$LOGIN_USER" -m 0600 "$AUTHORIZED_KEYS_FILE" "$auth_keys"
+# Install $home_dir/.ssh/authorized_keys using O_DIRECTORY|O_NOFOLLOW pinned dirfds
+# (works under CAP_CHOWN/CAP_FOWNER without CAP_SETUID and eliminates .ssh symlink TOCTOU).
+python3 - "$home_dir" "$AUTHORIZED_KEYS_FILE" "$login_uid" "$login_gid" <<'PY'
+import errno
+import os
+import secrets
+import stat
+import sys
+
+home_dir, src_path, uid_str, gid_str = sys.argv[1:5]
+uid = int(uid_str)
+gid = int(gid_str)
+if uid <= 0 or gid <= 0:
+    sys.exit("miro-ego-device-login: refusing invalid uid/gid")
+if not home_dir.startswith("/") or home_dir == "/":
+    sys.exit(f"miro-ego-device-login: invalid home directory: {home_dir}")
+parts = [p for p in home_dir.split("/") if p]
+if not parts or any(p in (".", "..") for p in parts):
+    sys.exit(f"miro-ego-device-login: invalid home directory: {home_dir}")
+
+src_fd = os.open(src_path, os.O_RDONLY | os.O_NOFOLLOW)
+try:
+    src_st = os.fstat(src_fd)
+    if not stat.S_ISREG(src_st.st_mode) or src_st.st_size <= 0:
+        sys.exit("miro-ego-device-login: authorized_keys source must be a non-empty regular file")
+    if src_st.st_uid != 0 or (src_st.st_mode & 0o7022) != 0:
+        sys.exit("miro-ego-device-login: refusing unsafe authorized_keys source ownership/mode")
+    if src_st.st_size > 1024 * 1024:
+        sys.exit("miro-ego-device-login: authorized_keys source exceeds 1 MiB limit")
+    chunks = []
+    while True:
+        buf = os.read(src_fd, 65536)
+        if not buf:
+            break
+        chunks.append(buf)
+    key_bytes = b"".join(chunks)
+finally:
+    os.close(src_fd)
+
+dir_fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+try:
+    for part in parts:
+        try:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                sys.exit(f"miro-ego-device-login: refusing symlink or non-directory in {home_dir}")
+            raise
+        os.close(dir_fd)
+        dir_fd = next_fd
+
+    home_st = os.fstat(dir_fd)
+    if home_st.st_uid not in (0, uid):
+        sys.exit(f"miro-ego-device-login: unexpected owner uid {home_st.st_uid} on {home_dir}")
+
+    try:
+        os.mkdir(".ssh", 0o700, dir_fd=dir_fd)
+    except FileExistsError:
+        pass
+    try:
+        ssh_fd = os.open(".ssh", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            sys.exit(f"miro-ego-device-login: refusing symlink or non-directory at {home_dir}/.ssh")
+        raise
+
+    try:
+        ssh_st = os.fstat(ssh_fd)
+        if ssh_st.st_uid not in (0, uid):
+            sys.exit(
+                f"miro-ego-device-login: refusing {home_dir}/.ssh owned by unexpected uid {ssh_st.st_uid}"
+            )
+        os.fchown(ssh_fd, uid, gid)
+        os.fchmod(ssh_fd, 0o700)
+
+        try:
+            ak_st = os.lstat("authorized_keys", dir_fd=ssh_fd)
+        except FileNotFoundError:
+            ak_st = None
+        if ak_st is not None and not stat.S_ISREG(ak_st.st_mode):
+            sys.exit(
+                f"miro-ego-device-login: refusing symlink or non-regular file at {home_dir}/.ssh/authorized_keys"
+            )
+
+        tmp_name = f".authorized_keys.tmp.{secrets.token_hex(8)}"
+        tmp_fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=ssh_fd,
+        )
+        try:
+            view = memoryview(key_bytes)
+            written = 0
+            while written < len(view):
+                written += os.write(tmp_fd, view[written:])
+            os.fchown(tmp_fd, uid, gid)
+            os.fchmod(tmp_fd, 0o600)
+            os.fsync(tmp_fd)
+        except BaseException:
+            os.close(tmp_fd)
+            try:
+                os.unlink(tmp_name, dir_fd=ssh_fd)
+            except OSError:
+                pass
+            raise
+        os.close(tmp_fd)
+
+        try:
+            os.replace(tmp_name, "authorized_keys", src_dir_fd=ssh_fd, dst_dir_fd=ssh_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=ssh_fd)
+            except OSError:
+                pass
+            raise
+        os.fsync(ssh_fd)
+    finally:
+        os.close(ssh_fd)
+finally:
+    os.close(dir_fd)
+PY

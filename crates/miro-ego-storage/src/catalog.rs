@@ -13,7 +13,7 @@
 //! `/data/recordings/YYYY-MM-DD/HH-MM-SS/manifest.json` and writes a clean atomic snapshot.
 
 use crate::artifact_io::{
-    extract_all_manifest_artifacts, open_manifest_in_dir, open_pinned_directory,
+    extract_all_manifest_artifacts, open_manifest_in_dir_with_stat, open_pinned_directory,
     open_relative_regular_in_dir, unique_downloadable_artifact_bytes,
 };
 use crate::recovery::sweep_control_markers_best_effort_pinned;
@@ -46,9 +46,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SESSION_LIST_SCHEMA: &str = "miro-ego.session-list.v1";
 pub const DEVICE_SESSION_SCHEMA: &str = "miro-ego.device-session.v1";
@@ -252,6 +252,11 @@ struct CatalogSnapshotPayload {
     diagnostics: Vec<DiagnosticRecord>,
 }
 
+/// Racy-clean window (2 seconds) enforced on exFAT/vfat/FUSE where `st_ino` is volatile
+/// (`ino = 0`) and `st_mtime` granularity can be as coarse as 2 s (`R2-STO-06`).
+const EXFAT_RACY_CLEAN_WINDOW_NS: i128 = 2_000_000_000;
+const MAX_LOCKFREE_RECONCILE_RETRIES: usize = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ManifestStatSig {
     dev: u64,
@@ -276,6 +281,43 @@ impl ManifestStatSig {
             exfat,
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ManifestStatCacheEntry {
+    sig: ManifestStatSig,
+    /// Wall-clock Unix timestamp (ns) when this signature was cached from a post-open `fstat`.
+    cached_at_unix_ns: i128,
+}
+
+impl ManifestStatCacheEntry {
+    fn new(sig: ManifestStatSig, cached_at_unix_ns: i128) -> Self {
+        Self {
+            sig,
+            cached_at_unix_ns,
+        }
+    }
+
+    /// Return `true` only when `observed` matches `self.sig` AND (on exFAT/FAT/FUSE) the file
+    /// timestamp is safely outside the 2-second racy-clean window relative to both the cache
+    /// insertion time and `now_unix_ns` (`R2-STO-06`).
+    fn matches_trustworthy(&self, observed: &ManifestStatSig, now_unix_ns: i128) -> bool {
+        if self.sig != *observed {
+            return false;
+        }
+        if !observed.exfat {
+            return true;
+        }
+        let file_ts = observed.mtime_ns.max(observed.ctime_ns);
+        self.cached_at_unix_ns >= file_ts.saturating_add(EXFAT_RACY_CLEAN_WINDOW_NS)
+            && now_unix_ns >= file_ts.saturating_add(EXFAT_RACY_CLEAN_WINDOW_NS)
+    }
+}
+
+fn current_unix_ns() -> i128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |dur| i128::try_from(dur.as_nanos()).unwrap_or(i128::MAX))
 }
 
 fn xor_digest(acc: &mut [u8; 32], val: &[u8; 32]) {
@@ -383,7 +425,7 @@ pub struct CatalogIndex {
     diagnostics_by_path: BTreeMap<String, SessionDiscoveryDiagnostic>,
     diagnostic_hashes: HashMap<String, [u8; 32]>,
     diagnostics_xor_digest: [u8; 32],
-    manifest_stat_cache: HashMap<String, ManifestStatSig>,
+    manifest_stat_cache: HashMap<String, ManifestStatCacheEntry>,
 }
 
 impl CatalogIndex {
@@ -541,7 +583,19 @@ impl CatalogIndex {
         removed
     }
 
+    fn upsert_diagnostic_incremental(&mut self, rel: String, diag: SessionDiscoveryDiagnostic) {
+        let new_h = hash_diagnostic(&rel, &diag);
+        if let Some(old_h) = self.diagnostic_hashes.insert(rel.clone(), new_h) {
+            xor_digest(&mut self.diagnostics_xor_digest, &old_h);
+        }
+        xor_digest(&mut self.diagnostics_xor_digest, &new_h);
+        self.diagnostics_by_path.insert(rel, diag);
+    }
+
     fn upsert_entry_incremental(&mut self, entry: IndexedSession) {
+        // R2-STO-06: Always evict any cached stat signature for `entry.relative_dir` on upsert
+        // (including same-path re-admits) so stale pre-mutation signatures cannot linger.
+        self.manifest_stat_cache.remove(&entry.relative_dir);
         self.remove_diagnostic_incremental(&entry.relative_dir);
         let sid = entry.session_id.clone();
         if let Some(prev_sid) = self.by_path.get(&entry.relative_dir).cloned()
@@ -660,21 +714,6 @@ impl CatalogIndex {
         items
     }
 
-    fn to_payload(&self) -> CatalogSnapshotPayload {
-        CatalogSnapshotPayload {
-            revision_seq: self.revision_seq,
-            entries: self.sorted_sessions().into_iter().cloned().collect(),
-            diagnostics: self
-                .diagnostics_by_path
-                .iter()
-                .map(|(rel, diag)| DiagnosticRecord {
-                    relative_dir: rel.clone(),
-                    diagnostic: diag.clone(),
-                })
-                .collect(),
-        }
-    }
-
     fn apply_wal_mutation_in_place(&mut self, op: WalMutation) {
         match op {
             WalMutation::Admit(entry) => {
@@ -693,92 +732,6 @@ impl CatalogIndex {
             }
         }
         self.bump_revision();
-    }
-
-    fn to_payload_with_wal_mutation(&self, op: &WalMutation) -> CatalogSnapshotPayload {
-        let entries: Vec<IndexedSession> = match op {
-            WalMutation::Admit(incoming) => {
-                let mut out: Vec<IndexedSession> = self
-                    .sorted_sessions()
-                    .into_iter()
-                    .filter(|e| {
-                        e.session_id != incoming.session_id
-                            && e.relative_dir != incoming.relative_dir
-                    })
-                    .cloned()
-                    .collect();
-                out.push(incoming.clone());
-                out.sort_by(|a, b| {
-                    let a_utc = parse_rfc3339_utc_nanos(&a.started_at);
-                    let b_utc = parse_rfc3339_utc_nanos(&b.started_at);
-                    match (b_utc, a_utc) {
-                        (Some(bn), Some(an)) => bn.cmp(&an),
-                        (Some(_), None) => std::cmp::Ordering::Less,
-                        (None, Some(_)) => std::cmp::Ordering::Greater,
-                        (None, None) => b.started_at.cmp(&a.started_at),
-                    }
-                    .then_with(|| b.session_id.cmp(&a.session_id))
-                });
-                out
-            }
-            WalMutation::SetVerification {
-                session_id,
-                verification,
-            } => self
-                .sorted_sessions()
-                .into_iter()
-                .map(|e| {
-                    let mut cloned = e.clone();
-                    if cloned.session_id == *session_id {
-                        cloned.verification = verification.clone();
-                    }
-                    cloned
-                })
-                .collect(),
-            WalMutation::ForgetPaths(paths) => {
-                let removed: HashSet<&str> = paths.iter().map(String::as_str).collect();
-                self.sorted_sessions()
-                    .into_iter()
-                    .filter(|e| !removed.contains(e.relative_dir.as_str()))
-                    .cloned()
-                    .collect()
-            }
-        };
-        let diagnostics: Vec<DiagnosticRecord> = match op {
-            WalMutation::Admit(incoming) => self
-                .diagnostics_by_path
-                .iter()
-                .filter(|(rel, _)| rel.as_str() != incoming.relative_dir.as_str())
-                .map(|(rel, diag)| DiagnosticRecord {
-                    relative_dir: rel.clone(),
-                    diagnostic: diag.clone(),
-                })
-                .collect(),
-            WalMutation::SetVerification { .. } => self
-                .diagnostics_by_path
-                .iter()
-                .map(|(rel, diag)| DiagnosticRecord {
-                    relative_dir: rel.clone(),
-                    diagnostic: diag.clone(),
-                })
-                .collect(),
-            WalMutation::ForgetPaths(paths) => {
-                let removed: HashSet<&str> = paths.iter().map(String::as_str).collect();
-                self.diagnostics_by_path
-                    .iter()
-                    .filter(|(rel, _)| !removed.contains(rel.as_str()))
-                    .map(|(rel, diag)| DiagnosticRecord {
-                        relative_dir: rel.clone(),
-                        diagnostic: diag.clone(),
-                    })
-                    .collect()
-            }
-        };
-        CatalogSnapshotPayload {
-            revision_seq: self.revision_seq.saturating_add(1),
-            entries,
-            diagnostics,
-        }
     }
 
     fn from_payload(payload: CatalogSnapshotPayload) -> StorageResult<Self> {
@@ -921,6 +874,8 @@ impl Drop for ReadOnlyFlockGuard {
     }
 }
 
+type CatalogDiskErrorHookFn = Arc<dyn Fn() + Send + Sync>;
+
 /// High-speed in-memory session catalog backed by `/data/.miro-ego/index/catalog.bin`
 /// (`MEGOCAT1` compact binary v2) and append-only `/data/.miro-ego/index/catalog.wal`.
 pub struct BinarySessionCatalog {
@@ -928,6 +883,7 @@ pub struct BinarySessionCatalog {
     write_lock: Mutex<()>,
     wal_ops: AtomicUsize,
     index: RwLock<CatalogIndex>,
+    on_disk_error: Mutex<Option<CatalogDiskErrorHookFn>>,
 }
 
 impl BinarySessionCatalog {
@@ -939,6 +895,7 @@ impl BinarySessionCatalog {
             write_lock: Mutex::new(()),
             wal_ops: AtomicUsize::new(0),
             index: RwLock::new(CatalogIndex::new_empty()),
+            on_disk_error: Mutex::new(None),
         };
         let _flock = catalog.acquire_index_flock(LockMode::Exclusive)?;
         let _ = sweep_stale_atomic_temps(&catalog.paths.index_dir());
@@ -983,6 +940,7 @@ impl BinarySessionCatalog {
                 write_lock: Mutex::new(()),
                 wal_ops: AtomicUsize::new(0),
                 index: RwLock::new(CatalogIndex::new_empty()),
+                on_disk_error: Mutex::new(None),
             };
             match catalog.acquire_index_flock(LockMode::Shared) {
                 Ok(_flock) => {
@@ -1025,6 +983,7 @@ impl BinarySessionCatalog {
             write_lock: Mutex::new(()),
             wal_ops: AtomicUsize::new(0),
             index: RwLock::new(CatalogIndex::new_empty()),
+            on_disk_error: Mutex::new(None),
         };
         let _flock = catalog.acquire_readonly_shared_index_flock()?;
         match catalog.load_snapshot_and_wal_from_disk(false) {
@@ -1042,18 +1001,26 @@ impl BinarySessionCatalog {
             Err(_) => {
                 let recordings_root = catalog.paths.recordings_dir();
                 if recordings_root.is_dir() {
-                    let (sessions, diags, _) =
-                        scan_recordings_tree(&recordings_root, None, true, false)?;
+                    let outcomes = scan_recordings_tree_delta(&recordings_root, None, true, false)?;
                     let mut staged = CatalogIndex::new_empty();
-                    for (rel, diag) in diags {
-                        staged.diagnostics_by_path.insert(rel, diag);
-                    }
-                    for session in sessions {
-                        if !staged.by_id.contains_key(&session.session_id) {
-                            staged
-                                .by_path
-                                .insert(session.relative_dir.clone(), session.session_id.clone());
-                            staged.by_id.insert(session.session_id.clone(), session);
+                    for outcome in outcomes {
+                        match outcome {
+                            ScannedPathOutcome::Diagnostic {
+                                relative_dir,
+                                diagnostic,
+                            } => {
+                                staged.diagnostics_by_path.insert(relative_dir, diagnostic);
+                            }
+                            ScannedPathOutcome::Parsed { entry, .. } => {
+                                if !staged.by_id.contains_key(&entry.session_id) {
+                                    staged.by_path.insert(
+                                        entry.relative_dir.clone(),
+                                        entry.session_id.clone(),
+                                    );
+                                    staged.by_id.insert(entry.session_id.clone(), *entry);
+                                }
+                            }
+                            ScannedPathOutcome::UnchangedCached { .. } => {}
                         }
                     }
                     staged.recompute_revision();
@@ -1076,6 +1043,26 @@ impl BinarySessionCatalog {
             write_lock: Mutex::new(()),
             wal_ops: AtomicUsize::new(0),
             index: RwLock::new(CatalogIndex::new_empty()),
+            on_disk_error: Mutex::new(None),
+        }
+    }
+
+    /// Register a callback invoked whenever catalog persistence encounters a storage I/O or
+    /// unavailability error (used by `CaptureCoordinator` to invalidate the volume writable cache).
+    pub fn set_on_disk_error(&self, hook: CatalogDiskErrorHookFn) {
+        match self.on_disk_error.lock() {
+            Ok(mut guard) => *guard = Some(hook),
+            Err(poisoned) => *poisoned.into_inner() = Some(hook),
+        }
+    }
+
+    fn notify_disk_error(&self) {
+        let hook = match self.on_disk_error.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        if let Some(cb) = hook {
+            cb();
         }
     }
 
@@ -1095,8 +1082,13 @@ impl BinarySessionCatalog {
 
     /// Compact any pending `catalog.wal` operations into `catalog.bin` and record `mount-clean.marker`
     /// on graceful daemon shutdown when no staging/deleting work remains.
+    ///
+    /// R2-STO-04: Never writes `mount-clean.marker` if `compact()` fails, ensuring next boot
+    /// runs full `reconcile()` instead of trusting a stale snapshot.
     pub fn mark_mount_clean(&self) {
-        let _ = self.compact();
+        if self.compact().is_err() {
+            return;
+        }
         if self.paths.index_dir().is_dir()
             && !dir_has_entries(&self.paths.staging_dir(), Some(".partial"))
             && !dir_has_entries(&self.paths.deleting_dir(), None)
@@ -1110,22 +1102,22 @@ impl BinarySessionCatalog {
         }
     }
 
-    /// Compact `catalog.bin` + `catalog.wal` into a single fresh `MEGOCAT1` v2 snapshot.
+    /// Compact `catalog.bin` + `catalog.wal` into a single fresh `MEGOCAT1` v2 snapshot
+    /// without cloning `IndexedSession` or `DiagnosticRecord` values (`R2-STO-10`).
     pub fn compact(&self) -> StorageResult<()> {
         let _persist_guard = self
             .write_lock
             .lock()
             .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_write")))?;
-        let _flock = self.acquire_index_flock(LockMode::Exclusive)?;
-        let payload = {
+        let flock = self.acquire_index_flock(LockMode::Exclusive)?;
+        let bytes = {
             let guard = self
                 .index
                 .read()
                 .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
-            guard.to_payload()
+            encode_catalog_index_binary_v2(&guard)?
         };
-        let bytes = encode_catalog_binary(&payload)?;
-        self.write_snapshot_and_clear_wal(&bytes)?;
+        self.write_snapshot_and_clear_wal(&bytes, flock.is_some())?;
         Ok(())
     }
 
@@ -1140,8 +1132,67 @@ impl BinarySessionCatalog {
                     });
                 }
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // R2-STO-07: For exclusive writers, create `index_dir` when `hidden_meta_dir` is
+                // a valid non-symlink directory and acquire `catalog.lock` rather than returning
+                // `Ok(None)` and letting concurrent writers race on initial catalog creation.
+                if mode != LockMode::Exclusive {
+                    return Ok(None);
+                }
+                let hidden_meta_dir = self.paths.hidden_meta_dir();
+                match fs::symlink_metadata(&hidden_meta_dir) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(StorageError::Catalog {
+                                message:
+                                    "hidden metadata directory must not be a symlink or non-directory"
+                                        .to_owned(),
+                            });
+                        }
+                    }
+                    Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => {
+                        // Volume metadata tree does not exist at all (e.g. uninitialized or EROFS
+                        // fallback); `write_snapshot_and_clear_wal` refuses unlocked writes.
+                        return Ok(None);
+                    }
+                    Err(meta_err) => {
+                        self.notify_disk_error();
+                        return Err(StorageError::io(
+                            "catalog_lock_dir_stat",
+                            "stat hidden metadata directory",
+                            meta_err,
+                        ));
+                    }
+                }
+                match fs::create_dir(&index_dir) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(create_err) => {
+                        self.notify_disk_error();
+                        return Err(StorageError::io(
+                            "catalog_dir_create_failed",
+                            "create catalog index directory for flock",
+                            create_err,
+                        ));
+                    }
+                }
+                let created_meta = fs::symlink_metadata(&index_dir).map_err(|stat_err| {
+                    self.notify_disk_error();
+                    StorageError::io(
+                        "catalog_lock_dir_stat",
+                        "stat created catalog index directory",
+                        stat_err,
+                    )
+                })?;
+                if created_meta.file_type().is_symlink() || !created_meta.is_dir() {
+                    return Err(StorageError::Catalog {
+                        message: "catalog index directory must not be a symlink or non-directory"
+                            .to_owned(),
+                    });
+                }
+            }
             Err(err) => {
+                self.notify_disk_error();
                 return Err(StorageError::io(
                     "catalog_lock_dir_stat",
                     "stat catalog index directory",
@@ -1153,7 +1204,13 @@ impl BinarySessionCatalog {
         match mode {
             LockMode::Exclusive => acquire_flock(&lock_path, LockMode::Exclusive, false)
                 .map(Some)
-                .map_err(map_catalog_lock_err),
+                .map_err(|err| {
+                    let mapped = map_catalog_lock_err(err);
+                    if matches!(mapped, StorageError::Io { .. }) {
+                        self.notify_disk_error();
+                    }
+                    mapped
+                }),
             LockMode::Shared => {
                 let deadline = Instant::now() + READONLY_FLOCK_RETRY_TIMEOUT;
                 loop {
@@ -1294,29 +1351,41 @@ impl BinarySessionCatalog {
     /// catalog integrity, and persists `catalog.bin` / `catalog.wal` on disk before
     /// mutating the in-memory index in place without cloning the full catalog HashMap.
     pub fn admit_indexed_session(&self, entry: IndexedSession) -> StorageResult<()> {
+        self.admit_indexed_session_with_stat(entry, None)
+    }
+
+    fn admit_indexed_session_with_stat(
+        &self,
+        entry: IndexedSession,
+        stat_entry: Option<ManifestStatCacheEntry>,
+    ) -> StorageResult<()> {
         validate_indexed_session_record(&entry)?;
-        self.mutate_and_persist(|index| {
-            if let Some(existing) = index.by_id.get(&entry.session_id)
-                && existing.relative_dir != entry.relative_dir
-            {
-                return Err(StorageError::conflict(
-                    "duplicate_session_id",
-                    format!(
-                        "session_id {} already indexed at another path",
-                        entry.session_id
-                    ),
-                ));
-            }
-            if let Some(existing_id) = index.by_path.get(&entry.relative_dir)
-                && existing_id != &entry.session_id
-            {
-                return Err(StorageError::conflict(
-                    "duplicate_session_path",
-                    "directory path already belongs to another session_id",
-                ));
-            }
-            Ok(((), Some(WalMutation::Admit(entry))))
-        })
+        let stat_update = stat_entry.map(|se| (entry.relative_dir.clone(), se));
+        self.mutate_and_persist_with_stat(
+            |index| {
+                if let Some(existing) = index.by_id.get(&entry.session_id)
+                    && existing.relative_dir != entry.relative_dir
+                {
+                    return Err(StorageError::conflict(
+                        "duplicate_session_id",
+                        format!(
+                            "session_id {} already indexed at another path",
+                            entry.session_id
+                        ),
+                    ));
+                }
+                if let Some(existing_id) = index.by_path.get(&entry.relative_dir)
+                    && existing_id != &entry.session_id
+                {
+                    return Err(StorageError::conflict(
+                        "duplicate_session_path",
+                        "directory path already belongs to another session_id",
+                    ));
+                }
+                Ok(((), Some(WalMutation::Admit(entry))))
+            },
+            stat_update,
+        )
     }
 
     /// Admit a rich [`IndexedSession`] into RAM without writing `catalog.bin`, used as a
@@ -1373,16 +1442,13 @@ impl BinarySessionCatalog {
     pub fn admit_from_session_dir(&self, relative_dir: &str) -> StorageResult<IndexedSession> {
         let (dir_file, root_dev, exfat) =
             open_pinned_directory(&self.paths.recordings_dir(), relative_dir)?;
-        let manifest_sig = CString::new("manifest.json")
-            .ok()
-            .and_then(|c_name| fstatat_nofollow(dir_file.as_raw_fd(), &c_name).ok())
-            .filter(|st| {
-                (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-                    && st.st_dev == root_dev
-                    && st.st_nlink == 1
-            })
-            .and_then(|st| ManifestStatSig::from_stat(&st, exfat));
-        let opened = open_manifest_in_dir(&dir_file, root_dev, exfat, None)?;
+        // R2-STO-06: Derive `ManifestStatSig` strictly from the post-open `fstat` inside
+        // `open_manifest_in_dir_with_stat` (eliminating pre-open `fstatat` TOCTOU) and commit
+        // the stat cache entry inside the SAME `index.write()` lock as admission.
+        let (opened, manifest_st) =
+            open_manifest_in_dir_with_stat(&dir_file, root_dev, exfat, None)?;
+        let stat_entry = ManifestStatSig::from_stat(&manifest_st, exfat)
+            .map(|sig| ManifestStatCacheEntry::new(sig, current_unix_ns()));
         sweep_leftover_control_markers_best_effort(
             &self.paths.recordings_dir().join(relative_dir),
             &opened.parsed,
@@ -1395,14 +1461,7 @@ impl BinarySessionCatalog {
             &opened.parsed,
             &opened.sha256,
         ));
-        self.admit_indexed_session(indexed.clone())?;
-        if let Some(sig) = manifest_sig
-            && let Ok(mut guard) = self.index.write()
-        {
-            guard
-                .manifest_stat_cache
-                .insert(relative_dir.to_owned(), sig);
-        }
+        self.admit_indexed_session_with_stat(indexed.clone(), stat_entry)?;
         Ok(indexed)
     }
 
@@ -1630,11 +1689,22 @@ impl BinarySessionCatalog {
     where
         F: FnOnce(&CatalogIndex) -> StorageResult<(T, Option<WalMutation>)>,
     {
+        self.mutate_and_persist_with_stat(planner, None)
+    }
+
+    fn mutate_and_persist_with_stat<T, F>(
+        &self,
+        planner: F,
+        stat_update: Option<(String, ManifestStatCacheEntry)>,
+    ) -> StorageResult<T>
+    where
+        F: FnOnce(&CatalogIndex) -> StorageResult<(T, Option<WalMutation>)>,
+    {
         let _persist_guard = self
             .write_lock
             .lock()
             .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_write")))?;
-        let _flock = self.acquire_index_flock(LockMode::Exclusive)?;
+        let flock = self.acquire_index_flock(LockMode::Exclusive)?;
 
         let (base_revision_seq, out, wal_op_opt) = {
             let guard = self
@@ -1650,8 +1720,9 @@ impl BinarySessionCatalog {
         };
 
         let cur_wal_ops = self.wal_ops.load(Ordering::Acquire);
-        let can_append_wal =
-            cur_wal_ops < WAL_COMPACT_THRESHOLD && self.paths.catalog_file().is_file();
+        let can_append_wal = flock.is_some()
+            && cur_wal_ops < WAL_COMPACT_THRESHOLD
+            && self.paths.catalog_file().is_file();
         if can_append_wal && self.append_wal_mutation(&wal_op, base_revision_seq).is_ok() {
             self.wal_ops.fetch_add(1, Ordering::AcqRel);
         } else {
@@ -1660,9 +1731,9 @@ impl BinarySessionCatalog {
                     .index
                     .read()
                     .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
-                encode_catalog_binary(&guard.to_payload_with_wal_mutation(&wal_op))?
+                encode_catalog_index_with_wal_mutation_v2(&guard, &wal_op)?
             };
-            self.write_snapshot_and_clear_wal(&snapshot_bytes)?;
+            self.write_snapshot_and_clear_wal(&snapshot_bytes, flock.is_some())?;
         }
 
         let mut guard = self
@@ -1670,6 +1741,9 @@ impl BinarySessionCatalog {
             .write()
             .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
         guard.apply_wal_mutation_in_place(wal_op);
+        if let Some((rel, sig_entry)) = stat_update {
+            guard.manifest_stat_cache.insert(rel, sig_entry);
+        }
         Ok(out)
     }
 
@@ -1768,32 +1842,42 @@ impl BinarySessionCatalog {
                 let _ = file.sync_data();
             }
             self.wal_ops.store(WAL_COMPACT_THRESHOLD, Ordering::Release);
+            if matches!(
+                err,
+                StorageError::Io { .. } | StorageError::Unavailable { .. }
+            ) {
+                self.notify_disk_error();
+            }
             return Err(err);
         }
         Ok(())
     }
 
-    fn write_snapshot_and_clear_wal(&self, bytes: &[u8]) -> StorageResult<()> {
+    fn write_snapshot_and_clear_wal(&self, bytes: &[u8], has_flock: bool) -> StorageResult<()> {
+        if !has_flock {
+            self.notify_disk_error();
+            return Err(StorageError::Unavailable {
+                message: "catalog index directory unavailable for locked persistence".to_owned(),
+            });
+        }
         let index_dir = self.paths.index_dir();
         if !index_dir.is_dir() {
-            if !self.paths.hidden_meta_dir().is_dir() {
-                return Err(StorageError::Unavailable {
-                    message: "volume hidden metadata directory does not exist".to_owned(),
-                });
-            }
-            fs::create_dir_all(&index_dir).map_err(|err| {
-                StorageError::io("catalog_dir_create_failed", "create catalog index dir", err)
-            })?;
+            self.notify_disk_error();
+            return Err(StorageError::Unavailable {
+                message: "catalog index directory does not exist".to_owned(),
+            });
         }
         let wal_path = self.paths.catalog_wal_file();
         // Always sync `index_dir` after renaming `.catalog.bin.tmp -> catalog.bin` BEFORE unlinking
         // `catalog.wal` (matching `receipts.rs`), avoiding dead `lstat`+`fstatfs` syscalls (STO-13).
         write_bytes_atomic(&self.paths.catalog_file(), bytes, 0o640, true).map_err(|err| {
+            self.notify_disk_error();
             StorageError::io("catalog_write_failed", "write catalog.bin atomically", err)
         })?;
         match fs::remove_file(&wal_path) {
             Ok(()) => {
                 fsync_directory(&index_dir).map_err(|err| {
+                    self.notify_disk_error();
                     StorageError::io(
                         "catalog_wal_clear_sync",
                         "fsync index dir after removing catalog.wal",
@@ -1803,6 +1887,7 @@ impl BinarySessionCatalog {
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
+                self.notify_disk_error();
                 return Err(StorageError::io(
                     "catalog_wal_remove_failed",
                     "remove compacted catalog.wal",
@@ -1813,120 +1898,345 @@ impl BinarySessionCatalog {
         self.wal_ops.store(0, Ordering::Release);
         Ok(())
     }
+
+    fn snapshot_compact_scan_hints(&self) -> StorageResult<CompactScanSnapshot> {
+        let guard = self
+            .index
+            .read()
+            .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
+        let mut by_path = HashMap::with_capacity(guard.by_path.len());
+        for (rel, sid) in &guard.by_path {
+            if let Some(entry) = guard.by_id.get(sid) {
+                by_path.insert(
+                    rel.clone(),
+                    CompactSessionHint {
+                        session_id: sid.clone(),
+                        has_verification: entry.verification.is_some(),
+                        stat_entry: guard.manifest_stat_cache.get(rel).copied(),
+                    },
+                );
+            }
+        }
+        let mut by_id = HashMap::with_capacity(guard.by_id.len());
+        for (sid, entry) in &guard.by_id {
+            let ver_matches = entry
+                .verification
+                .as_ref()
+                .is_some_and(|v| v.manifest_sha256 == entry.manifest_sha256);
+            by_id.insert(
+                sid.clone(),
+                (
+                    entry.relative_dir.clone(),
+                    entry.manifest_sha256.clone(),
+                    ver_matches,
+                ),
+            );
+        }
+        Ok(CompactScanSnapshot {
+            base_revision_seq: guard.revision_seq,
+            by_path,
+            by_id,
+        })
+    }
+
+    /// Reconcile `/data/recordings/` into the catalog without holding `write_lock` or exclusive
+    /// `catalog.lock` across the disk tree walk, avoiding deep-cloning unchanged `IndexedSession`
+    /// records (`R2-STO-10`), and saturating `wal_ops` if snapshot persistence fails (`R2-STO-04`).
     fn scan_and_commit_from_disk(&self, force_bump: bool) -> StorageResult<usize> {
-        let _persist_guard = self
-            .write_lock
-            .lock()
-            .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_write")))?;
-        let _flock = self.acquire_index_flock(LockMode::Exclusive)?;
-        let current = {
-            let guard = self
+        let recordings_root = self.paths.recordings_dir();
+
+        // Phase 1: Walk `/data/recordings/` outside `write_lock` and `catalog.lock` so concurrent
+        // `open_read_only()` (`miro-ego status`) never starves past `READONLY_FLOCK_RETRY_TIMEOUT`.
+        // If a concurrent in-process catalog mutation raced our lock-free scan, retry briefly
+        // before falling back to scanning under `write_lock` (still outside `catalog.lock`).
+        let mut attempts = 0_usize;
+        let (persist_guard, outcomes) = loop {
+            let hints = self.snapshot_compact_scan_hints()?;
+            let outcomes =
+                scan_recordings_tree_delta(&recordings_root, Some(&hints), false, !force_bump)?;
+
+            let persist_guard = self
+                .write_lock
+                .lock()
+                .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_write")))?;
+            let live_rev = {
+                let guard = self
+                    .index
+                    .read()
+                    .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
+                guard.revision_seq
+            };
+            if live_rev == hints.base_revision_seq {
+                break (persist_guard, outcomes);
+            }
+            attempts += 1;
+            if attempts > MAX_LOCKFREE_RECONCILE_RETRIES {
+                let fresh_hints = self.snapshot_compact_scan_hints()?;
+                let fresh_outcomes = scan_recordings_tree_delta(
+                    &recordings_root,
+                    Some(&fresh_hints),
+                    false,
+                    !force_bump,
+                )?;
+                break (persist_guard, fresh_outcomes);
+            }
+            drop(persist_guard);
+        };
+        let _persist_guard = persist_guard;
+
+        // Phase 2: Acquire `catalog.lock` ONLY for the fast delta check + snapshot commit.
+        let flock = self.acquire_index_flock(LockMode::Exclusive)?;
+
+        // Compute the minimal delta under `index.read()` without cloning unchanged sessions.
+        let (delta, final_count, snapshot_bytes) = {
+            let live = self
                 .index
                 .read()
                 .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
-            guard.clone()
-        };
 
-        let recordings_root = self.paths.recordings_dir();
-        let (scanned_sessions, scanned_diags, updated_stat_cache) =
-            scan_recordings_tree(&recordings_root, Some(&current), false, !force_bump)?;
-
-        let mut by_id: HashMap<String, IndexedSession> = HashMap::new();
-        let mut by_path: HashMap<String, String> = HashMap::new();
-        let mut diagnostics_by_path: BTreeMap<String, SessionDiscoveryDiagnostic> = BTreeMap::new();
-        for (rel, mut diag) in scanned_diags {
-            if let Some(prev_diag) = current.diagnostics_by_path.get(&rel) {
-                if prev_diag.code == diag.code && prev_diag.message == diag.message {
-                    diag = prev_diag.clone();
+            // Track all observed relative_dirs and detect duplicate session_ids across paths.
+            let mut seen_paths: HashSet<String> = HashSet::with_capacity(outcomes.len());
+            let mut id_to_paths: HashMap<String, Vec<String>> =
+                HashMap::with_capacity(outcomes.len());
+            for outcome in &outcomes {
+                match outcome {
+                    ScannedPathOutcome::UnchangedCached {
+                        relative_dir,
+                        session_id,
+                        ..
+                    } => {
+                        seen_paths.insert(relative_dir.clone());
+                        id_to_paths
+                            .entry(session_id.clone())
+                            .or_default()
+                            .push(relative_dir.clone());
+                    }
+                    ScannedPathOutcome::Parsed { entry, .. } => {
+                        seen_paths.insert(entry.relative_dir.clone());
+                        id_to_paths
+                            .entry(entry.session_id.clone())
+                            .or_default()
+                            .push(entry.relative_dir.clone());
+                    }
+                    ScannedPathOutcome::Diagnostic { relative_dir, .. } => {
+                        seen_paths.insert(relative_dir.clone());
+                    }
                 }
             }
-            diagnostics_by_path.insert(rel, diag);
-        }
 
-        let mut duplicate_ids: HashMap<String, Vec<String>> = HashMap::new();
-        for session in scanned_sessions {
-            if let Some(prev) = by_id.get(&session.session_id) {
-                duplicate_ids
-                    .entry(session.session_id.clone())
-                    .or_insert_with(|| vec![prev.relative_dir.clone()])
-                    .push(session.relative_dir.clone());
-            } else {
-                by_path.insert(session.relative_dir.clone(), session.session_id.clone());
-                by_id.insert(session.session_id.clone(), session);
-            }
-        }
-
-        // Duplicate session_id safety: remove ambiguous duplicates from `items` and
-        // surface deterministic discovery diagnostics instead of silently overwriting.
-        for (dup_id, rel_paths) in duplicate_ids {
-            by_id.remove(&dup_id);
-            for rel in rel_paths {
-                by_path.remove(&rel);
-                let dup_msg =
-                    "duplicate session identity detected across multiple recording directories"
-                        .to_owned();
-                let diag = match current.diagnostics_by_path.get(&rel) {
-                    Some(prev_diag)
-                        if prev_diag.code == DiscoveryDiagnosticCode::ManifestInvalid
-                            && prev_diag.message == dup_msg =>
-                    {
-                        prev_diag.clone()
+            let mut duplicate_paths: HashSet<String> = HashSet::new();
+            for paths in id_to_paths.values() {
+                if paths.len() > 1 {
+                    for p in paths {
+                        duplicate_paths.insert(p.clone());
                     }
-                    _ => SessionDiscoveryDiagnostic {
-                        quarantine_id: new_uuid_v4(),
-                        code: DiscoveryDiagnosticCode::ManifestInvalid,
-                        observed_at: now_rfc3339_utc(),
-                        message: dup_msg,
-                    },
-                };
-                diagnostics_by_path.insert(rel, diag);
+                }
             }
-        }
 
-        let count = by_id.len();
-        let unchanged = !force_bump
-            && by_id == current.by_id
-            && by_path == current.by_path
-            && diagnostics_by_path == current.diagnostics_by_path;
-        if unchanged {
-            if current.manifest_stat_cache != updated_stat_cache
-                && let Ok(mut guard) = self.index.write()
-            {
-                guard.manifest_stat_cache = updated_stat_cache;
+            let mut remove_paths: HashSet<String> = HashSet::new();
+            let mut remove_diag_paths: HashSet<String> = HashSet::new();
+            for rel in live.by_path.keys() {
+                if !seen_paths.contains(rel) || duplicate_paths.contains(rel) {
+                    remove_paths.insert(rel.clone());
+                }
             }
-            return Ok(count);
-        }
+            for rel in live.diagnostics_by_path.keys() {
+                if !seen_paths.contains(rel) {
+                    remove_diag_paths.insert(rel.clone());
+                }
+            }
 
-        let mut staged = CatalogIndex {
-            revision_seq: current.revision_seq.saturating_add(1),
-            catalog_revision: String::new(),
-            by_id,
-            by_path,
-            by_continuation_of: HashMap::new(),
-            started_at_ns: HashMap::new(),
-            sorted_ids: Vec::new(),
-            entry_hashes: HashMap::new(),
-            entries_xor_digest: [0_u8; 32],
-            diagnostics_by_path,
-            diagnostic_hashes: HashMap::new(),
-            diagnostics_xor_digest: [0_u8; 32],
-            manifest_stat_cache: updated_stat_cache,
+            let mut upsert_sessions: Vec<IndexedSession> = Vec::new();
+            let mut upsert_diags: BTreeMap<String, SessionDiscoveryDiagnostic> = BTreeMap::new();
+            let mut updated_stat_cache: HashMap<String, ManifestStatCacheEntry> =
+                HashMap::with_capacity(outcomes.len());
+            let mut active_session_count = 0_usize;
+
+            for outcome in outcomes {
+                match outcome {
+                    ScannedPathOutcome::UnchangedCached {
+                        relative_dir,
+                        session_id,
+                        stat_entry,
+                    } => {
+                        if duplicate_paths.contains(&relative_dir) {
+                            continue;
+                        }
+                        active_session_count += 1;
+                        updated_stat_cache.insert(relative_dir.clone(), stat_entry);
+                        if live.diagnostics_by_path.contains_key(&relative_dir) {
+                            remove_diag_paths.insert(relative_dir.clone());
+                        }
+                        let still_same = live
+                            .by_path
+                            .get(&relative_dir)
+                            .is_some_and(|s| s == &session_id)
+                            && live.by_id.contains_key(&session_id);
+                        if !still_same {
+                            // Defensive: if live index diverged, remove stale mapping.
+                            remove_paths.insert(relative_dir);
+                        }
+                    }
+                    ScannedPathOutcome::Parsed {
+                        mut entry,
+                        stat_entry,
+                        reuse_existing_verification,
+                    } => {
+                        if duplicate_paths.contains(&entry.relative_dir) {
+                            continue;
+                        }
+                        if reuse_existing_verification
+                            && entry.verification.is_none()
+                            && let Some(prev_entry) = live.by_id.get(&entry.session_id)
+                            && prev_entry.relative_dir == entry.relative_dir
+                            && prev_entry.manifest_sha256 == entry.manifest_sha256
+                            && let Some(ver) = prev_entry
+                                .verification
+                                .as_ref()
+                                .filter(|v| v.manifest_sha256 == entry.manifest_sha256)
+                        {
+                            entry.verification = Some(ver.clone());
+                        }
+                        if entry.verification.is_none()
+                            && let Ok((session_dir, root_dev, _)) =
+                                open_pinned_directory(&recordings_root, &entry.relative_dir)
+                            && let Ok((opened, _)) =
+                                open_manifest_in_dir_with_stat(&session_dir, root_dev, false, None)
+                        {
+                            entry.verification = Some(verify_discovered_session_artifacts(
+                                &session_dir,
+                                root_dev,
+                                &opened.parsed,
+                                &entry.manifest_sha256,
+                            ));
+                        }
+                        active_session_count += 1;
+                        if let Some(se) = stat_entry {
+                            updated_stat_cache.insert(entry.relative_dir.clone(), se);
+                        }
+                        if live.diagnostics_by_path.contains_key(&entry.relative_dir) {
+                            remove_diag_paths.insert(entry.relative_dir.clone());
+                        }
+                        let same_as_live = live.by_path.get(&entry.relative_dir)
+                            == Some(&entry.session_id)
+                            && live.by_id.get(&entry.session_id) == Some(entry.as_ref());
+                        if !same_as_live {
+                            upsert_sessions.push(*entry);
+                        }
+                    }
+                    ScannedPathOutcome::Diagnostic {
+                        relative_dir,
+                        mut diagnostic,
+                    } => {
+                        if live.by_path.contains_key(&relative_dir) {
+                            remove_paths.insert(relative_dir.clone());
+                        }
+                        if let Some(prev_diag) = live.diagnostics_by_path.get(&relative_dir)
+                            && prev_diag.code == diagnostic.code
+                            && prev_diag.message == diagnostic.message
+                        {
+                            diagnostic = prev_diag.clone();
+                        }
+                        if live.diagnostics_by_path.get(&relative_dir) != Some(&diagnostic) {
+                            upsert_diags.insert(relative_dir, diagnostic);
+                        }
+                    }
+                }
+            }
+
+            // Duplicate session_id safety: surface deterministic discovery diagnostics for all
+            // colliding paths and never retain stat-cache entries for them.
+            if !duplicate_paths.is_empty() {
+                let mut sorted_dups: Vec<String> = duplicate_paths.into_iter().collect();
+                sorted_dups.sort();
+                let dup_msg =
+                    "duplicate session identity detected across multiple recording directories";
+                for rel in sorted_dups {
+                    let diag = match live.diagnostics_by_path.get(&rel) {
+                        Some(prev_diag)
+                            if prev_diag.code == DiscoveryDiagnosticCode::ManifestInvalid
+                                && prev_diag.message == dup_msg =>
+                        {
+                            prev_diag.clone()
+                        }
+                        _ => SessionDiscoveryDiagnostic {
+                            quarantine_id: new_uuid_v4(),
+                            code: DiscoveryDiagnosticCode::ManifestInvalid,
+                            observed_at: now_rfc3339_utc(),
+                            message: dup_msg.to_owned(),
+                        },
+                    };
+                    if live.diagnostics_by_path.get(&rel) != Some(&diag) {
+                        upsert_diags.insert(rel, diag);
+                    }
+                }
+            }
+
+            let unchanged = !force_bump
+                && remove_paths.is_empty()
+                && remove_diag_paths.is_empty()
+                && upsert_sessions.is_empty()
+                && upsert_diags.is_empty();
+
+            let delta = ReconcileDelta {
+                remove_paths,
+                remove_diag_paths,
+                upsert_sessions,
+                upsert_diags,
+                updated_stat_cache,
+            };
+
+            let snapshot_bytes = if unchanged {
+                None
+            } else {
+                Some(encode_catalog_index_with_delta_v2(&live, &delta)?)
+            };
+            (delta, active_session_count, snapshot_bytes)
         };
-        staged.recompute_revision();
 
-        let snapshot_bytes = encode_catalog_binary(&staged.to_payload())?;
-        if let Err(err) = self.write_snapshot_and_clear_wal(&snapshot_bytes)
-            && !is_persist_ignorable_on_rebuild(&err)
-        {
-            return Err(err);
+        let Some(snapshot_bytes) = snapshot_bytes else {
+            let needs_stat_update = {
+                let live = self
+                    .index
+                    .read()
+                    .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
+                live.manifest_stat_cache != delta.updated_stat_cache
+            };
+            if needs_stat_update && let Ok(mut guard) = self.index.write() {
+                guard.manifest_stat_cache = delta.updated_stat_cache;
+            }
+            return Ok(final_count);
+        };
+        if let Err(err) = self.write_snapshot_and_clear_wal(&snapshot_bytes, flock.is_some()) {
+            if !is_persist_ignorable_on_rebuild(&err) {
+                return Err(err);
+            }
+            // R2-STO-04: Snapshot persistence failed with an ignorable error (`ENOSPC`/`EROFS`/
+            // `EIO`/`Unavailable`), so RAM `revision_seq` will now lead on-disk `catalog.bin`.
+            // Saturate `wal_ops` to force a full snapshot rewrite once writability returns rather
+            // than emitting a `MEGOWAL2` header stamped with an unmatched `base_revision_seq`.
+            self.wal_ops.store(WAL_COMPACT_THRESHOLD, Ordering::Release);
         }
 
         let mut guard = self
             .index
             .write()
             .map_err(|_| StorageError::Core(CoreError::poisoned("catalog_index")))?;
-        *guard = staged;
-        Ok(count)
+        for rel in &delta.remove_paths {
+            let _ = guard.remove_path_incremental(rel);
+        }
+        for rel in &delta.remove_diag_paths {
+            let _ = guard.remove_diagnostic_incremental(rel);
+        }
+        for entry in delta.upsert_sessions {
+            guard.upsert_entry_incremental(entry);
+        }
+        for (rel, diag) in delta.upsert_diags {
+            guard.upsert_diagnostic_incremental(rel, diag);
+        }
+        guard.manifest_stat_cache = delta.updated_stat_cache;
+        guard.bump_revision();
+        Ok(guard.by_id.len())
     }
 }
 
@@ -2164,27 +2474,312 @@ fn recordings_tree_matches_index(recordings_dir: &Path, loaded: &CatalogIndex) -
             .all(|sess| disk_dirs.contains(&sess.relative_dir))
 }
 
-/// Encode a `CatalogSnapshotPayload` into the framed `MEGOCAT1` compact binary v2 format with CRC32.
-fn encode_catalog_binary(payload: &CatalogSnapshotPayload) -> StorageResult<Vec<u8>> {
-    let body_bytes = encode_binary_payload_v2(payload)?;
-    let total_len = CATALOG_HEADER_BYTES.saturating_add(body_bytes.len());
-    if total_len > MAX_CATALOG_BIN_BYTES {
+struct ReconcileDelta {
+    remove_paths: HashSet<String>,
+    remove_diag_paths: HashSet<String>,
+    upsert_sessions: Vec<IndexedSession>,
+    upsert_diags: BTreeMap<String, SessionDiscoveryDiagnostic>,
+    updated_stat_cache: HashMap<String, ManifestStatCacheEntry>,
+}
+
+struct CompactSessionHint {
+    session_id: String,
+    has_verification: bool,
+    stat_entry: Option<ManifestStatCacheEntry>,
+}
+
+struct CompactScanSnapshot {
+    base_revision_seq: u64,
+    by_path: HashMap<String, CompactSessionHint>,
+    by_id: HashMap<String, (String, String, bool)>,
+}
+
+enum ScannedPathOutcome {
+    UnchangedCached {
+        relative_dir: String,
+        session_id: String,
+        stat_entry: ManifestStatCacheEntry,
+    },
+    Parsed {
+        entry: Box<IndexedSession>,
+        stat_entry: Option<ManifestStatCacheEntry>,
+        reuse_existing_verification: bool,
+    },
+    Diagnostic {
+        relative_dir: String,
+        diagnostic: SessionDiscoveryDiagnostic,
+    },
+}
+
+fn finish_framed_catalog_binary_v2(mut out: Vec<u8>) -> StorageResult<Vec<u8>> {
+    if out.len() > MAX_CATALOG_BIN_BYTES {
         return Err(StorageError::Catalog {
             message: "catalog snapshot exceeds maximum 16 MiB size".to_owned(),
         });
     }
-    let payload_len = u32::try_from(body_bytes.len()).map_err(|_| StorageError::Catalog {
+    let body_len = out.len().saturating_sub(CATALOG_HEADER_BYTES);
+    let payload_len = u32::try_from(body_len).map_err(|_| StorageError::Catalog {
         message: "catalog payload length overflow".to_owned(),
     })?;
-    let crc = crc32_ieee(&body_bytes);
-
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(&CATALOG_BINARY_MAGIC);
-    out.extend_from_slice(&CATALOG_BINARY_FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&payload_len.to_le_bytes());
-    out.extend_from_slice(&body_bytes);
+    let crc = crc32_ieee(&out[CATALOG_HEADER_BYTES..]);
+    out[0..8].copy_from_slice(&CATALOG_BINARY_MAGIC);
+    out[8..12].copy_from_slice(&CATALOG_BINARY_FORMAT_VERSION.to_le_bytes());
+    out[12..16].copy_from_slice(&crc.to_le_bytes());
+    out[16..20].copy_from_slice(&payload_len.to_le_bytes());
     Ok(out)
+}
+
+fn encode_diagnostic_v2(
+    out: &mut Vec<u8>,
+    relative_dir: &str,
+    diag: &SessionDiscoveryDiagnostic,
+) -> StorageResult<()> {
+    put_str(out, relative_dir)?;
+    put_str(out, &diag.quarantine_id)?;
+    let code_tag = match diag.code {
+        DiscoveryDiagnosticCode::ManifestUnreadable => 0_u8,
+        DiscoveryDiagnosticCode::UnsupportedSchema => 1_u8,
+        DiscoveryDiagnosticCode::ManifestInvalid => 2_u8,
+        DiscoveryDiagnosticCode::ManifestNotSealed => 3_u8,
+    };
+    out.push(code_tag);
+    put_str(out, &diag.observed_at)?;
+    put_str(out, &diag.message)
+}
+
+/// Encode `&CatalogIndex` directly into framed `MEGOCAT1` compact binary v2 with zero record clones
+/// (`R2-STO-10`).
+fn encode_catalog_index_binary_v2(index: &CatalogIndex) -> StorageResult<Vec<u8>> {
+    let entries = index.sorted_sessions();
+    let mut out = Vec::with_capacity(CATALOG_HEADER_BYTES + 256 + entries.len() * 320);
+    out.resize(CATALOG_HEADER_BYTES, 0);
+    put_u64(&mut out, index.revision_seq);
+    let ec = u32::try_from(entries.len()).map_err(|_| StorageError::Catalog {
+        message: "catalog entries count overflow".to_owned(),
+    })?;
+    put_u32(&mut out, ec);
+    for entry in entries {
+        encode_indexed_session_v2(&mut out, entry)?;
+    }
+    let dc = u32::try_from(index.diagnostics_by_path.len()).map_err(|_| StorageError::Catalog {
+        message: "catalog diagnostics count overflow".to_owned(),
+    })?;
+    put_u32(&mut out, dc);
+    for (rel, diag) in &index.diagnostics_by_path {
+        encode_diagnostic_v2(&mut out, rel, diag)?;
+    }
+    finish_framed_catalog_binary_v2(out)
+}
+
+/// Encode `&CatalogIndex` + one pending `WalMutation` directly into framed `MEGOCAT1` v2 without
+/// cloning `IndexedSession` / `DiagnosticRecord` values and with $O(\log N)$ sorted insertion for
+/// `WalMutation::Admit` (`R2-STO-10`).
+fn encode_catalog_index_with_wal_mutation_v2(
+    index: &CatalogIndex,
+    op: &WalMutation,
+) -> StorageResult<Vec<u8>> {
+    let next_rev = index.revision_seq.saturating_add(1);
+    let mut out = Vec::with_capacity(CATALOG_HEADER_BYTES + 256 + (index.by_id.len() + 1) * 320);
+    out.resize(CATALOG_HEADER_BYTES, 0);
+    put_u64(&mut out, next_rev);
+
+    match op {
+        WalMutation::Admit(incoming) => {
+            let incoming_utc = parse_rfc3339_utc_nanos(&incoming.started_at);
+            let mut refs: Vec<&IndexedSession> = index
+                .sorted_sessions()
+                .into_iter()
+                .filter(|e| {
+                    e.session_id != incoming.session_id && e.relative_dir != incoming.relative_dir
+                })
+                .collect();
+            let pos = refs
+                .binary_search_by(|existing| {
+                    let ex_utc = index
+                        .started_at_ns
+                        .get(&existing.session_id)
+                        .copied()
+                        .flatten();
+                    cmp_session_order(
+                        &existing.session_id,
+                        ex_utc,
+                        &existing.started_at,
+                        &incoming.session_id,
+                        incoming_utc,
+                        &incoming.started_at,
+                    )
+                })
+                .unwrap_or_else(|idx| idx);
+            refs.insert(pos, incoming);
+            let ec = u32::try_from(refs.len()).map_err(|_| StorageError::Catalog {
+                message: "catalog entries count overflow".to_owned(),
+            })?;
+            put_u32(&mut out, ec);
+            for entry in refs {
+                encode_indexed_session_v2(&mut out, entry)?;
+            }
+
+            let diag_count = index
+                .diagnostics_by_path
+                .keys()
+                .filter(|rel| rel.as_str() != incoming.relative_dir.as_str())
+                .count();
+            let dc = u32::try_from(diag_count).map_err(|_| StorageError::Catalog {
+                message: "catalog diagnostics count overflow".to_owned(),
+            })?;
+            put_u32(&mut out, dc);
+            for (rel, diag) in &index.diagnostics_by_path {
+                if rel.as_str() != incoming.relative_dir.as_str() {
+                    encode_diagnostic_v2(&mut out, rel, diag)?;
+                }
+            }
+        }
+        WalMutation::SetVerification {
+            session_id,
+            verification,
+        } => {
+            let refs = index.sorted_sessions();
+            let ec = u32::try_from(refs.len()).map_err(|_| StorageError::Catalog {
+                message: "catalog entries count overflow".to_owned(),
+            })?;
+            put_u32(&mut out, ec);
+            for entry in refs {
+                if entry.session_id == *session_id {
+                    encode_indexed_session_v2_with_verification(
+                        &mut out,
+                        entry,
+                        verification.as_ref(),
+                    )?;
+                } else {
+                    encode_indexed_session_v2(&mut out, entry)?;
+                }
+            }
+
+            let dc = u32::try_from(index.diagnostics_by_path.len()).map_err(|_| {
+                StorageError::Catalog {
+                    message: "catalog diagnostics count overflow".to_owned(),
+                }
+            })?;
+            put_u32(&mut out, dc);
+            for (rel, diag) in &index.diagnostics_by_path {
+                encode_diagnostic_v2(&mut out, rel, diag)?;
+            }
+        }
+        WalMutation::ForgetPaths(paths) => {
+            let removed: HashSet<&str> = paths.iter().map(String::as_str).collect();
+            let refs: Vec<&IndexedSession> = index
+                .sorted_sessions()
+                .into_iter()
+                .filter(|e| !removed.contains(e.relative_dir.as_str()))
+                .collect();
+            let ec = u32::try_from(refs.len()).map_err(|_| StorageError::Catalog {
+                message: "catalog entries count overflow".to_owned(),
+            })?;
+            put_u32(&mut out, ec);
+            for entry in refs {
+                encode_indexed_session_v2(&mut out, entry)?;
+            }
+
+            let diag_count = index
+                .diagnostics_by_path
+                .keys()
+                .filter(|rel| !removed.contains(rel.as_str()))
+                .count();
+            let dc = u32::try_from(diag_count).map_err(|_| StorageError::Catalog {
+                message: "catalog diagnostics count overflow".to_owned(),
+            })?;
+            put_u32(&mut out, dc);
+            for (rel, diag) in &index.diagnostics_by_path {
+                if !removed.contains(rel.as_str()) {
+                    encode_diagnostic_v2(&mut out, rel, diag)?;
+                }
+            }
+        }
+    }
+
+    finish_framed_catalog_binary_v2(out)
+}
+
+/// Encode `&CatalogIndex` + `&ReconcileDelta` directly into framed `MEGOCAT1` v2 without cloning
+/// unchanged `IndexedSession` records (`R2-STO-10`).
+fn encode_catalog_index_with_delta_v2(
+    index: &CatalogIndex,
+    delta: &ReconcileDelta,
+) -> StorageResult<Vec<u8>> {
+    let upsert_ids: HashSet<&str> = delta
+        .upsert_sessions
+        .iter()
+        .map(|e| e.session_id.as_str())
+        .collect();
+    let upsert_paths: HashSet<&str> = delta
+        .upsert_sessions
+        .iter()
+        .map(|e| e.relative_dir.as_str())
+        .collect();
+
+    let mut refs: Vec<(&IndexedSession, Option<i128>)> = index
+        .sorted_sessions()
+        .into_iter()
+        .filter(|e| {
+            !delta.remove_paths.contains(&e.relative_dir)
+                && !upsert_ids.contains(e.session_id.as_str())
+                && !upsert_paths.contains(e.relative_dir.as_str())
+        })
+        .map(|e| {
+            let utc = index.started_at_ns.get(&e.session_id).copied().flatten();
+            (e, utc)
+        })
+        .collect();
+
+    for incoming in &delta.upsert_sessions {
+        let in_utc = parse_rfc3339_utc_nanos(&incoming.started_at);
+        let pos = refs
+            .binary_search_by(|(existing, ex_utc)| {
+                cmp_session_order(
+                    &existing.session_id,
+                    *ex_utc,
+                    &existing.started_at,
+                    &incoming.session_id,
+                    in_utc,
+                    &incoming.started_at,
+                )
+            })
+            .unwrap_or_else(|idx| idx);
+        refs.insert(pos, (incoming, in_utc));
+    }
+
+    let mut merged_diags: BTreeMap<&str, &SessionDiscoveryDiagnostic> = BTreeMap::new();
+    for (rel, diag) in &index.diagnostics_by_path {
+        if !delta.remove_diag_paths.contains(rel)
+            && !delta.remove_paths.contains(rel)
+            && !upsert_paths.contains(rel.as_str())
+            && !delta.upsert_diags.contains_key(rel)
+        {
+            merged_diags.insert(rel.as_str(), diag);
+        }
+    }
+    for (rel, diag) in &delta.upsert_diags {
+        merged_diags.insert(rel.as_str(), diag);
+    }
+
+    let mut out = Vec::with_capacity(CATALOG_HEADER_BYTES + 256 + refs.len() * 320);
+    out.resize(CATALOG_HEADER_BYTES, 0);
+    put_u64(&mut out, index.revision_seq.saturating_add(1));
+    let ec = u32::try_from(refs.len()).map_err(|_| StorageError::Catalog {
+        message: "catalog entries count overflow".to_owned(),
+    })?;
+    put_u32(&mut out, ec);
+    for (entry, _) in refs {
+        encode_indexed_session_v2(&mut out, entry)?;
+    }
+    let dc = u32::try_from(merged_diags.len()).map_err(|_| StorageError::Catalog {
+        message: "catalog diagnostics count overflow".to_owned(),
+    })?;
+    put_u32(&mut out, dc);
+    for (rel, diag) in merged_diags {
+        encode_diagnostic_v2(&mut out, rel, diag)?;
+    }
+    finish_framed_catalog_binary_v2(out)
 }
 
 /// Decode and strictly verify a `MEGOCAT1` binary catalog file (`v1` JSON or `v2` compact binary).
@@ -2285,6 +2880,14 @@ fn encode_verification_v2(
 }
 
 fn encode_indexed_session_v2(out: &mut Vec<u8>, e: &IndexedSession) -> StorageResult<()> {
+    encode_indexed_session_v2_with_verification(out, e, e.verification.as_ref())
+}
+
+fn encode_indexed_session_v2_with_verification(
+    out: &mut Vec<u8>,
+    e: &IndexedSession,
+    verification: Option<&GatewayVerification>,
+) -> StorageResult<()> {
     put_str(out, &e.session_id)?;
     put_str(out, &e.take_id)?;
     put_u64(out, e.take_sequence);
@@ -2305,37 +2908,7 @@ fn encode_indexed_session_v2(out: &mut Vec<u8>, e: &IndexedSession) -> StorageRe
     };
     out.push(state_tag);
     out.push(u8::from(e.recovered_prefix));
-    encode_verification_v2(out, e.verification.as_ref())
-}
-
-fn encode_binary_payload_v2(payload: &CatalogSnapshotPayload) -> StorageResult<Vec<u8>> {
-    let mut out = Vec::with_capacity(256 + payload.entries.len() * 320);
-    put_u64(&mut out, payload.revision_seq);
-    let ec = u32::try_from(payload.entries.len()).map_err(|_| StorageError::Catalog {
-        message: "catalog entries count overflow".to_owned(),
-    })?;
-    put_u32(&mut out, ec);
-    for entry in &payload.entries {
-        encode_indexed_session_v2(&mut out, entry)?;
-    }
-    let dc = u32::try_from(payload.diagnostics.len()).map_err(|_| StorageError::Catalog {
-        message: "catalog diagnostics count overflow".to_owned(),
-    })?;
-    put_u32(&mut out, dc);
-    for diag in &payload.diagnostics {
-        put_str(&mut out, &diag.relative_dir)?;
-        put_str(&mut out, &diag.diagnostic.quarantine_id)?;
-        let code_tag = match diag.diagnostic.code {
-            DiscoveryDiagnosticCode::ManifestUnreadable => 0_u8,
-            DiscoveryDiagnosticCode::UnsupportedSchema => 1_u8,
-            DiscoveryDiagnosticCode::ManifestInvalid => 2_u8,
-            DiscoveryDiagnosticCode::ManifestNotSealed => 3_u8,
-        };
-        out.push(code_tag);
-        put_str(&mut out, &diag.diagnostic.observed_at)?;
-        put_str(&mut out, &diag.diagnostic.message)?;
-    }
-    Ok(out)
+    encode_verification_v2(out, verification)
 }
 
 struct BinCursor<'a> {
@@ -2678,10 +3251,9 @@ fn replay_catalog_wal(
                 Ok(entry)
                     if cur.pos == body.len() && validate_indexed_session_record(&entry).is_ok() =>
                 {
-                    idx.diagnostics_by_path.remove(&entry.relative_dir);
-                    idx.by_path
-                        .insert(entry.relative_dir.clone(), entry.session_id.clone());
-                    idx.by_id.insert(entry.session_id.clone(), entry);
+                    // R2-STO-07: Reuse `upsert_entry_incremental` so conflicting prior
+                    // `session_id` or `relative_dir` mappings are evicted cleanly.
+                    idx.upsert_entry_incremental(entry);
                     idx.revision_seq = idx.revision_seq.saturating_add(1);
                     true
                 }
@@ -2689,8 +3261,7 @@ fn replay_catalog_wal(
             },
             WAL_OP_SET_VERIFICATION => match (cur.str(), decode_verification_v2(&mut cur)) {
                 (Ok(sid), Ok(ver)) if cur.pos == body.len() => {
-                    if let Some(existing) = idx.by_id.get_mut(&sid) {
-                        existing.verification = ver;
+                    if idx.set_verification_incremental(&sid, ver) {
                         idx.revision_seq = idx.revision_seq.saturating_add(1);
                     }
                     true
@@ -2712,10 +3283,7 @@ fn replay_catalog_wal(
                     }
                     if ok && cur.pos == body.len() {
                         for rel in paths {
-                            if let Some(sid) = idx.by_path.remove(&rel) {
-                                idx.by_id.remove(&sid);
-                            }
-                            idx.diagnostics_by_path.remove(&rel);
+                            let _ = idx.remove_path_incremental(&rel);
                         }
                         idx.revision_seq = idx.revision_seq.saturating_add(1);
                         true
@@ -2748,7 +3316,7 @@ fn replay_catalog_wal(
         let _ = file.sync_data();
     }
     if applied > 0 {
-        idx.recompute_revision();
+        idx.finalize_revision_string();
     }
     Ok((applied, torn_tail))
 }
@@ -2773,23 +3341,20 @@ fn decode_cursor(token: &str) -> StorageResult<PageCursorToken> {
         .map_err(|_| StorageError::invalid_input("invalid_cursor", "malformed cursor token"))
 }
 
-type ScannedRecordings = (
-    Vec<IndexedSession>,
-    Vec<(String, SessionDiscoveryDiagnostic)>,
-    HashMap<String, ManifestStatSig>,
-);
-
-/// Scan `/data/recordings/` (`YYYY-MM-DD/HH-MM-SS[_NN]` and `unknown-date/recording_NN`).
-fn scan_recordings_tree(
+/// Scan `/data/recordings/` (`YYYY-MM-DD/HH-MM-SS[_NN]` and `unknown-date/recording_NN`)
+/// using compact hints so unchanged verified sessions never clone `IndexedSession` (`R2-STO-10`)
+/// and stat signatures are derived strictly from post-open `fstat` with an exFAT racy-clean guard
+/// (`R2-STO-06`).
+fn scan_recordings_tree_delta(
     recordings_root: &Path,
-    previous: Option<&CatalogIndex>,
+    previous: Option<&CompactScanSnapshot>,
     read_only: bool,
     use_stat_cache: bool,
-) -> StorageResult<ScannedRecordings> {
+) -> StorageResult<Vec<ScannedPathOutcome>> {
     let root_dir = match open_directory_safe(recordings_root) {
         Ok(dir) => dir,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), Vec::new(), HashMap::new()));
+            return Ok(Vec::new());
         }
         Err(err) => {
             return Err(StorageError::Unavailable {
@@ -2802,9 +3367,7 @@ fn scan_recordings_tree(
     let root_dev = root_stat.st_dev;
     let exfat = is_exfat_or_msdos(root_dir.as_raw_fd()).unwrap_or(false);
 
-    let mut sessions = Vec::new();
-    let mut diagnostics = Vec::new();
-    let mut stat_cache: HashMap<String, ManifestStatSig> = HashMap::new();
+    let mut outcomes = Vec::new();
     let manifest_c = CString::new("manifest.json")
         .map_err(|_| StorageError::invalid_input("invalid_path", "invalid manifest filename"))?;
 
@@ -2862,15 +3425,15 @@ fn scan_recordings_tree(
                 continue;
             };
             if (child_st.st_mode & libc::S_IFMT) != libc::S_IFDIR || child_st.st_dev != root_dev {
-                diagnostics.push((
-                    rel_dir,
-                    SessionDiscoveryDiagnostic {
+                outcomes.push(ScannedPathOutcome::Diagnostic {
+                    relative_dir: rel_dir,
+                    diagnostic: SessionDiscoveryDiagnostic {
                         quarantine_id: new_uuid_v4(),
                         code: DiscoveryDiagnosticCode::ManifestUnreadable,
                         observed_at: now_rfc3339_utc(),
                         message: "session entry is not a valid local directory".to_owned(),
                     },
-                ));
+                });
                 continue;
             }
             let session_dir = match openat_retry(
@@ -2880,114 +3443,109 @@ fn scan_recordings_tree(
             ) {
                 Ok(dir) => dir,
                 Err(_) => {
-                    diagnostics.push((
-                        rel_dir,
-                        SessionDiscoveryDiagnostic {
+                    outcomes.push(ScannedPathOutcome::Diagnostic {
+                        relative_dir: rel_dir,
+                        diagnostic: SessionDiscoveryDiagnostic {
                             quarantine_id: new_uuid_v4(),
                             code: DiscoveryDiagnosticCode::ManifestUnreadable,
                             observed_at: now_rfc3339_utc(),
                             message: "unable to open session directory safely".to_owned(),
                         },
-                    ));
+                    });
                     continue;
                 }
             };
 
-            let manifest_sig = fstatat_nofollow(session_dir.as_raw_fd(), &manifest_c)
-                .ok()
-                .filter(|st| {
-                    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-                        && st.st_dev == root_dev
-                        && st.st_nlink == 1
-                })
-                .and_then(|st| ManifestStatSig::from_stat(&st, exfat));
-
-            // Fast reconcile path (STO-13): when `manifest.json`'s stat signature is unchanged
-            // from an already-indexed, verified session at `rel_dir`, reuse it without re-reading
-            // or re-sweeping clean sessions.
+            // Fast reconcile path (`STO-13`, `R2-STO-06`, `R2-STO-10`):
+            // Only probe `fstatat_nofollow` when a prior cached stat entry exists for `rel_dir`
+            // (eliminating a wasted syscall on cold misses). On exFAT/FAT, require the entry to
+            // be outside the 2-second racy-clean window before trusting it.
             if use_stat_cache
-                && let Some(sig) = manifest_sig
-                && let Some(prev) = previous
-                && prev.manifest_stat_cache.get(&rel_dir) == Some(&sig)
-                && let Some(prev_sid) = prev.by_path.get(&rel_dir)
-                && let Some(prev_entry) = prev.by_id.get(prev_sid)
-                && prev_entry.relative_dir == rel_dir
-                && prev_entry.verification.is_some()
+                && let Some(hint) = previous.and_then(|prev| prev.by_path.get(&rel_dir))
+                && hint.has_verification
+                && let Some(cached_entry) = hint.stat_entry
+                && let Some(observed_sig) = fstatat_nofollow(session_dir.as_raw_fd(), &manifest_c)
+                    .ok()
+                    .filter(|st| {
+                        (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                            && st.st_dev == root_dev
+                            && st.st_nlink == 1
+                    })
+                    .and_then(|st| ManifestStatSig::from_stat(&st, exfat))
+                && cached_entry.matches_trustworthy(&observed_sig, current_unix_ns())
             {
-                stat_cache.insert(rel_dir, sig);
-                sessions.push(prev_entry.clone());
+                outcomes.push(ScannedPathOutcome::UnchangedCached {
+                    relative_dir: rel_dir,
+                    session_id: hint.session_id.clone(),
+                    stat_entry: cached_entry,
+                });
                 continue;
             }
 
-            match open_manifest_in_dir(&session_dir, root_dev, exfat, None) {
-                Ok(opened) => {
+            // Cache miss or racy-clean re-read: derive `ManifestStatSig` strictly from the
+            // post-open `fstat` inside `open_manifest_in_dir_with_stat` (`R2-STO-06`).
+            match open_manifest_in_dir_with_stat(&session_dir, root_dev, exfat, None) {
+                Ok((opened, manifest_st)) => {
+                    let post_open_stat_entry = ManifestStatSig::from_stat(&manifest_st, exfat)
+                        .map(|sig| ManifestStatCacheEntry::new(sig, current_unix_ns()));
                     match classify_and_parse_manifest(&rel_dir, &opened.parsed, &opened.sha256) {
                         Ok(mut indexed) => {
-                            let already_indexed_unchanged = previous
+                            let prev_id_matches = previous
                                 .and_then(|prev| prev.by_id.get(&indexed.session_id))
-                                .is_some_and(|prev_entry| {
-                                    prev_entry.relative_dir == indexed.relative_dir
-                                        && prev_entry.manifest_sha256 == indexed.manifest_sha256
-                                        && prev_entry.verification.is_some()
+                                .is_some_and(|(prev_rel, prev_sha, ver_matches)| {
+                                    prev_rel == &indexed.relative_dir
+                                        && prev_sha == &indexed.manifest_sha256
+                                        && *ver_matches
                                 });
-                            if !read_only && !already_indexed_unchanged {
+                            if !read_only && !prev_id_matches {
                                 sweep_leftover_control_markers_best_effort(
                                     &day_path.join(&child),
                                     &opened.parsed,
                                 );
                             }
-                            let cached_verification = previous
-                                .and_then(|prev| prev.by_id.get(&indexed.session_id))
-                                .filter(|prev_entry| {
-                                    prev_entry.relative_dir == indexed.relative_dir
-                                        && prev_entry.manifest_sha256 == indexed.manifest_sha256
-                                })
-                                .and_then(|prev_entry| prev_entry.verification.as_ref())
-                                .filter(|ver| ver.manifest_sha256 == indexed.manifest_sha256)
-                                .cloned();
-
-                            indexed.verification = Some(cached_verification.unwrap_or_else(|| {
-                                verify_discovered_session_artifacts(
+                            if !prev_id_matches {
+                                indexed.verification = Some(verify_discovered_session_artifacts(
                                     &session_dir,
                                     root_dev,
                                     &opened.parsed,
                                     &opened.sha256,
-                                )
-                            }));
-                            if let Some(sig) = manifest_sig {
-                                stat_cache.insert(rel_dir, sig);
+                                ));
                             }
-                            sessions.push(indexed);
+                            outcomes.push(ScannedPathOutcome::Parsed {
+                                entry: Box::new(indexed),
+                                stat_entry: post_open_stat_entry,
+                                reuse_existing_verification: prev_id_matches,
+                            });
                         }
                         Err((code, message)) => {
-                            diagnostics.push((
-                                rel_dir,
-                                SessionDiscoveryDiagnostic {
+                            outcomes.push(ScannedPathOutcome::Diagnostic {
+                                relative_dir: rel_dir,
+                                diagnostic: SessionDiscoveryDiagnostic {
                                     quarantine_id: new_uuid_v4(),
                                     code,
                                     observed_at: now_rfc3339_utc(),
                                     message,
                                 },
-                            ));
+                            });
                         }
                     }
                 }
                 Err(_) => {
-                    diagnostics.push((
-                        rel_dir,
-                        SessionDiscoveryDiagnostic {
+                    outcomes.push(ScannedPathOutcome::Diagnostic {
+                        relative_dir: rel_dir,
+                        diagnostic: SessionDiscoveryDiagnostic {
                             quarantine_id: new_uuid_v4(),
                             code: DiscoveryDiagnosticCode::ManifestUnreadable,
                             observed_at: now_rfc3339_utc(),
                             message: "session manifest is missing or unreadable".to_owned(),
                         },
-                    ));
+                    });
                 }
             }
         }
     }
 
-    Ok((sessions, diagnostics, stat_cache))
+    Ok(outcomes)
 }
 
 fn sweep_leftover_control_markers_best_effort(session_path: &Path, manifest: &Value) {
@@ -4896,6 +5454,123 @@ mod tests {
             !skipped5,
             "canonical-named non-directory entry must force full reconciliation"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn r2_sto_06_exfat_racy_clean_window_and_same_path_upsert_stat_eviction() {
+        let base_ts: i128 = 1_760_000_000_000_000_000;
+        let exfat_sig = ManifestStatSig {
+            dev: 179,
+            ino: 0,
+            size: 512,
+            mtime_ns: base_ts,
+            ctime_ns: base_ts,
+            exfat: true,
+        };
+
+        // Cached within 2 s of file mtime (racy window): MUST NOT be trusted even much later!
+        let racy_entry = ManifestStatCacheEntry::new(exfat_sig, base_ts + 100_000_000);
+        assert!(
+            !racy_entry.matches_trustworthy(&exfat_sig, base_ts + 500_000_000),
+            "racy exFAT entry must not hit within 2s"
+        );
+        assert!(
+            !racy_entry.matches_trustworthy(&exfat_sig, base_ts + 10_000_000_000),
+            "racy exFAT entry inserted < 2s after mtime must force one post-window re-read"
+        );
+
+        // Cached >= 2 s after file mtime AND checked >= 2 s after mtime: clean cache hit!
+        let clean_entry =
+            ManifestStatCacheEntry::new(exfat_sig, base_ts + EXFAT_RACY_CLEAN_WINDOW_NS);
+        assert!(
+            clean_entry
+                .matches_trustworthy(&exfat_sig, base_ts + EXFAT_RACY_CLEAN_WINDOW_NS + 1_000_000)
+        );
+        // Future/same-tick mtime (e.g. clock step back) still rejected safely.
+        assert!(!clean_entry.matches_trustworthy(&exfat_sig, base_ts + 1_000_000_000));
+
+        // Same-path upsert MUST unconditionally evict `manifest_stat_cache` for that path.
+        let mut idx = CatalogIndex::new_empty();
+        let s1 = sample_indexed_session("2026-12-04/10-00-00", "2026-12-04T10:00:00Z");
+        idx.upsert_entry_incremental(s1.clone());
+        idx.manifest_stat_cache
+            .insert(s1.relative_dir.clone(), clean_entry);
+        assert!(idx.manifest_stat_cache.contains_key(&s1.relative_dir));
+
+        let mut s1_updated = s1.clone();
+        s1_updated.display_name = "Updated Title".to_owned();
+        idx.upsert_entry_incremental(s1_updated);
+        assert!(
+            !idx.manifest_stat_cache.contains_key(&s1.relative_dir),
+            "same-path upsert must evict cached ManifestStatSig"
+        );
+    }
+
+    #[test]
+    fn r2_sto_07_wal_admit_replay_evicts_conflicting_entries_and_exclusive_flock_creates_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-cat-r2sto07-{}",
+            miro_ego_core::ids::new_uuid_v4()
+        ));
+        let paths = DataVolumePaths::new(&root);
+        fs::create_dir_all(paths.recordings_dir()).unwrap();
+        fs::create_dir_all(paths.hidden_meta_dir()).unwrap();
+        // Deliberately keep `index_dir` missing while `hidden_meta_dir` exists!
+        assert!(!paths.index_dir().exists());
+
+        let cat = BinarySessionCatalog::new_empty(paths.clone());
+        {
+            let flock = cat.acquire_index_flock(LockMode::Exclusive).unwrap();
+            assert!(
+                flock.is_some(),
+                "Exclusive acquire_index_flock must create index_dir and acquire catalog.lock"
+            );
+            assert!(paths.index_dir().is_dir());
+            assert!(paths.catalog_lock_file().is_file());
+        }
+
+        // Admit s1 at rel1, compact to catalog.bin, then append a raw WAL_OP_ADMIT replacing
+        // the SAME rel1 with s2 AND moving s3 onto a conflicting path -> replay must evict!
+        let rel1 = "2026-12-04/11-00-00";
+        let s1 = sample_indexed_session(rel1, "2026-12-04T11:00:00Z");
+        let s2 = sample_indexed_session(rel1, "2026-12-04T11:00:00Z");
+        cat.admit_indexed_session(s1.clone()).unwrap();
+        cat.compact().unwrap();
+        let base_rev = cat.revision_seq().unwrap();
+
+        let wal_frame = encode_wal_frame(&WalMutation::Admit(s2.clone())).unwrap();
+        let mut wal_bytes = Vec::new();
+        wal_bytes.extend_from_slice(&CATALOG_WAL_V2_MAGIC);
+        wal_bytes.extend_from_slice(&base_rev.to_le_bytes());
+        wal_bytes.extend_from_slice(&wal_frame);
+        fs::write(paths.catalog_wal_file(), &wal_bytes).unwrap();
+
+        // Reload via open_read_only (replays WAL_OP_ADMIT without scanning recordings).
+        let reloaded = BinarySessionCatalog::open_read_only(paths.clone()).unwrap();
+        assert!(
+            reloaded
+                .get_indexed_session(&s1.session_id)
+                .unwrap()
+                .is_none(),
+            "conflicting old session_id at rel1 must be evicted on WAL_OP_ADMIT replay"
+        );
+        assert!(
+            reloaded
+                .get_indexed_session(&s2.session_id)
+                .unwrap()
+                .is_some(),
+            "replacement session s2 must be present after WAL_OP_ADMIT replay"
+        );
+        let list = reloaded.list_sessions().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].session_id, s2.session_id);
+
+        // Compact & reload must succeed cleanly (no duplicate path/id snapshot corruption).
+        reloaded.compact().unwrap();
+        let reloaded2 = BinarySessionCatalog::open_read_only(paths).unwrap();
+        assert_eq!(reloaded2.list_sessions().unwrap().len(), 1);
 
         let _ = fs::remove_dir_all(&root);
     }

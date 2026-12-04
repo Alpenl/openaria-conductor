@@ -9,7 +9,7 @@ use miro_ego_storage::artifact_io::{
     open_manifest, open_verified_artifact, validate_artifact_relative_path,
 };
 use miro_ego_storage::audit::{ApiAuditEvent, AuditConfig, AuditLogger, AuditWriteTarget};
-use miro_ego_storage::catalog::BinarySessionCatalog;
+use miro_ego_storage::catalog::{BinarySessionCatalog, GatewayValidatorInfo, GatewayVerification};
 use miro_ego_storage::coordinator::{
     ActiveCaptureHandle, BackendStartRequest, CAPTURE_TIMER_SET_SCHEMA, CameraFocusSetRequest,
     CameraFocusStatus, CaptureBackend, CaptureCoordinator, CapturePhase, CaptureProgressSnapshot,
@@ -19,7 +19,7 @@ use miro_ego_storage::coordinator::{
     StopReason,
 };
 use miro_ego_storage::logs::LogStore;
-use miro_ego_storage::recovery::StagingRecoveryManager;
+use miro_ego_storage::recovery::{StagingRecoveryManager, sweep_interrupted_deletions};
 use miro_ego_storage::util::sha256_hex;
 use miro_ego_storage::volume::{
     ExfatVolumeManager, FsCapacity, PhysicalVolumeIdentity, ReleasedMountObservation, VolumePolicy,
@@ -1611,4 +1611,804 @@ fn sto_12_13_14_15_perf_invariants_audit_catalog_fmp4_mett_and_timer() {
     assert!(timer_res.settings.enabled);
     assert_eq!(timer_res.settings.duration_seconds, 120);
     assert!(vol.read_volume_id_cached().is_ok());
+}
+
+// ============================================================================
+// R2-STO-01: Uncached `is_mounted_and_writable_live()` before `media_lost`
+// ============================================================================
+
+struct FailingCaptureHandle {
+    staging_dir: PathBuf,
+    bg_failure: Mutex<Option<(String, String)>>,
+    fail_on_finish: Option<(&'static str, String)>,
+}
+
+impl ActiveCaptureHandle for FailingCaptureHandle {
+    fn progress(&self) -> CaptureProgressSnapshot {
+        CaptureProgressSnapshot {
+            elapsed_seconds: 1.0,
+            captured_frames: 10,
+            bytes_written: 1024,
+        }
+    }
+
+    fn take_failure(&self) -> Option<(String, String)> {
+        self.bg_failure.lock().unwrap().take()
+    }
+
+    fn finish(self: Box<Self>, _reason: StopReason) -> StorageResult<CapturedSessionArtifacts> {
+        if let Some((code, msg)) = self.fail_on_finish {
+            return Err(miro_ego_storage::StorageError::io(
+                code,
+                msg,
+                io::Error::from_raw_os_error(libc::EIO),
+            ));
+        }
+        // Trigger a seal_and_publish failure via missing staging dir.
+        let _ = fs::remove_dir_all(&self.staging_dir);
+        Err(miro_ego_storage::StorageError::io(
+            "finish_io_err",
+            "simulated finish error",
+            io::Error::from_raw_os_error(libc::EIO),
+        ))
+    }
+
+    fn abort(self: Box<Self>) {}
+}
+
+struct ScriptedFailureBackend {
+    mode: Mutex<String>,
+    pending_bg_failure: Arc<Mutex<Option<(String, String)>>>,
+}
+
+impl CaptureBackend for ScriptedFailureBackend {
+    fn is_camera_connected(&self) -> bool {
+        true
+    }
+
+    fn begin_capture(
+        &self,
+        req: &BackendStartRequest,
+    ) -> StorageResult<Box<dyn ActiveCaptureHandle>> {
+        let mode = self.mode.lock().unwrap().clone();
+        let bg = if mode == "bg" {
+            self.pending_bg_failure.lock().unwrap().take()
+        } else {
+            None
+        };
+        let fail_on_finish = if mode == "finish" {
+            Some(("encoder_io_failed", "write failed".to_owned()))
+        } else {
+            None
+        };
+        Ok(Box::new(FailingCaptureHandle {
+            staging_dir: req.staging_dir.clone(),
+            bg_failure: Mutex::new(bg),
+            fail_on_finish,
+        }))
+    }
+
+    fn camera_focus(&self) -> StorageResult<Option<CameraFocusStatus>> {
+        Ok(None)
+    }
+
+    fn set_camera_focus(&self, _req: &CameraFocusSetRequest) -> StorageResult<CameraFocusStatus> {
+        unreachable!("focus not used in r2_sto_01")
+    }
+
+    fn runtime_observation(&self) -> RuntimeObservation {
+        RuntimeObservation::default_with_camera(true, None)
+    }
+}
+
+#[test]
+fn r2_sto_01_media_lost_bypasses_writable_ttl_cache_on_capture_and_seal_failure() {
+    let env = TestEnv::new("r2sto01");
+    let probe = StoProbe::new(&env.root);
+    let bg_fail = Arc::new(Mutex::new(None));
+    let backend = Arc::new(ScriptedFailureBackend {
+        mode: Mutex::new("finish".to_owned()),
+        pending_bg_failure: Arc::clone(&bg_fail),
+    });
+    let (vol, cat, coord) = make_coord_with_backend(&env, probe.clone(), backend.clone());
+
+    // 1. Start capture, prime the 500 ms writable TTL cache to `true`, then IMMEDIATELY
+    //    flip `/data` read-only (< 5 ms after cache fill) and trigger `handle.finish()` error!
+    let _ = coord
+        .start_capture(CaptureStartRequest::new_production(), None)
+        .unwrap();
+    assert!(vol.is_mounted_and_writable()); // primes 500ms TTL cache == true
+    probe.set_cap(|c| {
+        c.read_only = true;
+        c.writable = false;
+    });
+    // Cached check would still return stale `true`, while live check MUST see `false`!
+    assert!(vol.is_mounted_and_writable());
+    let stop_snap = coord
+        .stop_capture(CaptureStopRequest::user(), None)
+        .unwrap()
+        .value
+        .expect("stop snapshot");
+    assert_eq!(
+        coord.phase().unwrap(),
+        CapturePhase::Failed,
+        "R2-STO-01: stop failure on RO volume within 500ms TTL must enter Failed (media_lost), not Idle"
+    );
+    assert_eq!(stop_snap.snapshot.device_state, "blocked");
+    assert!(!vol.is_mounted_and_writable());
+
+    // 2. Recover to writable, start capture, prime TTL cache == true, flip unmounted, and
+    //    trigger `poll_active_failure()` within 500ms TTL!
+    probe.set_cap(|c| {
+        c.read_only = false;
+        c.writable = true;
+    });
+    let _ = coord.recover_from_failure().unwrap();
+    *backend.mode.lock().unwrap() = "bg".to_owned();
+    *bg_fail.lock().unwrap() = Some(("sink_io_error".to_owned(), "card yanked".to_owned()));
+    let _ = coord
+        .start_capture(CaptureStartRequest::new_production(), None)
+        .unwrap();
+    assert!(vol.is_mounted_and_writable()); // prime 500ms TTL cache == true
+    probe.set_cap(|c| c.mounted = false);
+    assert!(coord.poll_active_failure().unwrap());
+    assert_eq!(
+        coord.phase().unwrap(),
+        CapturePhase::Failed,
+        "R2-STO-01: poll_active_failure must bypass 500ms TTL cache and enter Failed on unmount"
+    );
+
+    // 3. Catalog I/O error hook invalidates `writable_cache` immediately.
+    probe.set_cap(|c| c.mounted = true);
+    let _ = coord.recover_from_failure().unwrap();
+    assert!(vol.is_mounted_and_writable()); // prime cache == true
+    probe.set_cap(|c| {
+        c.read_only = true;
+        c.writable = false;
+    });
+    assert!(vol.is_mounted_and_writable()); // still cached true before disk error
+    fs::remove_dir_all(env.paths().hidden_meta_dir()).unwrap();
+    assert!(cat.compact().is_err());
+    assert!(
+        !vol.is_mounted_and_writable(),
+        "R2-STO-01: catalog persistence error must immediately invalidate writable_cache"
+    );
+}
+
+// ============================================================================
+// R2-STO-02: SafeSwap remount (`mnt_id` reuse), transient udev & invalid backoff
+// ============================================================================
+
+#[test]
+fn r2_sto_02_safe_swap_remount_detection_transient_udev_and_invalid_card_backoff() {
+    let env = TestEnv::new("r2sto02");
+    let probe = StoProbe::new(&env.root);
+    let dev = fs::metadata(&env.root).unwrap().dev();
+    let initial_mount_id = format!("mount:42:{dev}");
+    probe.set_released_obs(Some(ReleasedMountObservation::Mounted {
+        mount_identity: initial_mount_id.clone(),
+    }));
+    let backend = Arc::new(ConfigurableBackend::new());
+    let (vol, _cat, coord) = make_coord_with_backend(&env, probe.clone(), backend);
+
+    let _ = coord.refresh_volume_admission().unwrap();
+    let _ = coord
+        .stop_capture(CaptureStopRequest::safe_swap(), Some("swap-r2sto02-a"))
+        .unwrap();
+    assert!(vol.is_volume_released());
+
+    // (a) Fast `umount && mount` reusing identical `mnt_id` reported via `Remounted`:
+    //     MUST break out of `volume_released` and re-admit immediately!
+    probe.set_released_obs(Some(ReleasedMountObservation::Remounted {
+        mount_identity: initial_mount_id.clone(),
+    }));
+    let _ = coord.enforce_storage_reserve().unwrap();
+    assert!(
+        !vol.is_volume_released(),
+        "R2-STO-02: fast remount reusing mnt_id must re-admit volume"
+    );
+
+    // (b) Release again, swap in an invalid card (wrong label / transient udev missing label)
+    //     that fails `admit()`:
+    //     - `volume_released` MUST stay `true` (never momentarily un-released),
+    //     - `saw_unmount_since_release` MUST NOT be cleared on failed admit, and
+    //     - subsequent 1 Hz ticks within backoff window MUST NOT probe `/data` (0 opens!).
+    probe.set_released_obs(Some(ReleasedMountObservation::Mounted {
+        mount_identity: initial_mount_id.clone(),
+    }));
+    let _ = coord
+        .stop_capture(CaptureStopRequest::safe_swap(), Some("swap-r2sto02-b"))
+        .unwrap();
+    assert!(vol.is_volume_released());
+
+    probe.set_released_obs(Some(ReleasedMountObservation::Unmounted));
+    let _ = coord.enforce_storage_reserve().unwrap();
+    assert!(vol.is_volume_released());
+
+    // Card mounts with the SAME reused `mnt_id`, but udev label is temporarily unavailable!
+    probe.set_phys(|p| p.label = None);
+    probe.set_released_obs(Some(ReleasedMountObservation::Mounted {
+        mount_identity: initial_mount_id.clone(),
+    }));
+    probe.volume_probes.store(0, Ordering::Release);
+    let _ = coord.enforce_storage_reserve().unwrap();
+    assert!(
+        vol.is_volume_released(),
+        "R2-STO-02: failed admit on swapped card must keep volume_released == true"
+    );
+    let probes_after_first_attempt = probe.volume_probes.load(Ordering::Acquire);
+    assert!(probes_after_first_attempt >= 1);
+
+    // Next 5 ticks within 2s exponential backoff MUST perform ZERO `/data` probes (no EBUSY thrash).
+    probe.volume_probes.store(0, Ordering::Release);
+    for _ in 0..5 {
+        let _ = coord.enforce_storage_reserve().unwrap();
+        assert!(vol.is_volume_released());
+    }
+    assert_eq!(
+        probe.volume_probes.load(Ordering::Acquire),
+        0,
+        "R2-STO-02: rejected/invalid swapped card must back off without probing /data at 1 Hz"
+    );
+
+    // When udev finishes populating label and the user re-inserts (or new mount appears),
+    // `saw_unmount_since_release` was preserved and backoff resets on mount change -> admits!
+    probe.set_phys(|p| p.label = Some(RECORDING_VOLUME_LABEL.to_owned()));
+    let next_mount_id = format!("mount:77:{dev}");
+    probe.set_cap(|c| c.mount_identity = next_mount_id.clone());
+    probe.set_released_obs(Some(ReleasedMountObservation::Mounted {
+        mount_identity: next_mount_id,
+    }));
+    let _ = coord.enforce_storage_reserve().unwrap();
+    assert!(
+        !vol.is_volume_released(),
+        "R2-STO-02: new valid card mount must reset backoff and auto-admit cleanly"
+    );
+}
+
+// ============================================================================
+// R2-STO-04: `scan_and_commit_from_disk` & `mark_mount_clean()` persistence
+// ============================================================================
+
+#[test]
+fn r2_sto_04_reconcile_persist_failure_saturates_wal_ops_and_mark_mount_clean_checks_compact() {
+    let env = TestEnv::new("r2sto04");
+    let _ = env.paths().ensure_layout().unwrap();
+    let rec_root = env.paths().recordings_dir();
+
+    let sid1 = new_uuid_v7();
+    let _ = write_valid_v1_session(
+        &rec_root,
+        "2026-12-04/10-00-00",
+        &sid1,
+        "2026-12-04T10:00:00Z",
+        None,
+    );
+    let cat = BinarySessionCatalog::open(env.paths()).unwrap();
+    cat.compact().unwrap();
+    let rev_on_disk = cat.revision_seq().unwrap();
+
+    // Add S2 on disk, then make index dir disappear (simulating transient unavailable/ENOSPC
+    // during `reconcile()`), while preserving the old `catalog.bin` snapshot to restore after.
+    let saved_catalog_bin = fs::read(env.paths().catalog_file()).unwrap();
+    let sid2 = new_uuid_v7();
+    let sha2 = write_valid_v1_session(
+        &rec_root,
+        "2026-12-04/11-00-00",
+        &sid2,
+        "2026-12-04T11:00:00Z",
+        None,
+    );
+
+    fs::remove_dir_all(env.paths().hidden_meta_dir()).unwrap();
+    assert_eq!(cat.reconcile().unwrap(), 2);
+    assert_eq!(cat.revision_seq().unwrap(), rev_on_disk + 1);
+
+    // `mark_mount_clean()` MUST NOT write `mount-clean.marker` when `compact()` fails!
+    cat.mark_mount_clean();
+    assert!(
+        !env.paths().mount_clean_marker_file().exists(),
+        "R2-STO-04: mark_mount_clean must not write mount-clean.marker when compact fails"
+    );
+
+    // Restore `.miro-ego/index` containing the OLD `catalog.bin` (at `rev_on_disk`, missing S2).
+    fs::create_dir_all(env.paths().index_dir()).unwrap();
+    fs::write(env.paths().catalog_file(), &saved_catalog_bin).unwrap();
+
+    // Perform a WAL-eligible mutation (`set_verification`) now that writability returned.
+    // Because `wal_ops` was saturated on the failed reconcile snapshot write, this MUST force
+    // a full `catalog.bin` compaction instead of appending a mismatched-base `MEGOWAL2`!
+    let custom_ver = GatewayVerification {
+        actor: "gateway".to_owned(),
+        validator: GatewayValidatorInfo {
+            name: "miro-ego".to_owned(),
+            version: "0.3.2".to_owned(),
+            build_sha256: "a".repeat(64),
+        },
+        manifest_sha256: sha2,
+        verified_at: "2026-12-04T11:05:00Z".to_owned(),
+        verdict: "usable".to_owned(),
+        diagnostics: Vec::new(),
+    };
+    assert!(
+        cat.set_verification(&sid2, Some(custom_ver.clone()))
+            .unwrap()
+    );
+
+    // Reopen strictly read-only from disk: BOTH S2 and its verification verdict MUST survive!
+    let reopened = BinarySessionCatalog::open_read_only(env.paths()).unwrap();
+    let loaded_s2 = reopened
+        .get_indexed_session(&sid2)
+        .unwrap()
+        .expect("R2-STO-04: S2 must survive restart after transient reconcile write error");
+    assert_eq!(loaded_s2.verification, Some(custom_ver));
+}
+
+// ============================================================================
+// R2-STO-05: Full-card ENOSPC `deleteSessions` trash unlink & partial failure
+// ============================================================================
+
+#[derive(Clone)]
+struct ScriptedWritableProbe {
+    inner: StoProbe,
+    /// Sequence of `writable` overrides consumed on each `probe_volume()` call when non-empty.
+    script: Arc<Mutex<std::collections::VecDeque<bool>>>,
+}
+
+impl VolumeProbe for ScriptedWritableProbe {
+    fn probe_volume(&self, mountpoint: &Path) -> io::Result<FsCapacity> {
+        let mut cap = self.inner.probe_volume(mountpoint)?;
+        if let Some(w) = self.script.lock().unwrap().pop_front() {
+            cap.writable = w;
+            cap.read_only = !w;
+        }
+        Ok(cap)
+    }
+
+    fn probe_system(&self, state_root: &Path) -> io::Result<(u64, u64)> {
+        self.inner.probe_system(state_root)
+    }
+
+    fn probe_physical_identity(&self, mountpoint: &Path, device_id: u64) -> PhysicalVolumeIdentity {
+        self.inner.probe_physical_identity(mountpoint, device_id)
+    }
+}
+
+#[test]
+fn r2_sto_05_delete_sessions_reclaims_trash_on_commit_error_and_protects_failed_sessions() {
+    // Part A: `commit_delete_sessions_bundle` fails on attempt 1 (simulating full-card ENOSPC)
+    //         -> MUST unlink `.miro-ego/deleting/<sid>` immediately to reclaim space, then retry
+    //            and succeed with receipt committed and 0 leftover trash directories!
+    let env = TestEnv::new("r2sto05-enospc");
+    let inner_probe = StoProbe::new(&env.root);
+    let script = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let scripted_probe = ScriptedWritableProbe {
+        inner: inner_probe,
+        script: Arc::clone(&script),
+    };
+    let mut policy = VolumePolicy::production(1024 * 1024 * 1024, 100);
+    policy.system_state_root = Some(env.root.clone());
+    let vol = Arc::new(ExfatVolumeManager::with_probe(
+        env.paths(),
+        policy,
+        Arc::new(scripted_probe),
+    ));
+    let _ = vol.ensure_layout().unwrap();
+    let cat = Arc::new(BinarySessionCatalog::open(env.paths()).unwrap());
+    let cfg = CoordinatorConfig {
+        device_id: new_uuid_v4(),
+        device_label: "Miro-Ego-ABCD0005".to_owned(),
+        hardware_fingerprint: format!("sha256:{}", "e".repeat(64)),
+        run_dir: Some(env.run_dir.clone()),
+        ..CoordinatorConfig::default()
+    };
+    let coord = Arc::new(CaptureCoordinator::new(
+        cfg,
+        Arc::clone(&vol),
+        Arc::clone(&cat),
+        Arc::new(ConfigurableBackend::new()),
+    ));
+
+    let sid = new_uuid_v7();
+    let rel = "2026-12-04/12-00-00";
+    let sha = write_valid_v1_session(
+        &env.paths().recordings_dir(),
+        rel,
+        &sid,
+        "2026-12-04T12:00:00Z",
+        None,
+    );
+    let _ = cat.reconcile().unwrap();
+
+    // Script `probe_volume` calls during `delete_sessions`:
+    // 1. `sync_volume_binding_before_idempotency` / pre-lookup `is_mounted_and_writable` -> true
+    // 2. `set_pending_delete_intent` live probe -> true (persists pending_delete)
+    // 3. `commit_delete_sessions_bundle` attempt 1 live probe -> false (simulates ENOSPC!)
+    // 4. `commit_delete_sessions_bundle` retry after trash unlink -> true (space reclaimed!)
+    {
+        let mut q = script.lock().unwrap();
+        q.push_back(true);
+        q.push_back(true);
+        q.push_back(false);
+        q.push_back(true);
+    }
+    vol.invalidate_writable_cache();
+    let req = DeleteSessionsRequest {
+        schema: SESSION_DELETE_REQUEST_SCHEMA.to_owned(),
+        sessions: vec![DeleteSessionTarget {
+            session_id: sid.clone(),
+            manifest_sha256: sha,
+        }],
+    };
+    let outcome = coord
+        .delete_sessions_for_principal(req.clone(), "r2sto05-enospc-key", "op-1")
+        .unwrap();
+    assert!(
+        script.lock().unwrap().is_empty(),
+        "Part A must execute all 4 scripted probes (lookup, pending, commit-fail, commit-retry)"
+    );
+    assert_eq!(outcome.value.deleted_session_ids, vec![sid.clone()]);
+    assert!(outcome.value.failed_sessions.is_empty());
+    assert!(
+        !env.paths().recordings_dir().join(rel).exists(),
+        "deleted session dir must be gone"
+    );
+    assert!(
+        !env.paths().deleting_dir().join(&sid).exists(),
+        "R2-STO-05: staged trash dir must be unlinked to reclaim space instead of left behind"
+    );
+    // Receipt was durably committed on retry, so replay hits idempotency!
+    let replayed = coord
+        .lookup_delete_sessions_idempotency(&req, "r2sto05-enospc-key", "op-1")
+        .unwrap();
+    assert!(replayed.is_some());
+
+    // Part B: Partial Phase A failure (`S1` succeeds, `S2` fails due to planted symlink at
+    //         `.miro-ego/deleting/<S2>`) + persistent commit/narrowing failure MUST return `Err`
+    //         instead of HTTP 200 with full-batch `[S1, S2]` still armed in `pending_delete`!
+    let sid_a = new_uuid_v7();
+    let sid_b = new_uuid_v7();
+    // Ensure `sid_high` runs BEFORE `sid_low` (deletion sorts by session_id desc for same take_seq).
+    let (sid_high, sid_low) = if sid_a > sid_b {
+        (sid_a, sid_b)
+    } else {
+        (sid_b, sid_a)
+    };
+    let rel_high = "2026-12-04/12-10-00";
+    let rel_low = "2026-12-04/12-11-00";
+    let sha_high = write_valid_v1_session(
+        &env.paths().recordings_dir(),
+        rel_high,
+        &sid_high,
+        "2026-12-04T12:10:00Z",
+        None,
+    );
+    let sha_low = write_valid_v1_session(
+        &env.paths().recordings_dir(),
+        rel_low,
+        &sid_low,
+        "2026-12-04T12:11:00Z",
+        None,
+    );
+    let _ = cat.reconcile().unwrap();
+
+    // Plant a symlink at `.miro-ego/deleting/<sid_low>` so Phase A moves `sid_high` cleanly
+    // and then FAILS `sid_low`!
+    let decoy = env.root.parent().unwrap().join("decoy-trash-target");
+    fs::create_dir_all(&decoy).unwrap();
+    symlink(&decoy, env.paths().deleting_dir().join(&sid_low)).unwrap();
+
+    // Script: lookup -> true, set_pending_delete_intent -> true, commit #1 -> false,
+    //         retry commit -> false, narrow set_pending_delete_intent -> false.
+    vol.invalidate_writable_cache();
+    {
+        let mut q = script.lock().unwrap();
+        q.clear();
+        q.push_back(true);
+        q.push_back(true);
+        q.push_back(false);
+        q.push_back(false);
+        q.push_back(false);
+    }
+    let partial_req = DeleteSessionsRequest {
+        schema: SESSION_DELETE_REQUEST_SCHEMA.to_owned(),
+        sessions: vec![
+            DeleteSessionTarget {
+                session_id: sid_high.clone(),
+                manifest_sha256: sha_high,
+            },
+            DeleteSessionTarget {
+                session_id: sid_low.clone(),
+                manifest_sha256: sha_low,
+            },
+        ],
+    };
+    let partial_res =
+        coord.delete_sessions_for_principal(partial_req, "r2sto05-partial-key", "op-1");
+    assert!(
+        script.lock().unwrap().is_empty(),
+        "Part B must execute all 5 scripted probes (lookup, pending, commit-fail, retry-fail, narrow-fail)"
+    );
+    assert!(
+        partial_res.is_err(),
+        "R2-STO-05: partial Phase A failure with failed receipt+narrowing must NOT return HTTP 200"
+    );
+    // `sid_low` MUST remain intact in recordings!
+    assert!(env.paths().recordings_dir().join(rel_low).is_dir());
+    // And `sid_high`'s staged trash was reclaimed!
+    assert!(!env.paths().deleting_dir().join(&sid_high).exists());
+
+    // Part C: Partial Phase A failure where receipt commit fails twice, but narrowing
+    //         `pending_delete` SUCCEEDS -> returns partial result and subsequent startup recovery
+    //         (`recover_startup_orphans`) MUST NOT delete `sid_low2` that was reported failed!
+    let sid_c1 = new_uuid_v7();
+    let sid_c2 = new_uuid_v7();
+    let (sid_c_high, sid_c_low) = if sid_c1 > sid_c2 {
+        (sid_c1, sid_c2)
+    } else {
+        (sid_c2, sid_c1)
+    };
+    let rel_c_high = "2026-12-04/12-20-00";
+    let rel_c_low = "2026-12-04/12-21-00";
+    let sha_c_high = write_valid_v1_session(
+        &env.paths().recordings_dir(),
+        rel_c_high,
+        &sid_c_high,
+        "2026-12-04T12:20:00Z",
+        None,
+    );
+    let sha_c_low = write_valid_v1_session(
+        &env.paths().recordings_dir(),
+        rel_c_low,
+        &sid_c_low,
+        "2026-12-04T12:21:00Z",
+        None,
+    );
+    let _ = cat.reconcile().unwrap();
+    symlink(&decoy, env.paths().deleting_dir().join(&sid_c_low)).unwrap();
+
+    // Script: lookup -> true, pending -> true, commit #1 -> false, retry -> false, narrow -> true.
+    vol.invalidate_writable_cache();
+    {
+        let mut q = script.lock().unwrap();
+        q.clear();
+        q.push_back(true);
+        q.push_back(true);
+        q.push_back(false);
+        q.push_back(false);
+        q.push_back(true);
+    }
+    let narrow_req = DeleteSessionsRequest {
+        schema: SESSION_DELETE_REQUEST_SCHEMA.to_owned(),
+        sessions: vec![
+            DeleteSessionTarget {
+                session_id: sid_c_high.clone(),
+                manifest_sha256: sha_c_high,
+            },
+            DeleteSessionTarget {
+                session_id: sid_c_low.clone(),
+                manifest_sha256: sha_c_low,
+            },
+        ],
+    };
+    let narrow_out = coord
+        .delete_sessions_for_principal(narrow_req, "r2sto05-narrow-key", "op-1")
+        .unwrap();
+    assert!(script.lock().unwrap().is_empty());
+    assert_eq!(narrow_out.value.deleted_session_ids, vec![sid_c_high]);
+    assert_eq!(narrow_out.value.failed_sessions.len(), 1);
+    assert_eq!(narrow_out.value.failed_sessions[0].session_id, sid_c_low);
+    // Remove the decoy symlink so startup recovery would succeed if `sid_c_low` were still in pending_delete.
+    fs::remove_file(env.paths().deleting_dir().join(&sid_c_low)).unwrap();
+    fs::remove_file(env.paths().deleting_dir().join(&sid_low)).unwrap();
+    vol.invalidate_writable_cache();
+    let _ = coord.recover_on_startup().unwrap();
+    assert!(
+        env.paths().recordings_dir().join(rel_c_low).is_dir(),
+        "R2-STO-05: narrowed pending_delete must NEVER delete a session previously reported in failed_sessions"
+    );
+}
+
+// ============================================================================
+// R2-STO-08: `read_volume_id_cached` fd-pinned `.miro-ego` symlink / st_dev check
+// ============================================================================
+
+#[test]
+fn r2_sto_08_read_volume_id_cached_rejects_symlinked_hidden_meta_dir() {
+    let env = TestEnv::new("r2sto08");
+    let probe = StoProbe::new(&env.root);
+    let mut policy = VolumePolicy::production(1024 * 1024 * 1024, 100);
+    policy.system_state_root = Some(env.root.clone());
+    let vol = ExfatVolumeManager::with_probe(env.paths(), policy, Arc::new(probe));
+    let _ = vol.ensure_layout().unwrap();
+
+    // Warm `volume_id_sig_cache`.
+    let real_vid = vol.read_volume_id_cached().unwrap();
+    assert_eq!(vol.read_volume_id_cached().unwrap(), real_vid);
+
+    // Move real `.miro-ego` outside the volume and replace `.miro-ego` with a symlink to it.
+    // Note: `volume.json` itself has the EXACT same `(dev, ino, len, mtime, ctime)` signature!
+    let moved_meta = env.root.parent().unwrap().join("relocated-miro-ego");
+    fs::rename(env.paths().hidden_meta_dir(), &moved_meta).unwrap();
+    symlink(&moved_meta, env.paths().hidden_meta_dir()).unwrap();
+
+    // R2-STO-08: Cached lookup MUST reject symlinked `.miro-ego` instead of hitting cache via
+    // path-based `symlink_metadata(meta_path)`!
+    let err = vol.read_volume_id_cached().unwrap_err();
+    assert_eq!(err.code(), "volume_invalid");
+
+    // Restore real `.miro-ego` -> succeeds cleanly again.
+    fs::remove_file(env.paths().hidden_meta_dir()).unwrap();
+    fs::rename(&moved_meta, env.paths().hidden_meta_dir()).unwrap();
+    assert_eq!(vol.read_volume_id_cached().unwrap(), real_vid);
+}
+
+// ============================================================================
+// R2-STO-09: Pinned dirfd deletion & `deleting_dir` validated BEFORE `rec_dir`
+// ============================================================================
+
+#[test]
+fn r2_sto_09_deleting_dir_validated_before_rec_unlink_and_pinned_sweep() {
+    let env = TestEnv::new("r2sto09");
+    let probe = StoProbe::new(&env.root);
+    let backend = Arc::new(ConfigurableBackend::new());
+    let (_vol, cat, coord) = make_coord_with_backend(&env, probe, backend);
+
+    let sid = new_uuid_v7();
+    let rel = "2026-12-04/13-00-00";
+    let _ = write_valid_v1_session(
+        &env.paths().recordings_dir(),
+        rel,
+        &sid,
+        "2026-12-04T13:00:00Z",
+        None,
+    );
+    let _ = cat.reconcile().unwrap();
+
+    // Write an interrupted `pending_delete` targeting `sid` on disk.
+    let receipts_json = json!({
+        "volume_id": _vol.read_metadata().unwrap().volume_id,
+        "snapshot_seq": 1,
+        "idempotency": [],
+        "safe_swap": null,
+        "unsuccessful": [],
+        "pending_delete": {
+            "principal_id": "op-1",
+            "key": "r2sto09-key",
+            "request_hash": "hash-r2sto09",
+            "targets": [[sid, rel]],
+            "recorded_at": "2026-12-04T13:00:01Z"
+        }
+    });
+    fs::write(
+        env.paths().receipts_dir().join("coordinator-receipts.json"),
+        serde_json::to_vec_pretty(&receipts_json).unwrap(),
+    )
+    .unwrap();
+
+    // Plant symlink at `.miro-ego/deleting -> victim_dir`!
+    let victim_dir = env.root.parent().unwrap().join("r2sto09-victim");
+    fs::create_dir_all(&victim_dir).unwrap();
+    let victim_file = victim_dir.join("precious.txt");
+    fs::write(&victim_file, b"keep-me").unwrap();
+    fs::remove_dir(env.paths().deleting_dir()).unwrap();
+    symlink(&victim_dir, env.paths().deleting_dir()).unwrap();
+
+    // Reopen coordinator on the same volume and run `recover_on_startup()`:
+    // `deleting_dir` symlink MUST be detected BEFORE unlinking `recordings/<rel>`!
+    let cfg = CoordinatorConfig {
+        device_id: new_uuid_v4(),
+        device_label: "Miro-Ego-ABCD0009".to_owned(),
+        hardware_fingerprint: format!("sha256:{}", "f".repeat(64)),
+        run_dir: Some(env.run_dir.clone()),
+        ..CoordinatorConfig::default()
+    };
+    let coord2 = CaptureCoordinator::new(
+        cfg,
+        Arc::clone(&_vol),
+        Arc::clone(&cat),
+        Arc::new(ConfigurableBackend::new()),
+    );
+    let _ = coord2.recover_on_startup().unwrap();
+    assert!(victim_file.is_file(), "victim dir must remain untouched");
+    assert!(
+        env.paths().recordings_dir().join(rel).is_dir(),
+        "R2-STO-09: recordings/<rel> must NOT be unlinked before deleting_dir validation succeeds"
+    );
+
+    // Part B: Restore real `.miro-ego/deleting`, place a staged session dir containing an
+    //         internal symlink pointing outside, and verify `sweep_interrupted_deletions`
+    //         removes the staged dir via pinned dirfds without touching the symlink target!
+    fs::remove_file(env.paths().deleting_dir()).unwrap();
+    fs::create_dir_all(env.paths().deleting_dir()).unwrap();
+    let trash_session = env.paths().deleting_dir().join(new_uuid_v7());
+    fs::create_dir_all(trash_session.join("nested")).unwrap();
+    fs::write(trash_session.join("nested/data.bin"), b"trash").unwrap();
+    symlink(&victim_dir, trash_session.join("nested/escape_link")).unwrap();
+    sweep_interrupted_deletions(&env.paths());
+    assert!(!trash_session.exists());
+    assert!(
+        victim_file.is_file(),
+        "R2-STO-09: pinned sweep must never traverse nested symlinks"
+    );
+    drop(coord);
+}
+
+// ============================================================================
+// R2-STO-10 & R2-STO-11: Non-blocking `reconcile`, zero-clone compaction & seal
+// ============================================================================
+
+#[test]
+fn r2_sto_10_and_11_nonblocking_reconcile_compaction_order_and_single_pass_seal() {
+    let env = TestEnv::new("r2sto10-11");
+    let probe = StoProbe::new(&env.root);
+    let backend = Arc::new(ConfigurableBackend::new());
+    let (_vol, cat, coord) = make_coord_with_backend(&env, probe, backend);
+
+    // Populate 32 sessions with interleaved timestamps and verify `reconcile()`, `compact()`,
+    // and WAL-threshold compaction preserve exact newest-first ordering and concurrent
+    // `open_read_only()` never hits `LockBusy`.
+    let mut expected_order: Vec<(String, String)> = Vec::new();
+    for i in 0..32_u32 {
+        let sid = new_uuid_v7();
+        let minute = (i * 7) % 59;
+        let second = (i * 13) % 59;
+        let rel = format!("2026-12-04/10-{minute:02}-{second:02}_{i:02}");
+        let ts = format!("2026-12-04T10:{minute:02}:{second:02}Z");
+        let _ = write_valid_v1_session(&env.paths().recordings_dir(), &rel, &sid, &ts, None);
+        expected_order.push((ts, sid));
+    }
+    expected_order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    // Run `reconcile()` in parallel with repeated `open_read_only()` probes.
+    let stop_readers = Arc::new(AtomicBool::new(false));
+    let reader_paths = env.paths();
+    let stop_clone = Arc::clone(&stop_readers);
+    let reader_handle = thread::spawn(move || {
+        let mut ok_reads = 0_usize;
+        while !stop_clone.load(Ordering::Acquire) {
+            let ro = BinarySessionCatalog::open_read_only(reader_paths.clone())
+                .expect("R2-STO-10: open_read_only must not starve on reconcile");
+            let _ = ro.list_sessions().unwrap();
+            ok_reads += 1;
+        }
+        ok_reads
+    });
+    assert_eq!(cat.reconcile().unwrap(), 32);
+    assert_eq!(cat.reconcile().unwrap(), 32); // second call hits delta fast path
+    cat.compact().unwrap();
+    stop_readers.store(true, Ordering::Release);
+    assert!(reader_handle.join().unwrap() >= 1);
+
+    let listed: Vec<String> = cat
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.session_id)
+        .collect();
+    let expected_ids: Vec<String> = expected_order.into_iter().map(|(_, sid)| sid).collect();
+    assert_eq!(listed, expected_ids);
+
+    // Reload compacted snapshot from disk and verify exact order + revision match.
+    let reloaded = BinarySessionCatalog::open_read_only(env.paths()).unwrap();
+    let reloaded_ids: Vec<String> = reloaded
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.session_id)
+        .collect();
+    assert_eq!(reloaded_ids, expected_ids);
+
+    // R2-STO-11: Verify single-pass `seal_and_publish` produces a valid usable session
+    // without re-parsing `manifest_bytes` or double-statting artifacts.
+    let _ = coord
+        .start_capture(CaptureStartRequest::new_production(), None)
+        .unwrap();
+    let stopped = coord
+        .stop_capture(CaptureStopRequest::user(), None)
+        .unwrap()
+        .value
+        .expect("stop snapshot");
+    assert_eq!(stopped.snapshot.device_state, "idle");
+    assert_eq!(cat.list_sessions().unwrap().len(), 33);
 }

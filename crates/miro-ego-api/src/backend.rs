@@ -99,6 +99,8 @@ pub struct StaticAsset {
     pub content_type: String,
     pub bytes: Bytes,
     pub etag: String,
+    pub gzip_bytes: Option<Bytes>,
+    pub gzip_etag: Option<String>,
 }
 
 impl StaticAsset {
@@ -111,7 +113,20 @@ impl StaticAsset {
             content_type: content_type.into(),
             bytes,
             etag: format!("\"{digest}\""),
+            gzip_bytes: None,
+            gzip_etag: None,
         }
+    }
+
+    /// Attach pre-compressed gzip bytes (if non-empty and strictly smaller than identity bytes)
+    /// with a distinct RFC 9110 strong representation ETag (`"<sha256>-gz"`).
+    pub fn with_gzip(mut self, gzip_bytes: Bytes) -> Self {
+        if !gzip_bytes.is_empty() && gzip_bytes.len() < self.bytes.len() {
+            let trimmed = self.etag.trim_matches('"');
+            self.gzip_etag = Some(format!("\"{trimmed}-gz\""));
+            self.gzip_bytes = Some(gzip_bytes);
+        }
+        self
     }
 }
 
@@ -251,6 +266,26 @@ pub trait GatewayBackend: Send + Sync + 'static {
     // --- Clock ---
     async fn clock_status(&self, principal_id: &str) -> ApiResult<Value>;
     async fn clock_inspect(&self, principal_id: &str) -> ApiResult<Value>;
+    /// Role-aware variant of [`Self::clock_status`] allowing backends to partition/protect
+    /// write-capable sync challenges from read-only principals (`R2-API-08`).
+    async fn clock_status_for_principal(
+        &self,
+        principal_id: &str,
+        can_sync: bool,
+    ) -> ApiResult<Value> {
+        let _ = can_sync;
+        self.clock_status(principal_id).await
+    }
+    /// Role-aware variant of [`Self::clock_inspect`] allowing backends to partition/protect
+    /// write-capable sync challenges from read-only principals (`R2-API-08`).
+    async fn clock_inspect_for_principal(
+        &self,
+        principal_id: &str,
+        can_sync: bool,
+    ) -> ApiResult<Value> {
+        let _ = can_sync;
+        self.clock_inspect(principal_id).await
+    }
     async fn clock_sync(&self, principal_id: &str, body: Value) -> ApiResult<Value>;
 
     // --- Voice ---

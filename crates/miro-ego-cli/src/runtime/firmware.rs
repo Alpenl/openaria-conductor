@@ -11,6 +11,7 @@ pub(super) struct FirmwareRuntimeState {
     pub checked_at: Option<u64>,
     pub checked_instant: Option<Instant>,
     pub available: Option<Value>,
+    pub available_is_online: bool,
     pub task: Option<Value>,
 }
 

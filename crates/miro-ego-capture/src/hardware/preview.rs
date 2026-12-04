@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -39,18 +39,49 @@ struct State {
 /// Callback invoked with each newly published JPEG frame after the internal buffer lock is released.
 pub type PreviewPublishCallback = Arc<dyn Fn(&Arc<[u8]>) + Send + Sync>;
 
+/// Optional predicate indicating whether an installed `on_publish` consumer currently needs updates.
+pub type PreviewDemandPredicate = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Lock-minimal latest-frame broadcaster supporting zero-copy fan-out to many subscribers.
 pub struct LatestBuffer {
     stream_fps: u32,
     state: Mutex<State>,
     changed: Condvar,
     on_publish: Mutex<Option<PreviewPublishCallback>>,
+    has_on_publish: AtomicBool,
+    demand_predicate: Mutex<Option<PreviewDemandPredicate>>,
+    has_demand_predicate: AtomicBool,
+    active_subscribers: AtomicUsize,
+    active_waiters: AtomicUsize,
 }
 
 /// Independent subscriber cursor that always yields the newest unread frame without copying bytes.
 pub struct PreviewSubscriber {
     buffer: Arc<LatestBuffer>,
     last_sequence: u64,
+}
+
+impl Drop for PreviewSubscriber {
+    fn drop(&mut self) {
+        self.buffer
+            .active_subscribers
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl PreviewSubscriber {
@@ -97,14 +128,60 @@ impl LatestBuffer {
             }),
             changed: Condvar::new(),
             on_publish: Mutex::new(None),
+            has_on_publish: AtomicBool::new(false),
+            demand_predicate: Mutex::new(None),
+            has_demand_predicate: AtomicBool::new(false),
+            active_subscribers: AtomicUsize::new(0),
+            active_waiters: AtomicUsize::new(0),
         })
     }
 
     /// Install or clear a direct publish hook invoked on every frame after releasing the buffer lock.
     pub fn set_on_publish(&self, callback: Option<PreviewPublishCallback>) {
         if let Ok(mut guard) = self.on_publish.lock() {
+            let has_hook = callback.is_some();
             *guard = callback;
+            self.has_on_publish.store(has_hook, Ordering::Release);
         }
+    }
+
+    /// Install an optional lock-minimal demand predicate for `on_publish` hooks so producers can
+    /// gate high-rate publishing when the downstream hook has zero active viewers.
+    pub fn set_demand_predicate(&self, predicate: Option<PreviewDemandPredicate>) {
+        if let Ok(mut guard) = self.demand_predicate.lock() {
+            let has_pred = predicate.is_some();
+            *guard = predicate;
+            self.has_demand_predicate.store(has_pred, Ordering::Release);
+        }
+    }
+
+    pub fn active_subscribers(&self) -> usize {
+        self.active_subscribers.load(Ordering::Acquire)
+    }
+
+    pub fn has_on_publish(&self) -> bool {
+        self.has_on_publish.load(Ordering::Acquire)
+    }
+
+    /// Lock-free fast path indicating whether any subscriber, waiter, or active publish hook
+    /// currently requires live preview updates.
+    pub fn has_active_consumers(&self) -> bool {
+        if self.active_subscribers.load(Ordering::Acquire) > 0
+            || self.active_waiters.load(Ordering::Acquire) > 0
+        {
+            return true;
+        }
+        if !self.has_on_publish.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.has_demand_predicate.load(Ordering::Acquire) {
+            return true;
+        }
+        self.demand_predicate
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .is_none_or(|pred| pred())
     }
 
     pub fn stream_fps(&self) -> u32 {
@@ -113,6 +190,7 @@ impl LatestBuffer {
 
     /// Create a zero-copy latest-frame fan-out subscriber backed by this buffer.
     pub fn subscribe(self: &Arc<Self>) -> PreviewSubscriber {
+        self.active_subscribers.fetch_add(1, Ordering::AcqRel);
         PreviewSubscriber {
             buffer: Arc::clone(self),
             last_sequence: 0,
@@ -158,12 +236,18 @@ impl LatestBuffer {
                 sequence,
                 jpeg: Arc::clone(&jpeg),
             });
-            self.changed.notify_all();
+            if self.active_subscribers.load(Ordering::Acquire) > 0
+                || self.active_waiters.load(Ordering::Acquire) > 0
+            {
+                self.changed.notify_all();
+            }
             sequence
         };
-        let hook = self.on_publish.lock().ok().and_then(|guard| guard.clone());
-        if let Some(callback) = hook {
-            callback(&jpeg);
+        if self.has_on_publish.load(Ordering::Acquire) {
+            let hook = self.on_publish.lock().ok().and_then(|guard| guard.clone());
+            if let Some(callback) = hook {
+                callback(&jpeg);
+            }
         }
         Ok(sequence)
     }
@@ -205,6 +289,7 @@ impl LatestBuffer {
         stop: &AtomicBool,
         timeout: Duration,
     ) -> Result<(), PreviewError> {
+        let _waiter = WaiterGuard::enter(&self.active_waiters);
         let state = self.state.lock().map_err(|_| {
             PreviewError::new(
                 "preview_buffer_poisoned",
@@ -234,6 +319,7 @@ impl LatestBuffer {
         stop: &AtomicBool,
         timeout: Duration,
     ) -> Result<(), PreviewError> {
+        let _waiter = WaiterGuard::enter(&self.active_waiters);
         let state = self.state.lock().map_err(|_| {
             PreviewError::new(
                 "preview_buffer_poisoned",
@@ -423,5 +509,37 @@ mod tests {
         buffer.set_on_publish(None);
         buffer.publish_shared(Arc::from(vec![1, 2, 3])).unwrap();
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn subscriber_and_hook_tracking_reflects_active_consumers_lock_free() {
+        let buffer = Arc::new(LatestBuffer::new(30).unwrap());
+        assert_eq!(buffer.active_subscribers(), 0);
+        assert!(!buffer.has_on_publish());
+        assert!(!buffer.has_active_consumers());
+
+        {
+            let _sub_a = buffer.subscribe();
+            let _sub_b = buffer.subscribe();
+            assert_eq!(buffer.active_subscribers(), 2);
+            assert!(buffer.has_active_consumers());
+        }
+        assert_eq!(buffer.active_subscribers(), 0);
+        assert!(!buffer.has_active_consumers());
+
+        let hook_demand = Arc::new(AtomicBool::new(false));
+        let hook_demand_clone = Arc::clone(&hook_demand);
+        buffer.set_on_publish(Some(Arc::new(|_| {})));
+        assert!(buffer.has_on_publish());
+        assert!(buffer.has_active_consumers());
+
+        buffer.set_demand_predicate(Some(Arc::new(move || {
+            hook_demand_clone.load(Ordering::Acquire)
+        })));
+        assert!(!buffer.has_active_consumers());
+        hook_demand.store(true, Ordering::Release);
+        assert!(buffer.has_active_consumers());
+        buffer.set_on_publish(None);
+        assert!(!buffer.has_active_consumers());
     }
 }

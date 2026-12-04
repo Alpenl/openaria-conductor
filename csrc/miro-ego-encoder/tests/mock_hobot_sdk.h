@@ -25,7 +25,12 @@ typedef struct {
     int max_active_codecs;
     int reject_zero_frame_pause;
     int fail_start_on_call;
+    int on_decoder_dequeue_input_call;
+    void (*on_decoder_dequeue_input)(void *user);
+    void *on_decoder_dequeue_input_user;
 } mock_hobot_config_t;
+
+void mock_hobot_set_permanent_input_timeout(int enabled);
 
 void mock_hobot_reset(const mock_hobot_config_t *cfg);
 void mock_hobot_last_dec_params(mc_video_codec_dec_params_t *out);
