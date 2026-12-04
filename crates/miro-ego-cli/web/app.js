@@ -2249,17 +2249,21 @@ function newIdempotencyKey() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-function readAccessToken() {
+function purgeLegacyLocalStorageTokens() {
   try {
-    const fromSession =
-      sessionStorage.getItem(STORAGE_KEYS.accessToken)?.trim() ||
-      sessionStorage.getItem(STORAGE_KEYS.accessTokenAlt)?.trim();
-    if (fromSession) return fromSession;
+    localStorage.removeItem(STORAGE_KEYS.accessToken);
+    localStorage.removeItem(STORAGE_KEYS.accessTokenAlt);
+    localStorage.removeItem(STORAGE_KEYS.csrfToken);
   } catch {}
+}
+
+function readAccessToken() {
+  // R2-API-10: Keep access tokens strictly in sessionStorage; purge any legacy localStorage copy.
+  purgeLegacyLocalStorageTokens();
   try {
     return (
-      localStorage.getItem(STORAGE_KEYS.accessToken)?.trim() ||
-      localStorage.getItem(STORAGE_KEYS.accessTokenAlt)?.trim() ||
+      sessionStorage.getItem(STORAGE_KEYS.accessToken)?.trim() ||
+      sessionStorage.getItem(STORAGE_KEYS.accessTokenAlt)?.trim() ||
       null
     );
   } catch {
@@ -2268,33 +2272,40 @@ function readAccessToken() {
 }
 
 function readCsrfToken() {
+  purgeLegacyLocalStorageTokens();
   try {
-    const fromSession = sessionStorage.getItem(STORAGE_KEYS.csrfToken)?.trim();
-    if (fromSession) return fromSession;
-  } catch {}
-  try {
-    return localStorage.getItem(STORAGE_KEYS.csrfToken)?.trim() || null;
+    return sessionStorage.getItem(STORAGE_KEYS.csrfToken)?.trim() || null;
   } catch {
     return null;
   }
 }
 
 function saveCredentials(accessToken, csrfToken = "") {
+  purgeLegacyLocalStorageTokens();
   try {
     const trimmed = accessToken.trim();
     if (trimmed) {
       sessionStorage.setItem(STORAGE_KEYS.accessToken, trimmed);
       sessionStorage.setItem(STORAGE_KEYS.accessTokenAlt, trimmed);
+    } else {
+      sessionStorage.removeItem(STORAGE_KEYS.accessToken);
+      sessionStorage.removeItem(STORAGE_KEYS.accessTokenAlt);
     }
     const trimmedCsrf = csrfToken.trim();
     if (trimmedCsrf) {
       sessionStorage.setItem(STORAGE_KEYS.csrfToken, trimmedCsrf);
     } else {
       sessionStorage.removeItem(STORAGE_KEYS.csrfToken);
-      try {
-        localStorage.removeItem(STORAGE_KEYS.csrfToken);
-      } catch {}
     }
+  } catch {}
+}
+
+function clearCredentials() {
+  purgeLegacyLocalStorageTokens();
+  try {
+    sessionStorage.removeItem(STORAGE_KEYS.accessToken);
+    sessionStorage.removeItem(STORAGE_KEYS.accessTokenAlt);
+    sessionStorage.removeItem(STORAGE_KEYS.csrfToken);
   } catch {}
 }
 
@@ -2367,19 +2378,121 @@ function commandInit(bodyObj) {
   return commandInitWithKey(bodyObj, newIdempotencyKey());
 }
 
-async function triggerAuthenticatedDownload(url, suggestedFilename) {
+const MAX_IN_MEMORY_DOWNLOAD_BYTES = 128 * 1024 * 1024;
+
+async function triggerAuthenticatedDownload(url, suggestedFilename, expectedBytes = null) {
+  const filename = suggestedFilename || "download";
+
+  // R2-API-10: Prefer File System Access API streaming so multi-GiB Customer artifacts never
+  // buffer into browser RAM. Must open the save picker before awaiting fetch to preserve gesture.
+  if (typeof window.showSaveFilePicker === "function") {
+    let fileHandle;
+    try {
+      fileHandle = await window.showSaveFilePicker({ suggestedName: filename });
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      throw err;
+    }
+    const response = await fetch(url, {
+      cache: "no-store",
+      headers: buildHeaders("*/*"),
+    });
+    observeResponseAuditHeader(response);
+    if (!response.ok) throw await parseErrorResponse(response);
+    if (response.body && typeof response.body.pipeTo === "function") {
+      const writable = await fileHandle.createWritable();
+      try {
+        await response.body.pipeTo(writable);
+      } catch (err) {
+        try {
+          await writable.abort();
+        } catch {}
+        throw err;
+      }
+      return;
+    }
+    const writable = await fileHandle.createWritable();
+    try {
+      await writable.write(await response.blob());
+      await writable.close();
+    } catch (err) {
+      try {
+        await writable.abort();
+      } catch {}
+      throw err;
+    }
+    return;
+  }
+
+  // Fallback for browsers without File System Access API: enforce a hard RAM ceiling so large
+  // multi-GiB sessions fail cleanly with guidance instead of OOM-crashing the browser tab.
+  if (typeof expectedBytes === "number" && expectedBytes > MAX_IN_MEMORY_DOWNLOAD_BYTES) {
+    throw new DeviceApiError(
+      `文件较大（${formatBytes(expectedBytes)}），当前浏览器不支持流式写入磁盘；请改用支持 File System Access API 的 Chromium/Edge (HTTPS) 浏览器、curl（携带 Authorization: Bearer），或使用 miro-ego 读卡器导出工具。`,
+      413,
+      "download_too_large"
+    );
+  }
+
+  const controller = new AbortController();
   const response = await fetch(url, {
     cache: "no-store",
     headers: buildHeaders("*/*"),
+    signal: controller.signal,
   });
   observeResponseAuditHeader(response);
   if (!response.ok) throw await parseErrorResponse(response);
-  const blob = await response.blob();
+
+  const clRaw = response.headers.get("Content-Length");
+  const clBytes = clRaw ? Number(clRaw) : NaN;
+  if (Number.isFinite(clBytes) && clBytes > MAX_IN_MEMORY_DOWNLOAD_BYTES) {
+    controller.abort();
+    throw new DeviceApiError(
+      `文件较大（${formatBytes(clBytes)}），当前浏览器不支持流式写入磁盘；请改用支持 File System Access API 的 Chromium/Edge (HTTPS) 浏览器、curl（携带 Authorization: Bearer），或使用 miro-ego 读卡器导出工具。`,
+      413,
+      "download_too_large"
+    );
+  }
+
+  let blob;
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let received = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          received += value.byteLength;
+          if (received > MAX_IN_MEMORY_DOWNLOAD_BYTES) {
+            controller.abort();
+            throw new DeviceApiError(
+              "文件超过浏览器内存安全上限（128 MiB），已中止下载；请改用支持流式保存的 Chromium/Edge (HTTPS) 浏览器或命令行工具下载。",
+              413,
+              "download_too_large"
+            );
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {}
+    }
+    blob = new Blob(chunks, {
+      type: response.headers.get("Content-Type") || "application/octet-stream",
+    });
+  } else {
+    blob = await response.blob();
+  }
+
   const blobUrl = URL.createObjectURL(blob);
   try {
     const anchor = document.createElement("a");
     anchor.href = blobUrl;
-    anchor.download = suggestedFilename || "download";
+    anchor.download = filename;
     anchor.rel = "noreferrer";
     document.body.appendChild(anchor);
     anchor.click();
@@ -3517,6 +3630,7 @@ class ConsoleStore {
       return true;
     } catch (err) {
       if (err instanceof DeviceApiError && err.status === 401) {
+        clearCredentials();
         this.dispatch({ type: "credentials.required" });
       }
       this.dispatch({
@@ -3541,11 +3655,24 @@ class ConsoleStore {
     await this.captureRefresh;
   };
 
+  handleUnauthorizedError = (err) => {
+    if (err instanceof DeviceApiError && err.status === 401) {
+      clearCredentials();
+      this.dispatch({ type: "credentials.required" });
+      this.dispatch({ type: "connection.failed", error: toUiError(err) });
+      return true;
+    }
+    return false;
+  };
+
   refreshSafeSwap = async () => {
+    if (this.state.needsCredentials) return;
     if (!this.safeSwapRefresh) {
       this.safeSwapRefresh = Api.getSafeSwapReceipt()
         .then((receipt) => this.dispatch({ type: "safe-swap.loaded", payload: receipt }))
-        .catch((err) => console.warn(err))
+        .catch((err) => {
+          if (!this.handleUnauthorizedError(err)) console.warn(err);
+        })
         .finally(() => {
           this.safeSwapRefresh = null;
         });
@@ -3554,10 +3681,12 @@ class ConsoleStore {
   };
 
   reconcileCapture = async () => {
+    if (this.state.needsCredentials) return;
     const prevCapture = this.state.capture;
     try {
       await this.refreshCapture();
     } catch (err) {
+      if (this.handleUnauthorizedError(err)) return;
       console.warn(err);
       return;
     }
@@ -3650,6 +3779,7 @@ class ConsoleStore {
   }
 
   reportSessionError(err) {
+    if (this.handleUnauthorizedError(err)) return;
     if (isStorageUnavailableForSessions(err)) {
       this.dispatch({ type: "sessions.unavailable", error: toUiError(err) });
     } else {
@@ -3681,12 +3811,14 @@ class ConsoleStore {
       if (seq !== this.logsReqSeq || prefix !== this.state.logs.prefix) return;
       this.dispatch({ type: "logs.loaded", payload: list });
     } catch (err) {
+      if (this.handleUnauthorizedError(err)) return;
       if (seq !== this.logsReqSeq || prefix !== this.state.logs.prefix) return;
       this.dispatch({ type: "logs.failed", error: toUiError(err) });
     }
   };
 
   refreshOpenPanel = async () => {
+    if (this.state.needsCredentials) return;
     if (this.state.panel === "sessions") {
       if (!this.sessionsRefresh) await this.refreshSessions();
       return;
@@ -3899,10 +4031,13 @@ class ConsoleStore {
   }
 
   refreshDevice = async () => {
+    if (this.state.needsCredentials) return;
     if (!this.deviceRefresh) {
       this.deviceRefresh = Api.getDevice()
         .then((dev) => this.dispatch({ type: "device.loaded", payload: dev }))
-        .catch((err) => console.warn(err))
+        .catch((err) => {
+          if (!this.handleUnauthorizedError(err)) console.warn(err);
+        })
         .finally(() => {
           this.deviceRefresh = null;
         });
@@ -3911,13 +4046,17 @@ class ConsoleStore {
   };
 
   refreshNetwork = async () => {
+    if (this.state.needsCredentials) return;
     if (!this.networkRefresh) {
       this.networkRefresh = this.refreshDevice()
         .then(async () => {
+          if (this.state.needsCredentials) return;
           const net = await Api.getNetwork();
           this.dispatch({ type: "network.loaded", payload: net });
         })
-        .catch((err) => console.warn(err))
+        .catch((err) => {
+          if (!this.handleUnauthorizedError(err)) console.warn(err);
+        })
         .finally(() => {
           this.networkRefresh = null;
         });
@@ -4748,8 +4887,30 @@ function DeviceClockControl({ connected, idle, readinessBlockedByClock, startBlo
 
   useEffect(() => ClockStore.subscribe(setClockState), []);
   useEffect(() => {
-    const id = setInterval(() => setNowPerf(performance.now()), 1000);
-    return () => clearInterval(id);
+    // R2-API-15: Pause 1 Hz clock tick while the browser tab is hidden.
+    let id = null;
+    const startTick = () => {
+      if (id === null && !document.hidden) {
+        setNowPerf(performance.now());
+        id = setInterval(() => setNowPerf(performance.now()), 1000);
+      }
+    };
+    const stopTick = () => {
+      if (id !== null) {
+        clearInterval(id);
+        id = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) stopTick();
+      else startTick();
+    };
+    startTick();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stopTick();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, []);
 
   useEffect(() => {
@@ -5124,17 +5285,52 @@ function useSmoothElapsedSeconds(reportedSeconds, sessionId, running) {
     };
     setDisplaySeconds((cur) => (sameActive ? Math.max(cur, base) : base));
     if (!running || sessionId === null) return;
+    // R2-API-15: Tick at 100 ms (matching 0.1 s display precision) and pause while tab is hidden.
+    let id = null;
     const tick = () => {
+      if (document.hidden) return;
       const cur = trackerRef.current;
       if (!cur.running || cur.sessionId !== sessionId) return;
       const val = cur.seconds + (performance.now() - cur.observedAt) / 1000;
-      setDisplaySeconds((prevVal) => Math.max(prevVal, val));
+      setDisplaySeconds((prevVal) =>
+        Math.floor(val * 10) > Math.floor(prevVal * 10) ? val : prevVal
+      );
     };
-    const id = globalThis.setInterval(tick, 50);
-    return () => globalThis.clearInterval(id);
+    const start = () => {
+      if (id === null && !document.hidden) {
+        tick();
+        id = globalThis.setInterval(tick, 100);
+      }
+    };
+    const stop = () => {
+      if (id !== null) {
+        globalThis.clearInterval(id);
+        id = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) stop();
+      else start();
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [reportedSeconds, running, sessionId]);
 
   return displaySeconds;
+}
+
+// R2-API-15: Isolated leaf component so elapsed-time ticks never re-render `BottomCommandDeck`.
+function ElapsedSecondsReadout({ reportedSeconds, sessionId, running, idle }) {
+  const elapsed = useSmoothElapsedSeconds(reportedSeconds, sessionId, running);
+  return h("dd", {
+    "data-testid": "elapsed-seconds",
+    "data-idle": String(idle),
+    children: formatSeconds(elapsed),
+  });
 }
 
 function BottomCommandDeck({ state }) {
@@ -5169,11 +5365,6 @@ function BottomCommandDeck({ state }) {
   const isPaused = deviceState === "paused";
   const isRecordingOrPaused = isRecording || isPaused;
   const isFinalizingChain = ["finalizing", "encoding", "verifying"].includes(deviceState ?? "");
-  const elapsed = useSmoothElapsedSeconds(
-    progress?.elapsed_seconds ?? 0,
-    activeRec?.session_id ?? null,
-    connected && isRecording
-  );
   const readiness = useCaptureReadiness(connected, isRecordingOrPaused);
   const readinessAllowed = readiness.status?.allowed ?? state.device?.capabilities.capture !== false;
   const cameraConnected =
@@ -5474,10 +5665,11 @@ function BottomCommandDeck({ state }) {
               h("div", {
                 children: [
                   h("dt", { children: "时长" }),
-                  h("dd", {
-                    "data-testid": "elapsed-seconds",
-                    "data-idle": String(!progress),
-                    children: formatSeconds(elapsed),
+                  h(ElapsedSecondsReadout, {
+                    reportedSeconds: progress?.elapsed_seconds ?? 0,
+                    sessionId: activeRec?.session_id ?? null,
+                    running: connected && isRecording,
+                    idle: !progress,
                   }),
                 ],
               }),
@@ -6200,7 +6392,7 @@ function DiagnosticLogsPanel({ state }) {
                       ? (ev) => {
                           ev.preventDefault();
                           setDownloadErr("");
-                          triggerAuthenticatedDownload(href, filename).catch((err) =>
+                          triggerAuthenticatedDownload(href, filename, item.bytes).catch((err) =>
                             setDownloadErr(err instanceof Error ? err.message : "下载日志失败")
                           );
                         }
@@ -7271,7 +7463,7 @@ function SessionDetailHeader({ title, onBack }) {
   });
 }
 
-function SessionReplaySection({ detail, enabled }) {
+function SessionReplaySection({ detail, enabled, bearerAuth = Boolean(readAccessToken()) }) {
   const segments = (detail.video?.segments ?? []).filter(
     (s) => s.artifacts.left || s.artifacts.right
   );
@@ -7304,19 +7496,24 @@ function SessionReplaySection({ detail, enabled }) {
           class: "replay-player",
           children: [
             h("span", { class: "artifact-role", children: unifiedMedia.path || "session.mp4" }),
-            enabled
-              ? h("video", {
-                  controls: true,
-                  playsInline: true,
-                  preload: "metadata",
-                  src: urlFor(unifiedMedia),
-                  "data-testid": "replay-session",
-                  onError: () => setPlayErr(true),
-                })
-              : h("div", {
+            bearerAuth
+              ? h("div", {
                   class: "replay-unavailable",
-                  children: "设备不支持 Range 回放",
-                }),
+                  children: "当前处于受保护访问令牌模式，请下载制品文件到本地播放器查看。",
+                })
+              : enabled
+                ? h("video", {
+                    controls: true,
+                    playsInline: true,
+                    preload: "metadata",
+                    src: urlFor(unifiedMedia),
+                    "data-testid": "replay-session",
+                    onError: () => setPlayErr(true),
+                  })
+                : h("div", {
+                    class: "replay-unavailable",
+                    children: "设备不支持 Range 回放",
+                  }),
           ],
         }),
         playErr
@@ -7409,7 +7606,7 @@ function SessionReplaySection({ detail, enabled }) {
               class: "replay-player",
               children: [
                 h("span", { class: "artifact-role", children: eye === "left" ? "左目" : "右目" }),
-                art && enabled
+                art && enabled && !bearerAuth
                   ? h("video", {
                       ref: eye === "left" ? leftVideoRef : rightVideoRef,
                       controls: true,
@@ -7430,7 +7627,11 @@ function SessionReplaySection({ detail, enabled }) {
                     })
                   : h("div", {
                       class: "replay-unavailable",
-                      children: art ? "设备不支持 Range 回放" : "此分段无制品",
+                      children: bearerAuth
+                        ? "受保护访问令牌模式下请下载制品后本地播放"
+                        : art
+                          ? "设备不支持 Range 回放"
+                          : "此分段无制品",
                     }),
               ],
             },
@@ -7438,7 +7639,7 @@ function SessionReplaySection({ detail, enabled }) {
           );
         }),
       }),
-      audioArtifact && enabled
+      audioArtifact && enabled && !bearerAuth
         ? h("label", {
             class: "replay-audio",
             children: [
@@ -7977,7 +8178,7 @@ function SessionDetailPanel({ state, requestDelete = false }) {
                             ? (ev) => {
                                 ev.preventDefault();
                                 setOpError(null);
-                                triggerAuthenticatedDownload(href, filename).catch((err) =>
+                                triggerAuthenticatedDownload(href, filename, art.bytes).catch((err) =>
                                   setOpError(toUiError(err))
                                 );
                               }
@@ -7997,6 +8198,7 @@ function SessionDetailPanel({ state, requestDelete = false }) {
           h(SessionReplaySection, {
             detail,
             enabled: state.device?.capabilities.range_download === true,
+            bearerAuth: hasBearer || state.device?.security_profile === "customer",
           }),
         ],
       }),
@@ -8498,6 +8700,120 @@ function selectSupportedH264Mime() {
   return null;
 }
 
+const MAX_MSE_PENDING_BYTES = 8 * 1024 * 1024;
+const MAX_MSE_QUEUE_UNITS = 32;
+const MAX_MJPEG_BUFFER_BYTES = 8 * 1024 * 1024;
+const MJPEG_FALLBACK_POLL_INTERVAL_MS = 100;
+
+function concatUint8Arrays(a, b) {
+  if (!a || a.byteLength === 0) return b;
+  if (!b || b.byteLength === 0) return a;
+  const out = new Uint8Array(a.byteLength + b.byteLength);
+  out.set(a, 0);
+  out.set(b, a.byteLength);
+  return out;
+}
+
+function indexOfBytes(haystack, needle, fromIndex = 0) {
+  const nLen = needle.length;
+  if (nLen === 0) return fromIndex;
+  const limit = haystack.length - nLen;
+  const first = needle[0];
+  for (let i = fromIndex; i <= limit; i++) {
+    if (haystack[i] !== first) continue;
+    let matched = true;
+    for (let j = 1; j < nLen; j++) {
+      if (haystack[i + j] !== needle[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return i;
+  }
+  return -1;
+}
+
+function readUint32BE(buf, off) {
+  return (((buf[off] << 24) | (buf[off + 1] << 16) | (buf[off + 2] << 8) | buf[off + 3]) >>> 0);
+}
+
+function parseIsobmffBox(buf, off, end) {
+  if (end - off < 8) return null;
+  const size32 = readUint32BE(buf, off);
+  const type = String.fromCharCode(buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]);
+  let size = size32;
+  let headerSize = 8;
+  if (size32 === 1) {
+    if (end - off < 16) return null;
+    const hi = readUint32BE(buf, off + 8);
+    const lo = readUint32BE(buf, off + 12);
+    size = hi * 4294967296 + lo;
+    headerSize = 16;
+  } else if (size32 === 0) {
+    return { invalid: true };
+  }
+  if (!Number.isSafeInteger(size) || size < headerSize || size > MAX_MSE_PENDING_BYTES) {
+    return { invalid: true };
+  }
+  if (end - off < size) return null;
+  return { type, size, headerSize, bodyStart: off + headerSize, end: off + size };
+}
+
+function isIsobmffSampleSync(flags) {
+  const dependsOn = (flags >>> 24) & 0x3;
+  const isNonSync = ((flags >>> 16) & 0x1) !== 0;
+  return !isNonSync && dependsOn !== 1;
+}
+
+function isIsobmffMoofKeyframe(buf, moofBodyStart, moofEnd) {
+  let pos = moofBodyStart;
+  while (pos < moofEnd) {
+    const child = parseIsobmffBox(buf, pos, moofEnd);
+    if (!child || child.invalid) break;
+    if (child.type === "traf") {
+      let defaultFlags = null;
+      let trunFlags = null;
+      let tpos = child.bodyStart;
+      while (tpos < child.end) {
+        const sub = parseIsobmffBox(buf, tpos, child.end);
+        if (!sub || sub.invalid) break;
+        if (sub.type === "tfhd" && sub.end - sub.bodyStart >= 8) {
+          const flags = readUint32BE(buf, sub.bodyStart) & 0x00ffffff;
+          let off = sub.bodyStart + 8;
+          if (flags & 0x000001) off += 8;
+          if (flags & 0x000002) off += 4;
+          if (flags & 0x000008) off += 4;
+          if (flags & 0x000010) off += 4;
+          if ((flags & 0x000020) && off + 4 <= sub.end) {
+            defaultFlags = readUint32BE(buf, off);
+          }
+        } else if (sub.type === "trun" && trunFlags === null && sub.end - sub.bodyStart >= 8) {
+          const flags = readUint32BE(buf, sub.bodyStart) & 0x00ffffff;
+          const sampleCount = readUint32BE(buf, sub.bodyStart + 4);
+          if (sampleCount > 0) {
+            let off = sub.bodyStart + 8;
+            if (flags & 0x000001) off += 4;
+            if (flags & 0x000004) {
+              if (off + 4 <= sub.end) trunFlags = readUint32BE(buf, off);
+            } else if (flags & 0x000400) {
+              if (flags & 0x000100) off += 4;
+              if (flags & 0x000200) off += 4;
+              if (off + 4 <= sub.end) trunFlags = readUint32BE(buf, off);
+            }
+          }
+        }
+        tpos = sub.end;
+      }
+      const effectiveFlags = trunFlags ?? defaultFlags;
+      if (effectiveFlags !== null && isIsobmffSampleSync(effectiveFlags)) {
+        return true;
+      }
+    }
+    pos = child.end;
+  }
+  return false;
+}
+
 // Streams H.264 fMP4 from /api/v1/preview/h264 into MSE <video> and pumps frames;
 // returns false if unsupported or stream decode fails so caller falls back cleanly to MJPEG!
 async function runH264MsePreviewLoop(options) {
@@ -8514,6 +8830,11 @@ async function runH264MsePreviewLoop(options) {
   if (response.status === 404) return false;
   if (!response.ok) {
     const err = await parseErrorResponse(response);
+    if (err.status === 401) {
+      clearCredentials();
+      Store.dispatch({ type: "credentials.required" });
+      return false;
+    }
     if (err.code === "preview_h264_unsupported") return false;
     throw err;
   }
@@ -8523,6 +8844,7 @@ async function runH264MsePreviewLoop(options) {
   let objectUrl = null;
   let rafId = null;
   let gotFirstDecodedFrame = false;
+  let onVideoError = null;
   const reader = response.body.getReader();
 
   try {
@@ -8538,17 +8860,22 @@ async function runH264MsePreviewLoop(options) {
     }
 
     const sourceOpenOk = await new Promise((resolve) => {
-      const timer = window.setTimeout(() => resolve(false), 2000);
-      const onOpen = () => {
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
         window.clearTimeout(timer);
-        resolve(true);
+        mediaSource.removeEventListener("sourceopen", onOpen);
+        videoEl.removeEventListener("error", onErr);
+        options.signal.removeEventListener("abort", onErr);
+        resolve(ok);
       };
-      const onErr = () => {
-        window.clearTimeout(timer);
-        resolve(false);
-      };
+      const onOpen = () => done(true);
+      const onErr = () => done(false);
+      const timer = window.setTimeout(onErr, 2000);
       mediaSource.addEventListener("sourceopen", onOpen, { once: true });
       videoEl.addEventListener("error", onErr, { once: true });
+      options.signal.addEventListener("abort", onErr, { once: true });
     });
     if (!sourceOpenOk || options.signal.aborted) return false;
 
@@ -8568,21 +8895,45 @@ async function runH264MsePreviewLoop(options) {
       if (failed || appending || sourceBuffer.updating || queue.length === 0) return;
       if (mediaSource.readyState !== "open") return;
       appending = true;
-      const chunk = queue.shift();
+      const unit = queue.shift();
       try {
-        sourceBuffer.appendBuffer(chunk);
+        sourceBuffer.appendBuffer(unit.bytes);
       } catch {
         failed = true;
         appending = false;
       }
     };
 
+    const trimQueueAtKeyframeBoundary = () => {
+      if (queue.length <= MAX_MSE_QUEUE_UNITS) return true;
+      // Preserve any queued init segments (`ftyp`/`moov`) at the head of the queue.
+      let firstMediaIdx = 0;
+      while (firstMediaIdx < queue.length && queue[firstMediaIdx].kind === "init") {
+        firstMediaIdx += 1;
+      }
+      // Drop complete old fragments up to the latest queued IDR keyframe `moof+mdat` boundary.
+      let latestKeyframeIdx = -1;
+      for (let i = queue.length - 1; i > firstMediaIdx; i--) {
+        if (queue[i].kind === "fragment" && queue[i].isKeyframe) {
+          latestKeyframeIdx = i;
+          break;
+        }
+      }
+      if (latestKeyframeIdx > firstMediaIdx) {
+        queue.splice(firstMediaIdx, latestKeyframeIdx - firstMediaIdx);
+      }
+      // If still over budget (no queued keyframe boundary), fail cleanly so the loop reconnects
+      // on a fresh init + IDR instead of slicing mid-box or dropping P-frame references.
+      return queue.length <= MAX_MSE_QUEUE_UNITS;
+    };
+
     sourceBuffer.addEventListener("error", () => {
       failed = true;
     });
-    videoEl.addEventListener("error", () => {
+    onVideoError = () => {
       failed = true;
-    });
+    };
+    videoEl.addEventListener("error", onVideoError, { once: true });
     sourceBuffer.addEventListener("updateend", () => {
       appending = false;
       try {
@@ -8613,14 +8964,76 @@ async function runH264MsePreviewLoop(options) {
     rafId = window.requestAnimationFrame(renderTick);
     videoEl.play().catch(() => {});
 
+    let pendingBytes = new Uint8Array(0);
+    let pendingMoof = null;
     const firstFrameDeadline = performance.now() + 2500;
     try {
       while (!options.signal.aborted && !failed) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
-          queue.push(value);
-          if (queue.length > 32) queue.splice(0, queue.length - 16);
+          pendingBytes = concatUint8Arrays(pendingBytes, value);
+          if (pendingBytes.byteLength > MAX_MSE_PENDING_BYTES) {
+            failed = true;
+            break;
+          }
+          let offset = 0;
+          while (offset < pendingBytes.byteLength && !failed) {
+            const box = parseIsobmffBox(pendingBytes, offset, pendingBytes.byteLength);
+            if (!box) break;
+            if (box.invalid) {
+              failed = true;
+              break;
+            }
+            const boxBytes = pendingBytes.slice(offset, box.end);
+            if (box.type === "ftyp" || box.type === "moov") {
+              if (pendingMoof) {
+                queue.push({
+                  bytes: pendingMoof.bytes,
+                  kind: "fragment",
+                  isKeyframe: pendingMoof.isKeyframe,
+                });
+                pendingMoof = null;
+              }
+              queue.push({ bytes: boxBytes, kind: "init", isKeyframe: true });
+            } else if (box.type === "moof") {
+              if (pendingMoof) {
+                queue.push({
+                  bytes: pendingMoof.bytes,
+                  kind: "fragment",
+                  isKeyframe: pendingMoof.isKeyframe,
+                });
+              }
+              pendingMoof = {
+                bytes: boxBytes,
+                isKeyframe: isIsobmffMoofKeyframe(pendingBytes, box.bodyStart, box.end),
+              };
+            } else if (box.type === "mdat") {
+              if (pendingMoof) {
+                queue.push({
+                  bytes: concatUint8Arrays(pendingMoof.bytes, boxBytes),
+                  kind: "fragment",
+                  isKeyframe: pendingMoof.isKeyframe,
+                });
+                pendingMoof = null;
+              } else {
+                queue.push({ bytes: boxBytes, kind: "other", isKeyframe: false });
+              }
+            } else if (pendingMoof) {
+              pendingMoof.bytes = concatUint8Arrays(pendingMoof.bytes, boxBytes);
+            } else {
+              queue.push({ bytes: boxBytes, kind: "other", isKeyframe: false });
+            }
+            offset = box.end;
+          }
+          if (offset > 0) {
+            pendingBytes =
+              offset >= pendingBytes.byteLength ? new Uint8Array(0) : pendingBytes.slice(offset);
+          }
+          if (!failed && !trimQueueAtKeyframeBoundary()) {
+            failed = true;
+            break;
+          }
           pumpBuffer();
         }
         if (!gotFirstDecodedFrame && performance.now() > firstFrameDeadline) {
@@ -8639,6 +9052,10 @@ async function runH264MsePreviewLoop(options) {
     return false;
   } finally {
     if (rafId !== null) window.cancelAnimationFrame(rafId);
+    if (onVideoError) {
+      videoEl.removeEventListener("error", onVideoError);
+      onVideoError = null;
+    }
     try {
       await reader.cancel();
     } catch {}
@@ -8653,6 +9070,32 @@ async function runH264MsePreviewLoop(options) {
   }
 }
 
+function extractMultipartBoundary(contentType) {
+  if (!contentType) return null;
+  const match = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
+  const raw = match ? (match[1] ?? match[2] ?? "").trim() : "";
+  if (!raw) return null;
+  return raw.startsWith("--") ? raw.slice(2) : raw;
+}
+
+function parseMultipartContentLength(headerBytes) {
+  const text = new TextDecoder("ascii").decode(headerBytes);
+  for (const line of text.split(/\r?\n/)) {
+    const colon = line.indexOf(":");
+    if (colon <= 0) continue;
+    if (line.slice(0, colon).trim().toLowerCase() === "content-length") {
+      const val = Number.parseInt(line.slice(colon + 1).trim(), 10);
+      if (Number.isSafeInteger(val) && val > 0 && val <= MAX_MJPEG_BUFFER_BYTES) {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
+const CRLF_CRLF = new Uint8Array([13, 10, 13, 10]);
+const LF_LF = new Uint8Array([10, 10]);
+
 async function runMjpegPreviewLoop(options) {
   let activeUrl = null;
   let prevUrl = null;
@@ -8660,6 +9103,7 @@ async function runMjpegPreviewLoop(options) {
   let displayedSeq = 0;
   let stopped = false;
   let pendingErr = null;
+  let pendingLatestBlob = null;
   const inflight = new Set();
 
   const releaseUrl = (url) => {
@@ -8673,6 +9117,7 @@ async function runMjpegPreviewLoop(options) {
   const cancelStaged = () => {
     if (rafId !== null) cancelAnimationFrame(rafId);
     rafId = null;
+    pendingLatestBlob = null;
     if (staged) {
       releaseUrl(staged.url);
       staged.done();
@@ -8727,34 +9172,180 @@ async function runMjpegPreviewLoop(options) {
     options.onFrame(null);
   };
 
+  const submitJpegBlob = (blob) => {
+    if (stopped || options.signal.aborted || document.hidden) return;
+    if (inflight.size >= 2) {
+      pendingLatestBlob = blob;
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const mySeq = ++seq;
+    const task = decodeFrameUrl(url, blob)
+      .then(() => stageFrame(url, mySeq))
+      .catch((err) => {
+        releaseUrl(url);
+        if (mySeq > displayedSeq) pendingErr = err;
+      })
+      .finally(() => {
+        inflight.delete(task);
+        if (!stopped && !options.signal.aborted && !document.hidden && pendingLatestBlob) {
+          const nextBlob = pendingLatestBlob;
+          pendingLatestBlob = null;
+          submitJpegBlob(nextBlob);
+        }
+      });
+    inflight.add(task);
+  };
+
+  const consumeMultipartStream = async (response, boundary) => {
+    if (!response.body) throw new Error("MJPEG 响应缺少数据流");
+    const delimBytes = new TextEncoder().encode(`--${boundary}`);
+    const reader = response.body.getReader();
+    let buf = new Uint8Array(0);
+    try {
+      while (!options.signal.aborted) {
+        if (pendingErr) {
+          const err = pendingErr;
+          pendingErr = null;
+          throw err;
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        buf = concatUint8Arrays(buf, value);
+        if (buf.byteLength > MAX_MJPEG_BUFFER_BYTES) {
+          throw new Error("MJPEG 预览帧超出缓冲区上限");
+        }
+
+        while (!options.signal.aborted) {
+          const bIdx = indexOfBytes(buf, delimBytes, 0);
+          if (bIdx < 0) {
+            if (buf.byteLength > delimBytes.length) {
+              buf = buf.slice(buf.byteLength - delimBytes.length);
+            }
+            break;
+          }
+          let afterDelim = bIdx + delimBytes.length;
+          if (afterDelim + 2 > buf.byteLength) {
+            if (bIdx > 0) buf = buf.slice(bIdx);
+            break;
+          }
+          // Multipart closing epilogue "--<boundary>--"
+          if (buf[afterDelim] === 45 && buf[afterDelim + 1] === 45) {
+            return;
+          }
+          if (buf[afterDelim] === 13 && buf[afterDelim + 1] === 10) {
+            afterDelim += 2;
+          } else if (buf[afterDelim] === 10) {
+            afterDelim += 1;
+          }
+
+          let sepLen = 4;
+          let hdrEnd = indexOfBytes(buf, CRLF_CRLF, afterDelim);
+          if (hdrEnd < 0) {
+            hdrEnd = indexOfBytes(buf, LF_LF, afterDelim);
+            sepLen = 2;
+          }
+          if (hdrEnd < 0) {
+            if (bIdx > 0) buf = buf.slice(bIdx);
+            break;
+          }
+
+          const headerSlice = buf.subarray(afterDelim, hdrEnd);
+          const bodyStart = hdrEnd + sepLen;
+          const contentLength = parseMultipartContentLength(headerSlice);
+          if (contentLength !== null) {
+            const bodyEnd = bodyStart + contentLength;
+            if (buf.byteLength < bodyEnd) {
+              if (bIdx > 0) buf = buf.slice(bIdx);
+              break;
+            }
+            const frameCopy = buf.slice(bodyStart, bodyEnd);
+            let nextPos = bodyEnd;
+            if (nextPos + 1 < buf.byteLength && buf[nextPos] === 13 && buf[nextPos + 1] === 10) {
+              nextPos += 2;
+            }
+            buf = nextPos >= buf.byteLength ? new Uint8Array(0) : buf.slice(nextPos);
+            submitJpegBlob(new Blob([frameCopy], { type: "image/jpeg" }));
+          } else {
+            const nextBoundary = indexOfBytes(buf, delimBytes, bodyStart);
+            if (nextBoundary < 0) {
+              if (bIdx > 0) buf = buf.slice(bIdx);
+              break;
+            }
+            let frameEnd = nextBoundary;
+            if (frameEnd >= bodyStart + 2 && buf[frameEnd - 2] === 13 && buf[frameEnd - 1] === 10) {
+              frameEnd -= 2;
+            } else if (frameEnd >= bodyStart + 1 && buf[frameEnd - 1] === 10) {
+              frameEnd -= 1;
+            }
+            const frameCopy = buf.slice(bodyStart, Math.max(bodyStart, frameEnd));
+            buf = buf.slice(nextBoundary);
+            if (frameCopy.byteLength > 0) {
+              submitJpegBlob(new Blob([frameCopy], { type: "image/jpeg" }));
+            }
+          }
+        }
+      }
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {}
+      reader.releaseLock();
+    }
+  };
+
   options.signal.addEventListener("abort", cancelStaged, { once: true });
   try {
     while (!options.signal.aborted) {
       try {
-        if (inflight.size >= 2) await Promise.race(inflight);
-        if (options.signal.aborted) return;
         if (pendingErr) {
           const err = pendingErr;
           pendingErr = null;
           throw err;
         }
         const t0 = performance.now();
-        const blob = await fetchJpegPreviewFrame(options.signal);
-        const url = URL.createObjectURL(blob);
-        const mySeq = ++seq;
-        const task = decodeFrameUrl(url, blob)
-          .then(() => stageFrame(url, mySeq))
-          .catch((err) => {
-            releaseUrl(url);
-            if (mySeq > displayedSeq) pendingErr = err;
-          })
-          .finally(() => {
-            inflight.delete(task);
-          });
-        inflight.add(task);
-        await abortableDelay(Math.max(0, 1000 / 25 - (performance.now() - t0)), options.signal);
+        const response = await fetch(`${API_PREFIX}/preview`, {
+          cache: "no-store",
+          headers: buildHeaders("multipart/x-mixed-replace, image/jpeg;q=0.9"),
+          signal: options.signal,
+        });
+        observeResponseAuditHeader(response);
+        if (!response.ok) {
+          const err = await parseErrorResponse(response);
+          if (err.status === 401) {
+            clearCredentials();
+            Store.dispatch({ type: "credentials.required" });
+            return;
+          }
+          throw err;
+        }
+        const contentType = response.headers.get("Content-Type") ?? "";
+        const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
+        if (mediaType === "multipart/x-mixed-replace") {
+          const boundary = extractMultipartBoundary(contentType) ?? "miro-ego-preview";
+          await consumeMultipartStream(response, boundary);
+          if (!options.signal.aborted) {
+            options.onState("unavailable");
+            await abortableDelay(500, options.signal);
+          }
+        } else if (mediaType === "image/jpeg") {
+          const blob = await response.blob();
+          submitJpegBlob(blob);
+          await abortableDelay(
+            Math.max(0, MJPEG_FALLBACK_POLL_INTERVAL_MS - (performance.now() - t0)),
+            options.signal
+          );
+        } else {
+          throw new Error("设备预览不是 MJPEG 或 JPEG");
+        }
       } catch (err) {
         if (options.signal.aborted) return;
+        if (err instanceof DeviceApiError && err.status === 401) {
+          clearCredentials();
+          Store.dispatch({ type: "credentials.required" });
+          return;
+        }
         const previewUnavail =
           err instanceof DeviceApiError &&
           ((err.status === 503 && err.code === "preview_unavailable") || err.status === 409);
@@ -9162,14 +9753,27 @@ function LivePreviewStage({ state, active }) {
   const [frameUrl, setFrameUrl] = useState(null);
   const [videoTick, setVideoTick] = useState(0);
   const [previewState, setPreviewState] = useState("waiting");
+  const [pageVisible, setPageVisible] = useState(() => !document.hidden);
   const mseVideoRef = useRef(null);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      setPageVisible(!document.hidden);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
 
   const previewCap = state.device?.capabilities.preview !== false;
   const h264Cap = state.device?.capabilities.preview_h264 === true;
   const transportPref = state.previewTransport;
 
   useEffect(() => {
-    if (!active || !previewCap) return;
+    if (!active || !previewCap || !pageVisible || state.needsCredentials) {
+      setFrameUrl(null);
+      setVideoTick(0);
+      return;
+    }
     const controller = new AbortController();
     let mounted = true;
 
@@ -9182,7 +9786,7 @@ function LivePreviewStage({ state, active }) {
       const wantH264 = h264Cap && transportPref !== "mjpeg";
       if (wantH264 && mseVideoRef.current) {
         let retriesAfterLive = 0;
-        while (!controller.signal.aborted && mounted) {
+        while (!controller.signal.aborted && mounted && !Store.getState().needsCredentials) {
           try {
             const hadLiveFrames = await runH264MsePreviewLoop({
               signal: controller.signal,
@@ -9194,7 +9798,7 @@ function LivePreviewStage({ state, active }) {
                 if (mounted) setPreviewState(st);
               },
             });
-            if (controller.signal.aborted || !mounted) return;
+            if (controller.signal.aborted || !mounted || Store.getState().needsCredentials) return;
             if (mounted) setVideoTick(0);
             if (!hadLiveFrames) break;
             retriesAfterLive += 1;
@@ -9202,7 +9806,7 @@ function LivePreviewStage({ state, active }) {
             await abortableDelay(500, controller.signal);
             if (retriesAfterLive >= 3) break;
           } catch (err) {
-            if (controller.signal.aborted || !mounted) return;
+            if (controller.signal.aborted || !mounted || Store.getState().needsCredentials) return;
             if (mounted) setVideoTick(0);
             const camDisconnected =
               err instanceof DeviceApiError &&
@@ -9213,7 +9817,7 @@ function LivePreviewStage({ state, active }) {
           }
         }
       }
-      if (controller.signal.aborted || !mounted) return;
+      if (controller.signal.aborted || !mounted || Store.getState().needsCredentials) return;
 
       // Clean MJPEG/JPEG preview stream (primary when preview_h264=false, automatic fallback when true)
       await runMjpegPreviewLoop({
@@ -9231,7 +9835,7 @@ function LivePreviewStage({ state, active }) {
       mounted = false;
       controller.abort();
     };
-  }, [active, previewCap, h264Cap, transportPref]);
+  }, [active, previewCap, h264Cap, transportPref, pageVisible, state.needsCredentials]);
 
   const camDisconnected =
     (state.capture?.snapshot.runtime ?? state.device?.runtime ?? null)?.camera.state ===
@@ -9725,7 +10329,13 @@ function FirmwarePanel({ state, onClose }) {
   pollFastRef.current = activeTransition || reconnecting;
 
   async function pollFirmware(check = false, foreground = true) {
-    if (mutatingRef.current || (!foreground && foregroundBusyRef.current)) return;
+    if (
+      Store.getState().needsCredentials ||
+      mutatingRef.current ||
+      (!foreground && foregroundBusyRef.current)
+    ) {
+      return;
+    }
     const mySeq = ++reqSeqRef.current;
     if (foreground) {
       foregroundBusyRef.current = true;
@@ -9735,7 +10345,8 @@ function FirmwarePanel({ state, onClose }) {
     activeControllerRef.current?.abort();
     const controller = new AbortController();
     activeControllerRef.current = controller;
-    const timer = window.setTimeout(() => controller.abort(), 8000);
+    const timeoutMs = check ? 80000 : 15000;
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
       const [fwRes, devRes, capRes] = await Promise.allSettled([
         fetchFirmwareStatus(check, check, controller.signal),
@@ -9743,6 +10354,20 @@ function FirmwarePanel({ state, onClose }) {
         Api.getCaptureStatus(controller.signal),
       ]);
       if (!mountedRef.current || mySeq !== reqSeqRef.current) return;
+      const unauthorized = [fwRes, devRes, capRes].find(
+        (res) =>
+          res.status === "rejected" &&
+          res.reason instanceof DeviceApiError &&
+          res.reason.status === 401
+      );
+      if (unauthorized) {
+        clearCredentials();
+        setLiveProbe(null);
+        setReconnecting(false);
+        setErrMsg(null);
+        Store.dispatch({ type: "credentials.required" });
+        return;
+      }
       if (fwRes.status === "rejected") throw fwRes.reason;
       const doc = fwRes.value;
       setFwStatus(doc);
@@ -9756,12 +10381,21 @@ function FirmwarePanel({ state, onClose }) {
           idle: capRes.value.snapshot.device_state === "idle",
         });
         setReconnecting(false);
+        setErrMsg(null);
       } else {
         setLiveProbe(null);
         setReconnecting(true);
       }
     } catch (err) {
       if (mountedRef.current && mySeq === reqSeqRef.current) {
+        if (err instanceof DeviceApiError && err.status === 401) {
+          clearCredentials();
+          setLiveProbe(null);
+          setReconnecting(false);
+          setErrMsg(null);
+          Store.dispatch({ type: "credentials.required" });
+          return;
+        }
         setLiveProbe(null);
         setReconnecting(true);
         setUnsupported(err instanceof DeviceApiError && err.status === 404);
@@ -9780,12 +10414,20 @@ function FirmwarePanel({ state, onClose }) {
   }
 
   useEffect(() => {
+    if (state.needsCredentials) {
+      activeControllerRef.current?.abort();
+      activeControllerRef.current = null;
+      setReconnecting(false);
+    }
+  }, [state.needsCredentials]);
+
+  useEffect(() => {
     mountedRef.current = true;
     pollFirmware();
     let inFlight = false;
     let pollTimer = null;
     const scheduleNext = () => {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || Store.getState().needsCredentials) return;
       if (pollTimer !== null) window.clearTimeout(pollTimer);
       const delay = pollFastRef.current ? 2500 : 30000;
       pollTimer = window.setTimeout(runBackgroundPoll, delay);
@@ -9793,7 +10435,7 @@ function FirmwarePanel({ state, onClose }) {
     scheduleNextRef.current = scheduleNext;
     const runBackgroundPoll = async () => {
       pollTimer = null;
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || Store.getState().needsCredentials) return;
       if (document.hidden || inFlight) {
         scheduleNext();
         return;
@@ -9807,7 +10449,7 @@ function FirmwarePanel({ state, onClose }) {
       }
     };
     const onVisibilityChange = () => {
-      if (!document.hidden) runBackgroundPoll();
+      if (!document.hidden && !Store.getState().needsCredentials) runBackgroundPoll();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     scheduleNext();
@@ -9822,10 +10464,10 @@ function FirmwarePanel({ state, onClose }) {
   }, []);
 
   useEffect(() => {
-    if (activeTransition || reconnecting) {
+    if ((activeTransition || reconnecting) && !state.needsCredentials) {
       scheduleNextRef.current?.();
     }
-  }, [activeTransition, reconnecting]);
+  }, [activeTransition, reconnecting, state.needsCredentials]);
 
   useEffect(() => {
     if (pendingConfirm) confirmBtnRef.current?.focus();
@@ -9836,7 +10478,7 @@ function FirmwarePanel({ state, onClose }) {
   }, [visibleTask?.id, taskCompletedLive, taskVerifying]);
 
   async function executeMutation() {
-    if (!fwStatus || !pendingConfirm) return;
+    if (!fwStatus || !pendingConfirm || Store.getState().needsCredentials) return;
     const target = pendingConfirm;
     const existingSlot = idempotencySlotRef.current;
     const slot =
@@ -9858,15 +10500,24 @@ function FirmwarePanel({ state, onClose }) {
       }
     } catch (err) {
       if (mountedRef.current) {
+        if (err instanceof DeviceApiError && err.status === 401) {
+          clearCredentials();
+          setReconnecting(false);
+          setErrMsg(null);
+          Store.dispatch({ type: "credentials.required" });
+          return;
+        }
         setErrMsg(err instanceof Error ? err.message : "请查询设备任务状态后重试");
       }
     } finally {
       mutatingRef.current = false;
       if (mountedRef.current) {
         setBusy(false);
-        pollFastRef.current = true;
-        scheduleNextRef.current?.();
-        pollFirmware(false, false);
+        if (!Store.getState().needsCredentials) {
+          pollFastRef.current = true;
+          scheduleNextRef.current?.();
+          pollFirmware(false, false);
+        }
       }
     }
   }
@@ -10094,13 +10745,22 @@ function ConsoleApp() {
     let timersStarted = false;
     let reconcileTimer = null;
     let panelTimer = null;
+    let bootRetryTimer = null;
     let unsubscribeConnection = null;
     let lastConnection = Store.getState().connection;
+    let lastNeedsCredentials = Store.getState().needsCredentials;
 
     const currentReconcileIntervalMs = () =>
       Store.getState().connection === "connected"
         ? CAPTURE_RECONCILE_CONNECTED_INTERVAL_MS
         : CAPTURE_RECONCILE_DEGRADED_INTERVAL_MS;
+
+    const clearBootRetryTimer = () => {
+      if (bootRetryTimer !== null) {
+        window.clearTimeout(bootRetryTimer);
+        bootRetryTimer = null;
+      }
+    };
 
     const clearReconcileTimer = () => {
       if (reconcileTimer !== null) {
@@ -10109,24 +10769,43 @@ function ConsoleApp() {
       }
     };
 
+    const stopPanelTimer = () => {
+      if (panelTimer !== null) {
+        window.clearInterval(panelTimer);
+        panelTimer = null;
+      }
+    };
+
+    const stopForCredentials = () => {
+      clearBootRetryTimer();
+      clearReconcileTimer();
+      stopPanelTimer();
+      timersStarted = false;
+      captureSseRef.current?.abort();
+      captureSseRef.current = null;
+      networkSseRef.current?.abort();
+      networkSseRef.current = null;
+      setPreviewActive(false);
+    };
+
     const scheduleReconcile = () => {
-      if (disposed || !timersStarted || document.hidden) return;
+      if (disposed || !timersStarted || document.hidden || Store.getState().needsCredentials) return;
       clearReconcileTimer();
       reconcileTimer = window.setTimeout(tickCapture, currentReconcileIntervalMs());
     };
 
     const tickCapture = () => {
       reconcileTimer = null;
-      if (disposed || document.hidden) return;
+      if (disposed || document.hidden || Store.getState().needsCredentials) return;
       Store.reconcileCapture().finally(() => {
         scheduleReconcile();
       });
     };
     const tickPanel = () => {
-      if (!document.hidden) Store.refreshOpenPanel();
+      if (!document.hidden && !Store.getState().needsCredentials) Store.refreshOpenPanel();
     };
     const onResume = () => {
-      if (disposed || document.hidden) return;
+      if (disposed || document.hidden || Store.getState().needsCredentials) return;
       clearReconcileTimer();
       tickCapture();
       tickPanel();
@@ -10140,15 +10819,24 @@ function ConsoleApp() {
     };
 
     const startTimers = () => {
-      if (!timersStarted) {
+      if (!timersStarted && !Store.getState().needsCredentials) {
         timersStarted = true;
         lastConnection = Store.getState().connection;
+        lastNeedsCredentials = Store.getState().needsCredentials;
         scheduleReconcile();
+        stopPanelTimer();
         panelTimer = window.setInterval(tickPanel, PANEL_REFRESH_INTERVAL_MS);
+        unsubscribeConnection?.();
         unsubscribeConnection = Store.subscribe(() => {
-          const nextConn = Store.getState().connection;
-          if (nextConn !== lastConnection) {
-            lastConnection = nextConn;
+          const st = Store.getState();
+          if (st.needsCredentials && !lastNeedsCredentials) {
+            lastNeedsCredentials = true;
+            stopForCredentials();
+            return;
+          }
+          lastNeedsCredentials = st.needsCredentials;
+          if (st.connection !== lastConnection) {
+            lastConnection = st.connection;
             scheduleReconcile();
           }
         });
@@ -10160,11 +10848,8 @@ function ConsoleApp() {
 
     function startStreams() {
       const handleUnauthorized = (err) => {
-        captureSseRef.current?.abort();
-        captureSseRef.current = null;
-        networkSseRef.current?.abort();
-        networkSseRef.current = null;
-        setPreviewActive(false);
+        clearCredentials();
+        stopForCredentials();
         Store.dispatch({ type: "credentials.required" });
         Store.dispatch({ type: "connection.failed", error: toUiError(err) });
       };
@@ -10195,13 +10880,6 @@ function ConsoleApp() {
       }
     }
 
-    let bootRetryTimer = null;
-    const clearBootRetryTimer = () => {
-      if (bootRetryTimer !== null) {
-        window.clearTimeout(bootRetryTimer);
-        bootRetryTimer = null;
-      }
-    };
     const attemptInitialBoot = () => {
       if (disposed) return;
       Store.loadInitialState().then((ok) => {
@@ -10220,10 +10898,7 @@ function ConsoleApp() {
 
     const stopAll = () => {
       disposed = true;
-      clearBootRetryTimer();
-      captureSseRef.current?.abort();
-      networkSseRef.current?.abort();
-      setPreviewActive(false);
+      stopForCredentials();
     };
 
     window.addEventListener("pagehide", stopAll, { once: true });
@@ -10233,8 +10908,6 @@ function ConsoleApp() {
       window.removeEventListener("online", onResume);
       document.removeEventListener("visibilitychange", onVisibility);
       unsubscribeConnection?.();
-      clearReconcileTimer();
-      if (panelTimer !== null) window.clearInterval(panelTimer);
       stopAll();
     };
   }, []);

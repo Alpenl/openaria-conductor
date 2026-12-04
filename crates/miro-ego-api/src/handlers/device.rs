@@ -40,8 +40,40 @@ fn if_none_match_matches(headers: &HeaderMap, asset_etag: &str) -> bool {
     false
 }
 
+/// RFC 9110 §12.5.3 `Accept-Encoding` negotiation for `gzip` (respecting `q=0` rejections).
+fn accepts_gzip_encoding(headers: &HeaderMap) -> bool {
+    for raw in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(text) = raw.to_str() else {
+            continue;
+        };
+        for item in text.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().unwrap_or("").trim();
+            if !(coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip")) {
+                continue;
+            }
+            let mut rejected = false;
+            for param in parts {
+                if let Some((k, v)) = param.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("q")
+                {
+                    let qval = v.trim().parse::<f32>().unwrap_or(0.0);
+                    if qval <= 0.0 {
+                        rejected = true;
+                    }
+                }
+            }
+            if !rejected {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Serve an immutable embedded web console asset (`/` -> `index.html`, `/<asset>`).
-/// Supports RFC 9110 `If-None-Match` (`304 Not Modified`) with `Cache-Control: no-cache`.
+/// Supports RFC 9110 `If-None-Match` (`304 Not Modified`), `Cache-Control: no-cache`,
+/// and pre-compressed `Accept-Encoding: gzip` negotiation with `Vary: Accept-Encoding`.
 pub async fn serve_web_asset(
     state: Arc<GatewayState>,
     method: Method,
@@ -52,16 +84,28 @@ pub async fn serve_web_asset(
     let Some(asset) = state.backend.get_web_asset(asset_name) else {
         return ctx.error_response(ApiError::not_found("resource not found"));
     };
-    if if_none_match_matches(&headers, &asset.etag) {
+    let use_gzip = accepts_gzip_encoding(&headers)
+        && asset.gzip_bytes.is_some()
+        && asset.gzip_etag.is_some();
+    let selected_etag = if use_gzip {
+        asset.gzip_etag.as_deref().unwrap_or(asset.etag.as_str())
+    } else {
+        asset.etag.as_str()
+    };
+    if if_none_match_matches(&headers, selected_etag) {
         let mut builder = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
-            .header(header::ETAG, asset.etag.as_str())
+            .header(header::ETAG, selected_etag)
+            .header(header::VARY, "Accept-Encoding")
             .header(header::CACHE_CONTROL, "no-cache")
             .header("Content-Security-Policy", WEB_CONTENT_SECURITY_POLICY)
             .header("Cross-Origin-Resource-Policy", "same-origin")
             .header("Referrer-Policy", "no-referrer")
             .header("X-Content-Type-Options", "nosniff")
             .header("X-Frame-Options", "DENY");
+        if use_gzip {
+            builder = builder.header(header::CONTENT_ENCODING, "gzip");
+        }
         builder = ctx.apply_common_headers(builder, &[]);
         return builder.body(Body::empty()).unwrap_or_else(|_| {
             ctx.error_response(ApiError::internal(
@@ -70,22 +114,31 @@ pub async fn serve_web_asset(
             ))
         });
     }
+    let payload = if use_gzip {
+        asset.gzip_bytes.unwrap_or(asset.bytes)
+    } else {
+        asset.bytes
+    };
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, asset.content_type.as_str())
-        .header(header::CONTENT_LENGTH, asset.bytes.len().to_string())
-        .header(header::ETAG, asset.etag.as_str())
+        .header(header::CONTENT_LENGTH, payload.len().to_string())
+        .header(header::ETAG, selected_etag)
+        .header(header::VARY, "Accept-Encoding")
         .header(header::CACHE_CONTROL, "no-cache")
         .header("Content-Security-Policy", WEB_CONTENT_SECURITY_POLICY)
         .header("Cross-Origin-Resource-Policy", "same-origin")
         .header("Referrer-Policy", "no-referrer")
         .header("X-Content-Type-Options", "nosniff")
         .header("X-Frame-Options", "DENY");
+    if use_gzip {
+        builder = builder.header(header::CONTENT_ENCODING, "gzip");
+    }
     builder = ctx.apply_common_headers(builder, &[]);
     let body = if method == Method::HEAD {
         Body::empty()
     } else {
-        Body::from(asset.bytes)
+        Body::from(payload)
     };
     builder.body(body).unwrap_or_else(|_| {
         ctx.error_response(ApiError::internal(
@@ -219,7 +272,12 @@ pub async fn get_device_clock(
         Ok(p) => p,
         Err(resp) => return *resp,
     };
-    match state.backend.clock_status(principal.principal_id()).await {
+    let can_sync = principal.permits("syncDeviceClock", None);
+    match state
+        .backend
+        .clock_status_for_principal(principal.principal_id(), can_sync)
+        .await
+    {
         Ok(body) => ctx.json_response(StatusCode::OK, &body, &[]),
         Err(err) => ctx.error_response(err),
     }
@@ -239,7 +297,12 @@ pub async fn inspect_device_clock(
         Ok(p) => p,
         Err(resp) => return *resp,
     };
-    match state.backend.clock_inspect(principal.principal_id()).await {
+    let can_sync = principal.permits("syncDeviceClock", None);
+    match state
+        .backend
+        .clock_inspect_for_principal(principal.principal_id(), can_sync)
+        .await
+    {
         Ok(body) => ctx.json_response(StatusCode::OK, &body, &[]),
         Err(err) => ctx.error_response(err),
     }

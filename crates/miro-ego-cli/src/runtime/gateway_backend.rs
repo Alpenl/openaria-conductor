@@ -19,8 +19,8 @@ use bytes::Bytes;
 use miro_ego_api::{
     ApiError, ApiResult, AuditEvent, CommandOutcome, EventReplayBuffer, GatewayBackend,
     H264PreviewHub, IdempotentCommand, ListLogsQuery, ListSessionsQuery, LogEtagCache,
-    MjpegPreviewHub, NetworkEventReplayBuffer, OpenRepresentation, RawManifest, SecurityProfile,
-    StaticAsset, open_safe_log_file_with_cache,
+    MjpegPreviewHub, NETWORK_MUTATION_SCOPE, NetworkEventReplayBuffer, OpenRepresentation,
+    RawManifest, SecurityProfile, StaticAsset, open_safe_log_file_with_cache,
 };
 use miro_ego_core::config::{DeviceConfig, SecurityConfig};
 use miro_ego_core::ids::hex_encode;
@@ -42,11 +42,12 @@ use miro_ego_storage::{
     ApiAuditEvent, AuditLogger, AuditWriteTarget, BinarySessionCatalog, CameraFocusSetRequest,
     CaptureBackend, CaptureCoordinator, CapturePhase, CaptureStartRequest, CaptureStopRequest,
     CaptureTimerSetRequest, ClockSyncProbe, DeleteSessionsRequest, ExfatVolumeManager, LogStore,
-    StorageError, VolumeManager, open_manifest, open_verified_artifact_checked_with_volume,
+    StorageError, VolumeHandleLease, VolumeManager, open_manifest,
+    open_verified_artifact_checked_with_volume,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,18 +62,34 @@ const AUDIT_POLL_COALESCE_WINDOW: Duration = Duration::from_secs(30);
 const AUDIT_POLL_COALESCE_MAX_COUNT: u64 = 20;
 const AUDIT_POLL_COALESCE_MAX_KEYS: usize = 64;
 const AUDIT_UNAUTH_COALESCE_WINDOW: Duration = Duration::from_secs(30);
-const AUDIT_UNAUTH_COALESCE_MAX_KEYS: usize = 64;
+/// Must exceed the total distinct `(operation_id, outcome)` unauth keys across all v1 routes (80)
+/// so rotating across endpoints cannot bypass coalescing (`R2-API-01`).
+const AUDIT_UNAUTH_COALESCE_MAX_KEYS: usize = 128;
+const AUDIT_UNAUTH_OVERFLOW_OP: &str = "_overflow";
 const AUDIT_WRITER_QUEUE_CAPACITY: usize = 256;
+/// Queue slots strictly reserved for authenticated writes, SafeSwap `FlushAndClose`, and `Shutdown`
+/// so fire-and-forget unauth writes can never saturate `AuditDiskWriter` (`R2-API-01`).
+const AUDIT_WRITER_RESERVED_HEADROOM: usize = 64;
 const DEVICE_RELEASE_STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
 const VOLUME_ID_CACHE_TTL: Duration = Duration::from_secs(5);
-const NETWORK_STATUS_CACHE_TTL: Duration = Duration::from_millis(500);
+/// Default network status cache TTL aligned with idle supervisor cadence (`1 s` + grace, `R2-API-14`).
+const NETWORK_STATUS_CACHE_TTL: Duration = Duration::from_millis(1500);
+const NETWORK_STATUS_ACTIVE_TX_CACHE_TTL: Duration = Duration::from_millis(500);
+const NETWORK_STATUS_RECORDING_CACHE_TTL: Duration = Duration::from_secs(5);
+const COMPLETED_RPC_IDEMPOTENCY_CAPACITY: usize = 512;
+const COMPLETED_RPC_IDEMPOTENCY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const OFFLINE_FIRMWARE_LEASE_WATCH_MAX: Duration = Duration::from_secs(180);
 
+/// Bounded backend blocking-pool semaphores sized so total concurrent blocking tasks plus
+/// `max_concurrent_downloads (8)` stay safely below `max_blocking_threads(40)` (`R2-API-07`),
+/// preserving guaranteed headroom for `start_capture`/`stop_capture` and loopback health checks.
 const FIRMWARE_BLOCKING_CONCURRENCY: usize = 4;
 const NETWORK_SCAN_CONCURRENCY: usize = 2;
-const NETWORK_STATUS_CONCURRENCY: usize = 4;
-const NETWORK_MUTATION_CONCURRENCY: usize = 4;
-const CLOCK_RPC_CONCURRENCY: usize = 4;
-const IO_OPEN_CONCURRENCY: usize = 8;
+const NETWORK_STATUS_CONCURRENCY: usize = 2;
+const NETWORK_MUTATION_CONCURRENCY: usize = 2;
+const CLOCK_RPC_CONCURRENCY: usize = 2;
+const IO_OPEN_CONCURRENCY: usize = 6;
+const STATUS_PROBE_CONCURRENCY: usize = 4;
 const BACKEND_SEMAPHORE_WAIT: Duration = Duration::from_millis(100);
 
 type AuditPollKey = (Option<String>, String);
@@ -88,6 +105,7 @@ fn is_coalesceable_poll_operation(operation_id: &str) -> bool {
             | "getDeviceClock"
             | "inspectDeviceClock"
             | "getNetworkStatus"
+            | "getPreview"
             | "getVoice"
             | "listSessions"
             | "listLogs"
@@ -138,7 +156,7 @@ enum AuditWriteCmd {
         reply: Option<AuditWriteReply>,
     },
     FlushFallback {
-        reply: std::sync::mpsc::SyncSender<usize>,
+        reply: Option<std::sync::mpsc::SyncSender<usize>>,
     },
     FlushAndClose {
         events: Vec<ApiAuditEvent>,
@@ -235,7 +253,9 @@ impl AuditDiskWriter {
                         }
                         AuditWriteCmd::FlushFallback { reply } => {
                             let flushed = audit_bg.flush_fallback_to_disk().unwrap_or(0);
-                            let _ = reply.send(flushed);
+                            if let Some(ch) = reply {
+                                let _ = ch.send(flushed);
+                            }
                         }
                         AuditWriteCmd::FlushAndClose { events, reply } => {
                             let _ = write_storage_events_direct(
@@ -303,10 +323,56 @@ impl AuditDiskWriter {
         self.tx.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Fire-and-forget non-blocking enqueue (for unauthenticated rejections). Returns
-    /// `Err(events)` if the bounded queue is full so the caller can fold them back into the
-    /// coalescer without stalling HTTP workers.
+    /// Fire-and-forget non-blocking enqueue (for unauthenticated rejections). Preserves
+    /// `AUDIT_WRITER_RESERVED_HEADROOM` queue slots for authenticated writes, SafeSwap barriers,
+    /// and shutdown (`R2-API-01`), returning `Err(events)` so the caller folds them back into
+    /// the coalescer without stalling HTTP workers or draining reserved headroom.
     fn try_send_fire_and_forget(
+        &self,
+        events: Vec<ApiAuditEvent>,
+    ) -> Result<(), Vec<ApiAuditEvent>> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let Some(tx) = self.sender() else {
+            let _ = write_storage_events_direct(
+                &self.audit,
+                &self.volume,
+                &self.last_write_durable,
+                &events,
+            );
+            return Ok(());
+        };
+        if tx.capacity() < AUDIT_WRITER_RESERVED_HEADROOM {
+            return Err(events);
+        }
+        match tx.try_send(AuditWriteCmd::WriteBatch {
+            events,
+            reply: None,
+        }) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(AuditWriteCmd::WriteBatch {
+                events,
+                ..
+            })) => Err(events),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(AuditWriteCmd::WriteBatch {
+                events,
+                ..
+            })) => {
+                let _ = write_storage_events_direct(
+                    &self.audit,
+                    &self.volume,
+                    &self.last_write_durable,
+                    &events,
+                );
+                Ok(())
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Best-effort non-blocking enqueue for periodic supervisor audit flushes (`R2-API-01`).
+    fn try_send_batch_nonblocking(
         &self,
         events: Vec<ApiAuditEvent>,
     ) -> Result<(), Vec<ApiAuditEvent>> {
@@ -345,6 +411,29 @@ impl AuditDiskWriter {
             }
             Err(_) => Ok(()),
         }
+    }
+
+    fn has_pending_fallback_or_open_file(&self) -> bool {
+        if self.audit.has_open_file() {
+            return true;
+        }
+        self.audit
+            .fallback_stats()
+            .map(|stats| stats.entry_count > 0)
+            .unwrap_or(true)
+    }
+
+    /// Non-blocking fallback flush trigger used by `miro-ego-reserve-supervisor` so storage
+    /// reserve enforcement can never stall waiting on `AuditDiskWriter` (`R2-API-01`).
+    fn trigger_flush_fallback_nonblocking(&self) {
+        if !self.has_pending_fallback_or_open_file() {
+            return;
+        }
+        let Some(tx) = self.sender() else {
+            let _ = self.audit.flush_fallback_to_disk();
+            return;
+        };
+        let _ = tx.try_send(AuditWriteCmd::FlushFallback { reply: None });
     }
 
     async fn send_batch_async(&self, events: Vec<ApiAuditEvent>) -> ApiResult<bool> {
@@ -417,9 +506,14 @@ impl AuditDiskWriter {
     }
 
     fn flush_fallback_sync(&self) -> usize {
+        if !self.has_pending_fallback_or_open_file() {
+            return 0;
+        }
         let (rep_tx, rep_rx) = std::sync::mpsc::sync_channel(1);
         if self
-            .enqueue_sync(AuditWriteCmd::FlushFallback { reply: rep_tx })
+            .enqueue_sync(AuditWriteCmd::FlushFallback {
+                reply: Some(rep_tx),
+            })
             .is_err()
         {
             return self.audit.flush_fallback_to_disk().unwrap_or(0);
@@ -519,10 +613,202 @@ struct CachedVolumeIdentity {
     volume_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NetworkStatusRevisionKey {
+    authority_epoch: String,
+    source_revision: u64,
+    degraded_reason: Option<String>,
+}
+
+fn extract_network_revision_key(value: &Value) -> NetworkStatusRevisionKey {
+    let authority_epoch = value
+        .get("authority_epoch")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let source_revision = value
+        .get("source_revision")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let degraded_reason = value
+        .get("mutation_capability")
+        .and_then(|c| c.get("disabled_reason"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    NetworkStatusRevisionKey {
+        authority_epoch,
+        source_revision,
+        degraded_reason,
+    }
+}
+
+fn network_status_materially_equal(a: &Value, b: &Value) -> bool {
+    const FIELDS: [&str; 9] = [
+        "schema",
+        "authority_epoch",
+        "source_revision",
+        "saved",
+        "verified",
+        "desired",
+        "observed",
+        "transaction",
+        "mutation_capability",
+    ];
+    FIELDS.iter().all(|k| a.get(*k) == b.get(*k))
+}
+
 struct CachedNetworkStatus {
-    cached_at: Instant,
+    expires_at: Instant,
+    revision: NetworkStatusRevisionKey,
     value: Value,
-    json_bytes: Bytes,
+    /// Lazily encoded on `/api/v1/network` JSON reads and reused across polls while
+    /// `(authority_epoch, source_revision)` and material status fields are unchanged (`R2-API-14`).
+    json_bytes: Option<Bytes>,
+}
+
+type NetworkStatusInflightRx = tokio::sync::watch::Receiver<Option<ApiResult<Value>>>;
+
+struct NetworkStatusInflightGuard {
+    slot: Arc<Mutex<Option<NetworkStatusInflightRx>>>,
+    tx: Option<tokio::sync::watch::Sender<Option<ApiResult<Value>>>>,
+}
+
+impl NetworkStatusInflightGuard {
+    fn finish(mut self, result: ApiResult<Value>) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for NetworkStatusInflightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            if let Ok(mut guard) = self.slot.lock() {
+                *guard = None;
+            }
+            let _ = tx.send(Some(Err(network_busy_error(
+                "network_busy",
+                "in-flight network status refresh interrupted; retry",
+            ))));
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CompletedRpcKey {
+    principal_id: String,
+    scope: String,
+    idempotency_key: String,
+}
+
+#[derive(Debug, Clone)]
+struct CompletedRpcRecord {
+    operation_id: String,
+    request_hash: String,
+    used_online_ota: bool,
+    expires_at: Instant,
+}
+
+enum CompletedRpcLookup {
+    Match { used_online_ota: bool },
+    Conflict,
+    Miss,
+}
+
+#[derive(Default)]
+struct CompletedRpcIdempotencyCache {
+    entries: HashMap<CompletedRpcKey, CompletedRpcRecord>,
+    order: VecDeque<CompletedRpcKey>,
+}
+
+impl CompletedRpcIdempotencyCache {
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some(front) = self.order.front() {
+            let expired = self
+                .entries
+                .get(front)
+                .is_none_or(|rec| rec.expires_at <= now);
+            if expired {
+                if let Some(k) = self.order.pop_front() {
+                    self.entries.remove(&k);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn lookup(
+        &mut self,
+        principal_id: &str,
+        scope: &str,
+        operation_id: &str,
+        idempotency_key: &str,
+        request_hash: &str,
+    ) -> CompletedRpcLookup {
+        let now = Instant::now();
+        self.prune_expired(now);
+        let key = CompletedRpcKey {
+            principal_id: principal_id.to_owned(),
+            scope: scope.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+        };
+        let Some(rec) = self.entries.get(&key) else {
+            return CompletedRpcLookup::Miss;
+        };
+        if rec.operation_id == operation_id && rec.request_hash == request_hash {
+            CompletedRpcLookup::Match {
+                used_online_ota: rec.used_online_ota,
+            }
+        } else {
+            CompletedRpcLookup::Conflict
+        }
+    }
+
+    fn record(
+        &mut self,
+        principal_id: &str,
+        scope: &str,
+        operation_id: &str,
+        idempotency_key: &str,
+        request_hash: &str,
+        used_online_ota: bool,
+    ) {
+        let now = Instant::now();
+        self.prune_expired(now);
+        let key = CompletedRpcKey {
+            principal_id: principal_id.to_owned(),
+            scope: scope.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+        };
+        if self.entries.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                let _ = self.order.remove(pos);
+            }
+        } else {
+            while self.entries.len() >= COMPLETED_RPC_IDEMPOTENCY_CAPACITY {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(
+            key,
+            CompletedRpcRecord {
+                operation_id: operation_id.to_owned(),
+                request_hash: request_hash.to_owned(),
+                used_online_ota,
+                expires_at: now + COMPLETED_RPC_IDEMPOTENCY_TTL,
+            },
+        );
+    }
 }
 
 struct CachedReleaseStatus {
@@ -595,6 +881,8 @@ pub struct ProductionGatewayBackend {
     network_probe_client: Option<NetworkRpcClient>,
     network_controller_healthy: Arc<AtomicBool>,
     cached_network_status: Arc<Mutex<Option<CachedNetworkStatus>>>,
+    network_status_inflight: Arc<Mutex<Option<NetworkStatusInflightRx>>>,
+    completed_rpc_idempotency: Mutex<CompletedRpcIdempotencyCache>,
     deploy_client: Option<DeployRpcClient>,
     deploy_status_client: Option<DeployRpcClient>,
     release_manager: Arc<ReleaseManager>,
@@ -606,6 +894,7 @@ pub struct ProductionGatewayBackend {
     network_mutation_sem: Arc<tokio::sync::Semaphore>,
     clock_rpc_sem: Arc<tokio::sync::Semaphore>,
     io_open_sem: Arc<tokio::sync::Semaphore>,
+    status_probe_sem: Arc<tokio::sync::Semaphore>,
     mjpeg_hub: Arc<MjpegPreviewHub>,
     h264_hub: Option<Arc<H264PreviewHub>>,
     capture_events: Arc<EventReplayBuffer>,
@@ -731,6 +1020,8 @@ impl ProductionGatewayBackend {
             network_probe_client,
             network_controller_healthy,
             cached_network_status: Arc::new(Mutex::new(None)),
+            network_status_inflight: Arc::new(Mutex::new(None)),
+            completed_rpc_idempotency: Mutex::new(CompletedRpcIdempotencyCache::default()),
             deploy_client,
             deploy_status_client,
             release_manager,
@@ -746,6 +1037,7 @@ impl ProductionGatewayBackend {
             )),
             clock_rpc_sem: Arc::new(tokio::sync::Semaphore::new(CLOCK_RPC_CONCURRENCY)),
             io_open_sem: Arc::new(tokio::sync::Semaphore::new(IO_OPEN_CONCURRENCY)),
+            status_probe_sem: Arc::new(tokio::sync::Semaphore::new(STATUS_PROBE_CONCURRENCY)),
             mjpeg_hub,
             h264_hub,
             capture_events: Arc::new(EventReplayBuffer::default()),
@@ -845,15 +1137,46 @@ impl ProductionGatewayBackend {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn update_cached_network_status(&self, value: Value) {
-        let Ok(raw) = serde_json::to_vec(&value) else {
-            return;
+        let tx_active = value
+            .get("transaction")
+            .and_then(|t| t.get("current"))
+            .is_some_and(|c| !c.is_null());
+        let ttl = if tx_active {
+            NETWORK_STATUS_ACTIVE_TX_CACHE_TTL
+        } else if matches!(
+            self.coordinator.phase().ok(),
+            Some(CapturePhase::Recording | CapturePhase::Paused)
+        ) {
+            NETWORK_STATUS_RECORDING_CACHE_TTL
+        } else {
+            NETWORK_STATUS_CACHE_TTL
         };
+        self.update_cached_network_status_with_ttl(value, ttl);
+    }
+
+    /// Update the network status cache without eagerly serializing JSON (`R2-API-14`).
+    /// Preserves any already-encoded `json_bytes` when `(authority_epoch, source_revision)` and
+    /// material status fields are unchanged; otherwise defers `serde_json::to_vec` until an
+    /// HTTP `/api/v1/network` reader requests JSON bytes.
+    pub(super) fn update_cached_network_status_with_ttl(&self, value: Value, ttl: Duration) {
+        let revision = extract_network_revision_key(&value);
+        let expires_at = Instant::now() + ttl.max(Duration::from_millis(100));
         if let Ok(mut guard) = self.cached_network_status.lock() {
+            let preserved_bytes = guard.as_ref().and_then(|prev| {
+                if prev.revision == revision && network_status_materially_equal(&prev.value, &value)
+                {
+                    prev.json_bytes.clone()
+                } else {
+                    None
+                }
+            });
             *guard = Some(CachedNetworkStatus {
-                cached_at: Instant::now(),
+                expires_at,
+                revision,
                 value,
-                json_bytes: Bytes::from(raw),
+                json_bytes: preserved_bytes,
             });
         }
     }
@@ -916,12 +1239,18 @@ impl ProductionGatewayBackend {
         };
         for mut ev in events {
             let add_count = ev.poll_count.take().unwrap_or(1);
-            let key = (ev.operation_id.clone(), ev.outcome.clone());
+            let mut key = (ev.operation_id.clone(), ev.outcome.clone());
+            if !guard.pending_unauth.contains_key(&key)
+                && guard.pending_unauth.len() >= AUDIT_UNAUTH_COALESCE_MAX_KEYS
+            {
+                key = (AUDIT_UNAUTH_OVERFLOW_OP.to_owned(), ev.outcome.clone());
+                ev.operation_id = AUDIT_UNAUTH_OVERFLOW_OP.to_owned();
+            }
             if let Some(existing) = guard.pending_unauth.get_mut(&key) {
                 existing.count = existing.count.saturating_add(add_count);
                 existing.event.recorded_at = ev.recorded_at;
                 existing.event.request_id = ev.request_id;
-            } else if guard.pending_unauth.len() < AUDIT_UNAUTH_COALESCE_MAX_KEYS {
+            } else {
                 guard.pending_unauth.insert(
                     key,
                     PendingAuditPoll {
@@ -934,32 +1263,34 @@ impl ProductionGatewayBackend {
         }
     }
 
-    fn flush_expired_coalesced_audit_at(&self, now: Instant) -> usize {
+    fn drain_expired_coalesced_at(&self, now: Instant) -> Vec<ApiAuditEvent> {
         let volume_released = self.volume.is_volume_released();
-        let to_flush: Vec<ApiAuditEvent> = {
-            let Ok(mut guard) = self.audit_coalescer.lock() else {
-                return 0;
-            };
-            guard
-                .seen_initial
-                .retain(|_, ts| now.saturating_duration_since(*ts) < AUDIT_POLL_COALESCE_WINDOW);
-            guard
-                .seen_unauth
-                .retain(|_, ts| now.saturating_duration_since(*ts) < AUDIT_UNAUTH_COALESCE_WINDOW);
-            let mut batch = if volume_released {
-                guard.last_write_durable = false;
-                guard.seen_initial.clear();
-                Self::drain_all_pending_sorted(&mut guard.pending)
-            } else {
-                Self::drain_expired_sorted(&mut guard.pending, now, AUDIT_POLL_COALESCE_WINDOW)
-            };
-            batch.extend(Self::drain_expired_sorted(
-                &mut guard.pending_unauth,
-                now,
-                AUDIT_UNAUTH_COALESCE_WINDOW,
-            ));
-            batch
+        let Ok(mut guard) = self.audit_coalescer.lock() else {
+            return Vec::new();
         };
+        guard
+            .seen_initial
+            .retain(|_, ts| now.saturating_duration_since(*ts) < AUDIT_POLL_COALESCE_WINDOW);
+        guard
+            .seen_unauth
+            .retain(|_, ts| now.saturating_duration_since(*ts) < AUDIT_UNAUTH_COALESCE_WINDOW);
+        let mut batch = if volume_released {
+            guard.last_write_durable = false;
+            guard.seen_initial.clear();
+            Self::drain_all_pending_sorted(&mut guard.pending)
+        } else {
+            Self::drain_expired_sorted(&mut guard.pending, now, AUDIT_POLL_COALESCE_WINDOW)
+        };
+        batch.extend(Self::drain_expired_sorted(
+            &mut guard.pending_unauth,
+            now,
+            AUDIT_UNAUTH_COALESCE_WINDOW,
+        ));
+        batch
+    }
+
+    fn flush_expired_coalesced_audit_at(&self, now: Instant) -> usize {
+        let to_flush = self.drain_expired_coalesced_at(now);
         let count = to_flush.len();
         if count > 0 {
             let durable = self.audit_writer.send_batch_sync(to_flush).unwrap_or(false);
@@ -971,6 +1302,45 @@ impl ProductionGatewayBackend {
             }
         }
         count
+    }
+
+    /// Non-blocking 1 Hz supervisor audit maintenance (`R2-API-01`): flushes expired coalesced
+    /// entries and triggers RAM fallback drain via `try_send` so `miro-ego-reserve-supervisor`
+    /// never blocks waiting on `AuditDiskWriter` or slow exFAT I/O.
+    pub(super) fn tick_periodic_audit_flush_nonblocking(&self) {
+        let now = Instant::now();
+        let to_flush = self.drain_expired_coalesced_at(now);
+        if !to_flush.is_empty()
+            && let Err(unsent) = self.audit_writer.try_send_batch_nonblocking(to_flush)
+        {
+            let mut unauth = Vec::new();
+            if let Ok(mut guard) = self.audit_coalescer.lock() {
+                for mut ev in unsent {
+                    if is_unauthenticated_rejection(&ev) {
+                        unauth.push(ev);
+                    } else {
+                        let add_count = ev.poll_count.take().unwrap_or(1);
+                        let key = (ev.principal_id.clone(), ev.operation_id.clone());
+                        if let Some(existing) = guard.pending.get_mut(&key) {
+                            existing.count = existing.count.saturating_add(add_count);
+                        } else if guard.pending.len() < AUDIT_POLL_COALESCE_MAX_KEYS {
+                            guard.pending.insert(
+                                key,
+                                PendingAuditPoll {
+                                    event: ev,
+                                    count: add_count,
+                                    started_at: now - AUDIT_POLL_COALESCE_WINDOW,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            if !unauth.is_empty() {
+                self.fold_unauth_backpressure(unauth, now);
+            }
+        }
+        self.audit_writer.trigger_flush_fallback_nonblocking();
     }
 
     /// Flush only expired (`>= 30s`) coalesced poll and unauthenticated rejection audit entries
@@ -1042,7 +1412,7 @@ impl ProductionGatewayBackend {
         event: AuditEvent,
         now: Instant,
     ) -> (Vec<ApiAuditEvent>, bool, bool) {
-        let storage_event = ApiAuditEvent {
+        let mut storage_event = ApiAuditEvent {
             schema: event.schema,
             recorded_at: event.recorded_at,
             request_id: event.request_id,
@@ -1072,26 +1442,28 @@ impl ProductionGatewayBackend {
                 .retain(|_, ts| now.saturating_duration_since(*ts) < AUDIT_UNAUTH_COALESCE_WINDOW);
 
             if is_unauth {
-                // API-02: Coalesce unauthenticated rejections per `(operation_id, outcome)` within
-                // `AUDIT_UNAUTH_COALESCE_WINDOW` (strictly window-based, never flushing legitimate
-                // authenticated polls).
-                let key = (
+                // API-02 / R2-API-01: Coalesce unauthenticated rejections per `(operation_id, outcome)`
+                // within `AUDIT_UNAUTH_COALESCE_WINDOW` (strictly window-based, never flushing
+                // legitimate authenticated polls). Never evict unexpired `seen_unauth` keys; fold
+                // any keys past `AUDIT_UNAUTH_COALESCE_MAX_KEYS` into a fixed `("_overflow", outcome)`
+                // bucket so rotating across endpoints cannot bypass coalescing.
+                let mut key = (
                     storage_event.operation_id.clone(),
                     storage_event.outcome.clone(),
                 );
+                if !guard.seen_unauth.contains_key(&key)
+                    && guard.seen_unauth.len() >= AUDIT_UNAUTH_COALESCE_MAX_KEYS
+                {
+                    key = (
+                        AUDIT_UNAUTH_OVERFLOW_OP.to_owned(),
+                        storage_event.outcome.clone(),
+                    );
+                    storage_event.operation_id = AUDIT_UNAUTH_OVERFLOW_OP.to_owned();
+                }
                 if !guard.seen_unauth.contains_key(&key) {
                     if let Some(mut prev) = guard.pending_unauth.remove(&key) {
                         prev.event.poll_count = Some(prev.count);
                         to_write.push(prev.event);
-                    }
-                    if guard.seen_unauth.len() >= AUDIT_UNAUTH_COALESCE_MAX_KEYS
-                        && let Some(oldest_key) = guard
-                            .seen_unauth
-                            .iter()
-                            .min_by_key(|(_, ts)| **ts)
-                            .map(|(k, _)| k.clone())
-                    {
-                        guard.seen_unauth.remove(&oldest_key);
                     }
                     guard.seen_unauth.insert(key, now);
                     to_write.push(storage_event);
@@ -1112,25 +1484,29 @@ impl ProductionGatewayBackend {
                             prev.event.poll_count = Some(prev.count);
                             to_write.push(prev.event);
                         }
-                        if guard.pending_unauth.len() >= AUDIT_UNAUTH_COALESCE_MAX_KEYS
-                            && let Some(oldest_key) = guard
-                                .pending_unauth
-                                .iter()
-                                .min_by_key(|(_, p)| p.started_at)
-                                .map(|(k, _)| k.clone())
-                            && let Some(mut evicted) = guard.pending_unauth.remove(&oldest_key)
+                        if !guard.pending_unauth.contains_key(&key)
+                            && guard.pending_unauth.len() >= AUDIT_UNAUTH_COALESCE_MAX_KEYS
                         {
-                            evicted.event.poll_count = Some(evicted.count);
-                            to_write.push(evicted.event);
+                            key = (
+                                AUDIT_UNAUTH_OVERFLOW_OP.to_owned(),
+                                storage_event.outcome.clone(),
+                            );
+                            storage_event.operation_id = AUDIT_UNAUTH_OVERFLOW_OP.to_owned();
                         }
-                        guard.pending_unauth.insert(
-                            key,
-                            PendingAuditPoll {
-                                event: storage_event,
-                                count: 1,
-                                started_at: now,
-                            },
-                        );
+                        if let Some(existing) = guard.pending_unauth.get_mut(&key) {
+                            existing.count = existing.count.saturating_add(1);
+                            existing.event.recorded_at = storage_event.recorded_at;
+                            existing.event.request_id = storage_event.request_id;
+                        } else {
+                            guard.pending_unauth.insert(
+                                key,
+                                PendingAuditPoll {
+                                    event: storage_event,
+                                    count: 1,
+                                    started_at: now,
+                                },
+                            );
+                        }
                         if to_write.is_empty() {
                             coalesced = true;
                         }
@@ -1525,6 +1901,62 @@ fn firmware_busy_error() -> ApiError {
         .with_error_code_header()
 }
 
+fn status_probe_busy_error() -> ApiError {
+    ApiError::service_unavailable(
+        "status_busy",
+        "too many concurrent status probe requests; retry later",
+    )
+    .with_header("Retry-After", "1")
+    .with_error_code_header()
+}
+
+fn spawn_offline_firmware_lease_watcher(
+    lease: VolumeHandleLease,
+    task_id: String,
+    deploy_status_client: Option<DeployRpcClient>,
+    release_manager: Arc<ReleaseManager>,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let _lease = lease;
+        let deadline = Instant::now() + OFFLINE_FIRMWARE_LEASE_WATCH_MAX;
+        loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if Instant::now() >= deadline {
+                return;
+            }
+            if let Some(mirror) = release_manager.read_public_firmware_status()
+                && let Some(t) = mirror.latest_task
+                && t.id == task_id
+                && t.status.is_terminal()
+            {
+                return;
+            }
+            if let Some(ref client) = deploy_status_client {
+                let c = client.clone();
+                let expected_id = task_id.clone();
+                let finished = tokio::task::spawn_blocking(move || match c.status() {
+                    Ok(ctrl) => match ctrl.task {
+                        Some(t) if t.id == expected_id => t.status.is_terminal(),
+                        Some(_) | None => true,
+                    },
+                    // Controller gone/restarted -> offline read is no longer running.
+                    Err(_) => true,
+                })
+                .await
+                .unwrap_or(true);
+                if finished {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+    });
+}
+
 fn resolve_cached_or_live_volume_id(
     volume: &ExfatVolumeManager,
     cached_volume_id: &Mutex<Option<CachedVolumeIdentity>>,
@@ -1586,7 +2018,11 @@ impl GatewayBackend for ProductionGatewayBackend {
         let preview_h264 = self.h264_hub.is_some();
         let network_controller_healthy = Arc::clone(&self.network_controller_healthy);
 
-        run_blocking(move || {
+        run_blocking_with_permit(
+            &self.status_probe_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            status_probe_busy_error,
+            move || {
             let released = volume.is_volume_released();
             let (vol_cap, volume_id) = if released {
                 if let Ok(mut guard) = cached_volume_id.lock() {
@@ -1786,7 +2222,8 @@ impl GatewayBackend for ProductionGatewayBackend {
                 },
                 "runtime": status.snapshot.runtime,
             }))
-        })
+        },
+        )
         .await
     }
 
@@ -1840,21 +2277,31 @@ impl GatewayBackend for ProductionGatewayBackend {
 
     async fn capture_readiness(&self) -> ApiResult<Value> {
         let coordinator = Arc::clone(&self.coordinator);
-        run_blocking(move || {
-            let readiness = coordinator.capture_readiness().map_err(map_storage_error)?;
-            serde_json::to_value(readiness).map_err(|err| {
-                ApiError::internal("serialize_failed", format!("serialize readiness: {err}"))
-            })
-        })
+        run_blocking_with_permit(
+            &self.status_probe_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            status_probe_busy_error,
+            move || {
+                let readiness = coordinator.capture_readiness().map_err(map_storage_error)?;
+                serde_json::to_value(readiness).map_err(|err| {
+                    ApiError::internal("serialize_failed", format!("serialize readiness: {err}"))
+                })
+            },
+        )
         .await
     }
 
     async fn capture_readiness_json(&self) -> ApiResult<Bytes> {
         let coordinator = Arc::clone(&self.coordinator);
-        run_blocking(move || {
-            let readiness = coordinator.capture_readiness().map_err(map_storage_error)?;
-            encode_json_bytes(&readiness, "readiness")
-        })
+        run_blocking_with_permit(
+            &self.status_probe_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            status_probe_busy_error,
+            move || {
+                let readiness = coordinator.capture_readiness().map_err(map_storage_error)?;
+                encode_json_bytes(&readiness, "readiness")
+            },
+        )
         .await
     }
 
@@ -2289,21 +2736,26 @@ impl GatewayBackend for ProductionGatewayBackend {
         let coordinator = Arc::clone(&self.coordinator);
         let key = cmd.idempotency_key.clone();
         let principal_id = cmd.principal_id.clone();
-        run_blocking(move || {
-            let Some(replayed) = coordinator
-                .lookup_delete_sessions_idempotency(&req, &key, &principal_id)
-                .map_err(map_storage_error)?
-            else {
-                return Ok(None);
-            };
-            let body = serde_json::to_value(&replayed).map_err(|err| {
-                ApiError::internal(
-                    "serialize_failed",
-                    format!("serialize delete result: {err}"),
-                )
-            })?;
-            Ok(Some(CommandOutcome::ok(body, true)))
-        })
+        run_blocking_with_permit(
+            &self.io_open_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            storage_busy_error,
+            move || {
+                let Some(replayed) = coordinator
+                    .lookup_delete_sessions_idempotency(&req, &key, &principal_id)
+                    .map_err(map_storage_error)?
+                else {
+                    return Ok(None);
+                };
+                let body = serde_json::to_value(&replayed).map_err(|err| {
+                    ApiError::internal(
+                        "serialize_failed",
+                        format!("serialize delete result: {err}"),
+                    )
+                })?;
+                Ok(Some(CommandOutcome::ok(body, true)))
+            },
+        )
         .await
     }
 
@@ -2420,34 +2872,31 @@ impl GatewayBackend for ProductionGatewayBackend {
         let hub = self
             .preview_mjpeg_hub()
             .ok_or_else(|| ApiError::preview_unavailable("preview stream is unavailable"))?;
-        let coordinator = Arc::clone(&self.coordinator);
-        let capture_backend = self.capture_backend.clone();
-        run_blocking(move || {
-            let phase = coordinator.phase().map_err(map_storage_error)?;
-            if matches!(
-                phase,
-                CapturePhase::Stopping
-                    | CapturePhase::Recovering
-                    | CapturePhase::Closing
-                    | CapturePhase::Failed
-            ) {
-                return Err(ApiError::conflict(
-                    "preview_state_conflict",
-                    format!(
-                        "preview stream is unavailable while device is in {} state",
-                        phase.as_str()
-                    ),
-                )
-                .with_error_code_header());
-            }
-            if let Some(ref backend) = capture_backend {
-                if !backend.is_camera_connected() {
-                    return Err(ApiError::camera_not_connected("camera is not connected"));
-                }
-            }
-            Ok(hub)
-        })
-        .await
+        // R2-API-02 / R2-API-07: `coordinator.phase()` is an atomic load and
+        // `is_camera_connected()` is pure in-memory state — evaluate inline without `spawn_blocking`.
+        let phase = self.coordinator.phase().map_err(map_storage_error)?;
+        if matches!(
+            phase,
+            CapturePhase::Stopping
+                | CapturePhase::Recovering
+                | CapturePhase::Closing
+                | CapturePhase::Failed
+        ) {
+            return Err(ApiError::conflict(
+                "preview_state_conflict",
+                format!(
+                    "preview stream is unavailable while device is in {} state",
+                    phase.as_str()
+                ),
+            )
+            .with_error_code_header());
+        }
+        if let Some(ref backend) = self.capture_backend
+            && !backend.is_camera_connected()
+        {
+            return Err(ApiError::camera_not_connected("camera is not connected"));
+        }
+        Ok(hub)
     }
 
     async fn open_preview_h264(
@@ -2458,34 +2907,29 @@ impl GatewayBackend for ProductionGatewayBackend {
         let hub = self
             .preview_h264_hub()
             .ok_or_else(ApiError::preview_h264_unsupported)?;
-        let coordinator = Arc::clone(&self.coordinator);
-        let capture_backend = self.capture_backend.clone();
-        run_blocking(move || {
-            let phase = coordinator.phase().map_err(map_storage_error)?;
-            if matches!(
-                phase,
-                CapturePhase::Stopping
-                    | CapturePhase::Recovering
-                    | CapturePhase::Closing
-                    | CapturePhase::Failed
-            ) {
-                return Err(ApiError::conflict(
-                    "preview_state_conflict",
-                    format!(
-                        "preview stream is unavailable while device is in {} state",
-                        phase.as_str()
-                    ),
-                )
-                .with_error_code_header());
-            }
-            if let Some(ref backend) = capture_backend {
-                if !backend.is_camera_connected() {
-                    return Err(ApiError::camera_not_connected("camera is not connected"));
-                }
-            }
-            Ok(hub)
-        })
-        .await
+        let phase = self.coordinator.phase().map_err(map_storage_error)?;
+        if matches!(
+            phase,
+            CapturePhase::Stopping
+                | CapturePhase::Recovering
+                | CapturePhase::Closing
+                | CapturePhase::Failed
+        ) {
+            return Err(ApiError::conflict(
+                "preview_state_conflict",
+                format!(
+                    "preview stream is unavailable while device is in {} state",
+                    phase.as_str()
+                ),
+            )
+            .with_error_code_header());
+        }
+        if let Some(ref backend) = self.capture_backend
+            && !backend.is_camera_connected()
+        {
+            return Err(ApiError::camera_not_connected("camera is not connected"));
+        }
+        Ok(hub)
     }
 
     fn capture_event_buffer(&self) -> Arc<EventReplayBuffer> {
@@ -2497,25 +2941,41 @@ impl GatewayBackend for ProductionGatewayBackend {
     }
 
     async fn clock_status(&self, principal_id: &str) -> ApiResult<Value> {
+        self.clock_status_for_principal(principal_id, true).await
+    }
+
+    async fn clock_inspect(&self, principal_id: &str) -> ApiResult<Value> {
+        self.clock_inspect_for_principal(principal_id, true).await
+    }
+
+    async fn clock_status_for_principal(
+        &self,
+        principal_id: &str,
+        can_sync: bool,
+    ) -> ApiResult<Value> {
         let clock = Arc::clone(&self.clock);
         let principal = principal_id.to_owned();
         run_blocking_with_permit(
             &self.clock_rpc_sem,
             BACKEND_SEMAPHORE_WAIT,
             clock_busy_error,
-            move || clock.status_blocking(&principal, false),
+            move || clock.status_blocking_for_principal(&principal, false, can_sync),
         )
         .await
     }
 
-    async fn clock_inspect(&self, principal_id: &str) -> ApiResult<Value> {
+    async fn clock_inspect_for_principal(
+        &self,
+        principal_id: &str,
+        can_sync: bool,
+    ) -> ApiResult<Value> {
         let clock = Arc::clone(&self.clock);
         let principal = principal_id.to_owned();
         run_blocking_with_permit(
             &self.clock_rpc_sem,
             BACKEND_SEMAPHORE_WAIT,
             clock_busy_error,
-            move || clock.status_blocking(&principal, true),
+            move || clock.status_blocking_for_principal(&principal, true, can_sync),
         )
         .await
     }
@@ -2667,74 +3127,181 @@ impl GatewayBackend for ProductionGatewayBackend {
     }
 
     async fn network_status(&self) -> ApiResult<Value> {
+        let now = Instant::now();
         if let Ok(guard) = self.cached_network_status.lock()
             && let Some(ref cached) = *guard
-            && cached.cached_at.elapsed() < NETWORK_STATUS_CACHE_TTL
+            && now < cached.expires_at
         {
             return Ok(cached.value.clone());
         }
-        let client = self.network_probe_client.clone();
-        let native_capture = self.native_capture.clone();
-        let network_controller_healthy = Arc::clone(&self.network_controller_healthy);
-        let device_id = self.config.device_config.device.device_id.clone();
-        let port = self.config.device_config.listen.port;
-        let scheme = self.config.mdns_scheme();
-        let status_json = run_blocking_with_permit(
-            &self.network_status_sem,
-            BACKEND_SEMAPHORE_WAIT,
-            || network_busy_error("network_busy", "network status channel is busy"),
-            move || {
-                let val = match client {
-                    Some(ref c) => match c.status() {
-                        Ok(st) => {
-                            network_controller_healthy.store(true, Ordering::Release);
-                            if let Some(ref native) = native_capture {
-                                native.refresh_cached_network_status(Some(&st));
+
+        // R2-API-14: Single-flight coalesce concurrent cache-miss refreshes onto a single
+        // `miro-ego-networkd` Unix-socket RPC.
+        let (leader_guard, mut rx) = {
+            let mut inflight = self.network_status_inflight.lock().map_err(|_| {
+                ApiError::internal(
+                    "network_poisoned",
+                    "network status single-flight mutex poisoned",
+                )
+            })?;
+            if let Ok(guard) = self.cached_network_status.lock()
+                && let Some(ref cached) = *guard
+                && Instant::now() < cached.expires_at
+            {
+                return Ok(cached.value.clone());
+            }
+            if let Some(existing_rx) = inflight.as_ref() {
+                (None, existing_rx.clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                *inflight = Some(rx.clone());
+                (
+                    Some(NetworkStatusInflightGuard {
+                        slot: Arc::clone(&self.network_status_inflight),
+                        tx: Some(tx),
+                    }),
+                    rx,
+                )
+            }
+        };
+
+        if let Some(guard) = leader_guard {
+            let client = self.network_probe_client.clone();
+            let native_capture = self.native_capture.clone();
+            let network_controller_healthy = Arc::clone(&self.network_controller_healthy);
+            let device_id = self.config.device_config.device.device_id.clone();
+            let port = self.config.device_config.listen.port;
+            let scheme = self.config.mdns_scheme();
+            let sem = Arc::clone(&self.network_status_sem);
+            let cached_slot = Arc::clone(&self.cached_network_status);
+            let coordinator = Arc::clone(&self.coordinator);
+            let network_events = Arc::clone(&self.network_events);
+
+            // Spawn detached leader so a disconnecting caller cannot abort an in-flight RPC
+            // shared by followers or release the semaphore permit prematurely.
+            tokio::spawn(async move {
+                let res = run_blocking_with_permit(
+                    &sem,
+                    BACKEND_SEMAPHORE_WAIT,
+                    || network_busy_error("network_busy", "network status channel is busy"),
+                    move || {
+                        let val = match client {
+                            Some(ref c) => match c.status() {
+                                Ok(st) => {
+                                    network_controller_healthy.store(true, Ordering::Release);
+                                    if let Some(ref native) = native_capture {
+                                        native.refresh_cached_network_status(Some(&st));
+                                    }
+                                    controller_status_to_openapi(&st, &device_id, port, scheme)
+                                }
+                                Err(_) => {
+                                    network_controller_healthy.store(false, Ordering::Release);
+                                    if let Some(ref native) = native_capture {
+                                        native.refresh_cached_network_status(None);
+                                    }
+                                    degraded_network_status_with_scheme(
+                                        &device_id,
+                                        port,
+                                        scheme,
+                                        "controller_unavailable",
+                                    )
+                                }
+                            },
+                            None => {
+                                network_controller_healthy.store(false, Ordering::Release);
+                                if let Some(ref native) = native_capture {
+                                    native.refresh_cached_network_status(None);
+                                }
+                                degraded_network_status_with_scheme(
+                                    &device_id,
+                                    port,
+                                    scheme,
+                                    "not_enabled",
+                                )
                             }
-                            controller_status_to_openapi(&st, &device_id, port, scheme)
-                        }
-                        Err(_) => {
-                            network_controller_healthy.store(false, Ordering::Release);
-                            if let Some(ref native) = native_capture {
-                                native.refresh_cached_network_status(None);
-                            }
-                            degraded_network_status_with_scheme(
-                                &device_id,
-                                port,
-                                scheme,
-                                "controller_unavailable",
-                            )
-                        }
+                        };
+                        Ok(val)
                     },
-                    None => {
-                        network_controller_healthy.store(false, Ordering::Release);
-                        if let Some(ref native) = native_capture {
-                            native.refresh_cached_network_status(None);
-                        }
-                        degraded_network_status_with_scheme(&device_id, port, scheme, "not_enabled")
+                )
+                .await;
+                if let Ok(ref status_json) = res {
+                    let tx_active = status_json
+                        .get("transaction")
+                        .and_then(|t| t.get("current"))
+                        .is_some_and(|c| !c.is_null());
+                    let ttl = if tx_active {
+                        NETWORK_STATUS_ACTIVE_TX_CACHE_TTL
+                    } else if matches!(
+                        coordinator.phase().ok(),
+                        Some(CapturePhase::Recording | CapturePhase::Paused)
+                    ) {
+                        NETWORK_STATUS_RECORDING_CACHE_TTL
+                    } else {
+                        NETWORK_STATUS_CACHE_TTL
+                    };
+                    let revision = extract_network_revision_key(status_json);
+                    let expires_at = Instant::now() + ttl;
+                    if let Ok(mut cache_guard) = cached_slot.lock() {
+                        let preserved_bytes = cache_guard.as_ref().and_then(|prev| {
+                            if prev.revision == revision
+                                && network_status_materially_equal(&prev.value, status_json)
+                            {
+                                prev.json_bytes.clone()
+                            } else {
+                                None
+                            }
+                        });
+                        *cache_guard = Some(CachedNetworkStatus {
+                            expires_at,
+                            revision,
+                            value: status_json.clone(),
+                            json_bytes: preserved_bytes,
+                        });
                     }
-                };
-                Ok(val)
-            },
-        )
-        .await?;
-        self.update_cached_network_status(status_json.clone());
-        let _ = self.network_events.observe(status_json.clone());
-        Ok(status_json)
+                    let _ = network_events.observe(status_json.clone());
+                }
+                guard.finish(res);
+            });
+        }
+
+        loop {
+            if let Some(res) = rx.borrow_and_update().clone() {
+                return res;
+            }
+            if rx.changed().await.is_err() {
+                return Err(network_busy_error(
+                    "network_busy",
+                    "in-flight network status refresh interrupted; retry",
+                ));
+            }
+        }
     }
 
     async fn network_status_json(&self) -> ApiResult<Bytes> {
-        if let Ok(guard) = self.cached_network_status.lock()
-            && let Some(ref cached) = *guard
-            && cached.cached_at.elapsed() < NETWORK_STATUS_CACHE_TTL
+        let now = Instant::now();
         {
-            return Ok(cached.json_bytes.clone());
+            if let Ok(mut guard) = self.cached_network_status.lock()
+                && let Some(ref mut cached) = *guard
+                && now < cached.expires_at
+            {
+                if let Some(ref encoded) = cached.json_bytes {
+                    return Ok(encoded.clone());
+                }
+                let encoded = encode_json_bytes(&cached.value, "network status")?;
+                cached.json_bytes = Some(encoded.clone());
+                return Ok(encoded);
+            }
         }
         let val = self.network_status().await?;
-        if let Ok(guard) = self.cached_network_status.lock()
-            && let Some(ref cached) = *guard
+        if let Ok(mut guard) = self.cached_network_status.lock()
+            && let Some(ref mut cached) = *guard
         {
-            return Ok(cached.json_bytes.clone());
+            if let Some(ref encoded) = cached.json_bytes {
+                return Ok(encoded.clone());
+            }
+            let encoded = encode_json_bytes(&cached.value, "network status")?;
+            cached.json_bytes = Some(encoded.clone());
+            return Ok(encoded);
         }
         encode_json_bytes(&val, "network status")
     }
@@ -2878,12 +3445,37 @@ impl GatewayBackend for ProductionGatewayBackend {
         &self,
         cmd: IdempotentCommand,
     ) -> ApiResult<CommandOutcome> {
-        if self
+        let req_hash = hex_encode(Sha256::digest(&cmd.canonical_body).as_slice());
+        let known_replay = match self
+            .completed_rpc_idempotency
+            .lock()
+            .map(|mut g| {
+                g.lookup(
+                    &cmd.principal_id,
+                    NETWORK_MUTATION_SCOPE,
+                    "applyNetworkDesiredState",
+                    &cmd.idempotency_key,
+                    &req_hash,
+                )
+            })
+            .unwrap_or(CompletedRpcLookup::Miss)
+        {
+            CompletedRpcLookup::Conflict => {
+                return Err(ApiError::network_idempotency_conflict(None));
+            }
+            CompletedRpcLookup::Match { .. } => true,
+            CompletedRpcLookup::Miss => false,
+        };
+
+        let capture_busy = self
             .coordinator
             .phase()
             .map_err(map_storage_error)?
-            .is_busy()
-        {
+            .is_busy();
+        // R2-API-06: Only allow known completed `202` idempotent replays through while capture is
+        // active; brand-new mutation keys are rejected immediately as `capture_active` before any
+        // RPC is dispatched so capture can never race a new network change.
+        if capture_busy && !known_replay {
             return Err(network_mutation_unavailable(
                 "capture_active",
                 "network changes are unavailable while capture is active",
@@ -2902,8 +3494,8 @@ impl GatewayBackend for ProductionGatewayBackend {
             .network_probe_client
             .clone()
             .unwrap_or_else(|| client.clone());
-        let principal = cmd.principal_id;
-        let key = cmd.idempotency_key;
+        let principal = cmd.principal_id.clone();
+        let key = cmd.idempotency_key.clone();
 
         let outcome = run_blocking_with_permit(
             &self.network_mutation_sem,
@@ -2928,6 +3520,16 @@ impl GatewayBackend for ProductionGatewayBackend {
             },
         )
         .await?;
+        if let Ok(mut guard) = self.completed_rpc_idempotency.lock() {
+            guard.record(
+                &cmd.principal_id,
+                NETWORK_MUTATION_SCOPE,
+                "applyNetworkDesiredState",
+                &cmd.idempotency_key,
+                &req_hash,
+                false,
+            );
+        }
         self.invalidate_cached_network_status();
         if !outcome.replayed {
             spawn_deferred_network_response_flush(flush_client);
@@ -2936,12 +3538,34 @@ impl GatewayBackend for ProductionGatewayBackend {
     }
 
     async fn retry_network_transaction(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome> {
-        if self
+        let req_hash = hex_encode(Sha256::digest(&cmd.canonical_body).as_slice());
+        let known_replay = match self
+            .completed_rpc_idempotency
+            .lock()
+            .map(|mut g| {
+                g.lookup(
+                    &cmd.principal_id,
+                    NETWORK_MUTATION_SCOPE,
+                    "retryNetworkTransaction",
+                    &cmd.idempotency_key,
+                    &req_hash,
+                )
+            })
+            .unwrap_or(CompletedRpcLookup::Miss)
+        {
+            CompletedRpcLookup::Conflict => {
+                return Err(ApiError::network_idempotency_conflict(None));
+            }
+            CompletedRpcLookup::Match { .. } => true,
+            CompletedRpcLookup::Miss => false,
+        };
+
+        let capture_busy = self
             .coordinator
             .phase()
             .map_err(map_storage_error)?
-            .is_busy()
-        {
+            .is_busy();
+        if capture_busy && !known_replay {
             return Err(network_mutation_unavailable(
                 "capture_active",
                 "network retry is unavailable while capture is active",
@@ -2958,8 +3582,8 @@ impl GatewayBackend for ProductionGatewayBackend {
             .network_probe_client
             .clone()
             .unwrap_or_else(|| client.clone());
-        let principal = cmd.principal_id;
-        let key = cmd.idempotency_key;
+        let principal = cmd.principal_id.clone();
+        let key = cmd.idempotency_key.clone();
 
         let outcome = run_blocking_with_permit(
             &self.network_mutation_sem,
@@ -2990,6 +3614,16 @@ impl GatewayBackend for ProductionGatewayBackend {
             },
         )
         .await?;
+        if let Ok(mut guard) = self.completed_rpc_idempotency.lock() {
+            guard.record(
+                &cmd.principal_id,
+                NETWORK_MUTATION_SCOPE,
+                "retryNetworkTransaction",
+                &cmd.idempotency_key,
+                &req_hash,
+                false,
+            );
+        }
         self.invalidate_cached_network_status();
         if !outcome.replayed {
             spawn_deferred_network_response_flush(flush_client);
@@ -3001,12 +3635,34 @@ impl GatewayBackend for ProductionGatewayBackend {
         &self,
         cmd: IdempotentCommand,
     ) -> ApiResult<CommandOutcome> {
-        if self
+        let req_hash = hex_encode(Sha256::digest(&cmd.canonical_body).as_slice());
+        let known_replay = match self
+            .completed_rpc_idempotency
+            .lock()
+            .map(|mut g| {
+                g.lookup(
+                    &cmd.principal_id,
+                    NETWORK_MUTATION_SCOPE,
+                    "forgetNetworkClientProfile",
+                    &cmd.idempotency_key,
+                    &req_hash,
+                )
+            })
+            .unwrap_or(CompletedRpcLookup::Miss)
+        {
+            CompletedRpcLookup::Conflict => {
+                return Err(ApiError::network_idempotency_conflict(None));
+            }
+            CompletedRpcLookup::Match { .. } => true,
+            CompletedRpcLookup::Miss => false,
+        };
+
+        let capture_busy = self
             .coordinator
             .phase()
             .map_err(map_storage_error)?
-            .is_busy()
-        {
+            .is_busy();
+        if capture_busy && !known_replay {
             return Err(network_mutation_unavailable(
                 "capture_active",
                 "forgetting Wi-Fi profile is unavailable while capture is active",
@@ -3017,8 +3673,8 @@ impl GatewayBackend for ProductionGatewayBackend {
             .network_probe_client
             .clone()
             .unwrap_or_else(|| client.clone());
-        let principal = cmd.principal_id;
-        let key = cmd.idempotency_key;
+        let principal = cmd.principal_id.clone();
+        let key = cmd.idempotency_key.clone();
 
         let outcome = run_blocking_with_permit(
             &self.network_mutation_sem,
@@ -3043,6 +3699,16 @@ impl GatewayBackend for ProductionGatewayBackend {
             },
         )
         .await?;
+        if let Ok(mut guard) = self.completed_rpc_idempotency.lock() {
+            guard.record(
+                &cmd.principal_id,
+                NETWORK_MUTATION_SCOPE,
+                "forgetNetworkClientProfile",
+                &cmd.idempotency_key,
+                &req_hash,
+                false,
+            );
+        }
         self.invalidate_cached_network_status();
         if !outcome.replayed {
             spawn_deferred_network_response_flush(flush_client);
@@ -3051,11 +3717,19 @@ impl GatewayBackend for ProductionGatewayBackend {
     }
 
     async fn firmware_status(&self) -> ApiResult<Value> {
-        let (checked_at, available, task) = self
+        let (checked_at, available, available_is_online, task) = self
             .firmware
             .lock()
-            .map(|g| (g.checked_at, g.available.clone(), g.task.clone()))
+            .map(|g| {
+                (
+                    g.checked_at,
+                    g.available.clone(),
+                    g.available_is_online,
+                    g.task.clone(),
+                )
+            })
             .map_err(|_| ApiError::internal("firmware_poisoned", "firmware state poisoned"))?;
+        let volume = Arc::clone(&self.volume);
         let deploy_client = self.deploy_status_client.clone();
         let release_manager = Arc::clone(&self.release_manager);
         let fallback_commit = self.config.software_commit.clone();
@@ -3064,12 +3738,22 @@ impl GatewayBackend for ProductionGatewayBackend {
             BACKEND_SEMAPHORE_WAIT,
             firmware_busy_error,
             move || {
+                // R2-API-03: Never advertise a cached offline-only `/data/updates` bundle while
+                // `/data` is released or unmounted (online OTA releases remain valid on rootfs).
+                let effective_available = if available.is_some()
+                    && !available_is_online
+                    && (volume.is_volume_released() || !volume.is_mounted_and_writable())
+                {
+                    None
+                } else {
+                    available
+                };
                 Ok(build_firmware_status_payload(
                     deploy_client.as_ref(),
                     &release_manager,
                     &fallback_commit,
                     checked_at,
-                    available,
+                    effective_available,
                     task,
                 ))
             },
@@ -3079,12 +3763,17 @@ impl GatewayBackend for ProductionGatewayBackend {
 
     async fn firmware_check(&self, force: bool) -> ApiResult<Value> {
         if !force {
+            let volume_unavailable =
+                self.volume.is_volume_released() || !self.volume.is_mounted_and_writable();
             let cached = self
                 .firmware
                 .lock()
                 .map_err(|_| ApiError::internal("firmware_poisoned", "firmware state poisoned"))
                 .map(|g| {
-                    if g.checked_at.is_some()
+                    let stale_offline =
+                        g.available.is_some() && !g.available_is_online && volume_unavailable;
+                    if !stale_offline
+                        && g.checked_at.is_some()
                         && g.checked_instant
                             .is_some_and(|ts| ts.elapsed() < FIRMWARE_CHECK_CACHE_TTL)
                     {
@@ -3126,46 +3815,50 @@ impl GatewayBackend for ProductionGatewayBackend {
         let ota_manifest_url = self.config.ota_manifest_url.clone();
         let ota_transport = Arc::clone(&self.config.ota_transport);
 
-        let (discovered_available, deploy, rpc_task) = run_blocking_with_permit(
-            &self.firmware_blocking_sem,
-            BACKEND_SEMAPHORE_WAIT,
-            firmware_busy_error,
-            move || {
-                let (deploy, rpc_task) =
-                    load_firmware_status_parts(deploy_client.as_ref(), &release_manager, None);
-                let current_commit = deploy
-                    .as_ref()
-                    .and_then(|d| d.current.clone())
-                    .unwrap_or_else(|| fallback_commit.clone());
-                let current_version = deploy
-                    .as_ref()
-                    .and_then(|d| d.current_version.clone())
-                    .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+        let (discovered_available, discovered_is_online, deploy, rpc_task) =
+            run_blocking_with_permit(
+                &self.firmware_blocking_sem,
+                BACKEND_SEMAPHORE_WAIT,
+                firmware_busy_error,
+                move || {
+                    let (deploy, rpc_task) = load_firmware_status_parts(
+                        deploy_client.as_ref(),
+                        &release_manager,
+                        None,
+                    );
+                    let current_commit = deploy
+                        .as_ref()
+                        .and_then(|d| d.current.clone())
+                        .unwrap_or_else(|| fallback_commit.clone());
+                    let current_version = deploy
+                        .as_ref()
+                        .and_then(|d| d.current_version.clone())
+                        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
 
-                let packages = if let Some(_lease) = coordinator.try_acquire_open_handle_lease() {
-                    if volume.is_mounted_and_writable() {
-                        DefaultOfflinePackageHook
-                            .discover_packages(&updates_dir)
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                };
-                // API-05: Enforce strict semver newer-version filtering on offline bundles and pick
-                // the highest valid newer semver so stale/older bundles never appear as updates.
-                let offline_pkg = packages
-                    .into_iter()
-                    .filter(|pkg| {
-                        pkg.commit != current_commit
-                            && is_newer_version(&pkg.version, &current_version)
-                    })
-                    .max_by_key(|pkg| parse_semver_tuple(&pkg.version));
+                    let packages =
+                        if let Some(_lease) = coordinator.try_acquire_open_handle_lease() {
+                            if volume.is_mounted_and_writable() {
+                                DefaultOfflinePackageHook
+                                    .discover_packages(&updates_dir)
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                    // API-05: Enforce strict semver newer-version filtering on offline bundles and pick
+                    // the highest valid newer semver so stale/older bundles never appear as updates.
+                    let offline_pkg = packages
+                        .into_iter()
+                        .filter(|pkg| {
+                            pkg.commit != current_commit
+                                && is_newer_version(&pkg.version, &current_version)
+                        })
+                        .max_by_key(|pkg| parse_semver_tuple(&pkg.version));
 
-                let remote_pkg =
-                    ota_manifest_url.as_deref().and_then(
-                        |url| match fetch_remote_release_manifest(
+                    let remote_pkg = ota_manifest_url.as_deref().and_then(|url| {
+                        match fetch_remote_release_manifest(
                             ota_transport.as_ref(),
                             url,
                             DEFAULT_MANIFEST_TIMEOUT,
@@ -3183,46 +3876,52 @@ impl GatewayBackend for ProductionGatewayBackend {
                                 );
                                 None
                             }
-                        },
-                    );
+                        }
+                    });
 
-                let format_remote = |remote: miro_ego_deploy::RemoteReleaseManifest| {
-                    let mut obj = serde_json::Map::new();
-                    obj.insert("version".to_owned(), json!(remote.version));
-                    obj.insert("commit".to_owned(), json!(remote.commit));
-                    if let Some(notes) = remote.release_notes {
-                        obj.insert("release_notes".to_owned(), json!(notes));
-                    }
-                    if let Some(published) = remote.published_at {
-                        obj.insert("published_at".to_owned(), json!(published));
-                    }
-                    Value::Object(obj)
-                };
+                    let format_remote = |remote: miro_ego_deploy::RemoteReleaseManifest| {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("version".to_owned(), json!(remote.version));
+                        obj.insert("commit".to_owned(), json!(remote.commit));
+                        if let Some(notes) = remote.release_notes {
+                            obj.insert("release_notes".to_owned(), json!(notes));
+                        }
+                        if let Some(published) = remote.published_at {
+                            obj.insert("published_at".to_owned(), json!(published));
+                        }
+                        Value::Object(obj)
+                    };
 
-                let next_pkg = match (offline_pkg, remote_pkg) {
-                    (Some(off), Some(rem)) => {
-                        let off_v = parse_semver_tuple(&off.version);
-                        let rem_v = parse_semver_tuple(&rem.version);
-                        if off_v > rem_v && off.commit != rem.commit {
+                    let (next_pkg, is_online) = match (offline_pkg, remote_pkg) {
+                        (Some(off), Some(rem)) => {
+                            let off_v = parse_semver_tuple(&off.version);
+                            let rem_v = parse_semver_tuple(&rem.version);
+                            if off_v > rem_v && off.commit != rem.commit {
+                                (
+                                    Some(json!({
+                                        "version": off.version,
+                                        "commit": off.commit,
+                                    })),
+                                    false,
+                                )
+                            } else {
+                                (Some(format_remote(rem)), true)
+                            }
+                        }
+                        (Some(off), None) => (
                             Some(json!({
                                 "version": off.version,
                                 "commit": off.commit,
-                            }))
-                        } else {
-                            Some(format_remote(rem))
-                        }
-                    }
-                    (Some(off), None) => Some(json!({
-                        "version": off.version,
-                        "commit": off.commit,
-                    })),
-                    (None, Some(rem)) => Some(format_remote(rem)),
-                    (None, None) => None,
-                };
-                Ok((next_pkg, deploy, rpc_task))
-            },
-        )
-        .await?;
+                            })),
+                            false,
+                        ),
+                        (None, Some(rem)) => (Some(format_remote(rem)), true),
+                        (None, None) => (None, false),
+                    };
+                    Ok((next_pkg, is_online, deploy, rpc_task))
+                },
+            )
+            .await?;
 
         let fallback_task = {
             let mut guard = self
@@ -3232,6 +3931,7 @@ impl GatewayBackend for ProductionGatewayBackend {
             guard.checked_at = Some(now);
             guard.checked_instant = Some(Instant::now());
             guard.available = discovered_available.clone();
+            guard.available_is_online = discovered_is_online;
             if let Some(ref t) = rpc_task {
                 guard.task = Some(t.clone());
             }
@@ -3248,18 +3948,6 @@ impl GatewayBackend for ProductionGatewayBackend {
     }
 
     async fn firmware_update(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome> {
-        if self
-            .coordinator
-            .phase()
-            .map_err(map_storage_error)?
-            .is_busy()
-        {
-            return Err(ApiError::conflict(
-                "capture_active",
-                "firmware update is prohibited while capture is active",
-            )
-            .with_error_code_header());
-        }
         let commit = cmd
             .body
             .get("commit")
@@ -3268,7 +3956,45 @@ impl GatewayBackend for ProductionGatewayBackend {
             .to_owned();
         validate_commit_sha(&commit).map_err(map_deploy_error)?;
 
+        let req_hash = hex_encode(Sha256::digest(&cmd.canonical_body).as_slice());
+        let known_replay = match self
+            .completed_rpc_idempotency
+            .lock()
+            .map(|mut g| {
+                g.lookup(
+                    &cmd.principal_id,
+                    "firmwareUpdate",
+                    "firmwareUpdate",
+                    &cmd.idempotency_key,
+                    &req_hash,
+                )
+            })
+            .unwrap_or(CompletedRpcLookup::Miss)
+        {
+            CompletedRpcLookup::Conflict => {
+                return Err(ApiError::conflict(
+                    "idempotency_conflict",
+                    "Idempotency-Key reused with different firmware payload",
+                )
+                .with_error_code_header());
+            }
+            CompletedRpcLookup::Match { used_online_ota } => Some(used_online_ota),
+            CompletedRpcLookup::Miss => None,
+        };
+
+        let capture_busy = self
+            .coordinator
+            .phase()
+            .map_err(map_storage_error)?
+            .is_busy();
         let Some(rpc) = self.deploy_client.clone() else {
+            if capture_busy {
+                return Err(ApiError::conflict(
+                    "capture_active",
+                    "firmware update is prohibited while capture is active",
+                )
+                .with_error_code_header());
+            }
             return Err(ApiError::service_unavailable(
                 "firmware_unavailable",
                 "privileged firmware deploy controller is unavailable",
@@ -3280,85 +4006,170 @@ impl GatewayBackend for ProductionGatewayBackend {
         let volume = Arc::clone(&self.volume);
         let staged_bundle = self.volume.paths().updates_dir().join(&commit);
         let ota_enabled = self.config.ota_manifest_url.is_some();
+        let deploy_status_client = self.deploy_status_client.clone();
+        let release_manager = Arc::clone(&self.release_manager);
         let commit_for_task = commit.clone();
         let principal_for_rpc = cmd.principal_id.clone();
         let idem_for_rpc = cmd.idempotency_key.clone();
-        let req_hash = hex_encode(Sha256::digest(&cmd.canonical_body).as_slice());
-        let (task, rpc_replayed) = run_blocking_with_permit(
-            &self.firmware_blocking_sem,
-            BACKEND_SEMAPHORE_WAIT,
-            firmware_busy_error,
-            move || {
-                // Gate firmware updates against `SafeSwap` BEFORE starting the privileged deploy RPC:
-                // acquire a `VolumeHandleLease` so `SafeSwap` cannot observe `open_handle_count == 0`
-                // during preflight/RPC handoff and a released volume fails closed immediately.
-                let _volume_lease = volume.try_acquire_handle_lease().ok_or_else(|| {
-                    ApiError::storage_unavailable(
-                        "recording volume is unavailable or released for safe swap",
-                    )
-                })?;
-                let bundle_meta = fs::symlink_metadata(&staged_bundle);
-                let use_online_ota = match &bundle_meta {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() || !meta.is_dir() {
-                            return Err(ApiError::unprocessable(
-                                "invalid_firmware_bundle",
-                                "staged firmware bundle path must be a non-symlink directory",
+        let req_hash_for_task = req_hash.clone();
+
+        // R2-API-06: Reject brand-new firmware update keys immediately while capture is active;
+        // known completed `202` retries proceed directly to `DeployRpcServer` replay below.
+        if capture_busy && known_replay.is_none() {
+            return Err(ApiError::conflict(
+                "capture_active",
+                "firmware update is prohibited while capture is active",
+            )
+            .with_error_code_header());
+        }
+
+        let (task, rpc_replayed, used_online_ota, offline_lease_to_watch) =
+            run_blocking_with_permit(
+                &self.firmware_blocking_sem,
+                BACKEND_SEMAPHORE_WAIT,
+                firmware_busy_error,
+                move || {
+                    if let Some(prev_online) = known_replay {
+                        let out = if prev_online {
+                            rpc.ota_update_idempotent(
+                                &commit_for_task,
+                                true,
+                                Some(&principal_for_rpc),
+                                Some(&idem_for_rpc),
+                                Some(&req_hash_for_task),
                             )
-                            .with_error_code_header());
+                        } else {
+                            rpc.install_idempotent(
+                                &staged_bundle,
+                                &commit_for_task,
+                                true,
+                                Some(&principal_for_rpc),
+                                Some(&idem_for_rpc),
+                                Some(&req_hash_for_task),
+                            )
                         }
+                        .map_err(map_deploy_error)?;
+                        let val = serde_json::to_value(&out.task).map_err(|err| {
+                            ApiError::internal(
+                                "serialize_failed",
+                                format!("serialize firmware task: {err}"),
+                            )
+                        })?;
+                        return Ok((val, out.replayed, prev_online, None));
+                    }
+
+                    // R2-API-03: Only probe `/data/updates/<commit>` and acquire `VolumeHandleLease`
+                    // when `/data` is available; when `/data` is released/unmounted and online OTA
+                    // is enabled, proceed directly to `rpc.ota_update_idempotent` (which stages on
+                    // ext4 rootfs per R2-DEP-05 without touching `/data`).
+                    let mut offline_lease: Option<VolumeHandleLease> = None;
+                    let mut bundle_exists = false;
+                    if let Some(lease) = volume.try_acquire_handle_lease() {
+                        if !volume.is_volume_released() && volume.is_mounted_and_writable() {
+                            match fs::symlink_metadata(&staged_bundle) {
+                                Ok(meta) => {
+                                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                                        return Err(ApiError::unprocessable(
+                                            "invalid_firmware_bundle",
+                                            "staged firmware bundle path must be a non-symlink directory",
+                                        )
+                                        .with_error_code_header());
+                                    }
+                                    bundle_exists = true;
+                                    offline_lease = Some(lease);
+                                }
+                                Err(_) => {
+                                    drop(lease);
+                                }
+                            }
+                        } else {
+                            drop(lease);
+                        }
+                    }
+
+                    let use_online_ota = if bundle_exists {
                         false
-                    }
-                    Err(_) => {
-                        if volume.is_volume_released() || !volume.is_mounted_and_writable() {
-                            return Err(ApiError::storage_unavailable(
-                                "recording volume is unavailable or released for safe swap",
-                            ));
+                    } else if let Some(prev_online) = known_replay {
+                        prev_online
+                    } else if ota_enabled {
+                        true
+                    } else if volume.is_volume_released() || !volume.is_mounted_and_writable() {
+                        return Err(ApiError::storage_unavailable(
+                            "recording volume is unavailable or released for safe swap",
+                        ));
+                    } else {
+                        false
+                    };
+
+                    let out = if use_online_ota {
+                        drop(offline_lease.take());
+                        rpc.ota_update_idempotent(
+                            &commit_for_task,
+                            true,
+                            Some(&principal_for_rpc),
+                            Some(&idem_for_rpc),
+                            Some(&req_hash_for_task),
+                        )
+                        .map_err(map_deploy_error)?
+                    } else {
+                        match rpc.install_idempotent(
+                            &staged_bundle,
+                            &commit_for_task,
+                            true,
+                            Some(&principal_for_rpc),
+                            Some(&idem_for_rpc),
+                            Some(&req_hash_for_task),
+                        ) {
+                            Ok(out) => out,
+                            Err(DeployError::InvalidBundle { .. }) if !bundle_exists => {
+                                return Err(ApiError::conflict(
+                                    "update_not_staged",
+                                    format!(
+                                        "offline firmware bundle for commit {commit_for_task} is not staged under /data/updates/"
+                                    ),
+                                )
+                                .with_error_code_header());
+                            }
+                            Err(err) => return Err(map_deploy_error(err)),
                         }
-                        ota_enabled
-                    }
-                };
-                let out = if use_online_ota {
-                    rpc.ota_update_idempotent(
-                        &commit_for_task,
-                        true,
-                        Some(&principal_for_rpc),
-                        Some(&idem_for_rpc),
-                        Some(&req_hash),
-                    )
-                    .map_err(map_deploy_error)?
-                } else {
-                    match rpc.install_idempotent(
-                        &staged_bundle,
-                        &commit_for_task,
-                        true,
-                        Some(&principal_for_rpc),
-                        Some(&idem_for_rpc),
-                        Some(&req_hash),
-                    ) {
-                        Ok(out) => out,
-                        Err(DeployError::InvalidBundle { .. }) if bundle_meta.is_err() => {
-                            return Err(ApiError::conflict(
-                                "update_not_staged",
-                                format!(
-                                    "offline firmware bundle for commit {commit_for_task} is not staged under /data/updates/"
-                                ),
-                            )
-                            .with_error_code_header());
-                        }
-                        Err(err) => return Err(map_deploy_error(err)),
-                    }
-                };
-                let val = serde_json::to_value(out.task).map_err(|err| {
-                    ApiError::internal(
-                        "serialize_failed",
-                        format!("serialize firmware task: {err}"),
-                    )
-                })?;
-                Ok((val, out.replayed))
-            },
-        )
-        .await?;
+                    };
+                    let lease_for_watcher = if !use_online_ota
+                        && !out.replayed
+                        && !out.task.status.is_terminal()
+                    {
+                        offline_lease.take().map(|lease| (lease, out.task.id.clone()))
+                    } else {
+                        None
+                    };
+                    let val = serde_json::to_value(out.task).map_err(|err| {
+                        ApiError::internal(
+                            "serialize_failed",
+                            format!("serialize firmware task: {err}"),
+                        )
+                    })?;
+                    Ok((val, out.replayed, use_online_ota, lease_for_watcher))
+                },
+            )
+            .await?;
+
+        if let Some((lease, task_id)) = offline_lease_to_watch {
+            spawn_offline_firmware_lease_watcher(
+                lease,
+                task_id,
+                deploy_status_client,
+                release_manager,
+            );
+        }
+        if let Ok(mut guard) = self.completed_rpc_idempotency.lock() {
+            guard.record(
+                &cmd.principal_id,
+                "firmwareUpdate",
+                "firmwareUpdate",
+                &cmd.idempotency_key,
+                &req_hash,
+                used_online_ota,
+            );
+        }
 
         let mut guard = self
             .firmware
@@ -3373,18 +4184,6 @@ impl GatewayBackend for ProductionGatewayBackend {
     }
 
     async fn firmware_rollback(&self, cmd: IdempotentCommand) -> ApiResult<CommandOutcome> {
-        if self
-            .coordinator
-            .phase()
-            .map_err(map_storage_error)?
-            .is_busy()
-        {
-            return Err(ApiError::conflict(
-                "capture_active",
-                "firmware rollback is prohibited while capture is active",
-            )
-            .with_error_code_header());
-        }
         let commit = cmd
             .body
             .get("commit")
@@ -3393,6 +4192,44 @@ impl GatewayBackend for ProductionGatewayBackend {
             .to_owned();
         validate_commit_sha(&commit).map_err(map_deploy_error)?;
 
+        let req_hash = hex_encode(Sha256::digest(&cmd.canonical_body).as_slice());
+        let known_replay = match self
+            .completed_rpc_idempotency
+            .lock()
+            .map(|mut g| {
+                g.lookup(
+                    &cmd.principal_id,
+                    "rollbackFirmware",
+                    "rollbackFirmware",
+                    &cmd.idempotency_key,
+                    &req_hash,
+                )
+            })
+            .unwrap_or(CompletedRpcLookup::Miss)
+        {
+            CompletedRpcLookup::Conflict => {
+                return Err(ApiError::conflict(
+                    "idempotency_conflict",
+                    "Idempotency-Key reused with different firmware rollback payload",
+                )
+                .with_error_code_header());
+            }
+            CompletedRpcLookup::Match { .. } => true,
+            CompletedRpcLookup::Miss => false,
+        };
+
+        let capture_busy = self
+            .coordinator
+            .phase()
+            .map_err(map_storage_error)?
+            .is_busy();
+        if capture_busy && !known_replay {
+            return Err(ApiError::conflict(
+                "capture_active",
+                "firmware rollback is prohibited while capture is active",
+            )
+            .with_error_code_header());
+        }
         let Some(rpc) = self.deploy_client.clone() else {
             return Err(ApiError::service_unavailable(
                 "firmware_unavailable",
@@ -3405,7 +4242,7 @@ impl GatewayBackend for ProductionGatewayBackend {
         let commit_for_task = commit.clone();
         let principal_for_rpc = cmd.principal_id.clone();
         let idem_for_rpc = cmd.idempotency_key.clone();
-        let req_hash = hex_encode(Sha256::digest(&cmd.canonical_body).as_slice());
+        let req_hash_for_task = req_hash.clone();
         let (task, rpc_replayed) = run_blocking_with_permit(
             &self.firmware_blocking_sem,
             BACKEND_SEMAPHORE_WAIT,
@@ -3417,7 +4254,7 @@ impl GatewayBackend for ProductionGatewayBackend {
                         true,
                         Some(&principal_for_rpc),
                         Some(&idem_for_rpc),
-                        Some(&req_hash),
+                        Some(&req_hash_for_task),
                     )
                     .map_err(map_deploy_error)?;
                 let val = serde_json::to_value(out.task).map_err(|err| {
@@ -3430,6 +4267,16 @@ impl GatewayBackend for ProductionGatewayBackend {
             },
         )
         .await?;
+        if let Ok(mut guard) = self.completed_rpc_idempotency.lock() {
+            guard.record(
+                &cmd.principal_id,
+                "rollbackFirmware",
+                "rollbackFirmware",
+                &cmd.idempotency_key,
+                &req_hash,
+                false,
+            );
+        }
 
         let mut guard = self
             .firmware
@@ -4727,5 +5574,804 @@ mod tests {
         let _ = accept_thread.join();
         backend.shutdown_audit_writer();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    fn make_r2_test_fixture(
+        label: &str,
+        network_socket: Option<PathBuf>,
+        deploy_socket: Option<PathBuf>,
+        ota_manifest_url: Option<String>,
+    ) -> (
+        PathBuf,
+        Arc<CountingVolumeProbe>,
+        Arc<ExfatVolumeManager>,
+        Arc<CaptureCoordinator>,
+        Arc<AuditLogger>,
+        ProductionGatewayBackend,
+    ) {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "miro-ego-gw-r2-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        let run_dir = root.join("run");
+        for dir in [&data_dir, &state_dir, &run_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let probe = Arc::new(CountingVolumeProbe {
+            volume_probes: AtomicUsize::new(0),
+            available_bytes: 16 * 1024 * 1024 * 1024,
+        });
+        let paths = DataVolumePaths::new(data_dir.clone());
+        let volume = if label == "api06" {
+            Arc::new(ExfatVolumeManager::new(
+                paths.clone(),
+                VolumePolicy::relaxed_for_tests(1024 * 1024),
+            ))
+        } else {
+            Arc::new(ExfatVolumeManager::with_probe(
+                paths.clone(),
+                VolumePolicy::relaxed_for_tests(1024 * 1024),
+                Arc::clone(&probe) as Arc<dyn VolumeProbe>,
+            ))
+        };
+        volume.ensure_layout().unwrap();
+        let _ = volume.ensure_metadata().unwrap();
+
+        let catalog = Arc::new(BinarySessionCatalog::open(paths.clone()).unwrap());
+        let v_audit = Arc::clone(&volume);
+        let audit = Arc::new(AuditLogger::new(
+            paths.clone(),
+            AuditConfig::default(),
+            Arc::new(move || v_audit.is_mounted_and_writable()),
+        ));
+        let v_logs = Arc::clone(&volume);
+        let logs = Arc::new(LogStore::new(
+            paths,
+            Arc::new(move || v_logs.is_mounted_and_writable()),
+        ));
+        let mjpeg_hub = Arc::new(MjpegPreviewHub::new(30));
+        let _ = mjpeg_hub.publish(Bytes::from_static(b"\xff\xd8\xff\xd9"));
+        let capture_backend: Arc<dyn CaptureBackend> =
+            Arc::new(MockCaptureBackend::new(30, Arc::clone(&mjpeg_hub), None));
+        let coordinator = Arc::new(CaptureCoordinator::new(
+            CoordinatorConfig::default(),
+            Arc::clone(&volume),
+            Arc::clone(&catalog),
+            Arc::clone(&capture_backend),
+        ));
+        let dev_cfg = DeviceConfig {
+            schema: DEVICE_CONFIG_SCHEMA.to_owned(),
+            device: DeviceIdentity {
+                device_id: format!("rdk-x5-{label}"),
+                device_label: format!("Miro-Ego-{label}"),
+                hardware_fingerprint: format!("hw-{label}"),
+            },
+            listen: ListenConfig {
+                host: "127.0.0.1".to_owned(),
+                port: 8080,
+            },
+            storage: StorageConfig {
+                mountpoint: data_dir,
+                minimum_available_bytes: 1024 * 1024,
+                minimum_available_inodes: 1,
+            },
+            state_root: state_dir,
+            camera: CameraConfig {
+                device: PathBuf::from("/dev/video0"),
+                width: 2560,
+                height: 720,
+                fps: 30,
+                frame_decimation: 1,
+                exposure_time_absolute: None,
+                calibration_file: None,
+            },
+            recording: RecordingEncoding::default(),
+            audio: AudioConfig::default(),
+            security: SecurityConfig::Lab {
+                isolated_network: true,
+            },
+            segment_seconds: 60.0,
+        };
+        let mut backend_cfg = ProductionBackendConfig::from_device_config(dev_cfg);
+        backend_cfg.network_socket = network_socket;
+        backend_cfg.deploy_socket = deploy_socket;
+        backend_cfg.ota_manifest_url = ota_manifest_url;
+        backend_cfg.run_dir = Some(run_dir);
+        backend_cfg.mock_mode = true;
+
+        let backend = ProductionGatewayBackend::new(
+            backend_cfg,
+            Arc::clone(&coordinator),
+            Arc::clone(&volume),
+            catalog,
+            Arc::clone(&audit),
+            logs,
+            mjpeg_hub,
+            None,
+        );
+        (root, probe, volume, coordinator, audit, backend)
+    }
+
+    #[tokio::test]
+    async fn r2_api_01_02_unauth_overflow_coalescing_nonblocking_flush_and_preview_poll() {
+        let (root, _probe, _volume, _coordinator, audit, backend) =
+            make_r2_test_fixture("api0102", None, None, None);
+
+        // R2-API-02: `"getPreview"` is coalesceable and does not flush other pending polls,
+        // and `open_preview_mjpeg` runs inline without spawning blocking work.
+        assert!(is_coalesceable_poll_operation("getPreview"));
+        let hub = backend.open_preview_mjpeg(Some(15)).await.unwrap();
+        assert!(hub.latest().is_some());
+
+        let t0 = Instant::now();
+        backend
+            .record_audit_durable_at_async(
+                AuditEvent {
+                    schema: miro_ego_storage::audit::API_AUDIT_EVENT_SCHEMA.to_owned(),
+                    recorded_at: "2026-12-04T05:00:00Z".to_owned(),
+                    request_id: "auth-cap-1".to_owned(),
+                    principal_id: Some("op-1".to_owned()),
+                    operation_id: "getCaptureStatus".to_owned(),
+                    resource_id: None,
+                    outcome: "allowed".to_owned(),
+                },
+                t0,
+            )
+            .await
+            .unwrap();
+        backend
+            .record_audit_durable_at_async(
+                AuditEvent {
+                    schema: miro_ego_storage::audit::API_AUDIT_EVENT_SCHEMA.to_owned(),
+                    recorded_at: "2026-12-04T05:00:01Z".to_owned(),
+                    request_id: "auth-cap-2".to_owned(),
+                    principal_id: Some("op-1".to_owned()),
+                    operation_id: "getCaptureStatus".to_owned(),
+                    resource_id: None,
+                    outcome: "allowed".to_owned(),
+                },
+                t0 + Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        for i in 0..50_u64 {
+            backend
+                .record_audit_durable_at_async(
+                    AuditEvent {
+                        schema: miro_ego_storage::audit::API_AUDIT_EVENT_SCHEMA.to_owned(),
+                        recorded_at: "2026-12-04T05:00:02Z".to_owned(),
+                        request_id: format!("prev-{i}"),
+                        principal_id: Some("op-1".to_owned()),
+                        operation_id: "getPreview".to_owned(),
+                        resource_id: None,
+                        outcome: "allowed".to_owned(),
+                    },
+                    t0 + Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            backend.audit_coalescer.lock().unwrap().pending.len(),
+            2,
+            "getPreview polls must coalesce alongside getCaptureStatus without flushing it"
+        );
+
+        // R2-API-01: Rotating 160 distinct unauth `(operation_id, outcome)` keys (> 128 cap)
+        // must NOT evict unexpired `seen_unauth` keys; overflow keys fold into `("_overflow", outcome)`.
+        for round in 0..3_u64 {
+            for idx in 0..160_u64 {
+                backend
+                    .record_audit_durable_at_async(
+                        AuditEvent {
+                            schema: miro_ego_storage::audit::API_AUDIT_EVENT_SCHEMA.to_owned(),
+                            recorded_at: "2026-12-04T05:00:03Z".to_owned(),
+                            request_id: format!("unauth-{round}-{idx}"),
+                            principal_id: None,
+                            operation_id: format!("op_{idx}"),
+                            resource_id: None,
+                            outcome: "unauthorized".to_owned(),
+                        },
+                        t0 + Duration::from_secs(3),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        {
+            let coalescer = backend.audit_coalescer.lock().unwrap();
+            // 128 tracked unauth keys + 1 fixed `("_overflow", "unauthorized")` overflow key!
+            assert_eq!(
+                coalescer.seen_unauth.len(),
+                AUDIT_UNAUTH_COALESCE_MAX_KEYS + 1
+            );
+            let overflow = coalescer
+                .pending_unauth
+                .get(&(AUDIT_UNAUTH_OVERFLOW_OP.to_owned(), "unauthorized".to_owned()))
+                .expect("overflow bucket must accumulate excess unauth keys");
+            // 160 - 128 = 32 overflow keys per round * 3 rounds = 96 events (1 initial + 95 coalesced)
+            assert!(
+                overflow.count >= 95,
+                "expected overflow bucket count >= 95, got {}",
+                overflow.count
+            );
+        }
+
+        // Non-blocking periodic flush ticks return cleanly and never block reserve supervisor.
+        backend.tick_periodic_audit_flush_nonblocking();
+        backend.audit_writer.send_batch_sync(Vec::new()).unwrap();
+        let disk_lines = fs::read_to_string(audit.active_log_path())
+            .unwrap()
+            .lines()
+            .count();
+        // 2 auth initial lines + 2 getPreview cap-20 summaries + 128 tracked unauth initials +
+        // 1 overflow initial = 133 exact (vs 480+ lines if eviction had bypassed coalescing!).
+        assert_eq!(
+            disk_lines, 133,
+            "unauth rotation across 480 requests must stay bounded at 133 lines, got {disk_lines}"
+        );
+
+        // Closing audit + calling `flush_fallback_sync` when fallback is empty is a fast no-op.
+        backend.flush_all_and_close_audit();
+        assert!(!audit.has_open_file());
+        backend.audit_writer.flush_fallback_sync();
+        assert!(!audit.has_open_file());
+
+        backend.shutdown_audit_writer();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn r2_api_03_firmware_online_ota_works_when_data_released_and_suppresses_stale_offline_cache() {
+        use miro_ego_deploy::{
+            DEPLOY_RESPONSE_SCHEMA, DeployRpcRequest, DeployRpcResponse, FirmwareTaskAction,
+            FirmwareTaskSnapshot, FirmwareTaskStatus,
+        };
+        use std::io::{BufRead, BufReader, Write};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock_dir = std::env::temp_dir().join(format!(
+            "miro-ego-mock-deploy-r203-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&sock_dir).unwrap();
+        let deploy_sock = sock_dir.join("deploy-control.sock");
+        let listener = UnixListener::bind(&deploy_sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let ota_calls = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let ota_calls_bg = Arc::clone(&ota_calls);
+        let stop_bg = Arc::clone(&stop);
+        let target_commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+        let commit_bg = target_commit.clone();
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let req: DeployRpcRequest = serde_json::from_str(line.trim()).unwrap();
+                        let resp = if req.operation == "ota_update" {
+                            ota_calls_bg.fetch_add(1, Ordering::SeqCst);
+                            let task = FirmwareTaskSnapshot {
+                                id: "task-r2-03-ota".to_owned(),
+                                action: FirmwareTaskAction::Update,
+                                target_commit: commit_bg.clone(),
+                                status: FirmwareTaskStatus::Accepted,
+                                message: "accepted online OTA update".to_owned(),
+                                started_at: 1_766_500_000,
+                                finished_at: None,
+                            };
+                            DeployRpcResponse {
+                                schema: DEPLOY_RESPONSE_SCHEMA.to_owned(),
+                                ok: true,
+                                operation: Some("ota_update".to_owned()),
+                                status: Some(202),
+                                body: Some(serde_json::to_value(task).unwrap()),
+                                replayed: Some(false),
+                                error: None,
+                                retryable: None,
+                            }
+                        } else {
+                            DeployRpcResponse::error(
+                                "unsupported",
+                                "unexpected op",
+                                Some(&req.operation),
+                                false,
+                            )
+                        };
+                        let encoded = format!("{}\n", serde_json::to_string(&resp).unwrap());
+                        let _ = stream.write_all(encoded.as_bytes());
+                        let _ = stream.flush();
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+
+        let (root, probe, volume, coordinator, _audit, backend) = make_r2_test_fixture(
+            "api03",
+            None,
+            Some(deploy_sock),
+            Some("https://releases.example.invalid/manifest.json".to_owned()),
+        );
+
+        // 1. Seed a cached OFFLINE `/data/updates` release, then release `/data` for SafeSwap:
+        //    `firmware_status` MUST suppress the stale offline release!
+        {
+            let mut fw = backend.firmware.lock().unwrap();
+            fw.available = Some(serde_json::json!({
+                "version": "9.9.9",
+                "commit": target_commit.clone(),
+                "release_notes": "offline bundle"
+            }));
+            fw.available_is_online = false;
+            fw.checked_at = Some(1_766_500_000);
+            fw.checked_instant = Some(Instant::now());
+        }
+        volume.set_volume_released(true);
+        let st_offline = backend.firmware_status().await.unwrap();
+        assert_eq!(st_offline["has_update"], false);
+        assert!(st_offline["available"].is_null());
+
+        // 2. Seed a cached ONLINE OTA release while `/data` is still released:
+        //    `firmware_status` keeps advertising it AND `firmware_update` delegates straight to
+        //    `rpc.ota_update_idempotent` with ZERO `/data` probes and ZERO `VolumeHandleLease`!
+        {
+            let mut fw = backend.firmware.lock().unwrap();
+            fw.available_is_online = true;
+        }
+        let st_online = backend.firmware_status().await.unwrap();
+        assert_eq!(st_online["has_update"], true);
+        assert_eq!(st_online["available"]["commit"], target_commit);
+
+        probe.volume_probes.store(0, Ordering::SeqCst);
+        let body = serde_json::json!({ "commit": target_commit });
+        let canonical = serde_json::to_vec(&body).unwrap();
+        let outcome = backend
+            .firmware_update(IdempotentCommand {
+                principal_id: "op-1".to_owned(),
+                idempotency_key: "r2-03-ota-key".to_owned(),
+                body,
+                canonical_body: canonical,
+            })
+            .await
+            .expect("online OTA firmware_update must succeed when /data is released");
+        assert_eq!(outcome.status_code, 202);
+        assert_eq!(ota_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            probe.volume_probes.load(Ordering::SeqCst),
+            0,
+            "online OTA update with /data released must not probe /data"
+        );
+        assert_eq!(
+            coordinator.open_handle_count(),
+            0,
+            "online OTA update must not hold any /data VolumeHandleLease"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+        backend.shutdown_audit_writer();
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(sock_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn r2_api_06_completed_202_idempotent_retries_replay_during_active_capture() {
+        use miro_ego_deploy::{
+            DEPLOY_RESPONSE_SCHEMA, DeployRpcRequest, DeployRpcResponse, FirmwareTaskAction,
+            FirmwareTaskSnapshot, FirmwareTaskStatus,
+        };
+        use miro_ego_network::{
+            AuthoritativeNetworkController, CommandOutput, CommandRunner, ControllerConfig,
+            MockSystemClockBackend, NetworkResult, NetworkRpcServer, NetworkStateStore,
+            NmcliBackend, RpcServerConfig,
+        };
+        use std::io::{BufRead, BufReader, Write};
+
+        struct StubNmcli;
+        impl CommandRunner for StubNmcli {
+            fn run(
+                &self,
+                _program: &str,
+                _args: &[&str],
+                _timeout: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let rpc_root = std::env::temp_dir().join(format!(
+            "miro-ego-r206-rpcs-{}-{unique}",
+            std::process::id()
+        ));
+        let net_profiles = rpc_root.join("nm-profiles");
+        let net_run = rpc_root.join("net-run");
+        fs::create_dir_all(&net_profiles).unwrap();
+        fs::create_dir_all(&net_run).unwrap();
+        let net_sock = rpc_root.join("network-control.sock");
+        let state_store =
+            NetworkStateStore::open_or_init(rpc_root.join("network-state.json")).unwrap();
+        let nmcli = NmcliBackend::new(Arc::new(StubNmcli), net_profiles, "wlan0", "eth0");
+        let mock_clock = Arc::new(MockSystemClockBackend::new(
+            miro_ego_core::ids::new_uuid_v4(),
+            1_766_500_000_000,
+            1_000_000_000,
+        ));
+        let controller = Arc::new(
+            AuthoritativeNetworkController::new(
+                nmcli,
+                state_store,
+                ControllerConfig::new("rdk-x5-api06".to_owned(), net_run)
+                    .with_clock_backend(mock_clock),
+            )
+            .unwrap(),
+        );
+        let net_server =
+            NetworkRpcServer::bind(&net_sock, controller, RpcServerConfig::default()).unwrap();
+
+        // Lightweight mock deploy RPC tracking idempotency keys across calls.
+        let deploy_sock = rpc_root.join("deploy-control.sock");
+        let deploy_listener = UnixListener::bind(&deploy_sock).unwrap();
+        deploy_listener.set_nonblocking(true).unwrap();
+        let stop_deploy = Arc::new(AtomicBool::new(false));
+        let stop_deploy_bg = Arc::clone(&stop_deploy);
+        let target_commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned();
+        let commit_bg = target_commit.clone();
+        let deploy_srv = std::thread::spawn(move || {
+            let mut seen_keys: HashMap<String, FirmwareTaskSnapshot> = HashMap::new();
+            while !stop_deploy_bg.load(Ordering::Acquire) {
+                if let Ok((mut stream, _)) = deploy_listener.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let req: DeployRpcRequest = serde_json::from_str(line.trim()).unwrap();
+                        let key = req.idempotency_key.clone().unwrap_or_default();
+                        let (task, replayed) = if let Some(existing) = seen_keys.get(&key) {
+                            let mut updated = existing.clone();
+                            updated.status = FirmwareTaskStatus::Succeeded;
+                            updated.finished_at = Some(1_766_500_010);
+                            (updated, true)
+                        } else {
+                            let fresh = FirmwareTaskSnapshot {
+                                id: format!("task-{key}"),
+                                action: FirmwareTaskAction::Update,
+                                target_commit: commit_bg.clone(),
+                                status: FirmwareTaskStatus::Accepted,
+                                message: "accepted".to_owned(),
+                                started_at: 1_766_500_000,
+                                finished_at: None,
+                            };
+                            seen_keys.insert(key, fresh.clone());
+                            (fresh, false)
+                        };
+                        let resp = DeployRpcResponse {
+                            schema: DEPLOY_RESPONSE_SCHEMA.to_owned(),
+                            ok: true,
+                            operation: Some(req.operation),
+                            status: Some(202),
+                            body: Some(serde_json::to_value(task).unwrap()),
+                            replayed: Some(replayed),
+                            error: None,
+                            retryable: None,
+                        };
+                        let encoded = format!("{}\n", serde_json::to_string(&resp).unwrap());
+                        let _ = stream.write_all(encoded.as_bytes());
+                        let _ = stream.flush();
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+
+        let (root, _probe, _volume, coordinator, _audit, backend) = make_r2_test_fixture(
+            "api06",
+            Some(net_sock),
+            Some(deploy_sock),
+            Some("https://releases.example.invalid/manifest.json".to_owned()),
+        );
+
+        // 1. Accept network apply + firmware update while Idle.
+        let net_body = serde_json::json!({
+            "schema": "miro-ego.network-apply-request.v1",
+            "desired": { "mode": "hotspot", "wifi_client": null, "ethernet": null }
+        });
+        let net_canon = serde_json::to_vec(&net_body).unwrap();
+        let net_res1 = backend
+            .apply_network_desired_state(IdempotentCommand {
+                principal_id: "op-1".to_owned(),
+                idempotency_key: "key-net-1".to_owned(),
+                body: net_body.clone(),
+                canonical_body: net_canon.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(net_res1.status_code, 202);
+        assert!(!net_res1.replayed);
+
+        let fw_body = serde_json::json!({ "commit": target_commit });
+        let fw_canon = serde_json::to_vec(&fw_body).unwrap();
+        let fw_res1 = backend
+            .firmware_update(IdempotentCommand {
+                principal_id: "op-1".to_owned(),
+                idempotency_key: "key-fw-1".to_owned(),
+                body: fw_body.clone(),
+                canonical_body: fw_canon.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(fw_res1.status_code, 202);
+        assert!(!fw_res1.replayed);
+
+        // 2. Start active capture (`Recording`, `is_busy() == true`).
+        let cap_start_body = serde_json::json!({
+            "schema": "miro-ego.capture-start.v1",
+            "mode": "production",
+            "display_name": "R2-API-06 Active Capture",
+            "take": { "kind": "new" }
+        });
+        let cap_start_canon = serde_json::to_vec(&cap_start_body).unwrap();
+        let _ = backend
+            .start_capture(IdempotentCommand {
+                principal_id: "op-1".to_owned(),
+                idempotency_key: "cap-start-1".to_owned(),
+                body: cap_start_body,
+                canonical_body: cap_start_canon,
+            })
+            .await
+            .unwrap();
+        assert!(coordinator.phase().unwrap().is_busy());
+
+        // 3. Retrying previously accepted `key-net-1` during active capture MUST replay 202!
+        let net_replay = backend
+            .apply_network_desired_state(IdempotentCommand {
+                principal_id: "op-1".to_owned(),
+                idempotency_key: "key-net-1".to_owned(),
+                body: net_body.clone(),
+                canonical_body: net_canon.clone(),
+            })
+            .await
+            .expect("completed network 202 retry must replay during active capture");
+        assert_eq!(net_replay.status_code, 202);
+        assert!(net_replay.replayed);
+
+        // 4. Reusing `key-net-1` on `/network/forget` must return 409 idempotency_conflict!
+        let forget_conflict = backend
+            .forget_network_client_profile(IdempotentCommand {
+                principal_id: "op-1".to_owned(),
+                idempotency_key: "key-net-1".to_owned(),
+                body: serde_json::json!({"schema": "miro-ego.network-forget-request.v1"}),
+                canonical_body: br#"{"schema":"miro-ego.network-forget-request.v1"}"#.to_vec(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(forget_conflict.status_code, 409);
+        assert_eq!(forget_conflict.code, "idempotency_conflict");
+
+        // 5. Brand-new network key during active capture MUST be rejected with 503 capture_active!
+        let net_new_err = backend
+            .apply_network_desired_state(IdempotentCommand {
+                principal_id: "op-1".to_owned(),
+                idempotency_key: "key-net-brand-new".to_owned(),
+                body: net_body,
+                canonical_body: net_canon,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(net_new_err.status_code, 503);
+        assert_eq!(net_new_err.code, "network_mutation_unavailable");
+
+        // 6. Retrying previously accepted `key-fw-1` during active capture MUST replay live 202!
+        let fw_replay = backend
+            .firmware_update(IdempotentCommand {
+                principal_id: "op-1".to_owned(),
+                idempotency_key: "key-fw-1".to_owned(),
+                body: fw_body.clone(),
+                canonical_body: fw_canon.clone(),
+            })
+            .await
+            .expect("completed firmware 202 retry must replay during active capture");
+        assert_eq!(fw_replay.status_code, 202);
+        assert!(fw_replay.replayed);
+        assert_eq!(fw_replay.body.unwrap()["status"], "succeeded");
+
+        // 7. Brand-new firmware key during active capture MUST be rejected with 409 capture_active!
+        let fw_new_err = backend
+            .firmware_update(IdempotentCommand {
+                principal_id: "op-1".to_owned(),
+                idempotency_key: "key-fw-brand-new".to_owned(),
+                body: fw_body,
+                canonical_body: fw_canon,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(fw_new_err.status_code, 409);
+        assert_eq!(fw_new_err.code, "capture_active");
+
+        let cap_stop_body = serde_json::json!({
+            "schema": "miro-ego.capture-stop.v1",
+            "reason": "user"
+        });
+        let cap_stop_canon = serde_json::to_vec(&cap_stop_body).unwrap();
+        let _ = backend
+            .stop_capture(IdempotentCommand {
+                principal_id: "op-1".to_owned(),
+                idempotency_key: "cap-stop-1".to_owned(),
+                body: cap_stop_body,
+                canonical_body: cap_stop_canon,
+            })
+            .await;
+        // Wait for async stop finalization to finish writing before removing temp dir.
+        for _ in 0..50 {
+            if !coordinator.phase().unwrap().is_busy() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        net_server.shutdown();
+        stop_deploy.store(true, Ordering::Release);
+        let _ = deploy_srv.join();
+        backend.shutdown_audit_writer();
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(rpc_root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn r2_api_07_14_single_flight_network_cache_lazy_json_and_bounded_probes() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock_dir = std::env::temp_dir().join(format!(
+            "miro-ego-r214-net-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("net-sf.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepts_bg = Arc::clone(&accepts);
+        let stop_bg = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                if let Ok((_stream, _)) = listener.accept() {
+                    accepts_bg.fetch_add(1, Ordering::SeqCst);
+                    // Hold briefly so concurrent callers join the single-flight watch channel.
+                    std::thread::sleep(Duration::from_millis(60));
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+
+        let (root, _probe, _volume, _coordinator, _audit, backend) =
+            make_r2_test_fixture("api0714", Some(sock_path), None, None);
+        let backend = Arc::new(backend);
+
+        // 1. R2-API-14 lazy JSON serialization & unchanged-revision preservation:
+        let v1 = serde_json::json!({
+            "schema": "miro-ego.network-status.v1",
+            "authority_epoch": "epoch-1",
+            "source_revision": 7,
+            "transaction": { "current": null }
+        });
+        backend.update_cached_network_status(v1.clone());
+        assert!(
+            backend
+                .cached_network_status
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .json_bytes
+                .is_none(),
+            "supervisor cache update must defer JSON serialization lazily until read"
+        );
+        let encoded_1 = backend.network_status_json().await.unwrap();
+        let ptr_1 = encoded_1.as_ptr();
+        // Updating with identical revision & content must preserve cached Bytes zero-copy.
+        backend.update_cached_network_status_with_ttl(v1, Duration::from_secs(5));
+        let encoded_2 = backend.network_status_json().await.unwrap();
+        assert_eq!(
+            encoded_2.as_ptr(),
+            ptr_1,
+            "unchanged revision update must reuse cached JSON Bytes without re-encoding"
+        );
+        // Bumping source_revision invalidates cached bytes so the next read re-encodes.
+        let v2 = serde_json::json!({
+            "schema": "miro-ego.network-status.v1",
+            "authority_epoch": "epoch-1",
+            "source_revision": 8,
+            "transaction": { "current": null }
+        });
+        backend.update_cached_network_status_with_ttl(v2, Duration::from_secs(5));
+        let encoded_3 = backend.network_status_json().await.unwrap();
+        let parsed_3: Value = serde_json::from_slice(&encoded_3).unwrap();
+        assert_eq!(parsed_3["source_revision"], 8);
+
+        // 2. R2-API-14 single-flight coalescing on cache miss: 6 concurrent callers -> 1 RPC!
+        backend.invalidate_cached_network_status();
+        accepts.store(0, Ordering::SeqCst);
+        let mut joins = Vec::new();
+        for _ in 0..6 {
+            let b = Arc::clone(&backend);
+            joins.push(tokio::spawn(async move { b.network_status().await.unwrap() }));
+        }
+        for j in joins {
+            let _ = j.await.unwrap();
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "6 concurrent cache-miss network_status() calls must coalesce into 1 RPC"
+        );
+
+        // 3. R2-API-07 bounded blocking probes (`status_probe_sem` + `io_open_sem`):
+        let _dev = backend.device_info(SecurityProfile::Lab).await.unwrap();
+        let _ready = backend.capture_readiness_json().await.unwrap();
+        let del_body = serde_json::json!({
+            "schema": "miro-ego.sessions-delete.v1",
+            "sessions": [{
+                "session_id": "11111111-2222-4333-8444-555555555555",
+                "manifest_sha256": "a".repeat(64)
+            }]
+        });
+        let del_canon = serde_json::to_vec(&del_body).unwrap();
+        assert!(
+            backend
+                .check_delete_sessions_idempotency(&IdempotentCommand {
+                    principal_id: "op-1".to_owned(),
+                    idempotency_key: "k-none".to_owned(),
+                    body: del_body,
+                    canonical_body: del_canon,
+                })
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Saturating `status_probe_sem` rejects excess `device_info` cleanly with 503 instead
+        // of queueing unbounded blocking threads!
+        let held_permits = backend
+            .status_probe_sem
+            .acquire_many(STATUS_PROBE_CONCURRENCY as u32)
+            .await
+            .unwrap();
+        let busy_err = backend.device_info(SecurityProfile::Lab).await.unwrap_err();
+        assert_eq!(busy_err.status_code, 503);
+        drop(held_permits);
+        // Once permits are released, `device_info` succeeds immediately.
+        let _dev_after = backend.device_info(SecurityProfile::Lab).await.unwrap();
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+        backend.shutdown_audit_writer();
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(sock_dir).unwrap();
     }
 }

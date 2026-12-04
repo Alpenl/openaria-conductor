@@ -149,8 +149,15 @@ where
         .name("miro-ego-reserve-supervisor".to_owned())
         .spawn(move || {
             while !reserve_stop.is_stopped() {
-                reserve_backend.flush_expired_coalesced_audit();
-                let _ = reserve_backend.flush_fallback_to_disk();
+                // R2-API-01: Always enforce safety-critical storage reserve FIRST and keep
+                // periodic audit maintenance strictly non-blocking so slow exFAT audit I/O or
+                // unauth traffic can never delay 1 Hz reserve enforcement.
+                if let Ok(ReserveEnforcementOutcome::StoppedForReserve { .. }) =
+                    reserve_coord.enforce_storage_reserve()
+                    && let Some(ref voice) = reserve_voice
+                {
+                    let _ = voice.play_cue(VoiceCue::StorageLow);
+                }
                 if !reserve_backend.has_announced_device_ready()
                     && reserve_backend.is_device_clock_ready()
                 {
@@ -162,12 +169,7 @@ where
                 {
                     let _ = native.try_connect_camera();
                 }
-                if let Ok(ReserveEnforcementOutcome::StoppedForReserve { .. }) =
-                    reserve_coord.enforce_storage_reserve()
-                    && let Some(ref voice) = reserve_voice
-                {
-                    let _ = voice.play_cue(VoiceCue::StorageLow);
-                }
+                reserve_backend.tick_periodic_audit_flush_nonblocking();
                 if reserve_stop.wait_timeout(reserve_interval) {
                     break;
                 }
@@ -234,9 +236,12 @@ where
                                 listen_port,
                                 mdns_scheme,
                             );
-                            net_backend.update_cached_network_status(val.clone());
-                            let _ = net_buf.observe(val);
                             next_delay = network_poll_interval(tx_active, net_coord.phase().ok());
+                            net_backend.update_cached_network_status_with_ttl(
+                                val.clone(),
+                                next_delay + Duration::from_millis(500),
+                            );
+                            let _ = net_buf.observe(val);
                         }
                         Err(_) => {
                             net_backend.set_network_controller_healthy(false);
@@ -244,6 +249,7 @@ where
                             if let Some(ref native) = net_native_cam {
                                 native.refresh_cached_network_status(None);
                             }
+                            next_delay = network_poll_interval(false, net_coord.phase().ok());
                             if had_live_status {
                                 had_live_status = false;
                                 let val = degraded_network_status_with_scheme(
@@ -252,10 +258,12 @@ where
                                     mdns_scheme,
                                     "controller_unavailable",
                                 );
-                                net_backend.update_cached_network_status(val.clone());
+                                net_backend.update_cached_network_status_with_ttl(
+                                    val.clone(),
+                                    next_delay + Duration::from_millis(500),
+                                );
                                 let _ = net_buf.observe(val);
                             }
-                            next_delay = network_poll_interval(false, net_coord.phase().ok());
                         }
                     }
                 }

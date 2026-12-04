@@ -3,7 +3,7 @@
 
 use crate::backend::IdempotentCommand;
 use crate::error::ApiError;
-use crate::handlers::{parse_strict_query, truncate_untrusted_field};
+use crate::handlers::{parse_strict_query, run_with_pinned_permit, truncate_untrusted_field};
 use crate::middleware::{
     GatewayState, HeaderExtract, RequestCtx, read_strict_json_object_with_timeout,
     single_header_str,
@@ -783,18 +783,24 @@ pub async fn stream_capture_events(
 
     // Subscribe BEFORE replay_or_snapshot_async so concurrent publishes never miss a broadcast wakeup,
     // and evaluate capture_snapshot_event() INSIDE the publish_count loop to prevent stale anchors.
+    // Pin `permit` inside a detached task (`R2-API-07`) so client disconnects cannot release the
+    // SSE permit before `capture_snapshot_event()` finishes.
     let buffer = state.backend.capture_event_buffer();
     let sub = buffer.subscribe();
 
     let backend_for_snap = Arc::clone(&state.backend);
-    let initial_events = match buffer
-        .replay_or_snapshot_async(cursor, || {
-            let b = Arc::clone(&backend_for_snap);
-            async move { b.capture_snapshot_event().await }
-        })
-        .await
+    let buffer_for_snap = Arc::clone(&buffer);
+    let (permit, initial_events) = match run_with_pinned_permit(permit, async move {
+        buffer_for_snap
+            .replay_or_snapshot_async(cursor, || {
+                let b = Arc::clone(&backend_for_snap);
+                async move { b.capture_snapshot_event().await }
+            })
+            .await
+    })
+    .await
     {
-        Ok(evs) => evs,
+        Ok(pair) => pair,
         Err(err) => return ctx.error_response(err),
     };
     let initial_cursor = initial_events
@@ -895,8 +901,13 @@ pub async fn get_preview(
         return ctx.error_response(ApiError::preview_capacity_exhausted());
     };
 
-    let hub = match state.backend.open_preview_mjpeg(fps).await {
-        Ok(h) => h,
+    let backend_for_preview = Arc::clone(&state.backend);
+    let (permit, hub) = match run_with_pinned_permit(permit, async move {
+        backend_for_preview.open_preview_mjpeg(fps).await
+    })
+    .await
+    {
+        Ok(pair) => pair,
         Err(err) => return ctx.error_response(err),
     };
     hub.note_demand();
@@ -1031,8 +1042,13 @@ pub async fn get_preview_h264(
         return ctx.error_response(ApiError::preview_capacity_exhausted());
     };
 
-    let hub = match state.backend.open_preview_h264(fps, bitrate_kbps).await {
-        Ok(h) => h,
+    let backend_for_h264 = Arc::clone(&state.backend);
+    let (permit, hub) = match run_with_pinned_permit(permit, async move {
+        backend_for_h264.open_preview_h264(fps, bitrate_kbps).await
+    })
+    .await
+    {
+        Ok(pair) => pair,
         Err(err) => return ctx.error_response(err),
     };
 
