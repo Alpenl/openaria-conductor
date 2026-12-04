@@ -738,24 +738,31 @@ fn queue_payload(index: u32) -> [u8; 88] {
     payload
 }
 
-const PLL_ALPHA: f64 = 0.20;
-const PLL_BETA: f64 = 0.01;
+const PLL_ALPHA: f64 = 0.10;
+const PLL_BETA: f64 = 0.0025;
 const PLL_MAX_CORRECTION_NS: i64 = 2_500_000;
-const PLL_MIN_DT_NS: f64 = 1_000_000.0;
+const PLL_MIN_FRAME_DT_NS: f64 = 1_000_000.0;
 const PLL_MAX_DT_NS: u64 = 150_000_000;
 const PLL_DT_TOLERANCE_FRAC: f64 = 0.15;
 const PLL_MAX_STRIDE: u64 = 8;
+const PLL_WARMUP_INTERVALS: usize = 5;
 const PLL_REBASE_NS: f64 = 1_000_000_000.0;
 
-/// Bounded 2nd-order alpha-beta PLL smoother on `host_monotonic_raw_ns` that damps anti-correlated
-/// `uvcvideo` SOF linear-regression jitter across strictly contiguous fixed-stride frames while
-/// immediately resetting on sequence gaps, dropped frames, stream restarts, or pauses.
+/// Bounded 2nd-order alpha-beta PLL smoother on `host_monotonic_raw_ns` that tracks the camera's
+/// physical per-sensor-frame period (`dt_per_frame_ns = raw_dt / seq_delta`).
+///
+/// Tracking per-sensor-frame period allows seamless transitions between full-rate (`stride = 1`)
+/// and decimated (`stride = 2`) capture without resetting the PLL on Frame 0/1, while a 5-interval
+/// median warmup prevents a single startup `uvcvideo` SOF bounce from poisoning the initial period.
+/// Genuine sequence gaps, USB drops, corrupt frames, stream restarts, or pauses immediately reset
+/// the PLL so real gaps are never smeared.
 #[derive(Debug, Default)]
 struct FrameTimestampPll {
     last_seq: Option<u64>,
     last_raw_ts: Option<u64>,
-    expected_stride: Option<u64>,
-    dt_est_ns: Option<f64>,
+    warmup_dts: [f64; PLL_WARMUP_INTERVALS],
+    warmup_len: usize,
+    dt_per_frame_ns: Option<f64>,
     anchor_ns: u64,
     est_rel_ns: f64,
     last_out_ns: Option<u64>,
@@ -765,8 +772,8 @@ impl FrameTimestampPll {
     fn reset(&mut self) {
         self.last_seq = None;
         self.last_raw_ts = None;
-        self.expected_stride = None;
-        self.dt_est_ns = None;
+        self.warmup_len = 0;
+        self.dt_per_frame_ns = None;
         self.anchor_ns = 0;
         self.est_rel_ns = 0.0;
     }
@@ -774,8 +781,8 @@ impl FrameTimestampPll {
     fn seed(&mut self, seq: u64, raw_ts: u64) -> u64 {
         self.last_seq = Some(seq);
         self.last_raw_ts = Some(raw_ts);
-        self.expected_stride = None;
-        self.dt_est_ns = None;
+        self.warmup_len = 0;
+        self.dt_per_frame_ns = None;
         self.anchor_ns = raw_ts;
         self.est_rel_ns = 0.0;
         self.emit_monotonic(raw_ts)
@@ -800,59 +807,65 @@ impl FrameTimestampPll {
         let Some(raw_dt) = raw_ts.checked_sub(prev_raw).filter(|&d| d > 0) else {
             return self.seed(seq, raw_ts);
         };
-        if raw_dt > PLL_MAX_DT_NS {
+        if seq_delta > PLL_MAX_STRIDE || raw_dt > PLL_MAX_DT_NS {
+            return self.seed(seq, raw_ts);
+        }
+        let per_frame_dt = (raw_dt as f64) / (seq_delta as f64);
+        if !per_frame_dt.is_finite() || per_frame_dt < PLL_MIN_FRAME_DT_NS {
             return self.seed(seq, raw_ts);
         }
 
-        match (self.expected_stride, self.dt_est_ns) {
-            (None, None) => {
-                if seq_delta <= PLL_MAX_STRIDE && (raw_dt as f64) >= PLL_MIN_DT_NS {
-                    self.last_seq = Some(seq);
-                    self.last_raw_ts = Some(raw_ts);
-                    self.expected_stride = Some(seq_delta);
-                    self.dt_est_ns = Some(raw_dt as f64);
-                    self.anchor_ns = raw_ts;
-                    self.est_rel_ns = 0.0;
-                    self.emit_monotonic(raw_ts)
-                } else {
-                    self.seed(seq, raw_ts)
+        if let Some(dt_per_frame) = self.dt_per_frame_ns {
+            let expected_dt = dt_per_frame * (seq_delta as f64);
+            let dt_err_frac = ((raw_dt as f64) - expected_dt).abs() / expected_dt;
+            if dt_err_frac > PLL_DT_TOLERANCE_FRAC {
+                return self.seed(seq, raw_ts);
+            }
+            let pred_rel = self.est_rel_ns + expected_dt;
+            let meas_rel = (i128::from(raw_ts) - i128::from(self.anchor_ns)) as f64;
+            let err = meas_rel - pred_rel;
+            let updated_rel = pred_rel + PLL_ALPHA * err;
+            let clamped_corr = (updated_rel - meas_rel).clamp(
+                -(PLL_MAX_CORRECTION_NS as f64),
+                PLL_MAX_CORRECTION_NS as f64,
+            );
+            let final_rel = meas_rel + clamped_corr;
+            let per_frame_err = err / (seq_delta as f64);
+            let next_dt = (dt_per_frame + PLL_BETA * per_frame_err)
+                .clamp(PLL_MIN_FRAME_DT_NS, PLL_MAX_DT_NS as f64);
+
+            self.last_seq = Some(seq);
+            self.last_raw_ts = Some(raw_ts);
+            self.dt_per_frame_ns = Some(next_dt);
+            self.est_rel_ns = final_rel;
+
+            if self.est_rel_ns.abs() >= PLL_REBASE_NS {
+                let whole = self.est_rel_ns.trunc() as i64;
+                let shifted_anchor = i128::from(self.anchor_ns) + i128::from(whole);
+                if let Ok(new_anchor) = u64::try_from(shifted_anchor) {
+                    self.anchor_ns = new_anchor;
+                    self.est_rel_ns -= whole as f64;
                 }
             }
-            (Some(stride), Some(dt_est)) => {
-                let dt_err_frac = ((raw_dt as f64) - dt_est).abs() / dt_est;
-                if seq_delta != stride || dt_err_frac > PLL_DT_TOLERANCE_FRAC {
-                    return self.seed(seq, raw_ts);
-                }
-                let pred_rel = self.est_rel_ns + dt_est;
-                let meas_rel = (i128::from(raw_ts) - i128::from(self.anchor_ns)) as f64;
-                let err = meas_rel - pred_rel;
-                let updated_rel = pred_rel + PLL_ALPHA * err;
-                let clamped_corr = (updated_rel - meas_rel).clamp(
-                    -(PLL_MAX_CORRECTION_NS as f64),
-                    PLL_MAX_CORRECTION_NS as f64,
-                );
-                let final_rel = meas_rel + clamped_corr;
-                let next_dt = (dt_est + PLL_BETA * err).clamp(PLL_MIN_DT_NS, PLL_MAX_DT_NS as f64);
 
-                self.last_seq = Some(seq);
-                self.last_raw_ts = Some(raw_ts);
-                self.dt_est_ns = Some(next_dt);
-                self.est_rel_ns = final_rel;
-
-                if self.est_rel_ns.abs() >= PLL_REBASE_NS {
-                    let whole = self.est_rel_ns.trunc() as i64;
-                    let shifted_anchor = i128::from(self.anchor_ns) + i128::from(whole);
-                    if let Ok(new_anchor) = u64::try_from(shifted_anchor) {
-                        self.anchor_ns = new_anchor;
-                        self.est_rel_ns -= whole as f64;
-                    }
-                }
-
-                let est_i128 = i128::from(self.anchor_ns) + (self.est_rel_ns.round() as i128);
-                let candidate = u64::try_from(est_i128.max(1)).unwrap_or(raw_ts);
-                self.emit_monotonic(candidate)
+            let est_i128 = i128::from(self.anchor_ns) + (self.est_rel_ns.round() as i128);
+            let candidate = u64::try_from(est_i128.max(1)).unwrap_or(raw_ts);
+            self.emit_monotonic(candidate)
+        } else {
+            // Warmup phase: emit exact measured timestamps while collecting per-sensor-frame
+            // intervals, then lock using the median so a single startup SOF spike cannot bias dt.
+            self.warmup_dts[self.warmup_len] = per_frame_dt;
+            self.warmup_len += 1;
+            self.last_seq = Some(seq);
+            self.last_raw_ts = Some(raw_ts);
+            self.anchor_ns = raw_ts;
+            self.est_rel_ns = 0.0;
+            if self.warmup_len >= PLL_WARMUP_INTERVALS {
+                let mut sorted = self.warmup_dts;
+                sorted.sort_by(f64::total_cmp);
+                self.dt_per_frame_ns = Some(sorted[PLL_WARMUP_INTERVALS / 2]);
             }
-            _ => self.seed(seq, raw_ts),
+            self.emit_monotonic(raw_ts)
         }
     }
 }
@@ -2544,8 +2557,8 @@ mod tests {
                 "raw bounce p-p should be 1.0 ms (stride={stride})"
             );
             assert!(
-                raw_span >= smooth_span * 4,
-                "expected >4x SOF bounce damping at stride={stride}: raw_span={raw_span} ns, smooth_span={smooth_span} ns"
+                raw_span >= smooth_span * 8,
+                "expected >8x SOF bounce damping at stride={stride}: raw_span={raw_span} ns, smooth_span={smooth_span} ns"
             );
         }
 
@@ -2565,38 +2578,66 @@ mod tests {
             "29.78 fps crystal must converge with zero steady-state lag, err={last_phase_err} ns"
         );
         assert!(
-            (crystal_pll.dt_est_ns.unwrap() - crystal_period_ns as f64).abs() < 10.0,
-            "dt_est_ns did not converge to true 29.78 fps period"
+            (crystal_pll.dt_per_frame_ns.unwrap() * 2.0 - crystal_period_ns as f64).abs() < 10.0,
+            "dt_per_frame_ns did not converge to true 29.78 fps period"
         );
 
-        // (c) Dropped frame (seq_delta > stride) resets cleanly without smearing the gap.
+        // (c) Startup SOF bounce during stride=1 warmup followed by seamless stride=1 -> stride=2
+        //     decimation switch must NOT poison dt_per_frame_ns or inject a Frame-0/1 step jump!
+        let mut stride_pll = FrameTimestampPll::default();
+        let sensor_dt = 16_813_000_u64;
+        let base = 80_000_000_000_u64;
+        let mut prev_out = None;
+        for seq in 0_u64..10 {
+            let raw = base + seq * sensor_dt + if seq == 1 { 785_000 } else { 0 };
+            prev_out = Some(stride_pll.update(seq, raw));
+        }
+        assert!(stride_pll.dt_per_frame_ns.is_some());
+        // Switch immediately to stride=2 (seq=11, 13, 15, ...): PLL stays locked with zero jump!
+        let seq11_raw = base + 11 * sensor_dt;
+        let seq11_out = stride_pll.update(11, seq11_raw);
+        assert!(
+            (i128::from(seq11_out) - i128::from(seq11_raw)).abs() < 50_000,
+            "stride=1 -> stride=2 switch must stay phase-locked without reset jump: got {} ns",
+            i128::from(seq11_out) - i128::from(seq11_raw)
+        );
+        assert!(seq11_out > prev_out.unwrap());
+        let seq13_raw = base + 13 * sensor_dt + 400_000;
+        let seq13_out = stride_pll.update(13, seq13_raw);
+        assert!(
+            (i128::from(seq13_out) - i128::from(base + 13 * sensor_dt)).abs() < 80_000,
+            "stride=2 frame immediately after switch must damp +400 us SOF bounce: got {} ns",
+            i128::from(seq13_out) - i128::from(base + 13 * sensor_dt)
+        );
+
+        // (d) Explicit reset on dropped frame emits exact measured timestamp and re-locks after warmup.
         let mut drop_pll = FrameTimestampPll::default();
         let period_ns = 33_626_000_u64;
         let base_ns = 50_000_000_000_u64;
         for idx in 0_u64..20 {
             let _ = drop_pll.update(idx * 2, base_ns + idx * period_ns);
         }
-        assert_eq!(drop_pll.expected_stride, Some(2));
-        // Frame seq=40 is dropped; next kept frame is seq=42 (seq_delta=4 > stride=2, dt=2*period).
+        assert!(drop_pll.dt_per_frame_ns.is_some());
+        drop_pll.reset();
         let after_drop_raw = base_ns + 21 * period_ns;
         let after_drop_out = drop_pll.update(42, after_drop_raw);
         assert_eq!(
             after_drop_out, after_drop_raw,
             "dropped frame must emit exact measured timestamp without smearing"
         );
-        assert_eq!(
-            drop_pll.dt_est_ns, None,
-            "PLL must reset dt_est_ns cleanly on sequence gap"
-        );
-        // Re-locks cleanly on subsequent contiguous stride-2 frames.
-        let relock1 = drop_pll.update(44, base_ns + 22 * period_ns);
-        assert_eq!(relock1, base_ns + 22 * period_ns);
-        assert_eq!(drop_pll.expected_stride, Some(2));
-        let relock2 = drop_pll.update(46, base_ns + 23 * period_ns + 500_000);
+        assert_eq!(drop_pll.dt_per_frame_ns, None);
+        // Re-locks after 5 warmup intervals and damps subsequent +500 us SOF bounce by >8x.
+        for k in 1_u64..=5 {
+            let ts = base_ns + (21 + k) * period_ns;
+            assert_eq!(drop_pll.update(42 + 2 * k, ts), ts);
+        }
+        assert!(drop_pll.dt_per_frame_ns.is_some());
+        let bounce_ideal = base_ns + 27 * period_ns;
+        let relock_out = drop_pll.update(54, bounce_ideal + 500_000);
         assert!(
-            (relock2 - (base_ns + 23 * period_ns)) < 150_000,
-            "PLL must re-engage and damp bounce immediately after re-lock, got delta {}",
-            relock2 - (base_ns + 23 * period_ns)
+            (relock_out - bounce_ideal) <= 75_000,
+            "PLL must damp +500 us bounce to <=75 us after re-lock, got +{} ns",
+            relock_out - bounce_ideal
         );
     }
 
@@ -2605,20 +2646,21 @@ mod tests {
         let base_mono = 20_000_000_000_u64;
         let base_raw = 30_000_000_000_u64;
         let sensor_dt = 16_813_000_u64; // ~59.48 Hz sensor
-        // Build 12 frames with frame_decimation=2 (keep odd seqs: 1, 3, 5, 7, 9, 11).
-        // Inject +500 us SOF bounce on seq=7 (kept), and USB drop on seq=10 (skipped phase) before seq=11!
+        // Build 18 frames with frame_decimation=2 (keep odd seqs: 1,3,5,7,9,11,13,15,17).
+        // Warmup completes on seq=11 (5 intervals), +500 us SOF bounce at seq=13 (kept),
+        // and USB drop on seq=16 (skipped phase) right before seq=17!
         let mut frames = Vec::new();
-        for seq in 1_u32..=11 {
-            if seq == 10 {
-                continue; // Simulate USB drop of skipped-phase frame 10!
+        for seq in 1_u32..=17 {
+            if seq == 16 {
+                continue; // Simulate USB drop of skipped-phase frame 16!
             }
             let ideal = base_mono + u64::from(seq) * sensor_dt;
-            let ts = if seq == 7 { ideal + 500_000 } else { ideal };
+            let ts = if seq == 13 { ideal + 500_000 } else { ideal };
             frames.push((seq, ts, b"frame".to_vec(), BUF_FLAG_TIMESTAMP_MONOTONIC));
         }
         let io = Arc::new(FakeIo {
-            monotonic_clock_ns: Some(base_mono + 250_000_000),
-            monotonic_raw_clock_ns: Some(base_raw + 250_000_000),
+            monotonic_clock_ns: Some(base_mono + 350_000_000),
+            monotonic_raw_clock_ns: Some(base_raw + 350_000_000),
             ..FakeIo::new(frames)
         });
         let mut cap = Capture::with_io(io, "/dev/video0", 3840, 1080, 60, "mjpg", 2).unwrap();
@@ -2630,28 +2672,28 @@ mod tests {
                 Ok(None) => continue,
                 Ok(Some(seq)) => {
                     kept_raw.push((seq, cap.last_host_monotonic_raw_ns));
-                    if seq == 11 {
+                    if seq == 17 {
                         break;
                     }
                 }
                 Err(e) => panic!("unexpected capture error: {e:?}"),
             }
         }
-        // seq=7 (+500 us bounce) must be damped to ~+100 us by stride-2 PLL!
-        let expected_7 = base_raw + 7 * sensor_dt;
-        let actual_7 = kept_raw.iter().find(|&&(s, _)| s == 7).unwrap().1;
+        // seq=13 (+500 us bounce) must be damped to ~+50 us (<= 75 us) by stride-2 PLL!
+        let expected_13 = base_raw + 13 * sensor_dt;
+        let actual_13 = kept_raw.iter().find(|&&(s, _)| s == 13).unwrap().1;
         assert!(
-            actual_7 > expected_7 && actual_7 - expected_7 <= 150_000,
-            "stride-2 PLL must damp +500 us SOF bounce on seq=7, got +{} ns",
-            actual_7.saturating_sub(expected_7)
+            actual_13 > expected_13 && actual_13 - expected_13 <= 75_000,
+            "stride-2 PLL must damp +500 us SOF bounce on seq=13, got +{} ns",
+            actual_13.saturating_sub(expected_13)
         );
-        // seq=11 follows USB drop of seq=10 (even though 11 - 9 == 2!): Capture must detect
+        // seq=17 follows USB drop of seq=16 (even though 17 - 15 == 2!): Capture must detect
         // `decimated_skips_since_kept == 0` and reset PLL, emitting exact measured raw_ts!
-        let expected_11 = base_raw + 11 * sensor_dt;
-        let actual_11 = kept_raw.iter().find(|&&(s, _)| s == 11).unwrap().1;
+        let expected_17 = base_raw + 17 * sensor_dt;
+        let actual_17 = kept_raw.iter().find(|&&(s, _)| s == 17).unwrap().1;
         assert_eq!(
-            actual_11, expected_11,
-            "USB drop on skipped-phase frame 10 must reset PLL before seq=11"
+            actual_17, expected_17,
+            "USB drop on skipped-phase frame 16 must reset PLL before seq=17"
         );
     }
 }
