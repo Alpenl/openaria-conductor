@@ -8,6 +8,7 @@ import lzma
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -25,6 +26,7 @@ MD5 = "b39cd58ab65e838929063e4f1e184d0b"
 # TODO(release-pin): pin the verified 64-hex SHA-256 of the official 2.77 GB .img.xz once computed.
 SHA256: str | None = None
 ARCHIVE_BYTES = 2768107136
+MAX_DECOMPRESSED_IMAGE_BYTES = 16 * 1024**3
 CHUNK_RETRIES = 4
 _IO_CHUNK = 4 * 1024**2
 
@@ -76,128 +78,144 @@ def _resolve_pinned_sha256(
     return normalized
 
 
-class _HashingReader:
-    """Wrap a binary stream to update MD5 and SHA-256 hashers in a single read pass."""
+def _open_archive_nofollow(path: Path) -> tuple[int, os.stat_result]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise RuntimeError(f"Unsafe or unreadable archive: {path}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"Archive must be a regular non-symlink file: {path}")
+        if st.st_size != ARCHIVE_BYTES:
+            raise RuntimeError(f"Official archive size mismatch: {st.st_size} != {ARCHIVE_BYTES}")
+        return fd, st
+    except BaseException:
+        os.close(fd)
+        raise
 
-    def __init__(self, stream: Any, md5_hasher: Any, sha_hasher: Any) -> None:
-        self._stream = stream
-        self._md5 = md5_hasher
-        self._sha = sha_hasher
 
-    def read(self, size: int = -1) -> bytes:
-        chunk = self._stream.read(size)
-        if chunk:
-            self._md5.update(chunk)
-            self._sha.update(chunk)
-        return chunk
-
-
-def _verify_and_extract_single_pass(
+def _verify_and_extract_archive(
     archive_path: Path,
     image_out_path: Path,
     expected_sha256: str | None,
     *,
     allow_legacy_md5: bool = False,
+    max_output_bytes: int = MAX_DECOMPRESSED_IMAGE_BYTES,
 ) -> tuple[str, str]:
-    """Hash compressed archive (MD5 + SHA-256) and decompress to *image_out_path* in one read pass.
+    """Authenticate archive size/MD5/SHA-256 BEFORE decompressing from the same pinned fd.
 
-    Prefers multi-threaded ``xz -T0 -dc`` when available and falls back to stdlib ``lzma``.
-    Unlinks *image_out_path* on any checksum or decompression failure.
+    Verifies exact ``ARCHIVE_BYTES``, MD5, and pinned SHA-256 on an ``O_NOFOLLOW`` fd first,
+    then rewinds the same fd and streams bounded decompression (``xz -T0 -dc`` or stdlib
+    ``lzma``) capped at *max_output_bytes*. Unlinks *image_out_path* on any failure.
     """
     normalized = _resolve_pinned_sha256(expected_sha256, allow_legacy_md5=allow_legacy_md5)
-    md5_hasher = hashlib.md5()
-    archive_sha_hasher = hashlib.sha256()
-    image_sha_hasher = hashlib.sha256()
-
-    xz_bin = shutil.which("xz")
-    decompression_error: Exception | None = None
+    fd, _st = _open_archive_nofollow(archive_path)
     try:
-        if xz_bin is not None:
-            feed_errors: list[Exception] = []
-            stderr_chunks: list[bytes] = []
-            with subprocess.Popen(
-                [xz_bin, "-T0", "-dc"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            ) as proc:
+        with os.fdopen(fd, "rb") as src_file:
+            fd = -1
+            md5_hasher = hashlib.md5()
+            archive_sha_hasher = hashlib.sha256()
+            total_archive_read = 0
+            while chunk := src_file.read(_IO_CHUNK):
+                total_archive_read += len(chunk)
+                if total_archive_read > ARCHIVE_BYTES:
+                    raise RuntimeError("Official archive size exceeded expected byte length")
+                md5_hasher.update(chunk)
+                archive_sha_hasher.update(chunk)
+            if total_archive_read != ARCHIVE_BYTES:
+                raise RuntimeError(
+                    f"Official archive size mismatch: {total_archive_read} != {ARCHIVE_BYTES}"
+                )
+            if md5_hasher.hexdigest() != MD5:
+                raise RuntimeError("Official archive checksum mismatch")
+            actual_archive_sha = archive_sha_hasher.hexdigest()
+            if normalized is not None and actual_archive_sha != normalized:
+                raise RuntimeError("Official archive SHA-256 mismatch")
 
-                def _feed_stdin() -> None:
-                    assert proc.stdin is not None
-                    try:
-                        with archive_path.open("rb") as src:
-                            while chunk := src.read(_IO_CHUNK):
-                                md5_hasher.update(chunk)
-                                archive_sha_hasher.update(chunk)
-                                try:
-                                    proc.stdin.write(chunk)
-                                except BrokenPipeError:
-                                    # Hash remaining bytes to report checksum mismatch accurately.
-                                    while tail := src.read(_IO_CHUNK):
-                                        md5_hasher.update(tail)
-                                        archive_sha_hasher.update(tail)
-                                    break
-                        proc.stdin.flush()
-                    except Exception as exc:
-                        feed_errors.append(exc)
-                    finally:
-                        with suppress(OSError):
-                            proc.stdin.close()
+            # Rewind the ALREADY authenticated kernel fd (zero TOCTOU, zero feeder-thread deadlock).
+            src_file.seek(0)
+            os.lseek(src_file.fileno(), 0, os.SEEK_SET)
 
-                def _drain_stderr() -> None:
-                    assert proc.stderr is not None
-                    while chunk := proc.stderr.read(4096):
-                        if sum(len(c) for c in stderr_chunks) < 65536:
-                            stderr_chunks.append(chunk)
+            image_sha_hasher = hashlib.sha256()
+            total_out = 0
+            xz_bin = shutil.which("xz")
+            try:
+                if xz_bin is not None:
+                    stderr_chunks: list[bytes] = []
+                    with subprocess.Popen(
+                        [xz_bin, "-T0", "-dc"],
+                        stdin=src_file,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    ) as proc:
 
-                feeder = threading.Thread(target=_feed_stdin)
-                err_drainer = threading.Thread(target=_drain_stderr)
-                feeder.start()
-                err_drainer.start()
-                try:
-                    assert proc.stdout is not None
-                    with image_out_path.open("xb") as dst:
-                        while out_chunk := proc.stdout.read(_IO_CHUNK):
-                            dst.write(out_chunk)
-                            image_sha_hasher.update(out_chunk)
-                        dst.flush()
-                        os.fsync(dst.fileno())
-                finally:
-                    feeder.join()
-                    err_drainer.join()
-                    rc = proc.wait()
-            if feed_errors:
-                decompression_error = feed_errors[0]
-            elif rc != 0:
-                detail = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
-                decompression_error = RuntimeError(f"xz decompression failed (rc={rc}): {detail}")
-        else:
-            with archive_path.open("rb") as raw_src:
-                hashing_src = _HashingReader(raw_src, md5_hasher, archive_sha_hasher)
-                try:
-                    with lzma.open(hashing_src, mode="rb") as src, image_out_path.open("xb") as dst:
-                        while data := src.read(_IO_CHUNK):
+                        def _drain_stderr() -> None:
+                            assert proc.stderr is not None
+                            while err_chunk := proc.stderr.read(4096):
+                                if sum(len(c) for c in stderr_chunks) < 65536:
+                                    stderr_chunks.append(err_chunk)
+
+                        err_drainer = threading.Thread(target=_drain_stderr)
+                        err_drainer.start()
+                        try:
+                            assert proc.stdout is not None
+                            with image_out_path.open("xb") as dst:
+                                while out_chunk := proc.stdout.read(_IO_CHUNK):
+                                    total_out += len(out_chunk)
+                                    if total_out > max_output_bytes:
+                                        msg = (
+                                            f"Decompressed image exceeds {max_output_bytes}"
+                                            " byte cap"
+                                        )
+                                        raise RuntimeError(msg)
+                                    dst.write(out_chunk)
+                                    image_sha_hasher.update(out_chunk)
+                                dst.flush()
+                                os.fsync(dst.fileno())
+                        except BaseException:
+                            with suppress(OSError):
+                                proc.kill()
+                            if proc.stdout is not None:
+                                with suppress(OSError):
+                                    proc.stdout.close()
+                            raise
+                        finally:
+                            if proc.stdout is not None:
+                                with suppress(OSError):
+                                    proc.stdout.close()
+                            err_drainer.join(timeout=5.0)
+                            if err_drainer.is_alive():
+                                with suppress(OSError):
+                                    proc.kill()
+                                if proc.stderr is not None:
+                                    with suppress(OSError):
+                                        proc.stderr.close()
+                                err_drainer.join(timeout=5.0)
+                            rc = proc.wait()
+                    if rc != 0:
+                        detail = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+                        raise RuntimeError(f"xz decompression failed (rc={rc}): {detail}")
+                else:
+                    with lzma.open(src_file, mode="rb") as lz_src, image_out_path.open("xb") as dst:
+                        while data := lz_src.read(_IO_CHUNK):
+                            total_out += len(data)
+                            if total_out > max_output_bytes:
+                                raise RuntimeError(
+                                    f"Decompressed image exceeds {max_output_bytes} byte cap"
+                                )
                             dst.write(data)
                             image_sha_hasher.update(data)
                         dst.flush()
                         os.fsync(dst.fileno())
-                except Exception as exc:
-                    decompression_error = exc
-                # Drain any remaining bytes so archive MD5/SHA-256 covers the full file.
-                while hashing_src.read(_IO_CHUNK):
-                    pass
-
-        if md5_hasher.hexdigest() != MD5:
-            raise RuntimeError("Official archive checksum mismatch")
-        actual_archive_sha = archive_sha_hasher.hexdigest()
-        if normalized is not None and actual_archive_sha != normalized:
-            raise RuntimeError("Official archive SHA-256 mismatch")
-        if decompression_error is not None:
-            raise decompression_error
-        return actual_archive_sha, image_sha_hasher.hexdigest()
-    except BaseException:
-        image_out_path.unlink(missing_ok=True)
-        raise
+                return actual_archive_sha, image_sha_hasher.hexdigest()
+            except BaseException:
+                image_out_path.unlink(missing_ok=True)
+                raise
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _verify_archive(
@@ -207,12 +225,24 @@ def _verify_archive(
     allow_legacy_md5: bool = False,
 ) -> str:
     normalized = _resolve_pinned_sha256(expected_sha256, allow_legacy_md5=allow_legacy_md5)
-    checksum = hashlib.md5()
-    archive_sha = hashlib.sha256()
-    with path.open("rb") as src:
-        while data := src.read(_IO_CHUNK):
-            checksum.update(data)
-            archive_sha.update(data)
+    fd, _st = _open_archive_nofollow(path)
+    try:
+        checksum = hashlib.md5()
+        archive_sha = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb") as src:
+            fd = -1
+            while data := src.read(_IO_CHUNK):
+                total += len(data)
+                if total > ARCHIVE_BYTES:
+                    raise RuntimeError("Official archive size exceeded expected byte length")
+                checksum.update(data)
+                archive_sha.update(data)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if total != ARCHIVE_BYTES:
+        raise RuntimeError(f"Official archive size mismatch: {total} != {ARCHIVE_BYTES}")
     if checksum.hexdigest() != MD5:
         raise RuntimeError("Official archive checksum mismatch")
     actual_sha256 = archive_sha.hexdigest()
@@ -244,12 +274,14 @@ def prepare(
     image = root_path / NAME.removesuffix(".xz")
     image_partial = image.with_suffix(image.suffix + ".partial")
     manifest = root_path / "image.json"
-    if any(p.exists() for p in (image, image_partial, manifest)):
+    if any(p.exists() or p.is_symlink() for p in (image, image_partial, manifest)):
         raise RuntimeError("Image output already exists; choose an empty destination")
 
     # Fail closed if no SHA-256 is pinned and legacy MD5 is not opted in.
     _resolve_pinned_sha256(expected_sha256, allow_legacy_md5=allow_legacy_md5)
 
+    if archive.is_symlink():
+        raise RuntimeError(f"Archive path must not be a symlink: {archive}")
     if not archive.exists():
         partial = archive.with_suffix(archive.suffix + ".partial")
         print("Downloading official RDK OS 3.5.0 (2.77 GB)...", flush=True)
@@ -303,8 +335,8 @@ def prepare(
             with partial.open("r+b") as handle:
                 os.fsync(handle.fileno())
 
-            print("Verifying archive and extracting system image (single pass)...", flush=True)
-            archive_sha_hex, image_sha_hex = _verify_and_extract_single_pass(
+            print("Verifying archive before extracting system image...", flush=True)
+            archive_sha_hex, image_sha_hex = _verify_and_extract_archive(
                 partial,
                 image_partial,
                 expected_sha256,
@@ -318,9 +350,9 @@ def prepare(
             image_partial.unlink(missing_ok=True)
             raise
     else:
-        print("Verifying archive and extracting system image (single pass)...", flush=True)
+        print("Verifying archive before extracting system image...", flush=True)
         try:
-            archive_sha_hex, image_sha_hex = _verify_and_extract_single_pass(
+            archive_sha_hex, image_sha_hex = _verify_and_extract_archive(
                 archive,
                 image_partial,
                 expected_sha256,

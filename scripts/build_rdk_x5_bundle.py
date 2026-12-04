@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -123,37 +124,63 @@ def sign_manifest_bytes(manifest_bytes: bytes, seed: bytes) -> tuple[str, str]:
     return signature_hex, public_key_hex
 
 
+def _open_regular_nofollow(path: Path) -> tuple[int, os.stat_result]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"Expected a regular non-symlink file: {path}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Expected a regular non-symlink file: {path}")
+        return fd, st
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def sha256_file(path: Path) -> tuple[int, str, bytes]:
     """Stream-hash a regular non-symlink file and return ``(bytes, sha256, first_64_bytes)``."""
-    if path.is_symlink() or not path.is_file():
-        raise ValueError(f"Expected a regular non-symlink file: {path}")
+    fd, _st = _open_regular_nofollow(path)
     hasher = hashlib.sha256()
     total = 0
     header = bytearray()
-    with path.open("rb") as src:
-        while True:
-            chunk = src.read(64 * 1024)
-            if not chunk:
-                break
-            if len(header) < 64:
-                need = 64 - len(header)
-                header.extend(chunk[:need])
-            hasher.update(chunk)
-            total += len(chunk)
+    try:
+        with os.fdopen(fd, "rb") as src:
+            fd = -1
+            while True:
+                chunk = src.read(64 * 1024)
+                if not chunk:
+                    break
+                if len(header) < 64:
+                    need = 64 - len(header)
+                    header.extend(chunk[:need])
+                hasher.update(chunk)
+                total += len(chunk)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     return total, hasher.hexdigest(), bytes(header)
 
 
 def _file_contains_bytes(path: Path, needle: bytes) -> bool:
     if not needle:
         return False
+    fd, _st = _open_regular_nofollow(path)
     overlap = len(needle) - 1
     tail = b""
-    with path.open("rb") as src:
-        while chunk := src.read(64 * 1024):
-            window = tail + chunk
-            if needle in window:
-                return True
-            tail = window[-overlap:] if overlap > 0 else b""
+    try:
+        with os.fdopen(fd, "rb") as src:
+            fd = -1
+            while chunk := src.read(64 * 1024):
+                window = tail + chunk
+                if needle in window:
+                    return True
+                tail = window[-overlap:] if overlap > 0 else b""
+    finally:
+        if fd >= 0:
+            os.close(fd)
     return False
 
 
@@ -370,6 +397,11 @@ def compile_encoder_binary(
     output_bin.parent.mkdir(parents=True, exist_ok=True)
     common_flags = [
         "-O2",
+        "-mcpu=cortex-a55",
+        "-fPIE",
+        "-fstack-protector-strong",
+        "-U_FORTIFY_SOURCE",
+        "-D_FORTIFY_SOURCE=2",
         "-ffunction-sections",
         "-fdata-sections",
         "-Wall",
@@ -377,7 +409,13 @@ def compile_encoder_binary(
         "-Werror",
         "-std=gnu11",
     ]
-    link_gc_strip_flags = ["-Wl,--gc-sections", "-Wl,-s"]
+    link_gc_strip_flags = [
+        "-pie",
+        "-Wl,--gc-sections",
+        "-Wl,-s",
+        "-Wl,-z,relro,-z,now",
+        "-Wl,-z,noexecstack",
+    ]
     if sdk_paths is not None:
         inc_dir, lib_dir = sdk_paths
         sdk_libs = ["-lmultimedia", "-lpthread"]
@@ -425,6 +463,8 @@ def _is_executable_asset(path: Path) -> bool:
 
 
 def _write_deterministic_archive(bundle_dir: Path, archive_path: Path) -> None:
+    if archive_path.is_symlink():
+        raise ValueError(f"Archive output path must not be a symlink: {archive_path}")
     archive_path = archive_path.resolve()
     try:
         archive_path.relative_to(bundle_dir.resolve())
@@ -436,10 +476,15 @@ def _write_deterministic_archive(bundle_dir: Path, archive_path: Path) -> None:
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     lower = archive_path.name.lower()
     use_gzip = lower.endswith((".tar.gz", ".tgz"))
-    files = sorted(
-        (p for p in bundle_dir.rglob("*") if p.is_file()),
-        key=lambda p: p.relative_to(bundle_dir).as_posix(),
-    )
+    files: list[Path] = []
+    for entry in sorted(bundle_dir.rglob("*"), key=lambda p: p.relative_to(bundle_dir).as_posix()):
+        if entry.is_symlink():
+            raise ValueError(f"Symlink forbidden in bundle archive: {entry}")
+        if entry.is_dir():
+            continue
+        if not entry.is_file():
+            raise ValueError(f"Special file forbidden in bundle archive: {entry}")
+        files.append(entry)
 
     tmp_fd, tmp_name = tempfile.mkstemp(
         prefix=f".{archive_path.name}.", suffix=".tmp", dir=archive_path.parent
@@ -449,23 +494,27 @@ def _write_deterministic_archive(bundle_dir: Path, archive_path: Path) -> None:
 
     def _populate(tar: tarfile.TarFile) -> None:
         for item in files:
-            if item.is_symlink():
-                raise ValueError(f"Symlink forbidden in bundle archive: {item}")
             rel = item.relative_to(bundle_dir).as_posix()
             validate_relative_path(rel)
-            info = tarfile.TarInfo(rel)
-            info.size = item.stat().st_size
-            info.mtime = 0
-            info.uid = 0
-            info.gid = 0
-            info.uname = ""
-            info.gname = ""
-            is_exec = rel.startswith("bin/") or (
-                rel.startswith("deploy/miro-ego/") and _is_executable_asset(item)
-            )
-            info.mode = 0o755 if is_exec else 0o644
-            with item.open("rb") as src:
-                tar.addfile(info, src)
+            fd, st = _open_regular_nofollow(item)
+            try:
+                info = tarfile.TarInfo(rel)
+                info.size = st.st_size
+                info.mtime = 0
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                is_exec = rel.startswith("bin/") or (
+                    rel.startswith("deploy/miro-ego/") and _is_executable_asset(item)
+                )
+                info.mode = 0o755 if is_exec else 0o644
+                with os.fdopen(fd, "rb") as src:
+                    fd = -1
+                    tar.addfile(info, src)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
 
     try:
         if use_gzip:
@@ -505,28 +554,32 @@ def build_bundle(
         signing_seed_hex, allow_dev_signing_key=allow_dev_signing_key
     )
 
+    if miro_ego_bin.is_symlink() or not miro_ego_bin.is_file():
+        raise ValueError(f"Expected a regular non-symlink file: {miro_ego_bin}")
+    if encoder_bin.is_symlink() or not encoder_bin.is_file():
+        raise ValueError(f"Expected a regular non-symlink file: {encoder_bin}")
     resolved_miro = miro_ego_bin.resolve()
     resolved_encoder = encoder_bin.resolve()
-    if resolved_encoder.is_symlink() or not resolved_encoder.is_file():
-        raise ValueError(f"Expected a regular non-symlink file: {resolved_encoder}")
     if not allow_mock_encoder and _file_contains_bytes(resolved_encoder, MOCK_ENCODER_MARKER):
         raise ValueError(
             "Refusing to package mock-SDK miro-ego-encoder into a hardware bundle "
             "(pass --allow-mock-encoder only for non-production CI smoke bundles)"
         )
 
+    if output.is_symlink():
+        raise ValueError(f"Output directory must not be a symlink: {output}")
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
         raise ValueError(f"Output directory must be empty to avoid stale artifacts: {output}")
 
-    deploy_dir = deploy_dir.resolve()
     if deploy_dir.is_symlink() or not deploy_dir.is_dir():
-        raise ValueError(f"Deploy assets directory does not exist: {deploy_dir}")
+        raise ValueError(f"Deploy assets directory does not exist or is a symlink: {deploy_dir}")
+    deploy_dir = deploy_dir.resolve()
 
-    voice_dir = voice_dir.resolve()
     if voice_dir.is_symlink() or not voice_dir.is_dir():
-        raise ValueError(f"Voice assets directory does not exist: {voice_dir}")
+        raise ValueError(f"Voice assets directory does not exist or is a symlink: {voice_dir}")
+    voice_dir = voice_dir.resolve()
 
     binary_sources = {
         "bin/miro-ego": resolved_miro,

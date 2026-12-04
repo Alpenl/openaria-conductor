@@ -40,6 +40,7 @@ ALIGN_BYTES = 4096
 MAX_EXFAT_DIR_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_EXPORT_FILES = 1_000_000
+MAX_EXPORT_DIRS = 100_000
 EXPORT_SPACE_HEADROOM = 64 * 1024**2
 
 EXPECTED_VOLUME_LABEL = "MIRO-EGO"
@@ -448,7 +449,7 @@ class _ExfatFS:
             first_cluster=self._root_cluster,
             size=0,
             no_fat_chain=False,
-            inum=(self._root_cluster, 0),
+            inum=(id(self), "dir", self._root_cluster),
         )
         _, self.volume_label = self._read_directory(self._root_cluster, None, False)
 
@@ -633,6 +634,12 @@ class _ExfatFS:
                 raise RuntimeError("Corrupt exFAT filename length")
             filename = name_bytes[: name_len * 2].decode("utf-16-le", errors="strict")
             filetype = stat.S_IFDIR if attrs & 0x10 else stat.S_IFREG
+            if filetype == stat.S_IFDIR:
+                if child_cluster < 2 or child_cluster >= self._cluster_count + 2:
+                    raise RuntimeError(f"Corrupt exFAT directory cluster: {child_cluster}")
+                node_inum: Any = (id(self), "dir", child_cluster)
+            else:
+                node_inum = (id(self), "file", first_cluster, index, child_cluster)
             valid_size = (
                 child_size if filetype == stat.S_IFDIR else min(valid_data_length, child_size)
             )
@@ -645,7 +652,7 @@ class _ExfatFS:
                     size=child_size,
                     valid_size=valid_size,
                     no_fat_chain=bool(stream_flags & 0x02),
-                    inum=(first_cluster, index, child_cluster),
+                    inum=node_inum,
                 )
             )
             index += 1 + secondary_count
@@ -949,17 +956,33 @@ def walk(
     node: Any,
     relative: Path = Path(),
     ancestors: frozenset[Any] = frozenset(),
+    *,
+    visited_dirs: set[Any] | None = None,
+    max_dirs: int = MAX_EXPORT_DIRS,
 ):
-    """Yield ``(relative_path, file_node)`` recursively while blocking cycles and symlinks."""
+    """Yield ``(relative_path, file_node)`` recursively while blocking cycles, DAGs & symlinks."""
+    if visited_dirs is None:
+        visited_dirs = set()
     key = node.inum
     if key in ancestors or len(ancestors) > 32:
         raise RuntimeError("Cyclic or excessively deep directory tree")
+    if key in visited_dirs:
+        raise RuntimeError("Shared or hardlinked directory cluster detected")
+    visited_dirs.add(key)
+    if len(visited_dirs) > max_dirs:
+        raise RuntimeError(f"Too many directories (limit {max_dirs})")
     for child in sorted(node.iterdir(), key=lambda n: n.filename):
         if child.filename in {".", ".."}:
             continue
         path = relative / safe_name(child.filename)
         if child.filetype == stat.S_IFDIR:
-            yield from walk(child, path, ancestors | {key})
+            yield from walk(
+                child,
+                path,
+                ancestors | {key},
+                visited_dirs=visited_dirs,
+                max_dirs=max_dirs,
+            )
         elif child.filetype == stat.S_IFREG:
             yield path, child
         else:
@@ -1188,12 +1211,13 @@ def export_selected(
     # Plan files and validate no collisions or missing manifest artifacts up front.
     files: list[tuple[Path, Any, dict[str, Any] | None, str | None]] = []
     seen_names: set[str] = set()
+    visited_dirs: set[Any] = set()
     for record in selected:
         expected_by_folded: dict[str, tuple[str, tuple[int, str]]] = {
             k.casefold(): (k, v) for k, v in record["expected_artifacts"].items()
         }
         present_folded: set[str] = set()
-        for rel_path, node in walk(record["node"]):
+        for rel_path, node in walk(record["node"], visited_dirs=visited_dirs):
             rel_posix = rel_path.as_posix()
             folded_rel = rel_posix.casefold()
             present_folded.add(folded_rel)
@@ -1230,7 +1254,7 @@ def export_selected(
                 )
 
     for log_item in log_sources:
-        for rel_path, node in walk(log_item["node"]):
+        for rel_path, node in walk(log_item["node"], visited_dirs=visited_dirs):
             out_path = log_item["prefix"] / rel_path
             normalized = str(out_path).casefold()
             if normalized in seen_names:

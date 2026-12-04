@@ -823,6 +823,98 @@ class CardExportExfatTests(unittest.TestCase):
             self.assertEqual((fs._stream._cache_start, len(fs._stream._cache)), orig_cache_state)
             self.assertTrue(len(fs._fat_cache) >= 1)
 
+    def test_rel05_exfat_dag_directory_cluster_dos_and_dir_cap_rejected(self) -> None:
+        # REL-05: Shared/hardlinked exFAT directory clusters (exponential binary DAG) and
+        # corrupt child_cluster < 2 must fail immediately instead of 2^31 traversal DoS.
+        import io
+        import stat
+        import struct
+
+        sector_size = 512
+        cluster_size = 512
+        fat_offset = 24
+        fat_length = 8
+        heap_offset = fat_offset + fat_length
+        cluster_count = 64
+        total_sectors = heap_offset + cluster_count
+
+        def make_dir_entry(name: str, child_cluster: int) -> bytes:
+            enc = name.encode("utf-16-le")
+            e85 = bytearray(32)
+            e85[0] = 0x85
+            e85[1] = 2
+            struct.pack_into("<H", e85, 4, 0x10)  # directory attribute
+            ec0 = bytearray(32)
+            ec0[0] = 0xC0
+            ec0[1] = 0x03  # AllocationPossible | NoFatChain
+            ec0[3] = len(name)
+            struct.pack_into("<Q", ec0, 8, cluster_size)
+            struct.pack_into("<I", ec0, 20, child_cluster)
+            struct.pack_into("<Q", ec0, 24, cluster_size)
+            ec1 = bytearray(32)
+            ec1[0] = 0xC1
+            ec1[2 : 2 + len(enc)] = enc
+            return bytes(e85 + ec0 + ec1)
+
+        def build_dag_image(*, bad_cluster: int | None = None) -> bytes:
+            img = bytearray(total_sectors * sector_size)
+            # Minimal valid exFAT VBR.
+            img[3:11] = b"EXFAT   "
+            struct.pack_into("<Q", img, 72, total_sectors)
+            struct.pack_into("<I", img, 80, fat_offset)
+            struct.pack_into("<I", img, 84, fat_length)
+            struct.pack_into("<I", img, 88, heap_offset)
+            struct.pack_into("<I", img, 92, cluster_count)
+            struct.pack_into("<I", img, 96, 2)  # root cluster = 2
+            img[108] = 9  # 512 B/sector
+            img[109] = 0  # 1 sector/cluster
+            img[110] = 1  # 1 FAT
+            img[510:512] = b"\x55\xaa"
+            # Mark clusters 2..35 as EOF in FAT.
+            for c in range(2, 36):
+                struct.pack_into("<I", img, fat_offset * sector_size + c * 4, 0xFFFFFFFF)
+
+            def write_cluster(cluster: int, payload: bytes) -> None:
+                off = (heap_offset + (cluster - 2)) * cluster_size
+                img[off : off + len(payload)] = payload
+
+            if bad_cluster is not None:
+                write_cluster(2, make_dir_entry("bad", bad_cluster))
+                return bytes(img)
+
+            # 25-level binary DAG: cluster k has TWO directory entries "a" & "b" -> k+1.
+            # Without global visited_dirs + cluster-only inum, walk() does 2^25 = 33M reads!
+            for level in range(2, 27):
+                write_cluster(
+                    level,
+                    make_dir_entry("a", level + 1) + make_dir_entry("b", level + 1),
+                )
+            write_cluster(27, b"\x00" * 32)
+            return bytes(img)
+
+        dag_fs = tool._ExfatFS(io.BytesIO(build_dag_image()))
+        with self.assertRaisesRegex(RuntimeError, "Shared or hardlinked directory"):
+            list(tool.walk(dag_fs._root))
+
+        # Corrupt directory pointing to cluster < 2 must be rejected during directory parse.
+        with self.assertRaisesRegex(RuntimeError, "Corrupt exFAT directory cluster"):
+            tool._ExfatFS(io.BytesIO(build_dag_image(bad_cluster=0)))
+
+        # MAX_EXPORT_DIRS cap rejects wide non-DAG directory trees cleanly.
+        class _FakeDir:
+            def __init__(self, idx: int, children: list[_FakeDir]) -> None:
+                self.filename = f"d{idx}"
+                self.filetype = stat.S_IFDIR
+                self.inum = ("fake", idx)
+                self._children = children
+
+            def iterdir(self) -> list[_FakeDir]:
+                return self._children
+
+        wide_root = _FakeDir(0, [_FakeDir(i, []) for i in range(1, 10)])
+        with self.assertRaisesRegex(RuntimeError, "Too many directories"):
+            list(tool.walk(wide_root, max_dirs=5))
+
 
 if __name__ == "__main__":
     unittest.main()

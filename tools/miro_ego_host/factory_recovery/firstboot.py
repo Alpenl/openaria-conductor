@@ -240,29 +240,32 @@ def complete() -> bool:
     return path.exists() and json.loads(path.read_bytes()).get("phase") == "complete"
 
 
-def _mount_boot_vfat_private(boot_mount: Path = Path("/boot/config")) -> bool:
-    """Perform a full ``umount`` + ``mount -t vfat -o rw,umask=0077`` (vfat ignores remount)."""
-    if os.name != "posix" or not boot_mount.is_dir():
-        return False
-    source_proc = subprocess.run(
-        ("findmnt", "-n", "-o", "SOURCE", "--target", str(boot_mount)),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    source = source_proc.stdout.strip()
-    if source_proc.returncode != 0 or not source:
-        return False
-    umount_proc = subprocess.run(("umount", str(boot_mount)), check=False)
-    if umount_proc.returncode != 0:
-        return False
-    run("mount", "-t", "vfat", "-o", "rw,umask=0077", source, str(boot_mount))
-    mode = stat.S_IMODE(boot_mount.stat().st_mode)
-    if mode & 0o077:
+def _read_profile_bounded(path: Path) -> bytes:
+    """Read a regular non-symlink profile file strictly capped at ``MAX_PROFILE_BYTES``."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise RuntimeError(f"Unsafe or unreadable profile: {path}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError("Unsafe boot profile.bin")
+        if st.st_size > provision.MAX_PROFILE_BYTES:
+            raise RuntimeError(
+                f"Profile exceeds maximum allowed size ({provision.MAX_PROFILE_BYTES} bytes)"
+            )
+        with os.fdopen(fd, "rb") as src:
+            fd = -1
+            data = src.read(provision.MAX_PROFILE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > provision.MAX_PROFILE_BYTES:
         raise RuntimeError(
-            f"Private vfat mount {boot_mount} failed to apply umask=0077 (mode={oct(mode)})"
+            f"Profile exceeds maximum allowed size ({provision.MAX_PROFILE_BYTES} bytes)"
         )
-    return True
+    return data
 
 
 def _evacuate_boot_profile() -> Path:
@@ -276,7 +279,7 @@ def _evacuate_boot_profile() -> Path:
         if not private_profile.exists():
             if boot_profile.is_symlink() or not boot_profile.is_file():
                 raise RuntimeError("Unsafe boot profile.bin")
-            data = boot_profile.read_bytes()
+            data = _read_profile_bounded(boot_profile)
             tmp = ROOT / f".profile.bin.{uuid.uuid4().hex}.tmp"
             flags = (
                 os.O_WRONLY
@@ -514,7 +517,7 @@ def execute() -> None:
         else:
             if not private_profile.is_file() or private_profile.is_symlink():
                 raise RuntimeError("Profile missing")
-            sealed = private_profile.read_bytes()
+            sealed = _read_profile_bounded(private_profile)
             if hashlib.sha256(sealed).hexdigest() != profile_sha:
                 raise RuntimeError("Profile digest mismatch")
             profile = provision.open_profile(sealed, device.hardware())
@@ -548,7 +551,7 @@ def execute() -> None:
             if profile is None:
                 if not private_profile.is_file() or private_profile.is_symlink():
                     raise RuntimeError("Profile missing")
-                sealed = private_profile.read_bytes()
+                sealed = _read_profile_bounded(private_profile)
                 if hashlib.sha256(sealed).hexdigest() != profile_sha:
                     raise RuntimeError("Profile digest mismatch")
                 profile = provision.open_profile(sealed, device.hardware())

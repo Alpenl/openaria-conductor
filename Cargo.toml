@@ -41,6 +41,12 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
+[profile.release.package.miro-ego-capture]
+opt-level = 3
+
+[profile.release.package.miro-ego-storage]
+opt-level = 3
+
 [profile.release.package.ring]
 opt-level = 3
 
