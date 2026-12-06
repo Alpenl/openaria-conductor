@@ -14,6 +14,11 @@ use std::path::{Component, Path, PathBuf};
 pub const DEVICE_CONFIG_SCHEMA: &str = "miro-ego.device-config.v1";
 pub const SETTINGS_SCHEMA: &str = "miro-ego.settings.v1";
 pub const RECORDING_ENCODING_SCHEMA: &str = "miro-ego.recording-encoding.v1";
+pub const RECORDING_FORMAT_SCHEMA: &str = "miro-ego.recording-format.v1";
+pub const RECORDING_FORMAT_SET_SCHEMA: &str = "miro-ego.recording-format-set.v1";
+pub const RECORDING_FORMAT_FILENAME: &str = "recording-format.json";
+pub const IMU_SIDECAR_SCHEMA: &str = "miro-ego.imu-sync.v1";
+pub const IMU_SIDECAR_FILENAME: &str = "imu.json";
 pub const MAX_CONFIG_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_CONFIG_JSON_DEPTH: usize = 32;
 pub const MAX_CAMERA_DIMENSION: u32 = 16_384;
@@ -189,6 +194,91 @@ impl RateControlMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VideoLayout {
+    #[default]
+    #[serde(rename = "side-by-side")]
+    SideBySide,
+    #[serde(rename = "split-eyes")]
+    SplitEyes,
+}
+
+impl VideoLayout {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SideBySide => "side-by-side",
+            Self::SplitEyes => "split-eyes",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "side-by-side" => Some(Self::SideBySide),
+            "split-eyes" => Some(Self::SplitEyes),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ImuSidecarMode {
+    #[default]
+    #[serde(rename = "json")]
+    Json,
+    #[serde(rename = "embedded_only")]
+    EmbeddedOnly,
+}
+
+impl ImuSidecarMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::EmbeddedOnly => "embedded_only",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "json" => Some(Self::Json),
+            "embedded_only" => Some(Self::EmbeddedOnly),
+            _ => None,
+        }
+    }
+
+    pub const fn sidecar_filename(self) -> Option<&'static str> {
+        match self {
+            Self::Json => Some(IMU_SIDECAR_FILENAME),
+            Self::EmbeddedOnly => None,
+        }
+    }
+}
+
+/// Persisted mutable recording container layout and IMU sidecar preference
+/// stored in `<state_root>/recording-format.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordingFormatSettings {
+    pub video_layout: VideoLayout,
+    pub imu_sidecar: ImuSidecarMode,
+}
+
+impl Default for RecordingFormatSettings {
+    fn default() -> Self {
+        Self {
+            video_layout: VideoLayout::SideBySide,
+            imu_sidecar: ImuSidecarMode::Json,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedRecordingFormat {
+    schema: String,
+    video_layout: VideoLayout,
+    imu_sidecar: ImuSidecarMode,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EncodingPreset {
@@ -218,6 +308,10 @@ pub struct RecordingEncoding {
     pub gop_frames: u32,
     #[serde(default = "default_vbv_ms")]
     pub vbv_ms: u32,
+    #[serde(default)]
+    pub video_layout: VideoLayout,
+    #[serde(default)]
+    pub imu_sidecar: ImuSidecarMode,
 }
 
 fn default_codec() -> VideoCodec {
@@ -267,6 +361,8 @@ impl RecordingEncoding {
                 initial_qp: 24,
                 gop_frames: 30,
                 vbv_ms: 3000,
+                video_layout: VideoLayout::SideBySide,
+                imu_sidecar: ImuSidecarMode::Json,
             },
             EncodingPreset::High => Self {
                 codec: VideoCodec::H264,
@@ -278,6 +374,8 @@ impl RecordingEncoding {
                 initial_qp: 22,
                 gop_frames: 30,
                 vbv_ms: 3000,
+                video_layout: VideoLayout::SideBySide,
+                imu_sidecar: ImuSidecarMode::Json,
             },
             EncodingPreset::Efficient => Self {
                 codec: VideoCodec::Hevc,
@@ -289,6 +387,8 @@ impl RecordingEncoding {
                 initial_qp: 22,
                 gop_frames: 30,
                 vbv_ms: 3000,
+                video_layout: VideoLayout::SideBySide,
+                imu_sidecar: ImuSidecarMode::Json,
             },
         }
     }
@@ -346,6 +446,26 @@ impl RecordingEncoding {
         Ok(())
     }
 
+    /// Effective per-stream VPU target bitrate passed to `miro-ego-encoder`.
+    ///
+    /// `bitrate_kbps` in `device.json` is calibrated per eye (e.g., `12288` kbps for `1920x1080`).
+    /// In single-track `side-by-side` mode (`3840x1080`), double the per-eye budget (capped at
+    /// `100_000` kbps) so image quality matches split-eye encoding without forcing operators to
+    /// rewrite existing `device.json` files.
+    pub fn effective_encoder_bitrate_kbps(&self) -> u32 {
+        match self.video_layout {
+            VideoLayout::SideBySide => self.bitrate_kbps.saturating_mul(2).min(100_000),
+            VideoLayout::SplitEyes => self.bitrate_kbps,
+        }
+    }
+
+    pub fn format_settings(&self) -> RecordingFormatSettings {
+        RecordingFormatSettings {
+            video_layout: self.video_layout,
+            imu_sidecar: self.imu_sidecar,
+        }
+    }
+
     /// CLI arguments passed to `miro-ego-encoder`.
     pub fn encoder_arguments(&self) -> Vec<String> {
         vec![
@@ -354,7 +474,9 @@ impl RecordingEncoding {
             "--rc-mode".to_owned(),
             self.rate_control.as_str().to_owned(),
             "--bitrate-kbps".to_owned(),
-            self.bitrate_kbps.to_string(),
+            self.effective_encoder_bitrate_kbps().to_string(),
+            "--video-layout".to_owned(),
+            self.video_layout.as_str().to_owned(),
             "--min-qp".to_owned(),
             self.min_qp.to_string(),
             "--max-qp".to_owned(),
@@ -843,6 +965,60 @@ pub fn save_settings_atomic(path: &Path, settings: &Settings) -> CoreResult<()> 
     }
     write_bytes_atomic(path, &bytes, 0o640, true)
         .map_err(|err| CoreError::io("settings_write_failed", "write settings atomically", err))
+}
+
+/// Load persisted recording format settings from `<state_root>/recording-format.json`,
+/// falling back to `default_settings` if the file does not yet exist.
+pub fn load_recording_format_or_default(
+    path: &Path,
+    default_settings: RecordingFormatSettings,
+) -> CoreResult<RecordingFormatSettings> {
+    match read_bounded_json::<PersistedRecordingFormat>(
+        path,
+        MAX_CONFIG_FILE_BYTES,
+        MAX_CONFIG_JSON_DEPTH,
+    ) {
+        Ok(persisted) => {
+            if persisted.schema != RECORDING_FORMAT_SCHEMA {
+                return Err(CoreError::invalid_config(
+                    "invalid_recording_format",
+                    format!("recording format schema must be {RECORDING_FORMAT_SCHEMA}"),
+                ));
+            }
+            Ok(RecordingFormatSettings {
+                video_layout: persisted.video_layout,
+                imu_sidecar: persisted.imu_sidecar,
+            })
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(default_settings),
+        Err(err) => Err(CoreError::io(
+            "recording_format_read_failed",
+            "read recording format settings",
+            err,
+        )),
+    }
+}
+
+/// Atomically persist recording format settings to `<state_root>/recording-format.json`.
+pub fn save_recording_format_atomic(
+    path: &Path,
+    settings: RecordingFormatSettings,
+) -> CoreResult<()> {
+    let payload = PersistedRecordingFormat {
+        schema: RECORDING_FORMAT_SCHEMA.to_owned(),
+        video_layout: settings.video_layout,
+        imu_sidecar: settings.imu_sidecar,
+    };
+    let mut bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|err| CoreError::invalid_config("invalid_recording_format", err.to_string()))?;
+    bytes.push(b'\n');
+    write_bytes_atomic(path, &bytes, 0o640, true).map_err(|err| {
+        CoreError::io(
+            "recording_format_write_failed",
+            "write recording format atomically",
+            err,
+        )
+    })
 }
 
 #[cfg(test)]

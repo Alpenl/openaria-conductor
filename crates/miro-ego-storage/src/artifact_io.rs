@@ -830,6 +830,11 @@ fn extract_manifest_artifacts_impl(
             .get("artifact")
             .ok_or_else(|| StorageError::integrity("manifest_invalid", "missing media.artifact"))?;
         raw_descriptors.push(media_art);
+        if let Some(imu) = obj.get("imu").and_then(Value::as_object)
+            && let Some(imu_art) = imu.get("artifact")
+        {
+            raw_descriptors.push(imu_art);
+        }
     } else {
         let video = obj
             .get("video")

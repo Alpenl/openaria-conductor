@@ -12,8 +12,8 @@ use subtle::ConstantTimeEq;
 
 pub const AUDIT_EVENT_SCHEMA: &str = "miro-ego.api-audit-event.v1";
 
-/// Exact list of all 39 Miro-Ego v1 OpenAPI `operationId`s.
-pub const ALL_V1_OPERATION_IDS: [&str; 39] = [
+/// Exact list of all 41 Miro-Ego v1 OpenAPI `operationId`s.
+pub const ALL_V1_OPERATION_IDS: [&str; 41] = [
     "getDevice",
     "getDeviceClock",
     "inspectDeviceClock",
@@ -26,6 +26,8 @@ pub const ALL_V1_OPERATION_IDS: [&str; 39] = [
     "getCaptureStatus",
     "getVoice",
     "setVoiceVolume",
+    "getRecordingFormat",
+    "setRecordingFormat",
     "getCaptureTimer",
     "setCaptureTimer",
     "startCapture",
@@ -55,8 +57,8 @@ pub const ALL_V1_OPERATION_IDS: [&str; 39] = [
     "getLogFile",
 ];
 
-/// All 15 mutation operations subject to Origin and CSRF protection.
-pub const MUTATION_OPERATION_IDS: [&str; 15] = [
+/// All 16 mutation operations subject to Origin and CSRF protection.
+pub const MUTATION_OPERATION_IDS: [&str; 16] = [
     "startCapture",
     "pauseCapture",
     "resumeCapture",
@@ -69,6 +71,7 @@ pub const MUTATION_OPERATION_IDS: [&str; 15] = [
     "firmwareUpdate",
     "rollbackFirmware",
     "setVoiceVolume",
+    "setRecordingFormat",
     "setCaptureTimer",
     "setCameraFocus",
     "syncDeviceClock",

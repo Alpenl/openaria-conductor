@@ -206,6 +206,7 @@
         "track_id": {
           "type": "integer",
           "enum": [
+            2,
             3,
             4
           ]
@@ -222,6 +223,23 @@
         },
         "coordinate_frame": {
           "const": "raw_device_axes"
+        },
+        "artifact": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/artifact"
+            },
+            {
+              "properties": {
+                "role": {
+                  "const": "imu.samples"
+                },
+                "media_type": {
+                  "const": "application/json"
+                }
+              }
+            }
+          ]
         }
       }
     },
@@ -241,6 +259,7 @@
         "track_id": {
           "type": "integer",
           "enum": [
+            2,
             3,
             4
           ]
@@ -544,7 +563,10 @@
       ],
       "properties": {
         "layout": {
-          "const": "split-eyes"
+          "enum": [
+            "side-by-side",
+            "split-eyes"
+          ]
         },
         "codec": {
           "enum": [
@@ -562,11 +584,10 @@
         "tracks": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "left_track_id",
-            "right_track_id"
-          ],
           "properties": {
+            "stereo_track_id": {
+              "const": 1
+            },
             "left_track_id": {
               "const": 1
             },
@@ -756,6 +777,36 @@
         {
           "if": {
             "properties": {
+              "layout": {
+                "const": "side-by-side"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "tracks": {
+                "required": [
+                  "stereo_track_id"
+                ],
+                "maxProperties": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "tracks": {
+                "required": [
+                  "left_track_id",
+                  "right_track_id"
+                ],
+                "maxProperties": 2
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "codec": {
                 "const": "h264"
               }
@@ -869,7 +920,11 @@
           "const": "fmp4"
         },
         "track_id": {
-          "const": 3
+          "type": "integer",
+          "enum": [
+            2,
+            3
+          ]
         },
         "sample_format": {
           "const": "S16_LE"

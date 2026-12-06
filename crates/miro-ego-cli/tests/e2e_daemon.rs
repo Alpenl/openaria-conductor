@@ -1022,7 +1022,7 @@ fn cli_binary_subcommands_e2e() {
     assert_eq!(val_doc["valid"], true);
     assert_eq!(val_doc["schema"], "miro-ego.device-session.v2");
     assert_eq!(val_doc["session_id"], sid);
-    assert_eq!(val_doc["artifact_count"].as_u64().unwrap(), 1);
+    assert_eq!(val_doc["artifact_count"].as_u64().unwrap(), 2);
 
     // Tamper 1 byte of session.mp4 and verify `validate` rejects it!
     let mp4_path = session_dir.join("session.mp4");
@@ -2253,4 +2253,405 @@ async fn e2e_capture_pause_and_resume_preserves_continuity_and_supports_stop_fro
         .expect("clean pause-resume daemon exit");
     net_server.shutdown();
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v036_configurable_recording_format_and_imu_sidecar_e2e() {
+    let encoder_bin = ensure_mock_encoder_bin();
+    let root = temp_test_dir("v036-recording-format");
+    let data_dir = root.join("data");
+    let state_dir = root.join("state");
+    let net_dir = root.join("net");
+    let run_dir = root.join("run");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&net_dir).unwrap();
+    fs::create_dir_all(&run_dir).unwrap();
+
+    let _volume_id = init_test_volume(&data_dir);
+    let device_cfg = make_lab_device_config(&data_dir, &state_dir);
+    let (net_sock, net_server) = spawn_test_network_rpc(&net_dir, &device_cfg.device.device_id);
+
+    let mut options = DaemonServeOptions::from_device_config(device_cfg, true);
+    options.listen_override = Some("127.0.0.1:0".parse().unwrap());
+    options.network_socket = Some(net_sock);
+    options.run_dir = Some(run_dir);
+    options.relaxed_volume = true;
+    options.require_clock_sync = false;
+    options.capture_mode = CaptureModeKind::ShmEncoder {
+        encoder_bin,
+        segment_frames: 3,
+    };
+    options.release_paths = ReleaseManagerPaths {
+        install_root: root.join("opt"),
+        config_root: root.join("etc"),
+        state_root: state_dir.clone(),
+        deploy_state_root: root.join("var/lib/miro-ego-deploy"),
+        run_dir: root.join("deploy-run"),
+        system_root: root.join("sysroot"),
+    };
+
+    let daemon = bind_daemon(options).await.expect("bind daemon");
+    let addr = daemon.server.local_addr();
+    let origin = format!("http://{addr}");
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let daemon_task = tokio::spawn(async move {
+        run_bound_daemon_with_shutdown(daemon, async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let validator = SchemaValidator::new(DEVICE_SESSION_V2_SCHEMA).expect("compile v2 schema");
+
+    // 1. Default GET /api/v1/recording/format -> side-by-side + json.
+    let (code, _, body) =
+        http_request(addr, Method::GET, "/api/v1/recording/format", &[], None).await;
+    assert_eq!(code, 200);
+    let rf_default: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(rf_default["schema"], "miro-ego.recording-format.v1");
+    assert_eq!(rf_default["video_layout"], "side-by-side");
+    assert_eq!(rf_default["imu_sidecar"], "json");
+    assert_eq!(rf_default["calibration_video_layout"], "split-eyes");
+
+    // 2. Record default production session (side-by-side + imu.json) and verify 423 while active.
+    let (sc, _, sb) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/start",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-start.v1",
+                "mode": "production",
+                "take": { "kind": "new" }
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(sc, 202);
+    let s1 = serde_json::from_slice::<Value>(&sb).unwrap()["snapshot"]["active_recording"]
+        ["recording_state"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Mutating recording format while recording must fail closed with 423 capture_busy.
+    let (busy_code, _, busy_body) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/recording/format",
+        &[("Content-Type", "application/json"), ("Origin", &origin)],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.recording-format-set.v1",
+                "video_layout": "split-eyes",
+                "imu_sidecar": "embedded_only"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        busy_code,
+        423,
+        "expected 423 while recording, got body: {}",
+        String::from_utf8_lossy(&busy_body)
+    );
+
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let (stop1, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/stop",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-stop.v1",
+                "reason": "user"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(stop1, 202);
+    let _ = wait_for_capture_idle(addr).await;
+
+    let (m1_code, _, m1_raw) = http_request(
+        addr,
+        Method::GET,
+        &format!("/api/v1/sessions/{s1}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(m1_code, 200);
+    assert!(
+        validator
+            .is_valid(std::str::from_utf8(&m1_raw).unwrap())
+            .unwrap()
+    );
+    let m1: Value = serde_json::from_slice(&m1_raw).unwrap();
+    assert_eq!(m1["video"]["layout"], "side-by-side");
+    assert_eq!(m1["video"]["tracks"], json!({"stereo_track_id": 1}));
+    assert_eq!(m1["imu"]["track_id"], 2);
+    assert_eq!(m1["frames"]["track_id"], 2);
+    assert_eq!(m1["imu"]["artifact"]["role"], "imu.samples");
+    assert_eq!(m1["imu"]["artifact"]["path"], "imu.json");
+    assert_eq!(m1["imu"]["artifact"]["media_type"], "application/json");
+    let imu_aid = m1["imu"]["artifact"]["artifact_id"].as_str().unwrap();
+    let media_sha = m1["media"]["artifact"]["sha256"].as_str().unwrap();
+
+    let (imu_code, _, imu_raw) = http_request(
+        addr,
+        Method::GET,
+        &format!("/api/v1/sessions/{s1}/artifacts/{imu_aid}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(imu_code, 200);
+    let imu_doc: Value = serde_json::from_slice(&imu_raw).unwrap();
+    assert_eq!(imu_doc["schema"], "miro-ego.imu-sync.v1");
+    assert_eq!(imu_doc["timescale"], m1["media"]["timescale"]);
+    assert_eq!(imu_doc["frame_count"], m1["video"]["frame_count"]);
+    assert_eq!(imu_doc["duration_ticks"], m1["media"]["duration_ticks"]);
+    assert_eq!(imu_doc["media_file"], "session.mp4");
+    assert_eq!(imu_doc["media_sha256"], media_sha);
+    assert_eq!(imu_doc["frames"][0]["pts_ticks"], 0);
+
+    // Run CLI validate_session_dir against on-disk session directory.
+    let s1_rel_dir = find_session_dir_by_id(&data_dir.join("recordings"), &s1);
+    let v1 = miro_ego_cli::commands::validate_session_dir(&s1_rel_dir).expect("validate s1");
+    assert_eq!(
+        v1["artifact_count"].as_u64().unwrap(),
+        2 + m1["logs"].as_array().unwrap().len() as u64
+    );
+
+    // 3. Switch to split-eyes + embedded_only while idle -> persisted -> record & validate.
+    let (set_code, _, set_body) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/recording/format",
+        &[("Content-Type", "application/json"), ("Origin", &origin)],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.recording-format-set.v1",
+                "video_layout": "split-eyes",
+                "imu_sidecar": "embedded_only"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(set_code, 200);
+    let set_doc: Value = serde_json::from_slice(&set_body).unwrap();
+    assert_eq!(set_doc["video_layout"], "split-eyes");
+    assert_eq!(set_doc["imu_sidecar"], "embedded_only");
+    assert!(state_dir.join("recording-format.json").is_file());
+
+    let (sc2, _, sb2) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/start",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-start.v1",
+                "mode": "production",
+                "take": { "kind": "new" }
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(sc2, 202);
+    let s2 = serde_json::from_slice::<Value>(&sb2).unwrap()["snapshot"]["active_recording"]
+        ["recording_state"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let (stop2, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/stop",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-stop.v1",
+                "reason": "user"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(stop2, 202);
+    let _ = wait_for_capture_idle(addr).await;
+
+    let (m2_code, _, m2_raw) = http_request(
+        addr,
+        Method::GET,
+        &format!("/api/v1/sessions/{s2}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(m2_code, 200);
+    assert!(
+        validator
+            .is_valid(std::str::from_utf8(&m2_raw).unwrap())
+            .unwrap()
+    );
+    let m2: Value = serde_json::from_slice(&m2_raw).unwrap();
+    assert_eq!(m2["video"]["layout"], "split-eyes");
+    assert_eq!(
+        m2["video"]["tracks"],
+        json!({"left_track_id": 1, "right_track_id": 2})
+    );
+    assert_eq!(m2["imu"]["track_id"], 3);
+    assert!(m2["imu"].get("artifact").is_none());
+    let s2_rel_dir = find_session_dir_by_id(&data_dir.join("recordings"), &s2);
+    assert!(!s2_rel_dir.join("imu.json").exists());
+    let v2 = miro_ego_cli::commands::validate_session_dir(&s2_rel_dir).expect("validate s2");
+    assert_eq!(
+        v2["artifact_count"].as_u64().unwrap(),
+        1 + m2["logs"].as_array().unwrap().len() as u64
+    );
+
+    // 4. Switch back to side-by-side + json, start calibration -> must force split-eyes + imu.json.
+    let (set3, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/recording/format",
+        &[("Content-Type", "application/json"), ("Origin", &origin)],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.recording-format-set.v1",
+                "video_layout": "side-by-side",
+                "imu_sidecar": "json"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(set3, 200);
+
+    let (sc3, _, sb3) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/start",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-start.v1",
+                "mode": "calibration",
+                "take": { "kind": "new" }
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(sc3, 202);
+    let s3 = serde_json::from_slice::<Value>(&sb3).unwrap()["snapshot"]["active_recording"]
+        ["recording_state"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let (stop3, _, _) = http_request(
+        addr,
+        Method::POST,
+        "/api/v1/capture/stop",
+        &[
+            ("Content-Type", "application/json"),
+            ("Origin", &origin),
+            ("Idempotency-Key", &new_uuid_v4()),
+        ],
+        Some(
+            serde_json::to_vec(&json!({
+                "schema": "miro-ego.capture-stop.v1",
+                "reason": "user"
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(stop3, 202);
+    let _ = wait_for_capture_idle(addr).await;
+
+    let (m3_code, _, m3_raw) = http_request(
+        addr,
+        Method::GET,
+        &format!("/api/v1/sessions/{s3}"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(m3_code, 200);
+    assert!(
+        validator
+            .is_valid(std::str::from_utf8(&m3_raw).unwrap())
+            .unwrap()
+    );
+    let m3: Value = serde_json::from_slice(&m3_raw).unwrap();
+    assert_eq!(m3["capture_mode"], "calibration");
+    assert_eq!(m3["video"]["layout"], "split-eyes");
+    assert_eq!(m3["imu"]["artifact"]["path"], "imu.json");
+    let s3_rel_dir = find_session_dir_by_id(&data_dir.join("recordings"), &s3);
+    let v3 = miro_ego_cli::commands::validate_session_dir(&s3_rel_dir).expect("validate s3");
+    assert_eq!(
+        v3["artifact_count"].as_u64().unwrap(),
+        2 + m3["logs"].as_array().unwrap().len() as u64
+    );
+
+    let _ = shutdown_tx.send(());
+    daemon_task
+        .await
+        .expect("join v036 daemon")
+        .expect("clean v036 daemon exit");
+    net_server.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn find_session_dir_by_id(recordings_root: &Path, session_id: &str) -> PathBuf {
+    for day in fs::read_dir(recordings_root).unwrap().flatten() {
+        if !day.path().is_dir() {
+            continue;
+        }
+        for sess in fs::read_dir(day.path()).unwrap().flatten() {
+            let man_path = sess.path().join("manifest.json");
+            if let Ok(raw) = fs::read_to_string(&man_path)
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && val["session_id"].as_str() == Some(session_id)
+            {
+                return sess.path();
+            }
+        }
+    }
+    panic!(
+        "session_id {session_id} not found under {}",
+        recordings_root.display()
+    );
 }

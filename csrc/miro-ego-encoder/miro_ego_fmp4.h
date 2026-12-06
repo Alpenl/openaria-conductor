@@ -1,12 +1,17 @@
 /*
- * Pure-C ISO-BMFF 4-track fragmented MP4 (fMP4) writer + Annex-B helpers.
+ * Pure-C ISO-BMFF 2/3/4-track fragmented MP4 (fMP4) writer + Annex-B helpers.
  *
  * Replaces vendor hb_media_muxer + miro_ego_mp4_meta.c with a single deterministic
  * hardware-sample-timescale container:
- *   Track 1: Left  video (H.264 avc1 or HEVC hvc1)
- *   Track 2: Right video (H.264 avc1 or HEVC hvc1)
- *   Track 3 (if has_audio): Lossless variable-blocksize FLAC (fLaC + dfLa)
- *   Track 3/4: Timed Metadata (mett application/x-miro-ego-sync+json)
+ *   Split-eyes mode (video_tracks == 2):
+ *     Track 1: Left  video (H.264 avc1 or HEVC hvc1)
+ *     Track 2: Right video (H.264 avc1 or HEVC hvc1)
+ *     Track 3 (if has_audio): Lossless variable-blocksize FLAC (fLaC + dfLa)
+ *     Track 3/4: Timed Metadata (mett application/x-miro-ego-sync+json)
+ *   Side-by-side mode (video_tracks == 1):
+ *     Track 1: Stitched side-by-side stereo video (H.264 avc1 or HEVC hvc1)
+ *     Track 2 (if has_audio): Lossless variable-blocksize FLAC (fLaC + dfLa)
+ *     Track 2/3: Timed Metadata (mett application/x-miro-ego-sync+json)
  */
 
 #ifndef MIRO_EGO_FMP4_H
@@ -64,6 +69,7 @@ typedef struct {
 typedef struct {
     int fd;
     int hevc;
+    int video_tracks;
     int has_audio;
     int width;
     int height;
@@ -98,9 +104,14 @@ int miro_ego_annexb_to_avcc(int hevc, const uint8_t *in, size_t in_len,
 int miro_ego_video_ps_is_complete(int hevc, const miro_ego_video_ps_t *ps);
 int miro_ego_video_ps_clone(const miro_ego_video_ps_t *src, miro_ego_video_ps_t *dst);
 void miro_ego_video_ps_free(miro_ego_video_ps_t *ps);
+int miro_ego_bbuf_append(miro_ego_bbuf_t *buf, const void *data, size_t len);
 void miro_ego_bbuf_free(miro_ego_bbuf_t *buf);
 
-/* Initializes fMP4 writer state on an already-opened fd (`file_pos == 0`). */
+/* Initializes fMP4 writer state on an already-opened fd (`file_pos == 0`) with 1 or 2 video tracks. */
+int miro_ego_fmp4_init_ex(miro_ego_fmp4_t *mx, int fd, int hevc, int video_tracks,
+                          int has_audio, int video_width, int height, uint32_t timescale);
+
+/* Initializes fMP4 writer state on an already-opened fd (`file_pos == 0`) with 2 split-eye video tracks. */
 int miro_ego_fmp4_init(miro_ego_fmp4_t *mx, int fd, int hevc, int has_audio,
                        int eye_width, int height, uint32_t timescale);
 

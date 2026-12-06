@@ -115,6 +115,22 @@ static inline int miro_ego_parse_rc_mode(const char *mode, int *rate_control)
     return -1;
 }
 
+static inline int miro_ego_parse_video_layout(const char *layout, int *single_sbs)
+{
+    if (layout == NULL || single_sbs == NULL) {
+        return -1;
+    }
+    if (strcmp(layout, "side-by-side") == 0) {
+        *single_sbs = 1;
+        return 0;
+    }
+    if (strcmp(layout, "split-eyes") == 0) {
+        *single_sbs = 0;
+        return 0;
+    }
+    return -1;
+}
+
 static inline int miro_ego_is_valid_output_filename(const char *name)
 {
     if (name == NULL || name[0] == '\0') {

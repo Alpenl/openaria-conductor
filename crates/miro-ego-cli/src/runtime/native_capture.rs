@@ -23,7 +23,9 @@ use miro_ego_capture::session::stereo_encoder::{
     WarmEncoderConfig, WarmEncoderManager, min_shm_slot_capacity,
 };
 use miro_ego_core::CoreError;
-use miro_ego_core::config::{DeviceConfig, RecordingEncoding};
+use miro_ego_core::config::{
+    DeviceConfig, RECORDING_FORMAT_FILENAME, RecordingEncoding, load_recording_format_or_default,
+};
 use miro_ego_core::locks::{FlockGuard, LockMode, acquire_network_operation_lock};
 use miro_ego_core::sys::clock::monotonic_ns;
 use miro_ego_hw::thermal::read_soc_temperature_c_cached;
@@ -464,12 +466,21 @@ impl NativeCaptureBackend {
             / f64::from(config.camera.frame_decimation.max(1)))
         .max(1.0)
         .round() as u64;
+        let mut warm_encoding = config.recording.clone();
+        let default_format = config.recording.format_settings();
+        let persisted_format = load_recording_format_or_default(
+            &config.state_root.join(RECORDING_FORMAT_FILENAME),
+            default_format,
+        )
+        .unwrap_or(default_format);
+        warm_encoding.video_layout = persisted_format.video_layout;
+        warm_encoding.imu_sidecar = persisted_format.imu_sidecar;
         let warm_encoder = WarmEncoderConfig::from_recording_encoding(
             encoder_bin.clone(),
             u64::from(config.camera.width),
             u64::from(config.camera.height),
             effective_fps,
-            &config.recording,
+            &warm_encoding,
         )
         .ok()
         .and_then(|mut warm_cfg| {
@@ -707,6 +718,18 @@ impl NativeCaptureBackend {
             }
         }
 
+        // Only pass `--video-layout`, `--imu-sidecar`, and `--no-dir-sync` in one-shot mode when
+        // the binary was not downgraded due to lacking `--persistent` (legacy encoder binaries
+        // lack these flags).
+        let legacy_encoder = self
+            .warm_encoder
+            .as_ref()
+            .is_some_and(WarmEncoderManager::is_persistent_unsupported);
+        let one_shot_bitrate = if legacy_encoder {
+            u64::from(encoding.bitrate_kbps)
+        } else {
+            u64::from(encoding.effective_encoder_bitrate_kbps())
+        };
         let mut encoder = EncoderProcess::with_transport(
             EncoderConfig {
                 out_dir: staging_dir,
@@ -714,7 +737,7 @@ impl NativeCaptureBackend {
                 width: u64::from(self.config.camera.width),
                 height: u64::from(self.config.camera.height),
                 fps: effective_fps,
-                bitrate_kbps: u64::from(encoding.bitrate_kbps),
+                bitrate_kbps: one_shot_bitrate,
                 segment_frames: fragment_frames,
                 path_prefix: "",
             },
@@ -722,7 +745,28 @@ impl NativeCaptureBackend {
         )
         .map_err(|err| StorageError::service_unavailable("encoder_init_failed", err.message))?;
 
-        if let Err(err) = encoder.configure(&encoding.encoder_arguments()) {
+        let raw_args = encoding.encoder_arguments();
+        let filtered_args: Vec<String> = if legacy_encoder {
+            let mut out = Vec::with_capacity(raw_args.len());
+            let mut iter = raw_args.into_iter();
+            while let Some(arg) = iter.next() {
+                if arg == "--video-layout" {
+                    let _ = iter.next();
+                    continue;
+                }
+                if arg == "--bitrate-kbps" {
+                    let _ = iter.next();
+                    out.push(arg);
+                    out.push(encoding.bitrate_kbps.to_string());
+                    continue;
+                }
+                out.push(arg);
+            }
+            out
+        } else {
+            raw_args
+        };
+        if let Err(err) = encoder.configure(&filtered_args) {
             encoder.abort();
             return Err(StorageError::invalid_input(
                 "encoder_config_invalid",
@@ -738,13 +782,14 @@ impl NativeCaptureBackend {
                 err.message,
             ));
         }
-        // Only pass `--no-dir-sync` in one-shot mode when the binary was not downgraded due to
-        // lacking `--persistent` (legacy encoder binaries lack both flags).
-        let legacy_encoder = self
-            .warm_encoder
-            .as_ref()
-            .is_some_and(WarmEncoderManager::is_persistent_unsupported);
         if !legacy_encoder {
+            if let Err(err) = encoder.set_imu_sidecar(encoding.imu_sidecar.sidecar_filename()) {
+                encoder.abort();
+                return Err(StorageError::invalid_input(
+                    "encoder_config_invalid",
+                    err.message,
+                ));
+            }
             if let Err(err) = encoder.set_sync_dir(false) {
                 encoder.abort();
                 return Err(StorageError::invalid_input(

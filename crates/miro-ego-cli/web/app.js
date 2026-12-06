@@ -2884,6 +2884,33 @@ const VoiceApi = {
     }).then(validateVoiceStatus),
 };
 
+function validateRecordingFormatStatus(doc) {
+  if (
+    !doc ||
+    doc.schema !== "miro-ego.recording-format.v1" ||
+    (doc.video_layout !== "side-by-side" && doc.video_layout !== "split-eyes") ||
+    (doc.imu_sidecar !== "json" && doc.imu_sidecar !== "embedded_only") ||
+    doc.calibration_video_layout !== "split-eyes"
+  ) {
+    throw new DeviceApiError("设备录制格式状态无效", 502, "invalid_recording_format_status");
+  }
+  return doc;
+}
+
+const RecordingFormatApi = {
+  get: (signal) => apiJson("/recording/format", { signal }).then(validateRecordingFormatStatus),
+  set: ({ video_layout, imu_sidecar }) =>
+    apiJson("/recording/format", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        schema: "miro-ego.recording-format-set.v1",
+        video_layout,
+        imu_sidecar,
+      }),
+    }).then(validateRecordingFormatStatus),
+};
+
 async function fetchCaptureReadiness(signal) {
   const doc = await apiJson("/capture/readiness", { signal });
   if (
@@ -5255,6 +5282,217 @@ function VoiceVolumeControl({ connected, idle }) {
   });
 }
 
+function RecordingFormatControl({ connected, idle }) {
+  const [formatDoc, setFormatDoc] = useState(null);
+  const [unsupported, setUnsupported] = useState(false);
+  const [draftLayout, setDraftLayout] = useState("side-by-side");
+  const [draftImuSidecar, setDraftImuSidecar] = useState("json");
+  const [errMsg, setErrMsg] = useState("");
+  const [saving, setSaving] = useState(false);
+  const dialogRef = useRef(null);
+  const epochRef = useRef(0);
+  const dirtyDraftRef = useRef(false);
+  const fetchFormatRef = useRef(null);
+
+  useEffect(() => {
+    if (!connected) {
+      fetchFormatRef.current = null;
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    let isUnsupported = false;
+    let loaded = false;
+    let inFlight = false;
+
+    async function fetchFormat() {
+      if (cancelled || isUnsupported || inFlight) return;
+      inFlight = true;
+      const myEpoch = epochRef.current;
+      try {
+        const res = await RecordingFormatApi.get(controller.signal);
+        if (!cancelled && myEpoch === epochRef.current) {
+          loaded = true;
+          setFormatDoc(res);
+          setUnsupported(false);
+          setErrMsg("");
+          if (dialogRef.current?.open && !dirtyDraftRef.current) {
+            setDraftLayout(res.video_layout);
+            setDraftImuSidecar(res.imu_sidecar);
+          }
+        }
+      } catch (err) {
+        if (!cancelled && myEpoch === epochRef.current) {
+          if (err instanceof DeviceApiError && err.status === 404) {
+            isUnsupported = true;
+            setUnsupported(true);
+          } else {
+            setErrMsg("录制格式读取失败，请稍后重试");
+          }
+        }
+      } finally {
+        inFlight = false;
+      }
+    }
+
+    fetchFormatRef.current = fetchFormat;
+    const onVisibilityChange = () => {
+      if (!document.hidden && !loaded && !isUnsupported) {
+        fetchFormat();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    if (!document.hidden) {
+      fetchFormat();
+    }
+    return () => {
+      cancelled = true;
+      fetchFormatRef.current = null;
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      controller.abort();
+    };
+  }, [connected]);
+
+  const canSave = connected && idle && !saving && formatDoc !== null;
+
+  async function saveFormat() {
+    if (!canSave) return;
+    epochRef.current += 1;
+    setSaving(true);
+    setErrMsg("");
+    try {
+      const updated = await RecordingFormatApi.set({
+        video_layout: draftLayout,
+        imu_sidecar: draftImuSidecar,
+      });
+      epochRef.current += 1;
+      setFormatDoc(updated);
+      dialogRef.current?.close();
+    } catch (err) {
+      epochRef.current += 1;
+      setErrMsg(`保存失败：${err instanceof Error ? err.message : "请重试"}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (unsupported) return null;
+  const triggerText =
+    errMsg && !dialogRef.current?.open
+      ? "录制格式待确认"
+      : formatDoc
+        ? `格式：${formatDoc.video_layout === "side-by-side" ? "拼接3轨" : "分眼4轨"}${
+            formatDoc.imu_sidecar === "json" ? "+IMU" : ""
+          }`
+        : "读取录制格式…";
+
+  return h(Fragment, {
+    children: [
+      h("button", {
+        type: "button",
+        class: "capture-timer-trigger",
+        "aria-label": "录制格式设置",
+        disabled: !connected || saving,
+        onClick: () => {
+          dirtyDraftRef.current = false;
+          setDraftLayout(formatDoc?.video_layout ?? "side-by-side");
+          setDraftImuSidecar(formatDoc?.imu_sidecar ?? "json");
+          setErrMsg("");
+          dialogRef.current?.showModal();
+          fetchFormatRef.current?.();
+        },
+        children: triggerText,
+      }),
+      h("dialog", {
+        ref: dialogRef,
+        class: "capture-timer-dialog",
+        "aria-labelledby": "recording-format-title",
+        children: [
+          h("h2", { id: "recording-format-title", children: "录制格式" }),
+          h("p", {
+            children:
+              "配置常规录制的视频封装轨道与 IMU 独立文件导出。所有模式均在 session.mp4 内保留无损 FLAC 音频与帧同步元数据轨。",
+          }),
+          h("label", {
+            class: "voice-volume-control",
+            children: [
+              "视频封装布局",
+              h("select", {
+                class: "recording-format-select",
+                "aria-label": "视频封装布局",
+                value: draftLayout,
+                disabled: !canSave,
+                onChange: (ev) => {
+                  dirtyDraftRef.current = true;
+                  setDraftLayout(ev.currentTarget.value);
+                },
+                children: [
+                  h("option", {
+                    value: "side-by-side",
+                    children: "双目拼接 3 轨（3840×1080 单视频 + 音频 + 帧同步，默认）",
+                  }),
+                  h("option", {
+                    value: "split-eyes",
+                    children: "独立分眼 4 轨（左/右 1920×1080 双视频 + 音频 + 帧同步）",
+                  }),
+                ],
+              }),
+            ],
+          }),
+          h("label", {
+            class: "voice-volume-control",
+            children: [
+              "IMU 导出方式",
+              h("select", {
+                class: "recording-format-select",
+                "aria-label": "IMU 导出方式",
+                value: draftImuSidecar,
+                disabled: !canSave,
+                onChange: (ev) => {
+                  dirtyDraftRef.current = true;
+                  setDraftImuSidecar(ev.currentTarget.value);
+                },
+                children: [
+                  h("option", {
+                    value: "json",
+                    children: "同步生成独立 imu.json（0-tick 对齐 + SHA-256 绑定，默认）",
+                  }),
+                  h("option", {
+                    value: "embedded_only",
+                    children: "仅内嵌于 session.mp4 元数据轨",
+                  }),
+                ],
+              }),
+            ],
+          }),
+          h("p", { children: "保存后持久生效，仅影响后续新录制；标定录制始终使用独立分眼双轨。" }),
+          !idle ? h("p", { children: "请在录制结束后调整录制格式。" }) : null,
+          !connected ? h("p", { role: "alert", children: "设备已断开，暂时无法保存。" }) : null,
+          errMsg ? h("p", { role: "alert", children: errMsg }) : null,
+          h("div", {
+            class: "capture-timer-actions",
+            children: [
+              h("button", {
+                type: "button",
+                disabled: saving,
+                onClick: () => dialogRef.current?.close(),
+                children: "关闭",
+              }),
+              h("button", {
+                type: "button",
+                disabled: !canSave,
+                onClick: () => saveFormat(),
+                children: saving ? "正在保存…" : "保存格式",
+              }),
+            ],
+          }),
+        ],
+      }),
+    ],
+  });
+}
+
 const CALIBRATION_DISABLED_LABELS = {
   capture_source_unsupported: "分眼录制链路不可用",
   storage_unavailable: "录制存储不可用",
@@ -5517,6 +5755,10 @@ function BottomCommandDeck({ state }) {
               h("div", {
                 class: "capture-preferences",
                 children: [
+                  h(RecordingFormatControl, {
+                    connected,
+                    idle: deviceState === "idle" && !state.commandPending,
+                  }),
                   h(VoiceVolumeControl, {
                     connected,
                     idle: deviceState === "idle" && !state.commandPending,
@@ -7922,8 +8164,15 @@ function SessionDetailPanel({ state, requestDelete = false }) {
                           h("dd", {
                             children: [
                               detail.video?.codec === "hevc" ? "H.265 / HEVC" : detail.video?.codec,
+                              detail.video?.layout === "side-by-side"
+                                ? "（双目拼接）"
+                                : detail.video?.layout === "split-eyes"
+                                  ? "（分眼双轨）"
+                                  : "",
                               detail.video?.encoding?.bitrate_kbps
-                                ? ` - 每眼 ${detail.video.encoding.bitrate_kbps / 1024}M`
+                                ? detail.video?.layout === "side-by-side"
+                                  ? ` - 总码率 ${detail.video.encoding.bitrate_kbps / 1024}M`
+                                  : ` - 每眼 ${detail.video.encoding.bitrate_kbps / 1024}M`
                                 : "",
                             ],
                           }),
@@ -8002,7 +8251,9 @@ function SessionDetailPanel({ state, requestDelete = false }) {
                           h("dd", {
                             children:
                               detail.schema === "miro-ego.device-session.v2"
-                                ? "Miro-Ego v2 单文件同步 fMP4 清单"
+                                ? detail.imu?.artifact
+                                  ? "Miro-Ego v2 同步 fMP4 + imu.json"
+                                  : "Miro-Ego v2 单文件同步 fMP4 清单"
                                 : detail.schema === "miro-ego.device-session.v1"
                                   ? "Miro-Ego v1 无损封存清单"
                                   : "原始日志与音频",

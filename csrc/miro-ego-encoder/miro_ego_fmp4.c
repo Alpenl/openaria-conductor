@@ -266,6 +266,14 @@ void miro_ego_video_ps_free(miro_ego_video_ps_t *ps)
     memset(ps, 0, sizeof(*ps));
 }
 
+int miro_ego_bbuf_append(miro_ego_bbuf_t *buf, const void *data, size_t len)
+{
+    if (buf == NULL || (len > 0u && data == NULL)) {
+        return -1;
+    }
+    return bbuf_bytes(buf, data, len);
+}
+
 void miro_ego_bbuf_free(miro_ego_bbuf_t *buf)
 {
     if (buf == NULL) {
@@ -632,11 +640,12 @@ static void write_hvc1_sample_entry(miro_ego_bbuf_t *b, int vw, int vh,
     box_end(b, hvc1, err);
 }
 
-int miro_ego_fmp4_init(miro_ego_fmp4_t *mx, int fd, int hevc, int has_audio,
-                       int eye_width, int height, uint32_t timescale)
+int miro_ego_fmp4_init_ex(miro_ego_fmp4_t *mx, int fd, int hevc, int video_tracks,
+                          int has_audio, int video_width, int height, uint32_t timescale)
 {
     if (mx == NULL || fd < 0 ||
-        eye_width <= 0 || eye_width > UINT16_MAX ||
+        (video_tracks != 1 && video_tracks != 2) ||
+        video_width <= 0 || video_width > UINT16_MAX ||
         height <= 0 || height > UINT16_MAX ||
         timescale == 0u ||
         (has_audio && timescale != 48000u)) {
@@ -645,25 +654,36 @@ int miro_ego_fmp4_init(miro_ego_fmp4_t *mx, int fd, int hevc, int has_audio,
     memset(mx, 0, sizeof(*mx));
     mx->fd = fd;
     mx->hevc = hevc ? 1 : 0;
+    mx->video_tracks = video_tracks;
     mx->has_audio = has_audio ? 1 : 0;
-    mx->width = eye_width;
+    mx->width = video_width;
     mx->height = height;
     mx->timescale = timescale;
-    mx->num_tracks = mx->has_audio ? 4 : 3;
+    mx->num_tracks = mx->video_tracks + (mx->has_audio ? 1 : 0) + 1;
     for (int t = 0; t < mx->num_tracks; t += 1) {
         mx->tracks[t].track_id = (uint32_t)(t + 1);
     }
     return 0;
 }
 
+int miro_ego_fmp4_init(miro_ego_fmp4_t *mx, int fd, int hevc, int has_audio,
+                       int eye_width, int height, uint32_t timescale)
+{
+    return miro_ego_fmp4_init_ex(mx, fd, hevc, 2, has_audio, eye_width, height, timescale);
+}
+
 int miro_ego_fmp4_build_header(miro_ego_fmp4_t *mx, const miro_ego_video_ps_t ps[2],
                                miro_ego_bbuf_t *out_hdr, int include_mehd)
 {
     if (mx == NULL || mx->fd < 0 || ps == NULL || out_hdr == NULL ||
-        (mx->has_audio && mx->timescale != 48000u) ||
-        !miro_ego_video_ps_is_complete(mx->hevc, &ps[0]) ||
-        !miro_ego_video_ps_is_complete(mx->hevc, &ps[1])) {
+        (mx->video_tracks != 1 && mx->video_tracks != 2) ||
+        (mx->has_audio && mx->timescale != 48000u)) {
         return -1;
+    }
+    for (int v = 0; v < mx->video_tracks; v += 1) {
+        if (!miro_ego_video_ps_is_complete(mx->hevc, &ps[v])) {
+            return -1;
+        }
     }
     miro_ego_bbuf_t b = {0};
     int err = 0;
@@ -721,8 +741,8 @@ int miro_ego_fmp4_build_header(miro_ego_fmp4_t *mx, const miro_ego_video_ps_t ps
     box_end(&b, mvex, &err);
 
     for (int t = 0; t < mx->num_tracks; t += 1) {
-        int is_v = (t < 2);
-        int is_a = (mx->has_audio && t == 2);
+        int is_v = (t < mx->video_tracks);
+        int is_a = (mx->has_audio && t == mx->video_tracks);
         int is_m = !is_v && !is_a;
 
         size_t trak = box_begin(&b, "trak", &err);
@@ -983,7 +1003,7 @@ int miro_ego_fmp4_build_fragment_header(miro_ego_fmp4_t *mx, miro_ego_bbuf_t *ou
     }
 
     /* Pre-grow mfra index tables before mutating moof_seq / base_dts so OOM fails atomically. */
-    for (int t = 0; t < 2 && t < mx->num_tracks; t += 1) {
+    for (int t = 0; t < mx->video_tracks && t < mx->num_tracks; t += 1) {
         miro_ego_fmp4_track_t *tr = &mx->tracks[t];
         if (tr->n_mfra == tr->cap_mfra) {
             size_t ncap = tr->cap_mfra ? tr->cap_mfra * 2u : 128u;
@@ -1020,7 +1040,7 @@ int miro_ego_fmp4_build_fragment_header(miro_ego_fmp4_t *mx, miro_ego_bbuf_t *ou
     uint64_t track0_dur = 0u;
     for (int t = 0; t < mx->num_tracks; t += 1) {
         miro_ego_fmp4_track_t *tr = &mx->tracks[t];
-        if (t < 2) {
+        if (t < mx->video_tracks) {
             tr->mfra_time[tr->n_mfra] = tr->base_dts;
             tr->mfra_moof_off[tr->n_mfra] = moof_off;
             tr->n_mfra += 1u;
@@ -1138,7 +1158,7 @@ int miro_ego_fmp4_build_mfra(const miro_ego_fmp4_t *mx, miro_ego_bbuf_t *out_mfr
     out_mfra->len = 0u;
     int err = 0;
     size_t mb = box_begin(out_mfra, "mfra", &err);
-    for (int t = 0; t < 2; t += 1) {
+    for (int t = 0; t < mx->video_tracks && t < mx->num_tracks; t += 1) {
         const miro_ego_fmp4_track_t *tr = &mx->tracks[t];
         size_t tfra = box_begin(out_mfra, "tfra", &err);
         if (bbuf_u32(out_mfra, 0x01000000u) != 0 ||

@@ -881,6 +881,7 @@ pub struct CoordinatorConfig {
     pub encoding: RecordingEncoding,
     pub run_dir: Option<PathBuf>,
     pub timer_settings_path: Option<PathBuf>,
+    pub recording_format_path: Option<PathBuf>,
     pub require_clock_sync: bool,
     pub calibration_file: Option<PathBuf>,
 }
@@ -903,6 +904,7 @@ impl Default for CoordinatorConfig {
             encoding: RecordingEncoding::default(),
             run_dir: None,
             timer_settings_path: None,
+            recording_format_path: None,
             require_clock_sync: false,
             calibration_file: None,
         }

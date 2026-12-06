@@ -1140,11 +1140,102 @@ static void test_cap01_fmp4_rejects_incomplete_ps_and_clones_cleanly(void)
     unlink(path);
 }
 
+static void test_fmp4_single_sbs_3track_and_2track(void)
+{
+    static const uint8_t h265_idr[] = {
+        0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60,
+        0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x78,
+        0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x73,
+        0, 0, 0, 1, 0x26, 0x01, 0xaf, 0x09,
+    };
+    int layout_flag = -1;
+    assert(miro_ego_parse_video_layout("side-by-side", &layout_flag) == 0 && layout_flag == 1);
+    assert(miro_ego_parse_video_layout("split-eyes", &layout_flag) == 0 && layout_flag == 0);
+    assert(miro_ego_parse_video_layout("unknown", &layout_flag) == -1);
+    assert(miro_ego_parse_video_layout(NULL, &layout_flag) == -1);
+
+    for (int has_audio = 0; has_audio <= 1; has_audio += 1) {
+        char path[] = "/tmp/miro_ego_fmp4_sbs_XXXXXX";
+        int fd = mkstemp(path);
+        assert(fd >= 0);
+
+        miro_ego_fmp4_t bad_mx;
+        assert(miro_ego_fmp4_init_ex(&bad_mx, fd, 1, 0, has_audio, 3840, 1080, 48000u) == -1);
+        assert(miro_ego_fmp4_init_ex(&bad_mx, fd, 1, 3, has_audio, 3840, 1080, 48000u) == -1);
+
+        miro_ego_video_ps_t ps[2] = {{0}, {0}};
+        miro_ego_bbuf_t avcc = {0};
+        int is_idr = 0;
+        assert(miro_ego_annexb_to_avcc(1, h265_idr, sizeof(h265_idr), &ps[0], &avcc, &is_idr) == 0);
+        assert(is_idr == 1);
+
+        miro_ego_fmp4_t mx;
+        assert(miro_ego_fmp4_init_ex(&mx, fd, 1, 1, has_audio, 3840, 1080, 48000u) == 0);
+        assert(mx.video_tracks == 1);
+        assert(mx.num_tracks == (has_audio ? 3 : 2));
+        /* ps[1] intentionally empty — single-video build_header only requires ps[0]! */
+        assert(miro_ego_fmp4_write_header(&mx, ps) == 0);
+
+        const uint8_t fake_flac[8] = {0xff, 0xf9, 0x7a, 0x18, 0x00, 0x00, 0x00, 0x00};
+        const char *meta = "{\"seq\":0,\"imu\":[]}";
+        assert(miro_ego_fmp4_push_sample(&mx, 0, 1600u, avcc.data,
+                                         (uint32_t)avcc.len, 0x02000000u) == 0);
+        if (has_audio) {
+            assert(miro_ego_fmp4_push_sample(&mx, 1, 1600u, fake_flac,
+                                             sizeof(fake_flac), 0x02000000u) == 0);
+            assert(miro_ego_fmp4_push_sample(&mx, 2, 1600u, (const uint8_t *)meta,
+                                             (uint32_t)strlen(meta), 0x02000000u) == 0);
+        } else {
+            assert(miro_ego_fmp4_push_sample(&mx, 1, 1600u, (const uint8_t *)meta,
+                                             (uint32_t)strlen(meta), 0x02000000u) == 0);
+        }
+
+        miro_ego_bbuf_t frag = {0};
+        uint64_t frag_off = 0u, frag_dur = 0u;
+        assert(miro_ego_fmp4_build_fragment(&mx, &frag, &frag_off, &frag_dur) == 0);
+        assert(frag.len > 0u && frag_dur == 1600u);
+        assert(write(fd, frag.data, frag.len) == (ssize_t)frag.len);
+
+        miro_ego_bbuf_t mfra = {0};
+        assert(miro_ego_fmp4_build_mfra(&mx, &mfra) == 0);
+        size_t off = 8u;
+        int tfra_count = 0;
+        while (off + 8u <= mfra.len) {
+            uint32_t bsz = get_be32(mfra.data + off);
+            assert(bsz >= 8u && off + bsz <= mfra.len);
+            if (memcmp(mfra.data + off + 4u, "tfra", 4) == 0) {
+                uint32_t tid = get_be32(mfra.data + off + 12u);
+                assert(tid == 1u);
+                assert(mfra.data[off + 24u + 16u] == 1u);
+                tfra_count += 1;
+            }
+            off += bsz;
+        }
+        assert(tfra_count == 1);
+        assert(write(fd, mfra.data, mfra.len) == (ssize_t)mfra.len);
+        close(fd);
+
+        uint8_t file_buf[4096];
+        size_t total = read_file_bytes(path, file_buf, sizeof(file_buf));
+        assert(memmem(file_buf, total, "hvcC", 4) != NULL);
+        assert(memmem(file_buf, total, "mett", 4) != NULL);
+        assert((memmem(file_buf, total, "dfLa", 4) != NULL) == (has_audio != 0));
+
+        miro_ego_bbuf_free(&frag);
+        miro_ego_bbuf_free(&mfra);
+        miro_ego_bbuf_free(&avcc);
+        miro_ego_video_ps_free(&ps[0]);
+        miro_ego_fmp4_destroy(&mx);
+        unlink(path);
+    }
+}
+
 int main(void)
 {
     test_nv12_split_and_preview();
     test_flac_frame_encoding();
     test_fmp4_writer_h264_and_hevc();
+    test_fmp4_single_sbs_3track_and_2track();
     test_cap01_fmp4_rejects_incomplete_ps_and_clones_cleanly();
     test_streaming_fmp4_sha256_matches_disk();
     test_idr_detection();

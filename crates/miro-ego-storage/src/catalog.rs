@@ -4687,7 +4687,11 @@ fn validate_v2_media_imu_frames_audio(obj: &Map<String, Value>) -> StorageResult
         ],
         "video",
     )?;
-    if video.get("layout").and_then(Value::as_str) != Some("split-eyes")
+    let video_layout = video
+        .get("layout")
+        .and_then(Value::as_str)
+        .filter(|&l| l == "side-by-side" || l == "split-eyes");
+    if video_layout.is_none()
         || video.get("container").and_then(Value::as_str) != Some("fmp4")
         || video
             .get("frame_count")
@@ -4697,9 +4701,10 @@ fn validate_v2_media_imu_frames_audio(obj: &Map<String, Value>) -> StorageResult
     {
         return Err(StorageError::integrity(
             "manifest_invalid",
-            "v2 video must use split-eyes fmp4 layout with frame_count >= 1",
+            "v2 video must use side-by-side or split-eyes fmp4 layout with frame_count >= 1",
         ));
     }
+    let is_single_sbs = video_layout == Some("side-by-side");
     let video_codec = video
         .get("codec")
         .and_then(Value::as_str)
@@ -4709,16 +4714,30 @@ fn validate_v2_media_imu_frames_audio(obj: &Map<String, Value>) -> StorageResult
         .get("tracks")
         .and_then(Value::as_object)
         .ok_or_else(|| StorageError::integrity("manifest_invalid", "missing video.tracks"))?;
-    ensure_allowed_keys(tracks, &["left_track_id", "right_track_id"], "video.tracks")?;
-    if tracks.get("left_track_id").and_then(Value::as_u64) != Some(1)
-        || tracks.get("right_track_id").and_then(Value::as_u64) != Some(2)
-    {
-        return Err(StorageError::integrity(
-            "manifest_invalid",
-            "video.tracks must declare left_track_id=1 and right_track_id=2",
-        ));
+    if is_single_sbs {
+        ensure_allowed_keys(tracks, &["stereo_track_id"], "video.tracks")?;
+        if tracks.get("stereo_track_id").and_then(Value::as_u64) != Some(1) {
+            return Err(StorageError::integrity(
+                "manifest_invalid",
+                "side-by-side video.tracks must declare stereo_track_id=1",
+            ));
+        }
+    } else {
+        ensure_allowed_keys(tracks, &["left_track_id", "right_track_id"], "video.tracks")?;
+        if tracks.get("left_track_id").and_then(Value::as_u64) != Some(1)
+            || tracks.get("right_track_id").and_then(Value::as_u64) != Some(2)
+        {
+            return Err(StorageError::integrity(
+                "manifest_invalid",
+                "video.tracks must declare left_track_id=1 and right_track_id=2",
+            ));
+        }
     }
     validate_video_encoding_object(video, video_codec)?;
+
+    let expected_no_audio_meta_tid = if is_single_sbs { 2_u64 } else { 3_u64 };
+    let expected_audio_tid = if is_single_sbs { 2_u64 } else { 3_u64 };
+    let expected_with_audio_meta_tid = if is_single_sbs { 3_u64 } else { 4_u64 };
 
     let imu = obj
         .get("imu")
@@ -4733,12 +4752,14 @@ fn validate_v2_media_imu_frames_audio(obj: &Map<String, Value>) -> StorageResult
             "sample_count",
             "units",
             "coordinate_frame",
+            "artifact",
         ],
         "imu",
     )?;
     let imu_track_id = imu.get("track_id").and_then(Value::as_u64).unwrap_or(0);
     if imu.get("embedded_in").and_then(Value::as_str) != Some("media.session")
-        || !matches!(imu_track_id, 3 | 4)
+        || (imu_track_id != expected_no_audio_meta_tid
+            && imu_track_id != expected_with_audio_meta_tid)
         || imu.get("mime_type").and_then(Value::as_str) != Some("application/x-miro-ego-sync+json")
         || imu.get("sample_count").and_then(Value::as_u64).is_none()
         || imu.get("units").and_then(Value::as_str) != Some("raw_int16")
@@ -4748,6 +4769,15 @@ fn validate_v2_media_imu_frames_audio(obj: &Map<String, Value>) -> StorageResult
             "manifest_invalid",
             "v2 imu metadata invalid",
         ));
+    }
+    if let Some(imu_art) = imu.get("artifact") {
+        validate_closed_artifact(imu_art, Some("imu.samples"))?;
+        if imu_art.get("media_type").and_then(Value::as_str) != Some("application/json") {
+            return Err(StorageError::integrity(
+                "manifest_invalid",
+                "imu.artifact.media_type must be application/json",
+            ));
+        }
     }
 
     let frames = obj
@@ -4761,7 +4791,8 @@ fn validate_v2_media_imu_frames_audio(obj: &Map<String, Value>) -> StorageResult
     )?;
     let frames_track_id = frames.get("track_id").and_then(Value::as_u64).unwrap_or(0);
     if frames.get("embedded_in").and_then(Value::as_str) != Some("media.session")
-        || !matches!(frames_track_id, 3 | 4)
+        || (frames_track_id != expected_no_audio_meta_tid
+            && frames_track_id != expected_with_audio_meta_tid)
         || frames_track_id != imu_track_id
         || frames.get("mime_type").and_then(Value::as_str)
             != Some("application/x-miro-ego-sync+json")
@@ -4780,10 +4811,12 @@ fn validate_v2_media_imu_frames_audio(obj: &Map<String, Value>) -> StorageResult
     match audio.get("state").and_then(Value::as_str) {
         Some("not_recorded") => {
             validate_not_recorded_audio_fields(audio)?;
-            if frames_track_id != 3 {
+            if frames_track_id != expected_no_audio_meta_tid {
                 return Err(StorageError::integrity(
                     "manifest_invalid",
-                    "v2 not_recorded audio requires metadata track_id=3",
+                    format!(
+                        "v2 not_recorded audio requires metadata track_id={expected_no_audio_meta_tid}"
+                    ),
                 ));
             }
         }
@@ -4812,8 +4845,8 @@ fn validate_v2_media_imu_frames_audio(obj: &Map<String, Value>) -> StorageResult
             ) || audio.get("resolved_mode").and_then(Value::as_str) != Some("enabled")
                 || audio.get("codec").and_then(Value::as_str) != Some("flac")
                 || audio.get("container").and_then(Value::as_str) != Some("fmp4")
-                || audio.get("track_id").and_then(Value::as_u64) != Some(3)
-                || frames_track_id != 4
+                || audio.get("track_id").and_then(Value::as_u64) != Some(expected_audio_tid)
+                || frames_track_id != expected_with_audio_meta_tid
                 || audio.get("sample_format").and_then(Value::as_str) != Some("S16_LE")
                 || !audio
                     .get("sample_rate")

@@ -8,6 +8,7 @@ use crate::security::{AuditEvent, SecurityProfile};
 use crate::sse::{EventReplayBuffer, NetworkEventReplayBuffer};
 use async_trait::async_trait;
 use bytes::Bytes;
+use miro_ego_core::config::{ImuSidecarMode, RECORDING_FORMAT_SCHEMA, VideoLayout};
 use miro_ego_core::ids::hex_encode;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -311,6 +312,30 @@ pub trait GatewayBackend: Send + Sync + 'static {
     }
     async fn set_voice_volume(&self, volume: u8) -> ApiResult<Value>;
 
+    // --- Recording Format ---
+    async fn recording_format(&self) -> ApiResult<Value> {
+        Ok(serde_json::json!({
+            "schema": RECORDING_FORMAT_SCHEMA,
+            "video_layout": VideoLayout::default().as_str(),
+            "imu_sidecar": ImuSidecarMode::default().as_str(),
+            "calibration_video_layout": VideoLayout::SplitEyes.as_str(),
+        }))
+    }
+    async fn recording_format_json(&self) -> ApiResult<Bytes> {
+        let val = self.recording_format().await?;
+        encode_value_json_bytes(&val)
+    }
+    async fn set_recording_format(
+        &self,
+        _video_layout: VideoLayout,
+        _imu_sidecar: ImuSidecarMode,
+    ) -> ApiResult<Value> {
+        Err(ApiError::service_unavailable(
+            "recording_format_unavailable",
+            "recording format mutation is unavailable on this backend",
+        ))
+    }
+
     // --- Network ---
     async fn network_status(&self) -> ApiResult<Value>;
     async fn network_status_json(&self) -> ApiResult<Bytes> {
@@ -451,6 +476,8 @@ mod mock {
         timer_enabled: bool,
         timer_duration_seconds: u64,
         voice_volume: u8,
+        recording_video_layout: VideoLayout,
+        recording_imu_sidecar: ImuSidecarMode,
         focus_supported: bool,
         focus_value: u64,
         focus_auto: bool,
@@ -678,6 +705,8 @@ mod mock {
                     timer_enabled: false,
                     timer_duration_seconds: 600,
                     voice_volume: 80,
+                    recording_video_layout: VideoLayout::default(),
+                    recording_imu_sidecar: ImuSidecarMode::default(),
                     focus_supported: true,
                     focus_value: 250,
                     focus_auto: false,
@@ -2339,6 +2368,35 @@ mod mock {
                 "schema": "miro-ego.voice.v1",
                 "enabled": true,
                 "volume": state.voice_volume
+            }))
+        }
+
+        async fn recording_format(&self) -> ApiResult<Value> {
+            let state = self.lock_state()?;
+            Ok(json!({
+                "schema": RECORDING_FORMAT_SCHEMA,
+                "video_layout": state.recording_video_layout.as_str(),
+                "imu_sidecar": state.recording_imu_sidecar.as_str(),
+                "calibration_video_layout": VideoLayout::SplitEyes.as_str(),
+            }))
+        }
+
+        async fn set_recording_format(
+            &self,
+            video_layout: VideoLayout,
+            imu_sidecar: ImuSidecarMode,
+        ) -> ApiResult<Value> {
+            let mut state = self.lock_state()?;
+            if state.device_state != "idle" {
+                return Err(ApiError::capture_busy(&state.device_state, 1));
+            }
+            state.recording_video_layout = video_layout;
+            state.recording_imu_sidecar = imu_sidecar;
+            Ok(json!({
+                "schema": RECORDING_FORMAT_SCHEMA,
+                "video_layout": state.recording_video_layout.as_str(),
+                "imu_sidecar": state.recording_imu_sidecar.as_str(),
+                "calibration_video_layout": VideoLayout::SplitEyes.as_str(),
             }))
         }
 

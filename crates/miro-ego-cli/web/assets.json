@@ -7,12 +7,12 @@
       "required_major": 1
     }
   },
-  "total_bytes": 416547,
+  "total_bytes": 425633,
   "files": [
     {
       "path": "app.js",
-      "bytes": 373343,
-      "sha256": "53d0027b0ee39430083a8212809b3f24a8170b6b44dc2ec2d53e31d972e0ce33",
+      "bytes": 382239,
+      "sha256": "7d912e124598c0115edd05f370d0b87d32df5c9c35260ae00060ae036cd81791",
       "content_type": "application/javascript; charset=utf-8"
     },
     {
@@ -23,8 +23,8 @@
     },
     {
       "path": "styles.css",
-      "bytes": 42714,
-      "sha256": "c545c572b51034ebe2ad0d7fd1722ea331237a3622ee81250a4e6c423b033068",
+      "bytes": 42904,
+      "sha256": "39c4121dcabfdfbb5a54feed6d02b9b2e20ea6469ef6b9f643cea1ac87763d06",
       "content_type": "text/css; charset=utf-8"
     }
   ]

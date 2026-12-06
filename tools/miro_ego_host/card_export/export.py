@@ -806,6 +806,11 @@ def manifest_artifacts(manifest: Any) -> dict[str, tuple[int, str]]:
         if not isinstance(media, dict) or not isinstance(media.get("artifact"), dict):
             raise RuntimeError("Session manifest is missing media.artifact")
         declared.append(media["artifact"])
+        imu = manifest.get("imu")
+        if isinstance(imu, dict) and imu.get("artifact") is not None:
+            if not isinstance(imu["artifact"], dict):
+                raise RuntimeError("Session manifest imu.artifact must be a JSON object")
+            declared.append(imu["artifact"])
         audio = manifest.get("audio")
         audio_state = audio.get("state") if isinstance(audio, dict) else None
         if not isinstance(audio, dict) or audio_state not in {"recorded", "not_recorded"}:

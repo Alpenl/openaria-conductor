@@ -3147,9 +3147,23 @@ fn build_test_partial_synced_fmp4(
     with_audio: bool,
     truncate_trailing_bytes: bool,
 ) -> Vec<u8> {
+    build_test_partial_synced_fmp4_with_video_tracks(
+        fragments,
+        2,
+        with_audio,
+        truncate_trailing_bytes,
+    )
+}
+
+fn build_test_partial_synced_fmp4_with_video_tracks(
+    fragments: u64,
+    video_tracks: u32,
+    with_audio: bool,
+    truncate_trailing_bytes: bool,
+) -> Vec<u8> {
     let timescale: u32 = 48_000;
     let ticks_per_frame: u32 = 1600;
-    let num_tracks: u32 = if with_audio { 4 } else { 3 };
+    let num_tracks: u32 = video_tracks + u32::from(with_audio) + 1;
     let mut out = Vec::new();
 
     push_test_box(&mut out, b"ftyp", |b| {
@@ -3173,8 +3187,8 @@ fn build_test_partial_synced_fmp4(
             });
         });
         for tid in 1_u32..=num_tracks {
-            let is_video = tid <= 2;
-            let is_audio = with_audio && tid == 3;
+            let is_video = tid <= video_tracks;
+            let is_audio = with_audio && tid == video_tracks + 1;
             push_test_box(b, b"trak", |tr| {
                 push_test_box(tr, b"tkhd", |tk| {
                     tk.extend_from_slice(&0x0000_0003_u32.to_be_bytes());
@@ -3436,4 +3450,126 @@ fn v2_synced_fmp4_recovery_trims_partial_tail_writes_mfra_and_quarantines_empty(
     }
     assert!(cat.get_indexed_session(&good_sid).unwrap().is_some());
     assert!(cat.get_indexed_session(&empty_sid).unwrap().is_none());
+}
+
+#[test]
+fn v036_three_track_sbs_recovery_rebuilds_imu_sidecar_and_binds_media_sha256() {
+    let env = TestEnv::new("v036_sbs_recovery");
+    let probe = DynamicProbe::new(&env.root, 20 * 1024 * 1024 * 1024);
+    let mut policy = VolumePolicy::production(1024 * 1024 * 1024, 100);
+    policy.system_state_root = Some(env.root.clone());
+    let mgr = Arc::new(ExfatVolumeManager::with_probe(
+        env.paths(),
+        policy,
+        Arc::new(probe),
+    ));
+    let _ = mgr.ensure_layout().unwrap();
+    let cat = Arc::new(BinarySessionCatalog::open(env.paths()).unwrap());
+    let cfg = CoordinatorConfig {
+        device_id: new_uuid_v4(),
+        device_label: "Miro-Ego-87654321".to_owned(),
+        hardware_fingerprint: format!("sha256:{}", "f".repeat(64)),
+        run_dir: Some(env.run_dir.clone()),
+        ..CoordinatorConfig::default()
+    };
+    let rec = StagingRecoveryManager::new(
+        env.paths(),
+        RecoveryDefaults {
+            device_id: cfg.device_id,
+            device_label: cfg.device_label,
+            hardware_fingerprint: cfg.hardware_fingerprint,
+            platform: cfg.platform,
+            software_version: cfg.software_version,
+            commit: cfg.commit,
+            timezone: cfg.timezone,
+            camera_width: cfg.camera_width,
+            camera_height: cfg.camera_height,
+            sensor_fps: cfg.sensor_fps,
+            frame_decimation: cfg.frame_decimation,
+            segment_frames: 30,
+            encoding: cfg.encoding,
+        },
+        Some(Arc::clone(&cat)),
+    );
+
+    let sbs_sid = new_uuid_v7();
+    let partial_dir = env.paths().staging_dir().join(format!("{sbs_sid}.partial"));
+    fs::create_dir_all(&partial_dir).unwrap();
+    let mp4_bytes = build_test_partial_synced_fmp4_with_video_tracks(2, 1, true, true);
+    fs::write(partial_dir.join("session.mp4"), &mp4_bytes).unwrap();
+    // Simulate a truncated unsealed imu.json left behind by a mid-recording power loss.
+    fs::write(
+        partial_dir.join("imu.json"),
+        b"{\"schema\":\"miro-ego.imu-sync.v1\",\"frames\":[{\"truncated",
+    )
+    .unwrap();
+    fs::write(
+        partial_dir.join("capture.json"),
+        json!({
+            "session_id": sbs_sid,
+            "capture_mode": "production",
+            "audio_requested_mode": "enabled",
+            "encoding": {
+                "codec": "hevc",
+                "rate_control": "avbr",
+                "bitrate_kbps": 12288,
+                "min_qp": 18,
+                "max_qp": 36,
+                "intra_qp": 24,
+                "initial_qp": 24,
+                "gop_frames": 30,
+                "vbv_ms": 1000,
+                "video_layout": "side-by-side",
+                "imu_sidecar": "json"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let report = rec.recover_staging_detailed().unwrap();
+    assert_eq!(report.summary.recovered, 1);
+    assert_eq!(report.summary.quarantined, 0);
+
+    let RecoveryItemOutcome::Recovered { relative_dir, .. } = &report.items[0] else {
+        panic!("expected recovered outcome, got {:?}", report.items[0]);
+    };
+    let rec_dir = env.paths().recordings_dir().join(relative_dir);
+    let man = open_manifest(&env.paths().recordings_dir(), relative_dir, Some(&sbs_sid)).unwrap();
+    assert_eq!(man.parsed["video"]["layout"], "side-by-side");
+    assert_eq!(man.parsed["video"]["tracks"], json!({"stereo_track_id": 1}));
+    assert_eq!(man.parsed["video"]["encoding"]["bitrate_kbps"], 24576);
+    assert_eq!(man.parsed["audio"]["track_id"], 2);
+    assert_eq!(man.parsed["imu"]["track_id"], 3);
+    assert_eq!(man.parsed["frames"]["track_id"], 3);
+    assert_eq!(man.parsed["imu"]["artifact"]["path"], "imu.json");
+    assert_eq!(man.parsed["imu"]["artifact"]["role"], "imu.samples");
+    assert_eq!(
+        man.parsed["imu"]["artifact"]["media_type"],
+        "application/json"
+    );
+
+    let schema_v2 =
+        include_str!("../../../contracts/schemas/miro-ego-device-session-v2.schema.json");
+    let validator = SchemaValidator::new(schema_v2).unwrap();
+    assert!(
+        validator
+            .is_valid(std::str::from_utf8(&man.raw_bytes).unwrap())
+            .unwrap()
+    );
+
+    let imu_raw = fs::read(rec_dir.join("imu.json")).unwrap();
+    let imu_doc: serde_json::Value = serde_json::from_slice(&imu_raw).unwrap();
+    assert_eq!(imu_doc["schema"], "miro-ego.imu-sync.v1");
+    assert_eq!(imu_doc["timescale"], 48000);
+    assert_eq!(imu_doc["frame_count"], 2);
+    assert_eq!(imu_doc["duration_ticks"], 3200);
+    assert_eq!(imu_doc["imu_sample_count"], 4);
+    assert_eq!(imu_doc["media_file"], "session.mp4");
+    assert_eq!(
+        imu_doc["media_sha256"],
+        man.parsed["media"]["artifact"]["sha256"]
+    );
+    assert_eq!(imu_doc["frames"][0]["pts_ticks"], 0);
+    assert_eq!(imu_doc["frames"][1]["pts_ticks"], 1600);
 }

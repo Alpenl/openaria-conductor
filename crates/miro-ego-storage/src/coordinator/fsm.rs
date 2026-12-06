@@ -27,6 +27,10 @@ use crate::util::{VolumeHandleLease, now_rfc3339_utc, sha256_hex, sweep_stale_at
 use crate::volume::{ExfatVolumeManager, ReserveStatus, VolumeAdmission};
 use crate::{StorageError, StorageResult, VolumeManager};
 use miro_ego_core::CoreError;
+use miro_ego_core::config::{
+    RecordingEncoding, RecordingFormatSettings, VideoLayout, load_recording_format_or_default,
+    save_recording_format_atomic,
+};
 use miro_ego_core::ids::{is_valid_uuid_v7, new_uuid_v4, new_uuid_v7};
 use miro_ego_core::locks::{FlockGuard, LockMode, acquire_maintenance_lock};
 use miro_ego_core::sys::clock::monotonic_ns;
@@ -55,6 +59,7 @@ pub(super) struct SessionMetadata {
     pub started_at: String,
     pub staging_dir: PathBuf,
     pub admission: VolumeAdmission,
+    pub encoding: RecordingEncoding,
     pub diagnostics: Vec<RecordingDiagnostic>,
     pub extra_logs: Vec<CapturedArtifact>,
 }
@@ -70,6 +75,7 @@ pub(super) struct ActiveSessionContext {
     pub started_monotonic_ns: u64,
     pub staging_dir: PathBuf,
     pub admission: VolumeAdmission,
+    pub encoding: RecordingEncoding,
     pub recording_stage: String,
     pub stop_reason: Option<StopReason>,
     pub last_progress: CaptureProgressSnapshot,
@@ -117,6 +123,7 @@ impl ActiveSessionContext {
             started_at: self.started_at.clone(),
             staging_dir: self.staging_dir.clone(),
             admission: self.admission.clone(),
+            encoding: self.encoding.clone(),
             diagnostics: self.diagnostics.clone(),
             extra_logs: self.extra_logs.clone(),
         }
@@ -141,6 +148,7 @@ pub(super) struct CoordinatorState {
     pub active: Option<ActiveSessionContext>,
     pub retained_unsuccessful: Option<CaptureSnapshotRecording>,
     pub timer_settings: CaptureTimerSettings,
+    pub recording_format: RecordingFormatSettings,
     pub last_failure_reason: Option<String>,
     pub recovery_failure_streak: u32,
     pub next_recovery_retry_at: Option<Instant>,
@@ -239,6 +247,7 @@ pub struct CaptureCoordinator {
     pub(super) events: CaptureEventBroadcaster,
     pub(super) phase_atomic: Arc<AtomicU8>,
     pub(super) timer_write_lock: Mutex<()>,
+    pub(super) format_write_lock: Mutex<()>,
     pub(super) audit_logger: Mutex<Option<Arc<AuditLogger>>>,
     pub(super) clock_probe: Mutex<Option<Arc<dyn ClockSyncProbe>>>,
     pub(super) release_hooks: Mutex<Vec<SafeSwapReleaseHook>>,
@@ -267,6 +276,12 @@ impl CaptureCoordinator {
             .and_then(|p| read_bounded_json::<CaptureTimerSettings>(p, 4096, 8).ok())
             .filter(|s| (1..=MAX_TIMER_DURATION_SECONDS).contains(&s.duration_seconds))
             .unwrap_or_default();
+        let default_format = config.encoding.format_settings();
+        let recording_format = config
+            .recording_format_path
+            .as_deref()
+            .and_then(|p| load_recording_format_or_default(p, default_format).ok())
+            .unwrap_or(default_format);
 
         volume.set_volume_released(false);
         let admission = volume.admit(None).ok();
@@ -309,6 +324,7 @@ impl CaptureCoordinator {
             events: CaptureEventBroadcaster::new(),
             phase_atomic: Arc::clone(&phase_atomic),
             timer_write_lock: Mutex::new(()),
+            format_write_lock: Mutex::new(()),
             audit_logger: Mutex::new(None),
             clock_probe: Mutex::new(None),
             release_hooks: Mutex::new(Vec::new()),
@@ -332,6 +348,7 @@ impl CaptureCoordinator {
                 active: None,
                 retained_unsuccessful: None,
                 timer_settings,
+                recording_format,
                 last_failure_reason: None,
                 recovery_failure_streak: 0,
                 next_recovery_retry_at: None,
@@ -1007,6 +1024,62 @@ impl CaptureCoordinator {
         self.get_capture_timer()
     }
 
+    /// Read current persisted recording container layout and IMU sidecar settings.
+    pub fn get_recording_format(&self) -> StorageResult<RecordingFormatSettings> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
+        Ok(guard.recording_format)
+    }
+
+    /// Persist updated recording container layout and IMU sidecar settings while Idle.
+    pub fn set_recording_format(
+        &self,
+        new_settings: RecordingFormatSettings,
+    ) -> StorageResult<RecordingFormatSettings> {
+        let _write_guard = self
+            .format_write_lock
+            .lock()
+            .map_err(|_| StorageError::Core(CoreError::poisoned("format_write_lock")))?;
+
+        let prev_settings = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
+            if guard.is_busy_for_ops() || guard.phase == CapturePhase::Closing {
+                return Err(guard.busy_error("change recording format settings"));
+            }
+            guard.recording_format
+        };
+
+        if let Some(path) = &self.config.recording_format_path {
+            save_recording_format_atomic(path, new_settings).map_err(StorageError::Core)?;
+        }
+
+        let commit_res: StorageResult<()> = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| StorageError::Core(CoreError::poisoned("coordinator_state")))?;
+            if guard.is_busy_for_ops() || guard.phase == CapturePhase::Closing {
+                Err(guard.busy_error("change recording format settings"))
+            } else {
+                guard.recording_format = new_settings;
+                Ok(())
+            }
+        };
+        if let Err(err) = commit_res {
+            if let Some(path) = &self.config.recording_format_path {
+                let _ = save_recording_format_atomic(path, prev_settings);
+            }
+            return Err(err);
+        }
+
+        Ok(new_settings)
+    }
+
     /// Idempotently start a new capture or continuation take.
     pub fn start_capture(
         &self,
@@ -1231,7 +1304,14 @@ impl CaptureCoordinator {
             .staging_dir()
             .join(format!("{session_id}.partial"));
 
-        let (authority_epoch, starting_rev, take_id, take_sequence, continuation_of) = {
+        let (
+            authority_epoch,
+            starting_rev,
+            take_id,
+            take_sequence,
+            continuation_of,
+            effective_encoding,
+        ) = {
             let mut guard = self
                 .state
                 .lock()
@@ -1269,6 +1349,14 @@ impl CaptureCoordinator {
                 (None, None)
             };
 
+            let mut effective_encoding = self.config.encoding.clone();
+            effective_encoding.video_layout = if req.mode == CaptureMode::Calibration {
+                VideoLayout::SplitEyes
+            } else {
+                guard.recording_format.video_layout
+            };
+            effective_encoding.imu_sidecar = guard.recording_format.imu_sidecar;
+
             guard.active = Some(ActiveSessionContext {
                 session_id: session_id.clone(),
                 take_id: take_id.clone(),
@@ -1280,6 +1368,7 @@ impl CaptureCoordinator {
                 started_monotonic_ns,
                 staging_dir: staging_dir.clone(),
                 admission: admission.clone(),
+                encoding: effective_encoding.clone(),
                 recording_stage: "recording".to_owned(),
                 stop_reason: None,
                 last_progress: CaptureProgressSnapshot::default(),
@@ -1303,6 +1392,7 @@ impl CaptureCoordinator {
                 take_id,
                 take_sequence,
                 continuation_of,
+                effective_encoding,
             )
         };
         self.catalog.mark_mount_dirty();
@@ -1465,7 +1555,7 @@ impl CaptureCoordinator {
                 "sensor_fps": self.config.sensor_fps,
                 "frame_decimation": self.config.frame_decimation,
             },
-            "encoding": self.config.encoding,
+            "encoding": effective_encoding,
         });
         let capture_marker_res: StorageResult<()> = (|| {
             let mut bytes = serde_json::to_vec_pretty(&capture_marker).map_err(|err| {
@@ -1594,7 +1684,7 @@ impl CaptureCoordinator {
             staging_dir: staging_dir.clone(),
             started_at: started_at.clone(),
             started_monotonic_ns,
-            encoding: self.config.encoding.clone(),
+            encoding: effective_encoding,
         };
         let has_staged_extra_logs = !staged_extra_logs.is_empty();
         // Overlap the batched startup durability barrier (`syncfs(2)` on exFAT / dir `fsync` on
