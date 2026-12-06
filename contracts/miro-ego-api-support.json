@@ -9,8 +9,8 @@
     {
       "major": 1,
       "path": "contracts/miro-ego-device-v1.openapi.yaml",
-      "sha256": "556050ea0b16af67a424fe0a163d9f43814410ecd1043a5f61a4b9fad6638ab0",
-      "bytes": 166648,
+      "sha256": "2811a1c5749dcd8e602f2c231495e164538f38712415ea74b1579f2e4197a7bc",
+      "bytes": 169623,
       "info_version": "1.0.0",
       "server_base_path": "/api/v1",
       "lifecycle": "current"
@@ -243,6 +243,20 @@
       "lab_access": true
     },
     {
+      "path": "/recording/format",
+      "method": "get",
+      "operation_id": "getRecordingFormat",
+      "tag": "Device",
+      "lab_access": true
+    },
+    {
+      "path": "/recording/format",
+      "method": "post",
+      "operation_id": "setRecordingFormat",
+      "tag": "Device",
+      "lab_access": true
+    },
+    {
       "path": "/sessions",
       "method": "get",
       "operation_id": "listSessions",
@@ -318,8 +332,8 @@
       "id": "urn:miro-ego:schema:device-session:v2",
       "schema": "miro-ego.device-session.v2",
       "path": "contracts/schemas/miro-ego-device-session-v2.schema.json",
-      "sha256": "f48eaac10e66325447a9141ec3593b6650934cf1ba378cd51bfb883d82e8b626",
-      "bytes": 21486
+      "sha256": "b3bdb91094b4cc2e640353086a643121e90d51b890b360cbfcae0819711a66a6",
+      "bytes": 22691
     },
     {
       "id": "urn:miro-ego:schema:operational-event:v1",
@@ -370,6 +384,7 @@
     "miro-ego.device-session.v2",
     "miro-ego.device.v1",
     "miro-ego.firmware-status.v1",
+    "miro-ego.imu-sync.v1",
     "miro-ego.log-list.v1",
     "miro-ego.network-apply-request.v1",
     "miro-ego.network-credential-receipt.v1",
@@ -384,6 +399,8 @@
     "miro-ego.operational-event.v1",
     "miro-ego.performance-report.v1",
     "miro-ego.recording-encoding.v1",
+    "miro-ego.recording-format-set.v1",
+    "miro-ego.recording-format.v1",
     "miro-ego.recording-state.v1",
     "miro-ego.retained-unsuccessful-session-resource.v1",
     "miro-ego.safe-swap-receipt-resource.v1",

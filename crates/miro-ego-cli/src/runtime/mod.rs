@@ -523,6 +523,10 @@ pub async fn bind_daemon(options: DaemonServeOptions) -> Result<BoundDaemon, Str
     ));
 
     let timer_settings_path = options.device_config.state_root.join("capture-timer.json");
+    let recording_format_path = options
+        .device_config
+        .state_root
+        .join(miro_ego_core::config::RECORDING_FORMAT_FILENAME);
     let coord_cfg = CoordinatorConfig {
         device_id: options.device_config.device.device_id.clone(),
         device_label: options.device_config.device.device_label.clone(),
@@ -539,6 +543,7 @@ pub async fn bind_daemon(options: DaemonServeOptions) -> Result<BoundDaemon, Str
         encoding: options.device_config.recording.clone(),
         run_dir: resolved_run_dir.clone(),
         timer_settings_path: Some(timer_settings_path),
+        recording_format_path: Some(recording_format_path),
         require_clock_sync: options.require_clock_sync,
         calibration_file,
     };

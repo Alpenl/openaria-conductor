@@ -23,7 +23,10 @@ use miro_ego_api::{
     RawManifest, SecurityProfile, StaticAsset, TaskGuard, TaskTracker,
     open_safe_log_file_with_cache,
 };
-use miro_ego_core::config::{DeviceConfig, SecurityConfig};
+use miro_ego_core::config::{
+    DeviceConfig, ImuSidecarMode, RECORDING_FORMAT_SCHEMA, RecordingFormatSettings, SecurityConfig,
+    VideoLayout,
+};
 use miro_ego_core::ids::hex_encode;
 use miro_ego_deploy::{
     CurlOtaTransport, DEFAULT_MANIFEST_TIMEOUT, DefaultOfflinePackageHook, DeployError,
@@ -149,6 +152,7 @@ fn is_coalesceable_poll_operation(operation_id: &str) -> bool {
             | "inspectDeviceClock"
             | "getNetworkStatus"
             | "getPreview"
+            | "getRecordingFormat"
             | "getVoice"
             | "listSessions"
             | "listLogs"
@@ -3796,6 +3800,61 @@ impl GatewayBackend for ProductionGatewayBackend {
             "enabled": false,
             "volume": 0,
         }))
+    }
+
+    async fn recording_format(&self) -> ApiResult<Value> {
+        let coordinator = Arc::clone(&self.coordinator);
+        run_blocking_with_permit(
+            &self.status_probe_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            status_probe_busy_error,
+            move || {
+                let settings = coordinator
+                    .get_recording_format()
+                    .map_err(map_storage_error)?;
+                Ok(json!({
+                    "schema": RECORDING_FORMAT_SCHEMA,
+                    "video_layout": settings.video_layout.as_str(),
+                    "imu_sidecar": settings.imu_sidecar.as_str(),
+                    "calibration_video_layout": VideoLayout::SplitEyes.as_str(),
+                }))
+            },
+        )
+        .await
+    }
+
+    async fn recording_format_json(&self) -> ApiResult<Bytes> {
+        let val = self.recording_format().await?;
+        encode_json_bytes(&val, "recording format")
+    }
+
+    async fn set_recording_format(
+        &self,
+        video_layout: VideoLayout,
+        imu_sidecar: ImuSidecarMode,
+    ) -> ApiResult<Value> {
+        let coordinator = Arc::clone(&self.coordinator);
+        let desired = RecordingFormatSettings {
+            video_layout,
+            imu_sidecar,
+        };
+        run_blocking_with_permit(
+            &self.device_config_write_sem,
+            BACKEND_SEMAPHORE_WAIT,
+            device_config_busy_error,
+            move || {
+                let updated = coordinator
+                    .set_recording_format(desired)
+                    .map_err(map_storage_error)?;
+                Ok(json!({
+                    "schema": RECORDING_FORMAT_SCHEMA,
+                    "video_layout": updated.video_layout.as_str(),
+                    "imu_sidecar": updated.imu_sidecar.as_str(),
+                    "calibration_video_layout": VideoLayout::SplitEyes.as_str(),
+                }))
+            },
+        )
+        .await
     }
 
     async fn voice_status_json(&self) -> ApiResult<Bytes> {

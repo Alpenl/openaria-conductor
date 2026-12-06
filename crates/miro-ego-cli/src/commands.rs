@@ -2032,6 +2032,8 @@ pub fn validate_session_dir(session_dir: &Path) -> Result<Value, String> {
                 })?;
         if schema_name == "miro-ego.device-session.v2" && desc.role == "media.session" {
             validate_fmp4_box_structure(verified.file(), &desc.path)?;
+        } else if schema_name == "miro-ego.device-session.v2" && desc.role == "imu.samples" {
+            validate_imu_sidecar_json(verified.file(), &desc.path, &opened.parsed)?;
         }
         total_bytes = total_bytes.saturating_add(verified.descriptor.bytes);
         verified_artifacts.push(json!({
@@ -2142,19 +2144,25 @@ pub(crate) fn validate_device_session_manifest(manifest: &Value) -> Result<&'sta
 
     if is_v2 {
         validate_manifest_media_v2(req_obj(obj, "media", "manifest")?)?;
-        validate_manifest_video_v2(req_obj(obj, "video", "manifest")?)?;
+        let video_layout = validate_manifest_video_v2(req_obj(obj, "video", "manifest")?)?;
+        let video_tracks = if video_layout == "side-by-side" {
+            1_u64
+        } else {
+            2_u64
+        };
         let imu_track_id = validate_manifest_imu_v2(req_obj(obj, "imu", "manifest")?)?;
         let frames_track_id = validate_manifest_frames_v2(req_obj(obj, "frames", "manifest")?)?;
-        let audio_recorded = validate_manifest_audio_v2(req_obj(obj, "audio", "manifest")?)?;
+        let audio_recorded =
+            validate_manifest_audio_v2(req_obj(obj, "audio", "manifest")?, video_tracks + 1)?;
         if imu_track_id != frames_track_id {
             return Err(format!(
                 "manifest.imu.track_id ({imu_track_id}) must equal manifest.frames.track_id ({frames_track_id})"
             ));
         }
-        let expected_sync_track_id = if audio_recorded { 4 } else { 3 };
+        let expected_sync_track_id = video_tracks + u64::from(audio_recorded) + 1;
         if imu_track_id != expected_sync_track_id {
             return Err(format!(
-                "manifest.imu.track_id and manifest.frames.track_id must be {expected_sync_track_id} when manifest.audio.state is {}",
+                "manifest.imu.track_id and manifest.frames.track_id must be {expected_sync_track_id} for layout={video_layout} when manifest.audio.state is {}",
                 if audio_recorded {
                     "recorded"
                 } else {
@@ -2980,7 +2988,7 @@ fn validate_manifest_media_v2(media: &JsonObj) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_manifest_video_v2(video: &JsonObj) -> Result<(), String> {
+fn validate_manifest_video_v2(video: &JsonObj) -> Result<&'static str, String> {
     let ctx = "manifest.video";
     check_allowed_keys(
         video,
@@ -2994,25 +3002,42 @@ fn validate_manifest_video_v2(video: &JsonObj) -> Result<(), String> {
         ],
         ctx,
     )?;
-    req_const_str(video, "layout", "split-eyes", ctx)?;
+    let layout = req_enum_str(video, "layout", &["side-by-side", "split-eyes"], ctx)?;
+    let layout_static = if layout == "side-by-side" {
+        "side-by-side"
+    } else {
+        "split-eyes"
+    };
     let codec = req_enum_str(video, "codec", &["h264", "hevc"], ctx)?;
     req_const_str(video, "container", "fmp4", ctx)?;
     req_u64(video, "frame_count", 1, None, ctx)?;
     let tracks = req_obj(video, "tracks", ctx)?;
-    check_allowed_keys(
-        tracks,
-        &["left_track_id", "right_track_id"],
-        "manifest.video.tracks",
-    )?;
-    req_u64(tracks, "left_track_id", 1, Some(1), "manifest.video.tracks")?;
-    req_u64(
-        tracks,
-        "right_track_id",
-        2,
-        Some(2),
-        "manifest.video.tracks",
-    )?;
-    validate_manifest_video_encoding(req_obj(video, "encoding", ctx)?, codec)
+    if layout_static == "side-by-side" {
+        check_allowed_keys(tracks, &["stereo_track_id"], "manifest.video.tracks")?;
+        req_u64(
+            tracks,
+            "stereo_track_id",
+            1,
+            Some(1),
+            "manifest.video.tracks",
+        )?;
+    } else {
+        check_allowed_keys(
+            tracks,
+            &["left_track_id", "right_track_id"],
+            "manifest.video.tracks",
+        )?;
+        req_u64(tracks, "left_track_id", 1, Some(1), "manifest.video.tracks")?;
+        req_u64(
+            tracks,
+            "right_track_id",
+            2,
+            Some(2),
+            "manifest.video.tracks",
+        )?;
+    }
+    validate_manifest_video_encoding(req_obj(video, "encoding", ctx)?, codec)?;
+    Ok(layout_static)
 }
 
 fn validate_manifest_imu_v1(imu: &JsonObj) -> Result<(), String> {
@@ -3048,15 +3073,29 @@ fn validate_manifest_imu_v2(imu: &JsonObj) -> Result<u64, String> {
             "sample_count",
             "units",
             "coordinate_frame",
+            "artifact",
         ],
         ctx,
     )?;
     req_const_str(imu, "embedded_in", "media.session", ctx)?;
-    let track_id = req_u64(imu, "track_id", 3, Some(4), ctx)?;
+    let track_id = req_u64(imu, "track_id", 2, Some(4), ctx)?;
     req_const_str(imu, "mime_type", "application/x-miro-ego-sync+json", ctx)?;
     req_u64(imu, "sample_count", 0, None, ctx)?;
     req_const_str(imu, "units", "raw_int16", ctx)?;
     req_const_str(imu, "coordinate_frame", "raw_device_axes", ctx)?;
+    if let Some(art_val) = imu.get("artifact") {
+        let art = art_val
+            .as_object()
+            .ok_or_else(|| "manifest.imu.artifact must be an object".to_owned())?;
+        validate_manifest_artifact(art, false, "manifest.imu.artifact")?;
+        req_const_str(art, "role", "imu.samples", "manifest.imu.artifact")?;
+        req_const_str(
+            art,
+            "media_type",
+            "application/json",
+            "manifest.imu.artifact",
+        )?;
+    }
     Ok(track_id)
 }
 
@@ -3084,7 +3123,7 @@ fn validate_manifest_frames_v2(frames: &JsonObj) -> Result<u64, String> {
         ctx,
     )?;
     req_const_str(frames, "embedded_in", "media.session", ctx)?;
-    let track_id = req_u64(frames, "track_id", 3, Some(4), ctx)?;
+    let track_id = req_u64(frames, "track_id", 2, Some(4), ctx)?;
     req_const_str(frames, "mime_type", "application/x-miro-ego-sync+json", ctx)?;
     req_u64(frames, "count", 1, None, ctx)?;
     Ok(track_id)
@@ -3231,7 +3270,7 @@ fn validate_manifest_audio_v1(audio: &JsonObj) -> Result<(), String> {
     }
 }
 
-fn validate_manifest_audio_v2(audio: &JsonObj) -> Result<bool, String> {
+fn validate_manifest_audio_v2(audio: &JsonObj, expected_track_id: u64) -> Result<bool, String> {
     let ctx = "manifest.audio";
     match req_str(audio, "state", ctx)? {
         "not_recorded" => {
@@ -3261,7 +3300,13 @@ fn validate_manifest_audio_v2(audio: &JsonObj) -> Result<bool, String> {
             req_const_str(audio, "resolved_mode", "enabled", ctx)?;
             req_const_str(audio, "codec", "flac", ctx)?;
             req_const_str(audio, "container", "fmp4", ctx)?;
-            req_u64(audio, "track_id", 3, Some(3), ctx)?;
+            req_u64(
+                audio,
+                "track_id",
+                expected_track_id,
+                Some(expected_track_id),
+                ctx,
+            )?;
             req_const_str(audio, "sample_format", "S16_LE", ctx)?;
             req_u64(audio, "sample_rate", 8_000, Some(384_000), ctx)?;
             req_u64(audio, "channels", 1, Some(8), ctx)?;
@@ -3428,6 +3473,134 @@ fn validate_fmp4_box_structure(mut file: &fs::File, display_path: &str) -> Resul
     if pos != file_len || !saw_ftyp || !saw_moov || !saw_moof || !saw_mdat {
         return Err(format!(
             "{display_path} missing required fMP4 boxes (ftyp={saw_ftyp}, moov={saw_moov}, moof={saw_moof}, mdat={saw_mdat})"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_imu_sidecar_json(
+    mut file: &fs::File,
+    display_path: &str,
+    manifest: &Value,
+) -> Result<(), String> {
+    use std::io::{BufReader, Seek, SeekFrom};
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| format!("seek {display_path}: {err}"))?;
+    let doc: Value = serde_json::from_reader(BufReader::new(file))
+        .map_err(|err| format!("failed to parse {display_path} as JSON: {err}"))?;
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| format!("{display_path} must be a JSON object"))?;
+
+    req_const_str(
+        obj,
+        "schema",
+        miro_ego_core::config::IMU_SIDECAR_SCHEMA,
+        display_path,
+    )?;
+    req_const_str(obj, "units", "raw_int16", display_path)?;
+    req_const_str(obj, "coordinate_frame", "raw_device_axes", display_path)?;
+
+    let expected_timescale = manifest
+        .pointer("/media/timescale")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "manifest.media.timescale missing".to_owned())?;
+    let expected_duration = manifest
+        .pointer("/media/duration_ticks")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "manifest.media.duration_ticks missing".to_owned())?;
+    let expected_media_path = manifest
+        .pointer("/media/artifact/path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "manifest.media.artifact.path missing".to_owned())?;
+    let expected_media_sha = manifest
+        .pointer("/media/artifact/sha256")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "manifest.media.artifact.sha256 missing".to_owned())?;
+    let expected_frames = manifest
+        .pointer("/video/frame_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "manifest.video.frame_count missing".to_owned())?;
+    let expected_imu_samples = manifest
+        .pointer("/imu/sample_count")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "manifest.imu.sample_count missing".to_owned())?;
+
+    let timescale = req_u64(obj, "timescale", 1, None, display_path)?;
+    if timescale != expected_timescale {
+        return Err(format!(
+            "{display_path}.timescale ({timescale}) does not match manifest.media.timescale ({expected_timescale})"
+        ));
+    }
+    let frame_count = req_u64(obj, "frame_count", 1, None, display_path)?;
+    if frame_count != expected_frames {
+        return Err(format!(
+            "{display_path}.frame_count ({frame_count}) does not match manifest.video.frame_count ({expected_frames})"
+        ));
+    }
+    let duration_ticks = req_u64(obj, "duration_ticks", 1, None, display_path)?;
+    if duration_ticks != expected_duration {
+        return Err(format!(
+            "{display_path}.duration_ticks ({duration_ticks}) does not match manifest.media.duration_ticks ({expected_duration})"
+        ));
+    }
+    let imu_sample_count = req_u64(obj, "imu_sample_count", 0, None, display_path)?;
+    if imu_sample_count != expected_imu_samples {
+        return Err(format!(
+            "{display_path}.imu_sample_count ({imu_sample_count}) does not match manifest.imu.sample_count ({expected_imu_samples})"
+        ));
+    }
+    let media_file = req_str(obj, "media_file", display_path)?;
+    if media_file != expected_media_path {
+        return Err(format!(
+            "{display_path}.media_file ({media_file}) does not match manifest.media.artifact.path ({expected_media_path})"
+        ));
+    }
+    let media_sha256 = req_str(obj, "media_sha256", display_path)?;
+    if media_sha256 != expected_media_sha {
+        return Err(format!(
+            "{display_path}.media_sha256 ({media_sha256}) does not match manifest.media.artifact.sha256 ({expected_media_sha})"
+        ));
+    }
+
+    let frames = req_arr(obj, "frames", display_path)?;
+    if frames.len() as u64 != frame_count {
+        return Err(format!(
+            "{display_path}.frames length ({}) does not match frame_count ({frame_count})",
+            frames.len()
+        ));
+    }
+    let mut prev_pts: Option<u64> = None;
+    let mut counted_imu: u64 = 0;
+    for (idx, frame_val) in frames.iter().enumerate() {
+        let f_obj = frame_val
+            .as_object()
+            .ok_or_else(|| format!("{display_path}.frames[{idx}] must be an object"))?;
+        let pts = f_obj
+            .get("pts_ticks")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{display_path}.frames[{idx}].pts_ticks must be an integer"))?;
+        if idx == 0 && pts != 0 {
+            return Err(format!(
+                "{display_path}.frames[0].pts_ticks ({pts}) must start at 0"
+            ));
+        }
+        if let Some(prev) = prev_pts
+            && pts < prev
+        {
+            return Err(format!(
+                "{display_path}.frames[{idx}].pts_ticks ({pts}) regressed below {prev}"
+            ));
+        }
+        prev_pts = Some(pts);
+        if let Some(imu_arr) = f_obj.get("imu").and_then(Value::as_array) {
+            counted_imu = counted_imu.saturating_add(imu_arr.len() as u64);
+        }
+    }
+    if counted_imu != imu_sample_count {
+        return Err(format!(
+            "{display_path} counted IMU samples ({counted_imu}) != imu_sample_count ({imu_sample_count})"
         ));
     }
     Ok(())

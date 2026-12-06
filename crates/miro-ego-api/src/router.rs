@@ -38,8 +38,8 @@ pub struct RouteOperationSpec {
     pub allowed_headers: &'static [&'static str],
 }
 
-/// Authoritative compile-time table of all 39 Miro-Ego Device API v1 operations.
-pub const ROUTE_TABLE: [RouteOperationSpec; 39] = [
+/// Authoritative compile-time table of all 41 Miro-Ego Device API v1 operations.
+pub const ROUTE_TABLE: [RouteOperationSpec; 41] = [
     RouteOperationSpec {
         path_template: "/device",
         method: "GET",
@@ -58,6 +58,20 @@ pub const ROUTE_TABLE: [RouteOperationSpec; 39] = [
         path_template: "/voice",
         method: "POST",
         operation_id: "setVoiceVolume",
+        allow_methods: &["GET", "POST", "OPTIONS"],
+        allowed_headers: POST_WRITE_HEADERS,
+    },
+    RouteOperationSpec {
+        path_template: "/recording/format",
+        method: "GET",
+        operation_id: "getRecordingFormat",
+        allow_methods: &["GET", "POST", "OPTIONS"],
+        allowed_headers: GET_HEADERS,
+    },
+    RouteOperationSpec {
+        path_template: "/recording/format",
+        method: "POST",
+        operation_id: "setRecordingFormat",
         allow_methods: &["GET", "POST", "OPTIONS"],
         allowed_headers: POST_WRITE_HEADERS,
     },
@@ -404,6 +418,14 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/voice",
             attach_options_and_405(
                 get(device::get_voice).post(device::set_voice_volume),
+                &["GET", "POST", "OPTIONS"],
+                get_or_post_write_headers,
+            ),
+        )
+        .route(
+            "/recording/format",
+            attach_options_and_405(
+                get(device::get_recording_format).post(device::set_recording_format),
                 &["GET", "POST", "OPTIONS"],
                 get_or_post_write_headers,
             ),

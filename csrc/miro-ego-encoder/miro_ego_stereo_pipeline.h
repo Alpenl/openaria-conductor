@@ -45,9 +45,11 @@ typedef struct {
     int fragment_frames;/* frames per [moof][mdat] fragment; 0 selects intra_period */
     int timescale;      /* unified sample timescale (default 48000 Hz) */
     int audio_tracks;   /* 1 = include lossless FLAC audio track, 0 = video+meta only */
+    int single_sbs;     /* 0 = split-eyes (2 video tracks), 1 = side-by-side (1 stitched video track) */
     const char *out_dir;     /* directory that receives output_file */
     const char *path_prefix; /* legacy field retained for ABI compatibility */
     const char *output_file; /* filename inside out_dir, default "session.mp4" */
+    const char *imu_sidecar_file; /* optional filename inside out_dir, e.g. "imu.json" */
     const miro_ego_split_ops_t *split_ops; /* NULL selects default CPU/NEON backend */
     miro_ego_preview_config_t preview;     /* optional preview hook for VSE backend */
     int input_stall_timeout_ms;            /* 0 selects default 5000ms backpressure ceiling */
@@ -100,18 +102,25 @@ typedef void (*miro_ego_fragment_fn)(void *user, int index,
                                      unsigned long long frag_offset,
                                      unsigned long long frag_bytes);
 
+typedef struct {
+    const char *artifact_path;
+    unsigned long long bytes;
+    const char *sha256_hex;
+    unsigned long long total_frames;
+    unsigned long long total_ticks;
+    unsigned long long moof_count;
+    int has_audio;
+    int single_sbs;
+    const char *imu_sidecar_path;     /* NULL when sidecar disabled */
+    unsigned long long imu_sidecar_bytes;
+    const char *imu_sidecar_sha256;   /* NULL when sidecar disabled */
+} miro_ego_sealed_info_t;
+
 /*
- * Invoked once at finish() after mfra append, moov duration patching,
+ * Invoked once at finish() after mfra append, optional imu.json trailer seal,
  * final fdatasync, full-file SHA-256 verification, and out_dir fsync.
  */
-typedef void (*miro_ego_sealed_fn)(void *user,
-                                   const char *artifact_path,
-                                   unsigned long long bytes,
-                                   const char *sha256_hex,
-                                   unsigned long long total_frames,
-                                   unsigned long long total_ticks,
-                                   unsigned long long moof_count,
-                                   int has_audio);
+typedef void (*miro_ego_sealed_fn)(void *user, const miro_ego_sealed_info_t *info);
 
 int miro_ego_warm_codecs_create(const miro_ego_pipeline_config_t *config,
                                 miro_ego_warm_codecs_t **out,

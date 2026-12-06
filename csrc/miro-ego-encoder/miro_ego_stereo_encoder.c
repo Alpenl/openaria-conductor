@@ -197,21 +197,32 @@ static void on_fragment(void *user, int index,
     }
 }
 
-static void on_sealed(void *user, const char *artifact_path,
-                      unsigned long long bytes, const char *sha256_hex,
-                      unsigned long long total_frames, unsigned long long total_ticks,
-                      unsigned long long moof_count, int has_audio)
+static void on_sealed(void *user, const miro_ego_sealed_info_t *info)
 {
     (void)user;
+    if (info == NULL) {
+        return;
+    }
     FILE *stream = event_output();
     flockfile(stream);
     fputs("{\"event\":\"sealed\",\"path\":", stream);
-    miro_ego_write_json_string(stream, artifact_path);
-    fprintf(stream, ",\"bytes\":%llu,\"sha256\":", bytes);
-    miro_ego_write_json_string(stream, sha256_hex);
+    miro_ego_write_json_string(stream, info->artifact_path);
+    fprintf(stream, ",\"bytes\":%llu,\"sha256\":", info->bytes);
+    miro_ego_write_json_string(stream, info->sha256_hex);
     fprintf(stream, ",\"frames\":%llu,\"duration_ticks\":%llu,"
-                    "\"moof_count\":%llu,\"has_audio\":%s}\n",
-            total_frames, total_ticks, moof_count, has_audio ? "true" : "false");
+                    "\"moof_count\":%llu,\"has_audio\":%s,\"video_layout\":",
+            info->total_frames, info->total_ticks, info->moof_count,
+            info->has_audio ? "true" : "false");
+    miro_ego_write_json_string(stream, info->single_sbs ? "side-by-side" : "split-eyes");
+    if (info->imu_sidecar_path != NULL && info->imu_sidecar_path[0] != '\0' &&
+        info->imu_sidecar_sha256 != NULL && info->imu_sidecar_sha256[0] != '\0') {
+        fputs(",\"imu_sidecar_path\":", stream);
+        miro_ego_write_json_string(stream, info->imu_sidecar_path);
+        fprintf(stream, ",\"imu_sidecar_bytes\":%llu,\"imu_sidecar_sha256\":",
+                info->imu_sidecar_bytes);
+        miro_ego_write_json_string(stream, info->imu_sidecar_sha256);
+    }
+    fputs("}\n", stream);
     fflush(stream);
     funlockfile(stream);
 }
@@ -255,6 +266,7 @@ static void usage(const char *program)
 {
     fprintf(stderr,
             "usage: %s [--persistent] [--out-dir DIR] [--output-file session.mp4]\n"
+            "          [--imu-sidecar imu.json] [--video-layout side-by-side|split-eyes]\n"
             "          [--shm-fd FD --kick-fd FD --done-fd FD | --stdin]\n"
             "          [--width 3840] [--height 1080] [--fps 30]\n"
             "          [--bitrate-kbps 8192] [--fragment-frames 30] [--timescale 48000]\n"
@@ -603,6 +615,7 @@ typedef struct {
     char out_dir[4096];
     char output_file[256];
     char path_prefix[256];
+    char imu_sidecar_file[256];
 } ctrl_command_t;
 
 static int parse_ctrl_command(const char *line, const miro_ego_pipeline_config_t *defaults,
@@ -617,8 +630,11 @@ static int parse_ctrl_command(const char *line, const miro_ego_pipeline_config_t
                  : "session.mp4");
     snprintf(out->path_prefix, sizeof(out->path_prefix), "%s",
              defaults->path_prefix != NULL ? defaults->path_prefix : "");
+    snprintf(out->imu_sidecar_file, sizeof(out->imu_sidecar_file), "%s",
+             defaults->imu_sidecar_file != NULL ? defaults->imu_sidecar_file : "");
     out->cfg.output_file = out->output_file;
     out->cfg.path_prefix = out->path_prefix;
+    out->cfg.imu_sidecar_file = out->imu_sidecar_file[0] != '\0' ? out->imu_sidecar_file : NULL;
 
     const char *p = line;
     skip_json_ws(&p);
@@ -671,6 +687,32 @@ static int parse_ctrl_command(const char *line, const miro_ego_pipeline_config_t
             if (parse_json_string(&p, out->output_file, sizeof(out->output_file)) != 0 ||
                 !miro_ego_is_valid_output_filename(out->output_file)) {
                 snprintf(error, error_len, "invalid output_file value");
+                return -1;
+            }
+        } else if (strcmp(key, "imu_sidecar") == 0) {
+            if (strncmp(p, "null", 4) == 0 && !isalnum((unsigned char)p[4]) && p[4] != '_') {
+                p += 4;
+                out->imu_sidecar_file[0] = '\0';
+                out->cfg.imu_sidecar_file = NULL;
+            } else {
+                if (parse_json_string(&p, out->imu_sidecar_file, sizeof(out->imu_sidecar_file)) != 0) {
+                    snprintf(error, error_len, "invalid imu_sidecar value");
+                    return -1;
+                }
+                if (out->imu_sidecar_file[0] == '\0') {
+                    out->cfg.imu_sidecar_file = NULL;
+                } else if (!miro_ego_is_valid_output_filename(out->imu_sidecar_file)) {
+                    snprintf(error, error_len, "invalid imu_sidecar value");
+                    return -1;
+                } else {
+                    out->cfg.imu_sidecar_file = out->imu_sidecar_file;
+                }
+            }
+        } else if (strcmp(key, "video_layout") == 0) {
+            char val[32] = {0};
+            if (parse_json_string(&p, val, sizeof(val)) != 0 ||
+                miro_ego_parse_video_layout(val, &out->cfg.single_sbs) != 0) {
+                snprintf(error, error_len, "invalid video_layout value");
                 return -1;
             }
         } else if (strcmp(key, "path_prefix") == 0) {
@@ -819,6 +861,11 @@ static int parse_ctrl_command(const char *line, const miro_ego_pipeline_config_t
             snprintf(error, error_len, "audio_tracks requires timescale 48000");
             return -1;
         }
+        if (out->cfg.imu_sidecar_file != NULL &&
+            strcmp(out->cfg.imu_sidecar_file, out->output_file) == 0) {
+            snprintf(error, error_len, "imu_sidecar must differ from output_file");
+            return -1;
+        }
         if (saw_fragment_frames) {
             out->cfg.segment_frames = out->cfg.fragment_frames;
         }
@@ -862,6 +909,7 @@ static void sanitize_codec_cfg(miro_ego_pipeline_config_t *dst,
     dst->out_dir = NULL;
     dst->path_prefix = NULL;
     dst->output_file = NULL;
+    dst->imu_sidecar_file = NULL;
     dst->skip_dir_sync = 0;
     dst->fdatasync_every_fragments = 0;
 }
@@ -876,6 +924,7 @@ static int codec_cfg_matches(const miro_ego_pipeline_config_t *a,
            a->fps == b->fps &&
            a->bitrate_kbps == b->bitrate_kbps &&
            a->hevc == b->hevc &&
+           a->single_sbs == b->single_sbs &&
            a->rate_control == b->rate_control &&
            a_intra == b_intra &&
            a->min_qp == b->min_qp &&
@@ -1416,9 +1465,11 @@ int main(int argc, char **argv)
         .fragment_frames = 0,
         .timescale = 48000,
         .audio_tracks = 0,
+        .single_sbs = 0,
         .out_dir = NULL,
         .path_prefix = "",
         .output_file = "session.mp4",
+        .imu_sidecar_file = NULL,
         .split_ops = NULL,
         .preview = {0},
         .input_stall_timeout_ms = 0,
@@ -1473,12 +1524,19 @@ int main(int argc, char **argv)
             if (miro_ego_parse_rc_mode(argv[++index], &config.rate_control) != 0) {
                 return 2;
             }
+        } else if (strcmp(name, "--video-layout") == 0 && has_value) {
+            if (miro_ego_parse_video_layout(argv[++index], &config.single_sbs) != 0) {
+                return 2;
+            }
         } else if (strcmp(name, "--out-dir") == 0 && has_value) {
             config.out_dir = argv[++index];
         } else if (strcmp(name, "--path-prefix") == 0 && has_value) {
             config.path_prefix = argv[++index];
         } else if (strcmp(name, "--output-file") == 0 && has_value) {
             config.output_file = argv[++index];
+        } else if (strcmp(name, "--imu-sidecar") == 0 && has_value) {
+            const char *val = argv[++index];
+            config.imu_sidecar_file = (val != NULL && val[0] != '\0') ? val : NULL;
         } else if (has_value) {
             bool matched = false;
             for (size_t opt = 0; opt < sizeof(int_options) / sizeof(int_options[0]); opt += 1) {
@@ -1503,6 +1561,9 @@ int main(int argc, char **argv)
                               (done_fd >= 0 ? 1 : 0);
     if ((!persistent && (config.out_dir == NULL || config.out_dir[0] == '\0')) ||
         !miro_ego_is_valid_output_filename(config.output_file) ||
+        (config.imu_sidecar_file != NULL &&
+         (!miro_ego_is_valid_output_filename(config.imu_sidecar_file) ||
+          strcmp(config.imu_sidecar_file, config.output_file) == 0)) ||
         (persistent && (shm_arg_count != 3 || explicit_stdin)) ||
         (shm_arg_count != 0 && shm_arg_count != 3) ||
         (explicit_stdin && shm_arg_count != 0)) {

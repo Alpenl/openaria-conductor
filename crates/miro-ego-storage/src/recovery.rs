@@ -8,7 +8,10 @@ use crate::util::{
 };
 use crate::{RecoveryManager, RecoveryReport, StorageError, StorageResult};
 use miro_ego_core::artifact_verify::hash_file;
-use miro_ego_core::config::{RecordingEncoding, VideoCodec};
+use miro_ego_core::config::{
+    IMU_SIDECAR_FILENAME, IMU_SIDECAR_SCHEMA, ImuSidecarMode, RecordingEncoding, VideoCodec,
+    VideoLayout,
+};
 use miro_ego_core::ids::{is_valid_uuid_v4, is_valid_uuid_v7, new_uuid_v4, new_uuid_v7};
 use miro_ego_core::paths::DataVolumePaths;
 use miro_ego_core::sys::fs::{
@@ -19,6 +22,7 @@ use miro_ego_core::sys::fs::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
@@ -687,12 +691,37 @@ impl StagingRecoveryManager {
             )
         })?;
 
+        let want_imu_sidecar = matches!(meta.explicit_imu_sidecar, Some(ImuSidecarMode::Json))
+            || (meta.explicit_imu_sidecar.is_none()
+                && partial_path.join(IMU_SIDECAR_FILENAME).exists());
+        let recovered_imu_artifact = if want_imu_sidecar {
+            let (imu_bytes, imu_sha) = rebuild_recovered_imu_sidecar(
+                partial_path,
+                session_mp4_path,
+                scan.timescale.max(1),
+                &media_digest.sha256,
+            )?;
+            Some(json!({
+                "artifact_id": imu_sha,
+                "role": "imu.samples",
+                "path": IMU_SIDECAR_FILENAME,
+                "media_type": "application/json",
+                "bytes": imu_bytes,
+                "sha256": imu_sha,
+            }))
+        } else {
+            None
+        };
+
         // R2-STO-11: Read and JSON-parse calibration logs ONCE and reuse the preserved set +
         // collected stray file list across manifest sizing and tail quarantine.
         let (recovered_logs, preserved_cal_names) =
             collect_recovered_fmp4_calibration_logs_with_names(partial_path)?;
-        let stray_files =
-            collect_fmp4_stray_files_with_preserved(partial_path, &preserved_cal_names)?;
+        let stray_files = collect_fmp4_stray_files_with_preserved(
+            partial_path,
+            &preserved_cal_names,
+            recovered_imu_artifact.is_some(),
+        )?;
         let planned_discarded_tail_files = stray_files
             .len()
             .saturating_add(usize::from(scan.truncated_tail_bytes > 0));
@@ -704,14 +733,28 @@ impl StagingRecoveryManager {
             VideoCodec::H264 => "high",
             VideoCodec::Hevc => "main",
         };
+        let video_layout = if scan.video_tracks == 1 {
+            VideoLayout::SideBySide
+        } else {
+            VideoLayout::SplitEyes
+        };
+        let is_single_sbs = video_layout == VideoLayout::SideBySide;
         let mut recovery_encoding = meta.encoding.clone();
         recovery_encoding.codec = scan.codec;
+        recovery_encoding.video_layout = video_layout;
 
         let effective_fps = (meta.sensor_fps / f64::from(meta.frame_decimation.max(1))).max(1.0);
         let timescale = scan.timescale.max(1);
         let duration_seconds = (scan.total_duration_ticks as f64) / (timescale as f64);
         let has_audio = scan.has_audio && scan.audio_sample_count > 0;
-        let meta_track_id = if has_audio { 4_u64 } else { 3_u64 };
+        let audio_track_id = if is_single_sbs { 2_u64 } else { 3_u64 };
+        let meta_track_id = if is_single_sbs {
+            if has_audio { 3_u64 } else { 2_u64 }
+        } else if has_audio {
+            4_u64
+        } else {
+            3_u64
+        };
         let duration_clock = if has_audio {
             "audio_hardware_samples"
         } else {
@@ -729,7 +772,7 @@ impl StagingRecoveryManager {
                 "resolved_mode": "enabled",
                 "codec": "flac",
                 "container": "fmp4",
-                "track_id": 3,
+                "track_id": audio_track_id,
                 "sample_format": "S16_LE",
                 "sample_rate": scan.audio_sample_rate.max(8_000),
                 "channels": scan.audio_channels.max(1),
@@ -748,6 +791,30 @@ impl StagingRecoveryManager {
                 "reason": "recording_interrupted",
             })
         };
+
+        let video_tracks_json = if is_single_sbs {
+            json!({
+                "stereo_track_id": 1,
+            })
+        } else {
+            json!({
+                "left_track_id": 1,
+                "right_track_id": 2,
+            })
+        };
+        let mut imu_obj = serde_json::Map::new();
+        imu_obj.insert("embedded_in".to_owned(), json!("media.session"));
+        imu_obj.insert("track_id".to_owned(), json!(meta_track_id));
+        imu_obj.insert(
+            "mime_type".to_owned(),
+            json!("application/x-miro-ego-sync+json"),
+        );
+        imu_obj.insert("sample_count".to_owned(), json!(scan.imu_sample_count));
+        imu_obj.insert("units".to_owned(), json!("raw_int16"));
+        imu_obj.insert("coordinate_frame".to_owned(), json!("raw_device_axes"));
+        if let Some(imu_art) = recovered_imu_artifact {
+            imu_obj.insert("artifact".to_owned(), imu_art);
+        }
 
         let manifest_value = json!({
             "schema": DEVICE_SESSION_V2_SCHEMA,
@@ -803,24 +870,14 @@ impl StagingRecoveryManager {
                 }
             },
             "video": {
-                "layout": "split-eyes",
+                "layout": video_layout.as_str(),
                 "codec": codec_str,
                 "container": "fmp4",
                 "frame_count": scan.frame_count,
-                "tracks": {
-                    "left_track_id": 1,
-                    "right_track_id": 2,
-                },
+                "tracks": video_tracks_json,
                 "encoding": build_manifest_encoding_json(&recovery_encoding, profile_str),
             },
-            "imu": {
-                "embedded_in": "media.session",
-                "track_id": meta_track_id,
-                "mime_type": "application/x-miro-ego-sync+json",
-                "sample_count": scan.imu_sample_count,
-                "units": "raw_int16",
-                "coordinate_frame": "raw_device_axes",
-            },
+            "imu": Value::Object(imu_obj),
             "frames": {
                 "embedded_in": "media.session",
                 "track_id": meta_track_id,
@@ -1333,7 +1390,7 @@ pub fn build_manifest_encoding_json(encoding: &RecordingEncoding, profile: &str)
     use miro_ego_core::config::RateControlMode;
     let (bitrate, min_qp, max_qp, vbv_ms, initial_qp) = match encoding.rate_control {
         RateControlMode::Cbr | RateControlMode::Avbr => (
-            json!(encoding.bitrate_kbps),
+            json!(encoding.effective_encoder_bitrate_kbps()),
             json!(encoding.min_qp),
             json!(encoding.max_qp),
             json!(encoding.vbv_ms),
@@ -2825,6 +2882,7 @@ struct PartialMetadata {
     frame_decimation: u32,
     segment_frames: u64,
     encoding: RecordingEncoding,
+    explicit_imu_sidecar: Option<ImuSidecarMode>,
     audio_requested_mode: String,
 }
 
@@ -3053,6 +3111,12 @@ fn load_partial_metadata(
         .filter(|&d| d > 0)
         .unwrap_or(defaults.frame_decimation);
 
+    let explicit_imu_sidecar = capture_meta
+        .as_ref()
+        .and_then(|v| v.get("encoding"))
+        .and_then(|e| e.get("imu_sidecar"))
+        .and_then(Value::as_str)
+        .and_then(ImuSidecarMode::parse);
     let encoding = capture_meta
         .as_ref()
         .and_then(|v| v.get("encoding"))
@@ -3100,6 +3164,7 @@ fn load_partial_metadata(
         frame_decimation,
         segment_frames,
         encoding,
+        explicit_imu_sidecar,
         audio_requested_mode,
     }
 }
@@ -3198,6 +3263,7 @@ const MAX_FMP4_MFRA_BYTES: u64 = 16 * 1024 * 1024;
 #[derive(Debug, Clone)]
 struct PartialFmp4RecoveryScan {
     codec: VideoCodec,
+    video_tracks: usize,
     has_audio: bool,
     timescale: u32,
     audio_sample_rate: u32,
@@ -3227,6 +3293,7 @@ struct DurationFieldOffset {
 struct MoovLayout {
     timescale: u32,
     codec: VideoCodec,
+    video_tracks: usize,
     has_audio: bool,
     audio_sample_rate: u32,
     audio_channels: u16,
@@ -3434,6 +3501,7 @@ fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<Mo
     }
 
     let mut codec: Option<VideoCodec> = None;
+    let mut video_tracks = 0_usize;
     let mut has_audio = false;
     let mut audio_sample_rate = timescale;
     let mut audio_channels = 2_u16;
@@ -3581,6 +3649,9 @@ fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<Mo
 
         match &handler {
             b"vide" => {
+                if has_audio || meta_track_id != 0 || video_tracks >= 2 {
+                    return None;
+                }
                 let detected = match &found_sample_tag {
                     b"avc1" => VideoCodec::H264,
                     b"hvc1" => VideoCodec::Hevc,
@@ -3593,9 +3664,15 @@ fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<Mo
                 } else {
                     codec = Some(detected);
                 }
+                video_tracks += 1;
             }
             b"soun" => {
-                if found_sample_tag != *b"fLaC" || track_id != 3 {
+                if found_sample_tag != *b"fLaC"
+                    || !(1..=2).contains(&video_tracks)
+                    || has_audio
+                    || meta_track_id != 0
+                    || track_id != (video_tracks as u32) + 1
+                {
                     return None;
                 }
                 let (sr, ch) = parsed_audio_meta?;
@@ -3604,7 +3681,7 @@ fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<Mo
                 has_audio = true;
             }
             b"meta" => {
-                if found_sample_tag != *b"mett" {
+                if found_sample_tag != *b"mett" || meta_track_id != 0 {
                     return None;
                 }
                 meta_track_id = track_id;
@@ -3613,7 +3690,10 @@ fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<Mo
         }
     }
 
-    let expected_tracks = if has_audio { 4 } else { 3 };
+    if !(1..=2).contains(&video_tracks) {
+        return None;
+    }
+    let expected_tracks = video_tracks + usize::from(has_audio) + 1;
     if track_count != expected_tracks || meta_track_id != expected_tracks as u32 {
         return None;
     }
@@ -3621,6 +3701,7 @@ fn parse_moov_layout(moov_bytes: &[u8], moov_payload_file_off: u64) -> Option<Mo
     Some(MoovLayout {
         timescale,
         codec: codec?,
+        video_tracks,
         has_audio,
         audio_sample_rate,
         audio_channels,
@@ -3646,6 +3727,7 @@ struct ParsedTraf {
     total_duration: u64,
     data_offset: i64,
     sample_sizes: Vec<u32>,
+    sample_durations: Vec<u32>,
 }
 
 fn parse_traf_box(traf_bytes: &[u8], traf_number: u8) -> Option<ParsedTraf> {
@@ -3755,6 +3837,7 @@ fn parse_traf_box(traf_bytes: &[u8], traf_number: u8) -> Option<ParsedTraf> {
         return None;
     }
     let mut sample_sizes = Vec::with_capacity(sample_count as usize);
+    let mut sample_durations = Vec::with_capacity(sample_count as usize);
     let mut total_duration = 0_u64;
     for _ in 0..sample_count {
         let dur = if flags & 0x100 != 0 {
@@ -3779,6 +3862,7 @@ fn parse_traf_box(traf_bytes: &[u8], traf_number: u8) -> Option<ParsedTraf> {
         }
         total_duration = total_duration.checked_add(u64::from(dur))?;
         sample_sizes.push(sz);
+        sample_durations.push(dur);
     }
 
     Some(ParsedTraf {
@@ -3789,10 +3873,14 @@ fn parse_traf_box(traf_bytes: &[u8], traf_number: u8) -> Option<ParsedTraf> {
         total_duration,
         data_offset,
         sample_sizes,
+        sample_durations,
     })
 }
 
-fn compute_mfra_exact_size(mfra_entries: [&[MfraEntry]; 2]) -> Option<usize> {
+fn compute_mfra_exact_size(mfra_entries: &[&[MfraEntry]]) -> Option<usize> {
+    if mfra_entries.is_empty() || mfra_entries.len() > 2 {
+        return None;
+    }
     // 8B `mfra` box header + 16B `mfro` trailer.
     let mut total = 24_u64;
     for entries in mfra_entries {
@@ -3807,7 +3895,7 @@ fn compute_mfra_exact_size(mfra_entries: [&[MfraEntry]; 2]) -> Option<usize> {
     usize::try_from(total).ok()
 }
 
-fn build_mfra_bytes(mfra_entries: [&[MfraEntry]; 2]) -> Option<Vec<u8>> {
+fn build_mfra_bytes(mfra_entries: &[&[MfraEntry]]) -> Option<Vec<u8>> {
     let exact_len = compute_mfra_exact_size(mfra_entries)?;
     let total_sz = u32::try_from(exact_len).ok()?;
     let mut out = Vec::with_capacity(exact_len);
@@ -3860,8 +3948,12 @@ fn validate_existing_trailing_mfra(
     file: &File,
     pos: u64,
     file_len: u64,
-    expected: [&[MfraEntry]; 2],
+    expected: &[&[MfraEntry]],
 ) -> StorageResult<bool> {
+    if expected.is_empty() || expected.len() > 2 {
+        return Ok(false);
+    }
+    let expected_tracks = expected.len();
     let rem = file_len.saturating_sub(pos);
     if !(24..=MAX_FMP4_MFRA_BYTES).contains(&rem) || rem > u64::from(u32::MAX) {
         return Ok(false);
@@ -3918,7 +4010,7 @@ fn validate_existing_trailing_mfra(
             let Some(track_id) = read_be_u32(&tfra[4..8]) else {
                 return Ok(false);
             };
-            if !(1..=2).contains(&track_id) {
+            if track_id == 0 || (track_id as usize) > expected_tracks {
                 return Ok(false);
             }
             let track_idx = (track_id - 1) as usize;
@@ -3999,7 +4091,7 @@ fn validate_existing_trailing_mfra(
         cur = pe;
     }
 
-    Ok(saw_mfro && seen_tracks == [true, true])
+    Ok(saw_mfro && (0..expected_tracks).all(|i| seen_tracks[i]))
 }
 
 /// Zero-DOM serde visitor counting elements of a JSON object's `"imu"` array
@@ -4285,8 +4377,13 @@ fn scan_and_repair_partial_fmp4_with_cap(
         let Some(t0) = trafs[0].as_ref() else {
             break;
         };
-        let Some(t1) = trafs[1].as_ref() else {
-            break;
+        let t1 = if layout.video_tracks == 2 {
+            let Some(t1_ref) = trafs[1].as_ref() else {
+                break;
+            };
+            Some(t1_ref)
+        } else {
+            None
         };
         let Some(t_meta) = meta_track_idx
             .and_then(|i| trafs.get(i))
@@ -4297,7 +4394,7 @@ fn scan_and_repair_partial_fmp4_with_cap(
         let frag_dur = t0.total_duration;
         if frag_dur == 0
             || t0.sample_count == 0
-            || t1.sample_count != t0.sample_count
+            || t1.is_some_and(|tr| tr.sample_count != t0.sample_count)
             || t_meta.sample_count != t0.sample_count
         {
             break;
@@ -4417,11 +4514,13 @@ fn scan_and_repair_partial_fmp4_with_cap(
             moof_offset: pos,
             traf_number: t0.traf_number,
         });
-        track2_mfra.push(MfraEntry {
-            time: t1.base_dts,
-            moof_offset: pos,
-            traf_number: t1.traf_number,
-        });
+        if let Some(t1_ref) = t1 {
+            track2_mfra.push(MfraEntry {
+                time: t1_ref.base_dts,
+                moof_offset: pos,
+                traf_number: t1_ref.traf_number,
+            });
+        }
         last_mfhd_seq = mfhd_seq;
         expected_next_dts = next_dts;
         total_duration_ticks = next_total_dur;
@@ -4449,19 +4548,20 @@ fn scan_and_repair_partial_fmp4_with_cap(
         ));
     }
 
-    let existing_mfra_valid = validate_existing_trailing_mfra(
-        &file,
-        last_valid_end,
-        file_len,
-        [&track1_mfra, &track2_mfra],
-    )?;
+    let mfra_slices: Vec<&[MfraEntry]> = if layout.video_tracks == 2 {
+        vec![track1_mfra.as_slice(), track2_mfra.as_slice()]
+    } else {
+        vec![track1_mfra.as_slice()]
+    };
+    let existing_mfra_valid =
+        validate_existing_trailing_mfra(&file, last_valid_end, file_len, &mfra_slices)?;
 
     let mut mutated_file = false;
     let truncated_tail_bytes = if existing_mfra_valid {
         0_u64
     } else {
         let truncated = file_len.saturating_sub(last_valid_end);
-        let mfra_bytes = build_mfra_bytes([&track1_mfra, &track2_mfra]).ok_or_else(|| {
+        let mfra_bytes = build_mfra_bytes(&mfra_slices).ok_or_else(|| {
             StorageError::integrity("recovery_fmp4_mfra", "failed to construct mfra index box")
         })?;
         file.set_len(last_valid_end).map_err(|err| {
@@ -4528,6 +4628,7 @@ fn scan_and_repair_partial_fmp4_with_cap(
 
     Ok(Some(PartialFmp4RecoveryScan {
         codec: layout.codec,
+        video_tracks: layout.video_tracks,
         has_audio: layout.has_audio,
         timescale: layout.timescale,
         audio_sample_rate: layout.audio_sample_rate,
@@ -4539,6 +4640,283 @@ fn scan_and_repair_partial_fmp4_with_cap(
         imu_sample_count,
         truncated_tail_bytes,
     }))
+}
+
+struct HashingBufWriter<W: Write> {
+    inner: BufWriter<W>,
+    hasher: Sha256,
+    bytes: u64,
+}
+
+impl<W: Write> HashingBufWriter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            inner: BufWriter::with_capacity(64 * 1024, writer),
+            hasher: Sha256::new(),
+            bytes: 0,
+        }
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> io::Result<()> {
+        self.inner.write_all(data)?;
+        self.hasher.update(data);
+        self.bytes = self.bytes.saturating_add(data.len() as u64);
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<(W, u64, String)> {
+        self.inner.flush()?;
+        let writer = self.inner.into_inner().map_err(|e| e.into_error())?;
+        let digest = self.hasher.finalize();
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            let _ = std::fmt::Write::write_fmt(&mut hex, format_args!("{b:02x}"));
+        }
+        Ok((writer, self.bytes, hex))
+    }
+}
+
+/// Deterministically rebuild a sealed, 0-tick aligned `imu.json` sidecar directly from a
+/// repaired `session.mp4`'s `mett` track and bind it to `media_sha256` with O(1) RAM.
+fn rebuild_recovered_imu_sidecar(
+    partial_path: &Path,
+    session_mp4_path: &Path,
+    timescale: u32,
+    media_sha256: &str,
+) -> StorageResult<(u64, String)> {
+    let file = open_readonly_safe(session_mp4_path).map_err(|err| {
+        StorageError::io(
+            "recovery_imu_open_mp4",
+            "open repaired session.mp4 for imu.json rebuild",
+            err,
+        )
+    })?;
+    let st = fstat(file.as_raw_fd()).map_err(|err| {
+        StorageError::io(
+            "recovery_imu_stat_mp4",
+            "fstat repaired session.mp4 for imu.json rebuild",
+            err,
+        )
+    })?;
+    let file_len = u64::try_from(st.st_size).map_err(|_| {
+        StorageError::integrity("recovery_imu_invalid", "negative session.mp4 size")
+    })?;
+    let ftyp = read_box_header_at(&file, 0, file_len)?
+        .ok_or_else(|| StorageError::integrity("recovery_imu_invalid", "missing ftyp box"))?;
+    let moov_off = ftyp.total_size;
+    let moov_hdr = read_box_header_at(&file, moov_off, file_len)?
+        .ok_or_else(|| StorageError::integrity("recovery_imu_invalid", "missing moov box"))?;
+    let moov_payload_len = usize::try_from(moov_hdr.total_size - moov_hdr.header_size)
+        .map_err(|_| StorageError::integrity("recovery_imu_invalid", "moov size overflow"))?;
+    let mut moov_bytes = vec![0_u8; moov_payload_len];
+    let moov_payload_off = moov_off + moov_hdr.header_size;
+    read_at_exact(&file, &mut moov_bytes, moov_payload_off, "read moov box")?;
+    let layout = parse_moov_layout(&moov_bytes, moov_payload_off).ok_or_else(|| {
+        StorageError::integrity(
+            "recovery_imu_invalid",
+            "invalid moov layout during imu rebuild",
+        )
+    })?;
+
+    let partial_dir = open_directory_safe(partial_path).map_err(|err| {
+        StorageError::io(
+            "recovery_imu_dir",
+            "open staging dir for imu.json rebuild",
+            err,
+        )
+    })?;
+    let (tmp_c_name, tmp_file) = create_unique_temp_file_at(
+        partial_dir.as_raw_fd(),
+        std::ffi::OsStr::new(IMU_SIDECAR_FILENAME),
+        0o640,
+    )
+    .map_err(|err| {
+        StorageError::io(
+            "recovery_imu_tmp",
+            "create temp imu.json during recovery",
+            err,
+        )
+    })?;
+
+    let write_res: StorageResult<(File, u64, String)> = (|| {
+        let mut out = HashingBufWriter::new(tmp_file);
+        let header = format!(
+            "{{\"schema\":\"{IMU_SIDECAR_SCHEMA}\",\"timescale\":{timescale},\
+             \"units\":\"raw_int16\",\"coordinate_frame\":\"raw_device_axes\",\
+             \"imu_columns\":[\"host_monotonic_ns\",\"accel_x\",\"accel_y\",\"accel_z\",\
+             \"gyro_x\",\"gyro_y\",\"gyro_z\"],\"frames\":["
+        );
+        out.write_bytes(header.as_bytes())
+            .map_err(|err| StorageError::io("recovery_imu_write", "write imu.json header", err))?;
+
+        let mut pos = moov_off + moov_hdr.total_size;
+        let mut moof_bytes: Vec<u8> = Vec::new();
+        let mut mett_buf: Vec<u8> = Vec::new();
+        let mut ordinal = 0_u64;
+        let mut total_ticks = 0_u64;
+        let mut imu_sample_count = 0_u64;
+
+        while pos < file_len {
+            let Some(moof_hdr) = read_box_header_at(&file, pos, file_len)? else {
+                break;
+            };
+            if &moof_hdr.tag == b"mfra" || &moof_hdr.tag != b"moof" {
+                break;
+            }
+            let moof_end = pos.saturating_add(moof_hdr.total_size);
+            let Some(mdat_hdr) = read_box_header_at(&file, moof_end, file_len)? else {
+                break;
+            };
+            if &mdat_hdr.tag != b"mdat" {
+                break;
+            }
+            let mdat_end = moof_end.saturating_add(mdat_hdr.total_size);
+            if mdat_end > file_len {
+                break;
+            }
+            let moof_payload_len = usize::try_from(moof_hdr.total_size - moof_hdr.header_size)
+                .map_err(|_| {
+                    StorageError::integrity("recovery_imu_invalid", "moof size overflow")
+                })?;
+            moof_bytes.resize(moof_payload_len, 0);
+            read_at_exact(
+                &file,
+                &mut moof_bytes[..moof_payload_len],
+                pos + moof_hdr.header_size,
+                "read moof box for imu rebuild",
+            )?;
+
+            let traf_ranges =
+                find_child_box_ranges_strict(&moof_bytes, 0, moof_bytes.len(), *b"traf")
+                    .ok_or_else(|| {
+                        StorageError::integrity("recovery_imu_invalid", "malformed moof traf")
+                    })?;
+            for (traf_idx, (ts, te)) in traf_ranges.into_iter().enumerate() {
+                let traf_num = u8::try_from(traf_idx.saturating_add(1)).unwrap_or(1);
+                let pt = parse_traf_box(&moof_bytes[ts..te], traf_num).ok_or_else(|| {
+                    StorageError::integrity("recovery_imu_invalid", "malformed traf")
+                })?;
+                if pt.track_id != layout.meta_track_id {
+                    continue;
+                }
+                let start_off_i128 = i128::from(pos) + i128::from(pt.data_offset);
+                let mut cur_off = u64::try_from(start_off_i128).map_err(|_| {
+                    StorageError::integrity("recovery_imu_invalid", "negative mett offset")
+                })?;
+                let mut cur_pts = pt.base_dts;
+                for (&sz, &dur) in pt.sample_sizes.iter().zip(pt.sample_durations.iter()) {
+                    let s_len = sz as usize;
+                    mett_buf.resize(s_len, 0);
+                    read_at_exact(&file, &mut mett_buf[..s_len], cur_off, "read mett sample")?;
+                    cur_off = cur_off.saturating_add(u64::from(sz));
+
+                    let parsed = serde_json::from_slice::<MettImuCounter>(&mett_buf[..s_len])
+                        .map_err(|_| {
+                            StorageError::integrity("recovery_imu_invalid", "invalid mett json")
+                        })?;
+                    imu_sample_count = imu_sample_count.saturating_add(parsed.0);
+
+                    let trimmed = trim_ascii_ws(&mett_buf[..s_len]);
+                    if trimmed.len() < 2
+                        || trimmed.first() != Some(&b'{')
+                        || trimmed.last() != Some(&b'}')
+                    {
+                        return Err(StorageError::integrity(
+                            "recovery_imu_invalid",
+                            "mett sample must be a JSON object",
+                        ));
+                    }
+                    let inner = trim_ascii_ws(&trimmed[1..trimmed.len() - 1]);
+                    let prefix = if ordinal == 0 {
+                        format!("\n{{\"pts_ticks\":{cur_pts}")
+                    } else {
+                        format!(",\n{{\"pts_ticks\":{cur_pts}")
+                    };
+                    out.write_bytes(prefix.as_bytes()).map_err(|err| {
+                        StorageError::io("recovery_imu_write", "write imu frame prefix", err)
+                    })?;
+                    if !inner.is_empty() {
+                        out.write_bytes(b",").map_err(|err| {
+                            StorageError::io("recovery_imu_write", "write imu comma", err)
+                        })?;
+                        out.write_bytes(inner).map_err(|err| {
+                            StorageError::io("recovery_imu_write", "write imu frame body", err)
+                        })?;
+                    }
+                    out.write_bytes(b"}").map_err(|err| {
+                        StorageError::io("recovery_imu_write", "write imu frame close", err)
+                    })?;
+
+                    cur_pts = cur_pts.saturating_add(u64::from(dur));
+                    total_ticks = total_ticks.saturating_add(u64::from(dur));
+                    ordinal = ordinal.saturating_add(1);
+                }
+            }
+            pos = mdat_end;
+        }
+
+        let trailer = format!(
+            "\n],\"frame_count\":{ordinal},\"duration_ticks\":{total_ticks},\
+             \"imu_sample_count\":{imu_sample_count},\"media_file\":\"session.mp4\",\
+             \"media_sha256\":\"{media_sha256}\"}}\n"
+        );
+        out.write_bytes(trailer.as_bytes())
+            .map_err(|err| StorageError::io("recovery_imu_write", "write imu.json trailer", err))?;
+        let (tmp_file, total_bytes, sha_hex) = out.finish().map_err(|err| {
+            StorageError::io("recovery_imu_flush", "flush recovered imu.json", err)
+        })?;
+        tmp_file.sync_all().map_err(|err| {
+            StorageError::io("recovery_imu_fsync", "fsync recovered imu.json", err)
+        })?;
+        Ok((tmp_file, total_bytes, sha_hex))
+    })();
+
+    let (tmp_file, total_bytes, sha_hex) = match write_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            let _ = unlinkat_retry(partial_dir.as_raw_fd(), &tmp_c_name, 0);
+            return Err(err);
+        }
+    };
+    drop(tmp_file);
+
+    let dst_c_name = CString::new(IMU_SIDECAR_FILENAME)
+        .map_err(|_| StorageError::invalid_input("invalid_path", "invalid imu.json name"))?;
+    if let Err(err) = renameat_retry(
+        partial_dir.as_raw_fd(),
+        &tmp_c_name,
+        partial_dir.as_raw_fd(),
+        &dst_c_name,
+    ) {
+        let _ = unlinkat_retry(partial_dir.as_raw_fd(), &tmp_c_name, 0);
+        return Err(StorageError::io(
+            "recovery_imu_rename",
+            "rename recovered imu.json into place",
+            err,
+        ));
+    }
+    if !is_exfat_or_msdos(partial_dir.as_raw_fd()).unwrap_or(false) {
+        let _ = fsync_dir_fd(&partial_dir);
+    }
+    Ok((total_bytes, sha_hex))
+}
+
+fn trim_ascii_ws(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&first) = bytes.first() {
+        if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = bytes.last() {
+        if matches!(last, b' ' | b'\t' | b'\r' | b'\n') {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 const MAX_RECOVERED_CALIBRATION_LOG_BYTES: usize = 256 * 1024;
@@ -4609,6 +4987,7 @@ struct Fmp4StrayEntry {
 fn collect_fmp4_stray_files_with_preserved(
     partial_path: &Path,
     preserved_cal_names: &HashSet<String>,
+    preserve_imu_sidecar: bool,
 ) -> StorageResult<Vec<Fmp4StrayEntry>> {
     let partial_dir = open_directory_safe(partial_path).map_err(|err| {
         StorageError::io("recovery_readdir", "open fmp4 staging root safely", err)
@@ -4629,6 +5008,7 @@ fn collect_fmp4_stray_files_with_preserved(
     for name in root_names {
         if name == "session.mp4"
             || name == "manifest.json"
+            || (preserve_imu_sidecar && name == IMU_SIDECAR_FILENAME)
             || RECOVERY_CONTROL_FILES.contains(&name.as_str())
         {
             continue;
@@ -4691,7 +5071,7 @@ fn collect_fmp4_stray_files_with_preserved(
 #[cfg(test)]
 fn collect_fmp4_stray_files(partial_path: &Path) -> StorageResult<Vec<(PathBuf, String)>> {
     let (_, preserved) = collect_recovered_fmp4_calibration_logs_with_names(partial_path)?;
-    let entries = collect_fmp4_stray_files_with_preserved(partial_path, &preserved)?;
+    let entries = collect_fmp4_stray_files_with_preserved(partial_path, &preserved, false)?;
     Ok(entries
         .into_iter()
         .map(|entry| {
@@ -5449,8 +5829,8 @@ mod tests {
             moof_offset: 100,
             traf_number: 2,
         }];
-        let exact = compute_mfra_exact_size([&e1, &e2]).unwrap();
-        let built = build_mfra_bytes([&e1, &e2]).unwrap();
+        let exact = compute_mfra_exact_size(&[&e1, &e2]).unwrap();
+        let built = build_mfra_bytes(&[&e1, &e2]).unwrap();
         assert_eq!(built.len(), exact);
         assert_eq!(built.capacity(), exact);
 

@@ -41,6 +41,10 @@ typedef struct {
     unsigned long long sealed_ticks;
     unsigned long long sealed_moof_count;
     int sealed_has_audio;
+    int sealed_single_sbs;
+    char sealed_imu_path[256];
+    unsigned long long sealed_imu_bytes;
+    char sealed_imu_sha256[MIRO_EGO_SHA256_HEX_LEN];
 } frag_collector_t;
 
 static void collect_fragment(void *user, int index,
@@ -59,20 +63,26 @@ static void collect_fragment(void *user, int index,
     f->frag_bytes = frag_bytes;
 }
 
-static void collect_sealed(void *user, const char *artifact_path,
-                           unsigned long long bytes, const char *sha256_hex,
-                           unsigned long long total_frames, unsigned long long total_ticks,
-                           unsigned long long moof_count, int has_audio)
+static void collect_sealed(void *user, const miro_ego_sealed_info_t *info)
 {
     frag_collector_t *col = (frag_collector_t *)user;
+    assert(info != NULL);
     col->sealed_count += 1;
-    snprintf(col->sealed_path, sizeof(col->sealed_path), "%s", artifact_path);
-    col->sealed_bytes = bytes;
-    snprintf(col->sealed_sha256, sizeof(col->sealed_sha256), "%s", sha256_hex);
-    col->sealed_frames = total_frames;
-    col->sealed_ticks = total_ticks;
-    col->sealed_moof_count = moof_count;
-    col->sealed_has_audio = has_audio;
+    snprintf(col->sealed_path, sizeof(col->sealed_path), "%s",
+             info->artifact_path != NULL ? info->artifact_path : "");
+    col->sealed_bytes = info->bytes;
+    snprintf(col->sealed_sha256, sizeof(col->sealed_sha256), "%s",
+             info->sha256_hex != NULL ? info->sha256_hex : "");
+    col->sealed_frames = info->total_frames;
+    col->sealed_ticks = info->total_ticks;
+    col->sealed_moof_count = info->moof_count;
+    col->sealed_has_audio = info->has_audio;
+    col->sealed_single_sbs = info->single_sbs;
+    snprintf(col->sealed_imu_path, sizeof(col->sealed_imu_path), "%s",
+             info->imu_sidecar_path != NULL ? info->imu_sidecar_path : "");
+    col->sealed_imu_bytes = info->imu_sidecar_bytes;
+    snprintf(col->sealed_imu_sha256, sizeof(col->sealed_imu_sha256), "%s",
+             info->imu_sidecar_sha256 != NULL ? info->imu_sidecar_sha256 : "");
 }
 
 static void verify_file_sha256(const char *abs_path, unsigned long long expected_bytes,
@@ -3162,6 +3172,297 @@ static void test_v34_cap08_mid_session_ctrl_jpu_sigmask_and_stdin_sigterm(void)
     cleanup_dir(root_dir);
 }
 
+static void test_v36_single_sbs_and_streaming_imu_sidecar(void)
+{
+    for (int has_audio = 0; has_audio <= 1; has_audio += 1) {
+        char dir[] = "/tmp/miro_ego_v36_sbs_XXXXXX";
+        assert(mkdtemp(dir) != NULL);
+
+        mock_hobot_config_t mock = {
+            .sbs_width = 64,
+            .height = 32,
+            .intra_period = 3,
+            .emit_stdout_noise = 0,
+        };
+        mock_hobot_reset(&mock);
+
+        miro_ego_pipeline_config_t cfg = {
+            .sbs_width = 64,
+            .height = 32,
+            .fps = 30,
+            .bitrate_kbps = 24576,
+            .hevc = 1,
+            .rate_control = 0,
+            .intra_period = 3,
+            .min_qp = 18,
+            .max_qp = 40,
+            .intra_qp = 22,
+            .initial_qp = 24,
+            .vbv_ms = 2000,
+            .fragment_frames = 3,
+            .timescale = 48000,
+            .audio_tracks = has_audio,
+            .single_sbs = 1,
+            .out_dir = dir,
+            .output_file = "session.mp4",
+            .imu_sidecar_file = "imu.json",
+        };
+
+        frag_collector_t col = {0};
+        miro_ego_pipeline_t *pipeline = NULL;
+        char err[256] = {0};
+        assert(miro_ego_pipeline_open(&cfg, collect_fragment, collect_sealed, &col,
+                                      &pipeline, err, sizeof(err)) == 0);
+
+        /* Only 1 JPU + 1 VPU codec instance (total 2, not 3), configured at full sbs_width 64. */
+        assert(mock_hobot_codec_init_count() == 2ULL);
+        mc_video_codec_enc_params_t enc0;
+        mock_hobot_last_enc_params(0, &enc0);
+        assert(enc0.width == 64 && enc0.height == 32);
+
+        uint8_t fake_jpeg[64];
+        memset(fake_jpeg, 0xd8, sizeof(fake_jpeg));
+        int16_t pcm_buf[1620 * 2];
+        memset(pcm_buf, 0, sizeof(pcm_buf));
+
+        unsigned long long sample_pos = 0ULL;
+        unsigned long long expected_imu = 0ULL;
+        for (int i = 0; i < 8; i += 1) {
+            uint32_t dur = 1595u + (uint32_t)(i * 2u);
+            char meta[256];
+            if (i % 2 == 0) {
+                snprintf(meta, sizeof(meta),
+                         "{\"seq\":%d,\"dur\":%u,\"imu\":[[%d,1,2,3,4,5,6],[%d,7,8,9,10,11,12]]}",
+                         i, dur, i * 1000, i * 1000 + 500);
+                expected_imu += 2ULL;
+            } else {
+                snprintf(meta, sizeof(meta), "{\"seq\":%d,\"dur\":%u,\"imu\":[]}", i, dur);
+            }
+            miro_ego_sync_bundle_t b = {
+                .frame_seq = (uint64_t)i,
+                .monotonic_ns = 1000000ULL + (uint64_t)i * 33333000ULL,
+                .sample_number = sample_pos,
+                .duration_ticks = dur,
+                .pcm = has_audio ? (const uint8_t *)pcm_buf : NULL,
+                .pcm_len = has_audio ? (dur * 4u) : 0u,
+                .meta_json = (const uint8_t *)meta,
+                .meta_len = (uint32_t)strlen(meta),
+            };
+            assert(miro_ego_pipeline_submit_bundle(pipeline, fake_jpeg, sizeof(fake_jpeg), &b, 500) == 0);
+            sample_pos += dur;
+        }
+
+        assert(miro_ego_pipeline_finish(pipeline) == 0);
+        assert(!miro_ego_pipeline_failed(pipeline));
+        assert(mock_hobot_codec_release_count() == 2ULL);
+
+        miro_ego_pipeline_stats_t st;
+        miro_ego_pipeline_stats(pipeline, &st);
+        assert(st.encoded[0] == 8ULL && st.encoded[1] == 0ULL);
+        assert(st.muxed_frames == 8ULL && st.total_ticks == sample_pos);
+        miro_ego_pipeline_close(pipeline);
+
+        assert(col.sealed_count == 1);
+        assert(col.sealed_single_sbs == 1);
+        assert(col.sealed_has_audio == has_audio);
+        assert(strcmp(col.sealed_imu_path, "imu.json") == 0);
+        assert(col.sealed_imu_bytes > 100ULL);
+        assert(strlen(col.sealed_imu_sha256) == 64u);
+
+        char abs_mp4[512], abs_imu[512];
+        snprintf(abs_mp4, sizeof(abs_mp4), "%s/session.mp4", dir);
+        snprintf(abs_imu, sizeof(abs_imu), "%s/imu.json", dir);
+        verify_file_sha256(abs_mp4, col.sealed_bytes, col.sealed_sha256);
+        verify_file_sha256(abs_imu, col.sealed_imu_bytes, col.sealed_imu_sha256);
+        verify_file_boxes(abs_mp4, 1, has_audio);
+
+        int imu_fd = open(abs_imu, O_RDONLY);
+        assert(imu_fd >= 0);
+        char *imu_text = calloc(1u, (size_t)col.sealed_imu_bytes + 1u);
+        assert(imu_text != NULL);
+        assert(read(imu_fd, imu_text, (size_t)col.sealed_imu_bytes) == (ssize_t)col.sealed_imu_bytes);
+        close(imu_fd);
+
+        assert(strstr(imu_text, "\"schema\":\"miro-ego.imu-sync.v1\"") != NULL);
+        assert(strstr(imu_text, "\"timescale\":48000") != NULL);
+        assert(strstr(imu_text, "\"pts_ticks\":0,\"seq\":0") != NULL);
+        assert(strstr(imu_text, "\"pts_ticks\":1595,\"seq\":1") != NULL);
+        assert(strstr(imu_text, "\"frame_count\":8") != NULL);
+        char expect_dur[64], expect_imu_s[64], expect_sha[128];
+        snprintf(expect_dur, sizeof(expect_dur), "\"duration_ticks\":%llu", sample_pos);
+        snprintf(expect_imu_s, sizeof(expect_imu_s), "\"imu_sample_count\":%llu", expected_imu);
+        snprintf(expect_sha, sizeof(expect_sha), "\"media_sha256\":\"%s\"", col.sealed_sha256);
+        assert(strstr(imu_text, expect_dur) != NULL);
+        assert(strstr(imu_text, expect_imu_s) != NULL);
+        assert(strstr(imu_text, "\"media_file\":\"session.mp4\"") != NULL);
+        assert(strstr(imu_text, expect_sha) != NULL);
+
+        free(imu_text);
+        cleanup_dir(dir);
+    }
+
+    /* Persistent mode switching between side-by-side+imu.json and split-eyes+null */
+    char root_dir[] = "/tmp/miro_ego_v36_persist_XXXXXX";
+    assert(mkdtemp(root_dir) != NULL);
+    char s1_dir[512], s2_dir[512];
+    snprintf(s1_dir, sizeof(s1_dir), "%s/s1", root_dir);
+    snprintf(s2_dir, sizeof(s2_dir), "%s/s2", root_dir);
+
+    int shm_fd = memfd_create("miro-ego-v36-shm", 0);
+    int kick_fd = eventfd(0, EFD_NONBLOCK);
+    int done_fd = eventfd(0, EFD_NONBLOCK);
+    assert(shm_fd >= 0 && kick_fd >= 0 && done_fd >= 0);
+
+    miro_ego_shm_ring_t producer;
+    char err[128] = {0};
+    assert(miro_ego_shm_ring_init_fd(&producer, shm_fd, kick_fd, done_fd,
+                                     8u, 16384u, err, sizeof(err)) == 0);
+
+    int in_pipe[2], out_pipe[2];
+    assert(pipe(in_pipe) == 0 && pipe(out_pipe) == 0);
+
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(in_pipe[1]);
+        close(out_pipe[0]);
+        dup2(in_pipe[0], STDIN_FILENO);
+        dup2(out_pipe[1], STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        close(in_pipe[0]);
+        close(out_pipe[1]);
+
+        char shm_s[16], kick_s[16], done_s[16];
+        snprintf(shm_s, sizeof(shm_s), "%d", shm_fd);
+        snprintf(kick_s, sizeof(kick_s), "%d", kick_fd);
+        snprintf(done_s, sizeof(done_s), "%d", done_fd);
+
+        execl("./tests/build/miro-ego-encoder-mock", "miro-ego-encoder-mock",
+              "--persistent",
+              "--width", "64",
+              "--height", "32",
+              "--fps", "30",
+              "--codec", "hevc",
+              "--video-layout", "side-by-side",
+              "--imu-sidecar", "imu.json",
+              "--bitrate-kbps", "24576",
+              "--intra-period", "3",
+              "--fragment-frames", "3",
+              "--timescale", "48000",
+              "--audio-tracks", "1",
+              "--shm-fd", shm_s,
+              "--kick-fd", kick_s,
+              "--done-fd", done_s,
+              (char *)NULL);
+        _exit(127);
+    }
+
+    close(in_pipe[0]);
+    close(out_pipe[1]);
+    FILE *out_fp = fdopen(out_pipe[0], "r");
+    assert(out_fp != NULL);
+
+    char line[2048];
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"ready\"") != NULL);
+
+    /* Session 1: matches initial side-by-side + imu.json -> warm_hit=true! */
+    char cmd1[1024];
+    snprintf(cmd1, sizeof(cmd1),
+             "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"session.mp4\","
+             "\"video_layout\":\"side-by-side\",\"imu_sidecar\":\"imu.json\","
+             "\"codec\":\"hevc\",\"bitrate_kbps\":24576,\"audio_tracks\":1}\n",
+             s1_dir);
+    assert(write(in_pipe[1], cmd1, strlen(cmd1)) == (ssize_t)strlen(cmd1));
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+    assert(strstr(line, "\"warm_hit\":true") != NULL);
+
+    uint8_t jpeg[64];
+    uint8_t pcm[1600 * 4];
+    memset(jpeg, 0xaa, sizeof(jpeg));
+    memset(pcm, 0x00, sizeof(pcm));
+    for (uint64_t seq = 0; seq < 3u; seq += 1) {
+        const char *meta = "{\"seq\":0,\"imu\":[[1,2,3,4,5,6,7]]}";
+        assert(miro_ego_shm_ring_push_bundle(
+                   &producer, jpeg, sizeof(jpeg), pcm, (uint32_t)sizeof(pcm),
+                   (const uint8_t *)meta, (uint32_t)strlen(meta),
+                   seq, seq * 33333000ULL, seq * 1600ULL, 1600u, 5000) == MIRO_EGO_SHM_OK);
+    }
+    assert(miro_ego_shm_ring_set_eof(&producer) == MIRO_EGO_SHM_OK);
+
+    int s1_sealed = 0;
+    while (fgets(line, sizeof(line), out_fp) != NULL) {
+        if (strstr(line, "\"event\":\"sealed\"") != NULL) {
+            assert(strstr(line, "\"video_layout\":\"side-by-side\"") != NULL);
+            assert(strstr(line, "\"imu_sidecar_path\":\"imu.json\"") != NULL);
+            s1_sealed = 1;
+        } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+            assert(extract_json_u64(line, "left_frames") == 3ULL);
+            assert(extract_json_u64(line, "right_frames") == 0ULL);
+            break;
+        }
+    }
+    assert(s1_sealed == 1);
+
+    /* Session 2: switch to split-eyes + imu_sidecar=null -> warm_hit=false! */
+    char cmd2[1024];
+    snprintf(cmd2, sizeof(cmd2),
+             "{\"cmd\":\"start_session\",\"out_dir\":\"%s\",\"output_file\":\"session.mp4\","
+             "\"video_layout\":\"split-eyes\",\"imu_sidecar\":null,"
+             "\"codec\":\"hevc\",\"bitrate_kbps\":12288,\"audio_tracks\":1}\n",
+             s2_dir);
+    assert(write(in_pipe[1], cmd2, strlen(cmd2)) == (ssize_t)strlen(cmd2));
+    assert(fgets(line, sizeof(line), out_fp) != NULL);
+    assert(strstr(line, "\"event\":\"session_ready\"") != NULL);
+    assert(strstr(line, "\"warm_hit\":false") != NULL);
+
+    for (uint64_t seq = 0; seq < 3u; seq += 1) {
+        const char *meta = "{\"seq\":0,\"imu\":[]}";
+        assert(miro_ego_shm_ring_push_bundle(
+                   &producer, jpeg, sizeof(jpeg), pcm, (uint32_t)sizeof(pcm),
+                   (const uint8_t *)meta, (uint32_t)strlen(meta),
+                   seq, seq * 33333000ULL, seq * 1600ULL, 1600u, 5000) == MIRO_EGO_SHM_OK);
+    }
+    assert(miro_ego_shm_ring_set_eof(&producer) == MIRO_EGO_SHM_OK);
+
+    int s2_sealed = 0;
+    while (fgets(line, sizeof(line), out_fp) != NULL) {
+        if (strstr(line, "\"event\":\"sealed\"") != NULL) {
+            assert(strstr(line, "\"video_layout\":\"split-eyes\"") != NULL);
+            assert(strstr(line, "imu_sidecar_path") == NULL);
+            s2_sealed = 1;
+        } else if (strstr(line, "\"event\":\"done\"") != NULL) {
+            assert(extract_json_u64(line, "left_frames") == 3ULL);
+            assert(extract_json_u64(line, "right_frames") == 3ULL);
+            break;
+        }
+    }
+    assert(s2_sealed == 1);
+    char s2_imu[600];
+    snprintf(s2_imu, sizeof(s2_imu), "%s/imu.json", s2_dir);
+    assert(access(s2_imu, F_OK) != 0);
+
+    const char *shutdown_cmd = "{\"cmd\":\"shutdown\"}\n";
+    assert(write(in_pipe[1], shutdown_cmd, strlen(shutdown_cmd)) == (ssize_t)strlen(shutdown_cmd));
+    close(in_pipe[1]);
+    fclose(out_fp);
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    miro_ego_shm_ring_detach(&producer);
+    close(shm_fd);
+    close(kick_fd);
+    close(done_fd);
+    cleanup_dir(root_dir);
+}
+
 int main(void)
 {
     test_pipeline_multi_fragment(0, 0, NULL);
@@ -3193,6 +3494,7 @@ int main(void)
     test_r2_cap02_request_stop_mid_submit_preserves_last_frame();
     test_v34_cap01_missing_ps_fails_closed_without_race();
     test_v34_cap08_mid_session_ctrl_jpu_sigmask_and_stdin_sigterm();
+    test_v36_single_sbs_and_streaming_imu_sidecar();
     printf("test_pipeline_e2e: PASS (fMP4 H.264/HEVC 3/4-track + tail+mfra merge + deferred codec teardown + 0-frame safety + 1x peak + CLI SHM/stdin/persistent E2E + CAP regressions)\n");
     return 0;
 }

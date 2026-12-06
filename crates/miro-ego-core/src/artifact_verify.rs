@@ -490,6 +490,12 @@ fn collect_device_session_v2_artifacts(
     }
     collector.collect(value_field(media, "artifact")?)?;
 
+    if let Some(imu) = object.get("imu").and_then(Value::as_object)
+        && let Some(imu_artifact) = imu.get("artifact")
+    {
+        collector.collect(imu_artifact)?;
+    }
+
     if object.contains_key("logs") {
         for artifact in array_field(object, "logs", "invalid manifest logs array")? {
             collector.collect(artifact)?;

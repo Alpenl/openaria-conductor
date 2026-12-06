@@ -264,8 +264,8 @@ async fn all_37_openapi_operations_match_contract_and_respond_with_options_and_4
     let openapi_ops = parse_openapi_operations(openapi_str);
     assert_eq!(
         openapi_ops.len(),
-        39,
-        "OpenAPI v1 must define 39 operations"
+        41,
+        "OpenAPI v1 must define 41 operations"
     );
 
     // Cross-check ROUTE_TABLE against OpenAPI YAML and support JSON.
@@ -278,11 +278,11 @@ async fn all_37_openapi_operations_match_contract_and_respond_with_options_and_4
     }
     assert_eq!(
         table_ops, openapi_ops,
-        "ROUTE_TABLE must match all 39 OpenAPI v1 operations exactly"
+        "ROUTE_TABLE must match all 41 OpenAPI v1 operations exactly"
     );
 
     let support_routes = support["routes"].as_array().unwrap();
-    assert_eq!(support_routes.len(), 39);
+    assert_eq!(support_routes.len(), 41);
 
     // Start live HTTP server in Lab mode with an allowed CORS origin to test OPTIONS + CORS + 405 + all 37 routes.
     let backend = Arc::new(MockGatewayBackend::new());
@@ -421,6 +421,72 @@ async fn all_37_openapi_operations_match_contract_and_respond_with_options_and_4
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["volume"], 65);
+
+    // GET & POST /recording/format
+    let (st, _, b) =
+        http_request(srv.addr, Method::GET, "/api/v1/recording/format", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    let rf_default: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(rf_default["schema"], "miro-ego.recording-format.v1");
+    assert_eq!(rf_default["video_layout"], "side-by-side");
+    assert_eq!(rf_default["imu_sidecar"], "json");
+    assert_eq!(rf_default["calibration_video_layout"], "split-eyes");
+
+    let (st, _, b) = http_request(
+        srv.addr,
+        Method::POST,
+        "/api/v1/recording/format",
+        &csrf_headers,
+        Some(Bytes::from(
+            json!({
+                "schema": "miro-ego.recording-format-set.v1",
+                "video_layout": "split-eyes",
+                "imu_sidecar": "embedded_only"
+            })
+            .to_string(),
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rf_updated: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(rf_updated["video_layout"], "split-eyes");
+    assert_eq!(rf_updated["imu_sidecar"], "embedded_only");
+
+    // Reject invalid recording format values with 400 Bad Request
+    let (st_bad, _, _) = http_request(
+        srv.addr,
+        Method::POST,
+        "/api/v1/recording/format",
+        &csrf_headers,
+        Some(Bytes::from(
+            json!({
+                "schema": "miro-ego.recording-format-set.v1",
+                "video_layout": "top-bottom",
+                "imu_sidecar": "json"
+            })
+            .to_string(),
+        )),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+
+    // Restore defaults before continuing
+    let (st, _, _) = http_request(
+        srv.addr,
+        Method::POST,
+        "/api/v1/recording/format",
+        &csrf_headers,
+        Some(Bytes::from(
+            json!({
+                "schema": "miro-ego.recording-format-set.v1",
+                "video_layout": "side-by-side",
+                "imu_sidecar": "json"
+            })
+            .to_string(),
+        )),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
 
     // GET /clock, GET /clock/check, POST /clock/sync
     let (st, _, b) = http_request(srv.addr, Method::GET, "/api/v1/clock", &[], None).await;

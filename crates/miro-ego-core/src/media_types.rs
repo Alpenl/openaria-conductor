@@ -1,5 +1,6 @@
 //! Shared pure-value media and encoder DTOs used across capture and storage layers.
 
+use crate::config::VideoLayout;
 use serde::{Deserialize, Serialize};
 
 /// Completed stereo MP4 segment reported by legacy segmented `miro-ego-encoder` on `stdout`.
@@ -29,6 +30,10 @@ pub struct FragmentEvent {
     pub bytes: u64,
 }
 
+fn default_sealed_video_layout() -> VideoLayout {
+    VideoLayout::SplitEyes
+}
+
 /// Finalized single-container `session.mp4` summary emitted by `miro-ego-encoder` on `stdout`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedMediaEvent {
@@ -41,4 +46,12 @@ pub struct SealedMediaEvent {
     pub timescale: u32,
     pub audio_samples: u64,
     pub imu_samples: u64,
+    #[serde(default = "default_sealed_video_layout")]
+    pub video_layout: VideoLayout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imu_sidecar_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imu_sidecar_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imu_sidecar_sha256: Option<String>,
 }

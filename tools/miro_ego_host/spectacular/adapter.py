@@ -1650,6 +1650,7 @@ def _load_device_session(
                 "units",
                 "coordinate_frame",
             },
+            optional={"artifact"},
             label="Device Session IMU",
         )
         frames_track = _integer(frames_block["track_id"], "frames.track_id", minimum=3, maximum=4)
@@ -1673,6 +1674,16 @@ def _load_device_session(
             seen_paths=seen_paths,
             label="media session",
         )
+        if "artifact" in imu_block:
+            _verify_descriptor(
+                root,
+                imu_block["artifact"],
+                expected_role="imu.samples",
+                allowed_media_types={"application/json"},
+                allow_empty=False,
+                seen_paths=seen_paths,
+                label="IMU sidecar",
+            )
         verified_logs: list[CaptureLogArtifact] = []
         for log_idx, raw_log in enumerate(raw_logs):
             log_desc, log_path, _ = _verify_descriptor(

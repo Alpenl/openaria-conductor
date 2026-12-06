@@ -3,7 +3,7 @@ use crate::session::shm_ring::{
     ShmRingConfig, ShmRingError, ShmRingProducer, SyncSlotBundle, create_eventfd,
     min_slot_capacity_for_dimensions, wake_eventfd_best_effort,
 };
-use miro_ego_core::config::RecordingEncoding;
+use miro_ego_core::config::{RecordingEncoding, VideoLayout};
 use miro_ego_core::ids::is_valid_sha256;
 use miro_ego_core::sys::clock::monotonic_ns;
 use serde_json::{Value, json};
@@ -412,6 +412,7 @@ pub struct WarmEncoderConfig {
     pub height: u64,
     pub fps: u64,
     pub bitrate_kbps: u64,
+    pub video_layout: String,
     pub codec: String,
     pub rc_mode: String,
     pub intra_period: u64,
@@ -438,7 +439,8 @@ impl WarmEncoderConfig {
             width,
             height,
             fps,
-            bitrate_kbps: u64::from(encoding.bitrate_kbps),
+            bitrate_kbps: u64::from(encoding.effective_encoder_bitrate_kbps()),
+            video_layout: encoding.video_layout.as_str().to_owned(),
             codec: encoding.codec.as_str().to_owned(),
             rc_mode: encoding.rate_control.as_str().to_owned(),
             intra_period: u64::from(encoding.gop_frames),
@@ -460,10 +462,12 @@ impl WarmEncoderConfig {
 pub struct PersistentSessionConfig {
     pub out_dir: PathBuf,
     pub output_file: String,
+    pub imu_sidecar: Option<String>,
     pub width: u64,
     pub height: u64,
     pub fps: u64,
     pub bitrate_kbps: u64,
+    pub video_layout: String,
     pub fragment_frames: u64,
     pub timescale: u32,
     pub audio_tracks: u8,
@@ -495,10 +499,12 @@ impl PersistentSessionConfig {
         Self {
             out_dir,
             output_file: output_file.into(),
+            imu_sidecar: encoding.imu_sidecar.sidecar_filename().map(str::to_owned),
             width,
             height,
             fps,
-            bitrate_kbps: u64::from(encoding.bitrate_kbps),
+            bitrate_kbps: u64::from(encoding.effective_encoder_bitrate_kbps()),
+            video_layout: encoding.video_layout.as_str().to_owned(),
             fragment_frames,
             timescale,
             audio_tracks,
@@ -513,6 +519,11 @@ impl PersistentSessionConfig {
             sync_dir: true,
             fdatasync_every_fragments: 1,
         }
+    }
+
+    pub fn with_imu_sidecar(mut self, imu_sidecar: Option<String>) -> Self {
+        self.imu_sidecar = imu_sidecar;
+        self
     }
 
     /// Controls whether `miro-ego-encoder` fsyncs/syncfs `out_dir` after sealing `session.mp4`.
@@ -648,6 +659,8 @@ impl EncoderProcess {
             config.fps.to_string(),
             "--bitrate-kbps".to_owned(),
             config.bitrate_kbps.to_string(),
+            "--video-layout".to_owned(),
+            config.video_layout.clone(),
             "--codec".to_owned(),
             config.codec.clone(),
             "--rc-mode".to_owned(),
@@ -760,6 +773,41 @@ impl EncoderProcess {
         for (flag, val) in updates {
             upsert_flag_pair(&mut self.base_args, flag, &val);
             upsert_flag_pair(&mut self.args, flag, &val);
+        }
+        Ok(())
+    }
+
+    pub fn set_imu_sidecar(
+        &mut self,
+        imu_sidecar: Option<&str>,
+    ) -> Result<(), EncoderProcessError> {
+        if self.child.is_some() {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "encoder imu_sidecar cannot be changed after spawn",
+            ));
+        }
+        if self.persistent {
+            return Err(EncoderProcessError::new(
+                "invalid_state",
+                "persistent encoder imu_sidecar is configured per session via PersistentSessionConfig",
+            ));
+        }
+        match imu_sidecar {
+            Some(name) if !name.is_empty() => {
+                if !is_valid_output_filename(name) {
+                    return Err(EncoderProcessError::new(
+                        "invalid_argument",
+                        "invalid imu_sidecar filename",
+                    ));
+                }
+                upsert_flag_pair(&mut self.base_args, "--imu-sidecar", name);
+                upsert_flag_pair(&mut self.args, "--imu-sidecar", name);
+            }
+            _ => {
+                remove_flag_pair(&mut self.base_args, "--imu-sidecar");
+                remove_flag_pair(&mut self.args, "--imu-sidecar");
+            }
         }
         Ok(())
     }
@@ -1278,10 +1326,12 @@ impl EncoderProcess {
             "cmd": "start_session",
             "out_dir": session.out_dir.to_string_lossy(),
             "output_file": session.output_file,
+            "imu_sidecar": session.imu_sidecar,
             "width": session.width,
             "height": session.height,
             "fps": session.fps,
             "bitrate_kbps": session.bitrate_kbps,
+            "video_layout": session.video_layout,
             "fragment_frames": session.fragment_frames,
             "timescale": session.timescale,
             "audio_tracks": session.audio_tracks,
@@ -1454,6 +1504,22 @@ impl EncoderProcess {
                         return Err(EncoderProcessError::new(
                             "invalid_argument",
                             "unsupported rc-mode value",
+                        ));
+                    }
+                }
+                "--video-layout" => {
+                    if !matches!(value, "side-by-side" | "split-eyes") {
+                        return Err(EncoderProcessError::new(
+                            "invalid_argument",
+                            "unsupported video-layout value",
+                        ));
+                    }
+                }
+                "--imu-sidecar" => {
+                    if !is_valid_output_filename(value) {
+                        return Err(EncoderProcessError::new(
+                            "invalid_argument",
+                            "invalid imu-sidecar filename",
                         ));
                     }
                 }
@@ -2462,6 +2528,7 @@ impl WarmEncoderManager {
         spawn_cfg.height = session.height;
         spawn_cfg.fps = session.fps;
         spawn_cfg.bitrate_kbps = session.bitrate_kbps;
+        spawn_cfg.video_layout = session.video_layout.clone();
         spawn_cfg.codec = session.codec.clone();
         spawn_cfg.rc_mode = session.rc_mode.clone();
         spawn_cfg.intra_period = session.intra_period;
@@ -2554,6 +2621,7 @@ fn validate_warm_encoder_config(config: &WarmEncoderConfig) -> Result<(), Encode
         || config.vbv_ms > MAX_ENCODER_VBV_MS
         || !matches!(config.codec.as_str(), "h264" | "hevc")
         || !matches!(config.rc_mode.as_str(), "cbr" | "vbr" | "fixqp" | "avbr")
+        || !matches!(config.video_layout.as_str(), "side-by-side" | "split-eyes")
         || config.min_qp > 51
         || config.max_qp > 51
         || config.intra_qp > 51
@@ -2621,6 +2689,11 @@ fn validate_persistent_session_config(
         || session.vbv_ms > MAX_ENCODER_VBV_MS
         || !matches!(session.codec.as_str(), "h264" | "hevc")
         || !matches!(session.rc_mode.as_str(), "cbr" | "vbr" | "fixqp" | "avbr")
+        || !matches!(session.video_layout.as_str(), "side-by-side" | "split-eyes")
+        || session
+            .imu_sidecar
+            .as_deref()
+            .is_some_and(|name| !is_valid_output_filename(name) || name == session.output_file)
         || session.min_qp > 51
         || session.max_qp > 51
         || session.intra_qp > 51
@@ -3122,6 +3195,17 @@ fn upsert_flag_pair(args: &mut Vec<String>, flag: &str, value: &str) {
     args.push(value.to_owned());
 }
 
+fn remove_flag_pair(args: &mut Vec<String>, flag: &str) {
+    let mut i = 0;
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            args.drain(i..i + 2);
+            continue;
+        }
+        i += 2;
+    }
+}
+
 fn parse_fragment(
     object: &serde_json::Map<String, Value>,
 ) -> Result<FragmentEvent, EncoderEventError> {
@@ -3172,6 +3256,48 @@ fn parse_sealed(
         .get("imu_samples")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let video_layout = match object.get("video_layout") {
+        None | Some(Value::Null) => VideoLayout::SplitEyes,
+        Some(Value::String(raw)) => VideoLayout::parse(raw).ok_or_else(|| {
+            EncoderEventError::new(
+                "encoder_failed",
+                format!("invalid sealed video_layout: {raw}"),
+            )
+        })?,
+        Some(_) => {
+            return Err(EncoderEventError::new(
+                "encoder_failed",
+                "sealed video_layout must be a string",
+            ));
+        }
+    };
+    let raw_imu_path = object.get("imu_sidecar_path").filter(|v| !v.is_null());
+    let raw_imu_bytes = object.get("imu_sidecar_bytes").filter(|v| !v.is_null());
+    let raw_imu_sha = object.get("imu_sidecar_sha256").filter(|v| !v.is_null());
+    let (imu_sidecar_path, imu_sidecar_bytes, imu_sidecar_sha256) =
+        if raw_imu_path.is_some() || raw_imu_bytes.is_some() || raw_imu_sha.is_some() {
+            let p = raw_imu_path
+                .and_then(Value::as_str)
+                .filter(|name| is_valid_output_filename(name))
+                .ok_or_else(|| {
+                    EncoderEventError::new("encoder_failed", "invalid sealed imu_sidecar_path")
+                })?;
+            let b = raw_imu_bytes.and_then(Value::as_u64).ok_or_else(|| {
+                EncoderEventError::new("encoder_failed", "invalid sealed imu_sidecar_bytes")
+            })?;
+            let s = raw_imu_sha
+                .and_then(Value::as_str)
+                .filter(|hex| is_valid_sha256(hex))
+                .ok_or_else(|| {
+                    EncoderEventError::new(
+                        "encoder_failed",
+                        "sealed imu_sidecar_sha256 must be 64 lowercase hex characters",
+                    )
+                })?;
+            (Some(p.to_owned()), Some(b), Some(s.to_owned()))
+        } else {
+            (None, None, None)
+        };
     Ok(SealedMediaEvent {
         path: required_str(object, "path")?,
         bytes: required_u64(object, "bytes")?,
@@ -3182,6 +3308,10 @@ fn parse_sealed(
         timescale,
         audio_samples,
         imu_samples,
+        video_layout,
+        imu_sidecar_path,
+        imu_sidecar_bytes,
+        imu_sidecar_sha256,
     })
 }
 
@@ -3325,6 +3455,10 @@ mod tests {
                 timescale: 48_000,
                 audio_samples: 288000,
                 imu_samples: 0,
+                video_layout: super::VideoLayout::SplitEyes,
+                imu_sidecar_path: None,
+                imu_sidecar_bytes: None,
+                imu_sidecar_sha256: None,
             }))
         );
 

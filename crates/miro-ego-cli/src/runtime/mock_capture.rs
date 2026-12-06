@@ -13,7 +13,9 @@ use miro_ego_capture::session::shm_ring::ShmRingConfig;
 use miro_ego_capture::session::stereo_encoder::{
     EncoderConfig, EncoderProcess, EncoderTransport, min_shm_slot_capacity,
 };
-use miro_ego_core::config::VideoCodec;
+use miro_ego_core::config::{
+    IMU_SIDECAR_FILENAME, IMU_SIDECAR_SCHEMA, ImuSidecarMode, VideoCodec, VideoLayout,
+};
 use miro_ego_core::media_types::{FragmentEvent, SealedMediaEvent};
 use miro_ego_core::sys::clock::monotonic_ns;
 use miro_ego_hw::thermal::read_soc_temperature_c;
@@ -214,7 +216,7 @@ impl CaptureBackend for ShmEncoderCaptureBackend {
                 width: u64::from(self.width),
                 height: u64::from(self.height),
                 fps: u64::from(self.fps),
-                bitrate_kbps: u64::from(req.encoding.bitrate_kbps),
+                bitrate_kbps: u64::from(req.encoding.effective_encoder_bitrate_kbps()),
                 segment_frames: self.segment_frames,
                 path_prefix: "",
             },
@@ -227,6 +229,9 @@ impl CaptureBackend for ShmEncoderCaptureBackend {
             .map_err(|err| StorageError::invalid_input("encoder_config_invalid", err.message))?;
         encoder
             .set_fmp4_options("session.mp4", self.segment_frames, 48_000, 0)
+            .map_err(|err| StorageError::invalid_input("encoder_config_invalid", err.message))?;
+        encoder
+            .set_imu_sidecar(req.encoding.imu_sidecar.sidecar_filename())
             .map_err(|err| StorageError::invalid_input("encoder_config_invalid", err.message))?;
         encoder.start().map_err(|err| {
             StorageError::service_unavailable("encoder_start_failed", err.message)
@@ -446,6 +451,8 @@ struct MockActiveHandle {
     started_monotonic_ns: u64,
     fps: u32,
     codec: VideoCodec,
+    video_layout: VideoLayout,
+    imu_sidecar: ImuSidecarMode,
     finish_delay: Duration,
     mjpeg_hub: Arc<MjpegPreviewHub>,
     h264_hub: Option<Arc<H264PreviewHub>>,
@@ -477,12 +484,33 @@ impl ActiveCaptureHandle for MockActiveHandle {
             &self.session_id,
             self.fps.max(1),
             self.codec,
+            self.video_layout,
             self.started_monotonic_ns,
             frame_count,
             timescale,
         );
         let media_sha = sha256_hex(&fmp4_bytes);
         write_file_synced(&self.staging_dir.join("session.mp4"), &fmp4_bytes)?;
+
+        let (imu_sidecar_path, imu_sidecar_bytes, imu_sidecar_sha256) = match self.imu_sidecar {
+            ImuSidecarMode::Json => {
+                let imu_bytes = build_synthetic_imu_sidecar_json(
+                    self.started_monotonic_ns,
+                    frame_count,
+                    timescale,
+                    ticks_per_frame,
+                    &media_sha,
+                );
+                let imu_sha = sha256_hex(&imu_bytes);
+                write_file_synced(&self.staging_dir.join(IMU_SIDECAR_FILENAME), &imu_bytes)?;
+                (
+                    Some(IMU_SIDECAR_FILENAME.to_owned()),
+                    Some(imu_bytes.len() as u64),
+                    Some(imu_sha),
+                )
+            }
+            ImuSidecarMode::EmbeddedOnly => (None, None, None),
+        };
 
         let _ = self
             .mjpeg_hub
@@ -523,6 +551,10 @@ impl ActiveCaptureHandle for MockActiveHandle {
                     timescale,
                     audio_samples: 0,
                     imu_samples: frame_count,
+                    video_layout: self.video_layout,
+                    imu_sidecar_path,
+                    imu_sidecar_bytes,
+                    imu_sidecar_sha256,
                 },
                 fragments: vec![FragmentEvent {
                     index: 0,
@@ -581,6 +613,8 @@ impl CaptureBackend for MockCaptureBackend {
             started_monotonic_ns: req.started_monotonic_ns,
             fps: self.fps,
             codec: req.encoding.codec,
+            video_layout: req.encoding.video_layout,
+            imu_sidecar: req.encoding.imu_sidecar,
             finish_delay: self.finish_delay,
             mjpeg_hub: Arc::clone(&self.mjpeg_hub),
             h264_hub: self.h264_hub.clone(),
@@ -602,14 +636,53 @@ fn push_box<F: FnOnce(&mut Vec<u8>)>(out: &mut Vec<u8>, tag: &[u8; 4], body: F) 
     out[start..start + 4].copy_from_slice(&len.to_be_bytes());
 }
 
+fn build_synthetic_imu_sidecar_json(
+    started_monotonic_ns: u64,
+    frame_count: u64,
+    timescale: u32,
+    ticks_per_frame: u32,
+    media_sha256: &str,
+) -> Vec<u8> {
+    let total_ticks = frame_count.saturating_mul(u64::from(ticks_per_frame));
+    let mut out = String::with_capacity(512 + frame_count as usize * 180);
+    out.push_str(&format!(
+        "{{\"schema\":\"{IMU_SIDECAR_SCHEMA}\",\"timescale\":{timescale},\"units\":\"raw_int16\",\"coordinate_frame\":\"raw_device_axes\",\"imu_columns\":[\"host_monotonic_ns\",\"accel_x\",\"accel_y\",\"accel_z\",\"gyro_x\",\"gyro_y\",\"gyro_z\"],\"frames\":["
+    ));
+    for idx in 0..frame_count {
+        if idx > 0 {
+            out.push(',');
+        }
+        let pts_ticks = idx.saturating_mul(u64::from(ticks_per_frame));
+        let mono = started_monotonic_ns.saturating_add(idx * 33_333_333);
+        let vseq = idx + 1;
+        out.push_str(&format!(
+            "{{\"pts_ticks\":{pts_ticks},\"seq\":{idx},\"vseq\":{vseq},\"mono_ns\":{mono},\"raw_ns\":{mono},\"hw_s\":0,\"dur\":{ticks_per_frame},\"flags\":16,\"deq_ns\":{mono},\"cam_ctr\":null,\"imu\":[[{mono},0,0,16384,0,0,0]]}}"
+        ));
+    }
+    out.push_str(&format!(
+        "],\"frame_count\":{frame_count},\"duration_ticks\":{total_ticks},\"imu_sample_count\":{frame_count},\"media_file\":\"session.mp4\",\"media_sha256\":\"{media_sha256}\"}}\n"
+    ));
+    out.into_bytes()
+}
+
 fn build_synthetic_synced_fmp4(
     session_id: &str,
     fps: u32,
     codec: VideoCodec,
+    video_layout: VideoLayout,
     started_monotonic_ns: u64,
     frame_count: u64,
     timescale: u32,
 ) -> Vec<u8> {
+    let video_tracks: u32 = match video_layout {
+        VideoLayout::SideBySide => 1,
+        VideoLayout::SplitEyes => 2,
+    };
+    let track_count: u32 = video_tracks + 1;
+    let video_width: u16 = match video_layout {
+        VideoLayout::SideBySide => 3840,
+        VideoLayout::SplitEyes => 1920,
+    };
     let ticks_per_frame = timescale / fps.max(1);
     let total_ticks = u32::try_from(frame_count * u64::from(ticks_per_frame)).unwrap_or(u32::MAX);
     let mut out = Vec::with_capacity(4096);
@@ -632,14 +705,14 @@ fn build_synthetic_synced_fmp4(
                 m.extend_from_slice(&word.to_be_bytes());
             }
             m.extend_from_slice(&[0_u8; 24]);
-            m.extend_from_slice(&4_u32.to_be_bytes());
+            m.extend_from_slice(&(track_count + 1).to_be_bytes());
         });
         push_box(b, b"mvex", |mv| {
             push_box(mv, b"mehd", |me| {
                 me.extend_from_slice(&0_u32.to_be_bytes());
                 me.extend_from_slice(&total_ticks.to_be_bytes());
             });
-            for tid in 1_u32..=3 {
+            for tid in 1_u32..=track_count {
                 push_box(mv, b"trex", |tx| {
                     tx.extend_from_slice(&0_u32.to_be_bytes());
                     tx.extend_from_slice(&tid.to_be_bytes());
@@ -650,8 +723,8 @@ fn build_synthetic_synced_fmp4(
                 });
             }
         });
-        for tid in 1_u32..=3 {
-            let is_video = tid <= 2;
+        for tid in 1_u32..=track_count {
+            let is_video = tid <= video_tracks;
             push_box(b, b"trak", |tr| {
                 push_box(tr, b"tkhd", |tk| {
                     tk.extend_from_slice(&0x0000_0003_u32.to_be_bytes());
@@ -664,7 +737,7 @@ fn build_synthetic_synced_fmp4(
                         tk.extend_from_slice(&word.to_be_bytes());
                     }
                     let (w_fp, h_fp) = if is_video {
-                        (1920_u32 << 16, 1080_u32 << 16)
+                        (u32::from(video_width) << 16, 1080_u32 << 16)
                     } else {
                         (0_u32, 0_u32)
                     };
@@ -720,7 +793,7 @@ fn build_synthetic_synced_fmp4(
                                         ve.extend_from_slice(&[0_u8; 6]);
                                         ve.extend_from_slice(&1_u16.to_be_bytes());
                                         ve.extend_from_slice(&[0_u8; 16]);
-                                        ve.extend_from_slice(&1920_u16.to_be_bytes());
+                                        ve.extend_from_slice(&video_width.to_be_bytes());
                                         ve.extend_from_slice(&1080_u16.to_be_bytes());
                                         ve.extend_from_slice(&0x0048_0000_u32.to_be_bytes());
                                         ve.extend_from_slice(&0x0048_0000_u32.to_be_bytes());
@@ -763,18 +836,18 @@ fn build_synthetic_synced_fmp4(
     }
 
     // Reserve moof with deterministic placeholder data_offsets, then patch after mdat payload start.
-    let mut track_payloads: [Vec<Vec<u8>>; 3] = [
-        vec![v_sample.clone(); frame_count as usize],
-        vec![v_sample; frame_count as usize],
-        mett_samples,
-    ];
-    let mut trun_off_positions = [0_usize; 3];
+    let mut track_payloads: Vec<Vec<Vec<u8>>> = Vec::with_capacity(track_count as usize);
+    for _ in 0..video_tracks {
+        track_payloads.push(vec![v_sample.clone(); frame_count as usize]);
+    }
+    track_payloads.push(mett_samples);
+    let mut trun_off_positions = vec![0_usize; track_count as usize];
     push_box(&mut out, b"moof", |mf| {
         push_box(mf, b"mfhd", |fh| {
             fh.extend_from_slice(&0_u32.to_be_bytes());
             fh.extend_from_slice(&1_u32.to_be_bytes());
         });
-        for tidx in 0..3 {
+        for (tidx, samples) in track_payloads.iter().enumerate() {
             let tid = (tidx as u32) + 1;
             push_box(mf, b"traf", |tf| {
                 push_box(tf, b"tfhd", |th| {
@@ -790,7 +863,7 @@ fn build_synthetic_synced_fmp4(
                     rn.extend_from_slice(&(frame_count as u32).to_be_bytes());
                     trun_off_positions[tidx] = rn.len();
                     rn.extend_from_slice(&0_i32.to_be_bytes());
-                    for sample in &track_payloads[tidx] {
+                    for sample in samples {
                         rn.extend_from_slice(&ticks_per_frame.to_be_bytes());
                         rn.extend_from_slice(&(sample.len() as u32).to_be_bytes());
                         rn.extend_from_slice(&0_u32.to_be_bytes());
@@ -802,10 +875,10 @@ fn build_synthetic_synced_fmp4(
 
     let mdat_payload_off = out.len() + 8;
     let mut cur_rel_off = (mdat_payload_off - moof_off) as i32;
-    for tidx in 0..3 {
+    for (tidx, samples) in track_payloads.iter().enumerate() {
         let pos = trun_off_positions[tidx];
         out[pos..pos + 4].copy_from_slice(&cur_rel_off.to_be_bytes());
-        for s in &track_payloads[tidx] {
+        for s in samples {
             cur_rel_off += s.len() as i32;
         }
     }
@@ -817,7 +890,7 @@ fn build_synthetic_synced_fmp4(
         }
     });
     push_box(&mut out, b"mfra", |ma| {
-        for tid in 1_u32..=2 {
+        for tid in 1_u32..=video_tracks {
             push_box(ma, b"tfra", |ta| {
                 ta.extend_from_slice(&0x0100_0000_u32.to_be_bytes());
                 ta.extend_from_slice(&tid.to_be_bytes());

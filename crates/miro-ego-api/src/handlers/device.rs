@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::header;
 use axum::http::{HeaderMap, Method, Request, Response, StatusCode};
+use miro_ego_core::config::{ImuSidecarMode, RECORDING_FORMAT_SET_SCHEMA, VideoLayout};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -259,6 +260,125 @@ fn validate_voice_set_body(body: &Value) -> Result<u8, ApiError> {
         ));
     };
     Ok(vol as u8)
+}
+
+/// `GET /api/v1/recording/format` (`getRecordingFormat`)
+pub async fn get_recording_format(
+    State(state): State<Arc<GatewayState>>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let mut ctx = RequestCtx::new_with_state(&method, &headers, &state);
+    if let Err(resp) = ctx
+        .authorize_read(&state, &headers, "getRecordingFormat", None)
+        .await
+    {
+        return *resp;
+    }
+    match state.backend.recording_format_json().await {
+        Ok(payload) => ctx.json_bytes_response(StatusCode::OK, payload, &[]),
+        Err(err) => ctx.error_response(err),
+    }
+}
+
+/// `POST /api/v1/recording/format` (`setRecordingFormat`)
+pub async fn set_recording_format(
+    State(state): State<Arc<GatewayState>>,
+    req: Request<Body>,
+) -> Response<Body> {
+    let (parts, body) = req.into_parts();
+    let mut ctx = RequestCtx::new_with_state(&parts.method, &parts.headers, &state);
+    let principal = match ctx
+        .authorize_write_headers(&state, &parts.headers, "setRecordingFormat")
+        .await
+    {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
+    let (json, _) = match read_strict_json_object_with_timeout(
+        &parts.headers,
+        body,
+        state.config.request_body_timeout,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            ctx.audit(
+                &state,
+                "setRecordingFormat",
+                None,
+                &err.code,
+                Some(&principal),
+            )
+            .await;
+            return ctx.error_response(err);
+        }
+    };
+    let (video_layout, imu_sidecar) = match validate_recording_format_set_body(&json) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            ctx.audit(
+                &state,
+                "setRecordingFormat",
+                None,
+                &err.code,
+                Some(&principal),
+            )
+            .await;
+            return ctx.error_response(err);
+        }
+    };
+    if let Err(resp) = ctx
+        .record_allowed(&state, "setRecordingFormat", None, &principal)
+        .await
+    {
+        return *resp;
+    }
+    match state
+        .backend
+        .set_recording_format(video_layout, imu_sidecar)
+        .await
+    {
+        Ok(resp_body) => ctx.json_response(StatusCode::OK, &resp_body, &[]),
+        Err(err) => ctx.error_response(err),
+    }
+}
+
+fn validate_recording_format_set_body(
+    body: &Value,
+) -> Result<(VideoLayout, ImuSidecarMode), ApiError> {
+    let Some(obj) = body.as_object() else {
+        return Err(ApiError::bad_request(
+            "recording format request must be a JSON object",
+        ));
+    };
+    if obj.len() != 3
+        || obj.get("schema").and_then(Value::as_str) != Some(RECORDING_FORMAT_SET_SCHEMA)
+    {
+        return Err(ApiError::bad_request(
+            "recording format request must have schema=miro-ego.recording-format-set.v1, video_layout, and imu_sidecar only",
+        ));
+    }
+    let video_layout = match obj.get("video_layout").and_then(Value::as_str) {
+        Some("side-by-side") => VideoLayout::SideBySide,
+        Some("split-eyes") => VideoLayout::SplitEyes,
+        _ => {
+            return Err(ApiError::bad_request(
+                "video_layout must be 'side-by-side' or 'split-eyes'",
+            ));
+        }
+    };
+    let imu_sidecar = match obj.get("imu_sidecar").and_then(Value::as_str) {
+        Some("json") => ImuSidecarMode::Json,
+        Some("embedded_only") => ImuSidecarMode::EmbeddedOnly,
+        _ => {
+            return Err(ApiError::bad_request(
+                "imu_sidecar must be 'json' or 'embedded_only'",
+            ));
+        }
+    };
+    Ok((video_layout, imu_sidecar))
 }
 
 /// `GET /api/v1/clock` (`getDeviceClock`)

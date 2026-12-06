@@ -21,7 +21,7 @@ use miro_ego_core::artifact_verify::{
     ExpectedArtifactIdentity, FileDigest, finalize_relative_artifact_with_digest,
     open_relative_regular, verify_device_session_artifacts_from_value,
 };
-use miro_ego_core::config::VideoCodec;
+use miro_ego_core::config::{VideoCodec, VideoLayout};
 use miro_ego_core::ids::new_uuid_v7;
 use miro_ego_core::paths::DataVolumePaths;
 use miro_ego_core::sys::fs::{
@@ -91,11 +91,11 @@ impl CaptureCoordinator {
         let mut expected_identities: Vec<ExpectedArtifactIdentity> = Vec::new();
         let sealed_at = now_rfc3339_utc();
         let manifest_id = new_uuid_v7();
-        let profile_str = match self.config.encoding.codec {
+        let profile_str = match ctx.encoding.codec {
             VideoCodec::H264 => "high",
             VideoCodec::Hevc => "main",
         };
-        let encoding_json = build_manifest_encoding_json(&self.config.encoding, profile_str);
+        let encoding_json = build_manifest_encoding_json(&ctx.encoding, profile_str);
 
         let manifest_value = if let Some(synced) = &captured.synced_fmp4 {
             if synced.sealed.frames == 0
@@ -122,12 +122,56 @@ impl CaptureCoordinator {
             verified_count = verified_count.saturating_add(1);
             self.update_verification_completed(verified_count);
 
+            let imu_sidecar_artifact_json =
+                if let (Some(imu_path), Some(imu_bytes), Some(imu_sha)) = (
+                    synced.sealed.imu_sidecar_path.as_deref(),
+                    synced.sealed.imu_sidecar_bytes,
+                    synced.sealed.imu_sidecar_sha256.as_deref(),
+                ) {
+                    let imu_digest = finalize_staging_relative_artifact(
+                        staging_dir_fd.as_raw_fd(),
+                        staging_dev,
+                        imu_path,
+                        Some(imu_bytes),
+                        Some(imu_sha),
+                    )?;
+                    expected_identities.push(ExpectedArtifactIdentity {
+                        path: imu_path.to_owned(),
+                        identity: imu_digest.identity,
+                    });
+                    verified_count = verified_count.saturating_add(1);
+                    self.update_verification_completed(verified_count);
+                    Some(json!({
+                        "artifact_id": imu_digest.sha256,
+                        "role": "imu.samples",
+                        "path": imu_path,
+                        "media_type": "application/json",
+                        "bytes": imu_digest.identity.size,
+                        "sha256": imu_digest.sha256,
+                    }))
+                } else {
+                    None
+                };
+
+            let video_layout = synced.sealed.video_layout;
+            let is_single_sbs = video_layout == VideoLayout::SideBySide;
+            let mut v2_encoding = ctx.encoding.clone();
+            v2_encoding.video_layout = video_layout;
+            let v2_encoding_json = build_manifest_encoding_json(&v2_encoding, profile_str);
+
             let has_audio = matches!(
                 &captured.audio,
                 CapturedAudioOutcome::Recorded { .. }
                     | CapturedAudioOutcome::RecordedWithClock { .. }
             ) && synced.sealed.audio_samples > 0;
-            let meta_track_id = if has_audio { 4_u64 } else { 3_u64 };
+            let audio_track_id = if is_single_sbs { 2_u64 } else { 3_u64 };
+            let meta_track_id = if is_single_sbs {
+                if has_audio { 3_u64 } else { 2_u64 }
+            } else if has_audio {
+                4_u64
+            } else {
+                3_u64
+            };
             let timescale = synced.sealed.timescale.max(1);
             let duration_clock = if has_audio {
                 "audio_hardware_samples"
@@ -164,7 +208,7 @@ impl CaptureCoordinator {
                     obj.insert("resolved_mode".to_owned(), json!("enabled"));
                     obj.insert("codec".to_owned(), json!("flac"));
                     obj.insert("container".to_owned(), json!("fmp4"));
-                    obj.insert("track_id".to_owned(), json!(3));
+                    obj.insert("track_id".to_owned(), json!(audio_track_id));
                     obj.insert("sample_format".to_owned(), json!("S16_LE"));
                     obj.insert("sample_rate".to_owned(), json!(sr));
                     obj.insert("channels".to_owned(), json!(ch));
@@ -231,6 +275,34 @@ impl CaptureCoordinator {
                 &mut verified_count,
             )?;
 
+            let video_tracks_json = if is_single_sbs {
+                json!({
+                    "stereo_track_id": 1,
+                })
+            } else {
+                json!({
+                    "left_track_id": 1,
+                    "right_track_id": 2,
+                })
+            };
+
+            let mut imu_obj = serde_json::Map::new();
+            imu_obj.insert("embedded_in".to_owned(), json!("media.session"));
+            imu_obj.insert("track_id".to_owned(), json!(meta_track_id));
+            imu_obj.insert(
+                "mime_type".to_owned(),
+                json!("application/x-miro-ego-sync+json"),
+            );
+            imu_obj.insert(
+                "sample_count".to_owned(),
+                json!(synced.sealed.imu_samples.max(captured.imu_sample_count)),
+            );
+            imu_obj.insert("units".to_owned(), json!("raw_int16"));
+            imu_obj.insert("coordinate_frame".to_owned(), json!("raw_device_axes"));
+            if let Some(imu_art) = imu_sidecar_artifact_json {
+                imu_obj.insert("artifact".to_owned(), imu_art);
+            }
+
             json!({
                 "schema": DEVICE_SESSION_V2_SCHEMA,
                 "manifest_id": manifest_id,
@@ -285,24 +357,14 @@ impl CaptureCoordinator {
                     },
                 },
                 "video": {
-                    "layout": "split-eyes",
-                    "codec": self.config.encoding.codec.as_str(),
+                    "layout": video_layout.as_str(),
+                    "codec": ctx.encoding.codec.as_str(),
                     "container": "fmp4",
                     "frame_count": synced.sealed.frames,
-                    "tracks": {
-                        "left_track_id": 1,
-                        "right_track_id": 2,
-                    },
-                    "encoding": encoding_json,
+                    "tracks": video_tracks_json,
+                    "encoding": v2_encoding_json,
                 },
-                "imu": {
-                    "embedded_in": "media.session",
-                    "track_id": meta_track_id,
-                    "mime_type": "application/x-miro-ego-sync+json",
-                    "sample_count": synced.sealed.imu_samples.max(captured.imu_sample_count),
-                    "units": "raw_int16",
-                    "coordinate_frame": "raw_device_axes",
-                },
+                "imu": Value::Object(imu_obj),
                 "frames": {
                     "embedded_in": "media.session",
                     "track_id": meta_track_id,
@@ -523,7 +585,7 @@ impl CaptureCoordinator {
                 },
                 "video": {
                     "layout": "split-eyes",
-                    "codec": self.config.encoding.codec.as_str(),
+                    "codec": ctx.encoding.codec.as_str(),
                     "container": "mp4",
                     "segments": segments_json,
                     "encoding": encoding_json,
