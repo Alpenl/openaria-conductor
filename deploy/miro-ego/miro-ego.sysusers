@@ -1,4 +1,5 @@
 u miro-ego - "Miro-Ego stereo capture service" /var/lib/miro-ego
+g gpio - -
 g vpu - -
 g jpu - -
 g vps - -

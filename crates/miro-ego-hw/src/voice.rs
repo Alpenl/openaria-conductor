@@ -1,5 +1,6 @@
-//! Voice feedback controller with 0..=100 volume scaling, atomic settings persistence,
-//! non-blocking bounded background playback queue, and trait-abstracted `aplay` audio playback.
+//! Factory-locked maximum-volume voice feedback controller with playback-only ALSA hardware
+//! mixer enforcement (never touching capture/microphone gain), non-blocking bounded background
+//! playback queue, and trait-abstracted `aplay` audio playback.
 
 use crate::{HwError, HwResult, VoiceCue, VoiceFeedback};
 use miro_ego_core::sys::fs::{read_bounded_bytes, read_bounded_json, write_bytes_atomic};
@@ -17,11 +18,25 @@ use std::time::{Duration, Instant};
 pub const VOICE_STATUS_SCHEMA: &str = "miro-ego.voice.v1";
 pub const VOICE_SETTINGS_SCHEMA: &str = "miro-ego.voice-settings.v1";
 pub const DEFAULT_VOICE_DEVICE: &str = "plughw:CARD=duplexaudio,DEV=0";
+/// Factory-locked voice prompt software volume (always 100%, enabled; non-adjustable).
+pub const FACTORY_LOCKED_VOICE_VOLUME: u8 = 100;
 pub const MAX_VOICE_SETTINGS_BYTES: usize = 8 * 1024;
 pub const MAX_WAV_ASSET_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_PLAYBACK_TIMEOUT: Duration = Duration::from_secs(8);
+pub const DEFAULT_MIXER_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_QUEUED_VOICE_CUES: usize = 4;
 const MAX_APLAY_STDERR_BYTES: usize = 512;
+
+/// Playback-only ES8326 ALSA mixer controls maximized on RDK X5 `duplexaudio` (`0..=191` ->
+/// `-95.50 dB .. 0.00 dB`, replacing the chip power-on default `151` / `-20.0 dB`).
+/// Strictly excludes all capture / ADC / PGA / ALC controls so microphone recording gain is never touched.
+pub const ES8326_PLAYBACK_CONTROLS: &[(&str, &str)] = &[
+    ("DAC Playback Volume", "191"),
+    ("HPL Playback Volume", "191"),
+    ("HPR Playback Volume", "191"),
+    ("SPKL Playback Volume", "191"),
+    ("SPKR Playback Volume", "191"),
+];
 
 /// Complete list of supported [`VoiceCue`] variants bundled under `share/voice/`.
 pub const ALL_VOICE_CUES: &[VoiceCue] = &[
@@ -55,15 +70,20 @@ pub struct VoiceSettings {
 
 impl Default for VoiceSettings {
     fn default() -> Self {
-        Self {
-            schema: VOICE_SETTINGS_SCHEMA.to_owned(),
-            enabled: true,
-            volume: 80,
-        }
+        Self::factory_locked()
     }
 }
 
 impl VoiceSettings {
+    /// Authoritative factory-locked voice configuration: always enabled at maximum volume (`100`).
+    pub fn factory_locked() -> Self {
+        Self {
+            schema: VOICE_SETTINGS_SCHEMA.to_owned(),
+            enabled: true,
+            volume: FACTORY_LOCKED_VOICE_VOLUME,
+        }
+    }
+
     pub fn validate(&self) -> HwResult<()> {
         if self.schema != VOICE_SETTINGS_SCHEMA {
             return Err(HwError::Io {
@@ -264,6 +284,225 @@ fn validate_alsa_device(device: &str) -> HwResult<()> {
     Ok(())
 }
 
+/// Extract a validated ALSA card selector (e.g. `"duplexaudio"` or `"0"`) from an ALSA PCM device
+/// string such as `"plughw:CARD=duplexaudio,DEV=0"`, `"hw:CARD=duplexaudio"`, or `"plughw:0,0"`.
+pub fn extract_alsa_card_selector(audio_device: &str) -> Option<String> {
+    let (_, params) = audio_device.split_once(':')?;
+    let candidate = if let Some(card_part) = params
+        .split(',')
+        .find_map(|seg| seg.trim().strip_prefix("CARD="))
+    {
+        card_part.trim()
+    } else {
+        let first = params.split(',').next()?.trim();
+        if first.contains('=') {
+            return None;
+        }
+        first
+    };
+    if candidate.is_empty()
+        || candidate.len() > 64
+        || candidate.starts_with('-')
+        || !candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(candidate.to_owned())
+}
+
+/// Trait-abstracted playback-only ALSA hardware mixer enforcer (never touches capture/mic gain).
+pub trait PlaybackMixerEnforcer: Send + Sync {
+    fn enforce_max_playback(&self, audio_device: &str, timeout: Duration) -> HwResult<()>;
+}
+
+/// No-op mixer enforcer used in unit tests without hardware ALSA devices.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopPlaybackMixerEnforcer;
+
+impl PlaybackMixerEnforcer for NoopPlaybackMixerEnforcer {
+    fn enforce_max_playback(&self, _audio_device: &str, _timeout: Duration) -> HwResult<()> {
+        Ok(())
+    }
+}
+
+/// Real ALSA `amixer` playback-only enforcer locking ES8326 `duplexaudio` playback controls
+/// (`DAC`/`HPL`/`HPR`/`SPKL`/`SPKR Playback Volume`) to `191` (`0.00 dB`) without touching any
+/// capture/microphone gain control.
+#[derive(Debug, Clone)]
+pub struct AmixerPlaybackEnforcer {
+    amixer_bin: PathBuf,
+}
+
+impl Default for AmixerPlaybackEnforcer {
+    fn default() -> Self {
+        Self {
+            amixer_bin: PathBuf::from("/usr/bin/amixer"),
+        }
+    }
+}
+
+impl AmixerPlaybackEnforcer {
+    pub fn with_binary(path: impl Into<PathBuf>) -> Self {
+        Self {
+            amixer_bin: path.into(),
+        }
+    }
+
+    fn run_cset(
+        &self,
+        card: &str,
+        control_name: &str,
+        value: &str,
+        deadline: Instant,
+    ) -> HwResult<()> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(HwError::Io {
+                message: "amixer playback enforcement timed out".to_owned(),
+            });
+        }
+        let mut cmd = Command::new(&self.amixer_bin);
+        cmd.args([
+            "-c",
+            card,
+            "-q",
+            "cset",
+            &format!("name={control_name}"),
+            value,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                HwError::Unavailable {
+                    message: format!("amixer binary unavailable: {}", self.amixer_bin.display()),
+                }
+            } else {
+                HwError::Io {
+                    message: format!("failed to spawn amixer: {err}"),
+                }
+            }
+        })?;
+        let stderr_pipe = child.stderr.take();
+        let stderr_handle = std::thread::spawn(move || -> String {
+            let Some(mut stderr) = stderr_pipe else {
+                return String::new();
+            };
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 256];
+            loop {
+                match stderr.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if captured.len() < MAX_APLAY_STDERR_BYTES {
+                            let take = (MAX_APLAY_STDERR_BYTES - captured.len()).min(n);
+                            captured.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            String::from_utf8_lossy(&captured).trim().to_owned()
+        });
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let stderr_text = stderr_handle.join().unwrap_or_default();
+                    if status.success() {
+                        return Ok(());
+                    }
+                    let lower = stderr_text.to_ascii_lowercase();
+                    if lower.contains("invalid card")
+                        || lower.contains("no such file")
+                        || lower.contains("cannot find")
+                    {
+                        return Err(HwError::Unavailable {
+                            message: if stderr_text.is_empty() {
+                                format!(
+                                    "amixer control {control_name:?} unavailable on card {card}"
+                                )
+                            } else {
+                                stderr_text
+                            },
+                        });
+                    }
+                    return Err(HwError::Io {
+                        message: if stderr_text.is_empty() {
+                            format!(
+                                "amixer cset {control_name:?} exited with status {:?}",
+                                status.code()
+                            )
+                        } else {
+                            format!(
+                                "amixer cset {control_name:?} exited with status {:?}: {stderr_text}",
+                                status.code()
+                            )
+                        },
+                    });
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        kill_child_process_group(&mut child);
+                        let _ = stderr_handle.join();
+                        return Err(HwError::Io {
+                            message: format!("amixer cset {control_name:?} timed out"),
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    kill_child_process_group(&mut child);
+                    let _ = stderr_handle.join();
+                    return Err(HwError::Io {
+                        message: format!("failed waiting on amixer: {err}"),
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl PlaybackMixerEnforcer for AmixerPlaybackEnforcer {
+    fn enforce_max_playback(&self, audio_device: &str, timeout: Duration) -> HwResult<()> {
+        validate_alsa_device(audio_device)?;
+        let Some(card) = extract_alsa_card_selector(audio_device) else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + timeout.max(Duration::from_millis(100));
+        let mut applied = 0_usize;
+        let mut first_err: Option<HwError> = None;
+        for &(control_name, value) in ES8326_PLAYBACK_CONTROLS {
+            match self.run_cset(&card, control_name, value, deadline) {
+                Ok(()) => applied += 1,
+                Err(err) => {
+                    let is_card_missing = matches!(&err, HwError::Unavailable { message } if message.to_ascii_lowercase().contains("invalid card") || message.contains("amixer binary unavailable"));
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    if is_card_missing {
+                        break;
+                    }
+                }
+            }
+        }
+        if applied > 0 {
+            return Ok(());
+        }
+        Err(first_err.unwrap_or_else(|| HwError::Unavailable {
+            message: format!("no playback mixer controls applied for card {card}"),
+        }))
+    }
+}
+
 impl AudioPlayer for AplayAudioPlayer {
     fn play_wav(&self, device: &str, wav_bytes: &[u8], timeout: Duration) -> HwResult<()> {
         self.play_wav_with_cancel(device, wav_bytes, timeout, None)
@@ -419,12 +658,31 @@ struct VoiceWorkerShared {
     playback_timeout_ms: AtomicU64,
     cancel: AtomicBool,
     player: Arc<dyn AudioPlayer>,
+    mixer_enforcer: Arc<dyn PlaybackMixerEnforcer>,
     state: Mutex<VoiceQueueState>,
     work_cv: Condvar,
     idle_cv: Condvar,
 }
 
+fn enforce_hardware_playback_max_best_effort(shared: &VoiceWorkerShared) {
+    if shared.cancel.load(Ordering::Acquire) {
+        return;
+    }
+    if let Err(err) = shared
+        .mixer_enforcer
+        .enforce_max_playback(&shared.audio_device, DEFAULT_MIXER_TIMEOUT)
+    {
+        if !matches!(err, HwError::Unavailable { .. }) {
+            eprintln!("miro-ego-voice: playback mixer warning: {err}");
+        }
+    }
+}
+
 fn execute_single_cue(shared: &VoiceWorkerShared, cue: VoiceCue, volume: u8) -> HwResult<()> {
+    if shared.cancel.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    enforce_hardware_playback_max_best_effort(shared);
     if shared.cancel.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -447,10 +705,10 @@ fn execute_single_cue(shared: &VoiceWorkerShared, cue: VoiceCue, volume: u8) -> 
         .play_wav_cancellable(&shared.audio_device, &scaled, timeout, &shared.cancel)
 }
 
-/// Thread-safe voice feedback controller with atomic settings persistence and non-blocking
-/// serialized background audio playback.
+/// Thread-safe factory-locked voice feedback controller with playback-only ALSA hardware mixer
+/// enforcement and non-blocking serialized background audio playback.
 pub struct VoiceController {
-    settings_path: PathBuf,
+    _settings_path: PathBuf,
     settings: Mutex<VoiceSettings>,
     shared: Arc<VoiceWorkerShared>,
     worker_handle: Mutex<Option<JoinHandle<()>>>,
@@ -463,10 +721,27 @@ impl VoiceController {
         settings_path: impl Into<PathBuf>,
         player: Arc<dyn AudioPlayer>,
     ) -> HwResult<Self> {
+        Self::open_with_mixer_enforcer(
+            audio_device,
+            assets_dir,
+            settings_path,
+            player,
+            Arc::new(NoopPlaybackMixerEnforcer),
+        )
+    }
+
+    pub fn open_with_mixer_enforcer(
+        audio_device: impl Into<String>,
+        assets_dir: impl Into<PathBuf>,
+        settings_path: impl Into<PathBuf>,
+        player: Arc<dyn AudioPlayer>,
+        mixer_enforcer: Arc<dyn PlaybackMixerEnforcer>,
+    ) -> HwResult<Self> {
         let audio_device = audio_device.into();
         validate_alsa_device(&audio_device)?;
         let settings_path = settings_path.into();
-        let settings = match fs::symlink_metadata(&settings_path) {
+        let locked = VoiceSettings::factory_locked();
+        let needs_heal = match fs::symlink_metadata(&settings_path) {
             Ok(_) => {
                 let loaded: VoiceSettings =
                     read_bounded_json(&settings_path, MAX_VOICE_SETTINGS_BYTES, 8).map_err(
@@ -478,9 +753,9 @@ impl VoiceController {
                         },
                     )?;
                 loaded.validate()?;
-                loaded
+                loaded != locked
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => VoiceSettings::default(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
             Err(err) => {
                 return Err(HwError::Io {
                     message: format!(
@@ -490,6 +765,10 @@ impl VoiceController {
                 });
             }
         };
+        if needs_heal {
+            // Heal any legacy or missing voice.json on disk to factory-locked maximum (100%, enabled).
+            let _ = persist_voice_settings(&settings_path, &locked);
+        }
 
         let shared = Arc::new(VoiceWorkerShared {
             audio_device,
@@ -497,6 +776,7 @@ impl VoiceController {
             playback_timeout_ms: AtomicU64::new(DEFAULT_PLAYBACK_TIMEOUT.as_millis() as u64),
             cancel: AtomicBool::new(false),
             player,
+            mixer_enforcer,
             state: Mutex::new(VoiceQueueState {
                 queue: VecDeque::with_capacity(MAX_QUEUED_VOICE_CUES),
                 playing: false,
@@ -510,6 +790,9 @@ impl VoiceController {
         let handle = thread::Builder::new()
             .name("miro-ego-voice".to_owned())
             .spawn(move || {
+                // Enforce hardware ES8326 playback max immediately on startup without blocking
+                // daemon HTTP bind or capture readiness.
+                enforce_hardware_playback_max_best_effort(&worker_shared);
                 loop {
                     let next_item = {
                         let mut guard = worker_shared
@@ -558,8 +841,8 @@ impl VoiceController {
             })?;
 
         Ok(Self {
-            settings_path,
-            settings: Mutex::new(settings),
+            _settings_path: settings_path,
+            settings: Mutex::new(locked),
             shared,
             worker_handle: Mutex::new(Some(handle)),
         })
@@ -631,34 +914,22 @@ impl VoiceController {
         Ok(guard.to_status())
     }
 
-    /// Update voice volume (0..=100) and atomically persist settings to disk.
-    pub fn set_volume(&self, volume: u8) -> HwResult<VoiceStatus> {
-        if volume > 100 {
-            return Err(HwError::Io {
-                message: format!("voice volume must be in 0..=100, got {volume}"),
-            });
-        }
-        let mut guard = self.settings.lock().map_err(|_| HwError::Io {
-            message: "voice settings mutex poisoned".to_owned(),
-        })?;
-        let mut next = guard.clone();
-        next.volume = volume;
-        next.enabled = volume > 0;
-        persist_voice_settings(&self.settings_path, &next)?;
-        *guard = next;
-        Ok(guard.to_status())
+    /// Voice volume is factory-locked at maximum (100%) and cannot be modified by any caller.
+    pub fn set_volume(&self, _volume: u8) -> HwResult<VoiceStatus> {
+        Err(HwError::Locked {
+            message:
+                "voice prompt volume is factory-locked at maximum (100%) and cannot be modified"
+                    .to_owned(),
+        })
     }
 
-    /// Enable or disable voice feedback and atomically persist settings to disk.
-    pub fn set_enabled(&self, enabled: bool) -> HwResult<VoiceStatus> {
-        let mut guard = self.settings.lock().map_err(|_| HwError::Io {
-            message: "voice settings mutex poisoned".to_owned(),
-        })?;
-        let mut next = guard.clone();
-        next.enabled = enabled;
-        persist_voice_settings(&self.settings_path, &next)?;
-        *guard = next;
-        Ok(guard.to_status())
+    /// Voice feedback is factory-locked enabled at maximum volume (100%) and cannot be disabled.
+    pub fn set_enabled(&self, _enabled: bool) -> HwResult<VoiceStatus> {
+        Err(HwError::Locked {
+            message:
+                "voice prompt output is factory-locked enabled at maximum volume (100%) and cannot be modified"
+                    .to_owned(),
+        })
     }
 }
 
@@ -670,15 +941,7 @@ impl Drop for VoiceController {
 
 impl VoiceFeedback for VoiceController {
     fn play_cue(&self, cue: VoiceCue) -> HwResult<()> {
-        let (enabled, volume) = {
-            let guard = self.settings.lock().map_err(|_| HwError::Io {
-                message: "voice settings mutex poisoned".to_owned(),
-            })?;
-            (guard.enabled, guard.volume)
-        };
-        if !enabled || volume == 0 {
-            return Ok(());
-        }
+        let volume = FACTORY_LOCKED_VOICE_VOLUME;
         let mut guard = self
             .shared
             .state
@@ -770,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn persists_volume_atomically_scales_pcm16_and_skips_when_muted() {
+    fn factory_locks_volume_to_max_overrides_legacy_file_and_enforces_playback_mixer() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -784,47 +1047,66 @@ mod tests {
         let wav = make_pcm16_wav(&[1000, -2000, 10000, -10000]);
         fs::write(assets.join("recording_started.wav"), &wav).unwrap();
 
+        // Seed a legacy muted/attenuated voice.json on disk; opening MUST override & heal it to 100%.
         let settings_path = dir.join("voice.json");
+        fs::write(
+            &settings_path,
+            br#"{"schema":"miro-ego.voice-settings.v1","enabled":false,"volume":25}"#,
+        )
+        .unwrap();
+
+        let mixer_calls = Arc::new(AtomicUsize::new(0));
+        struct CountingMixerEnforcer(Arc<AtomicUsize>);
+        impl PlaybackMixerEnforcer for CountingMixerEnforcer {
+            fn enforce_max_playback(&self, device: &str, _timeout: Duration) -> HwResult<()> {
+                assert_eq!(device, DEFAULT_VOICE_DEVICE);
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
         let player = Arc::new(RecordingPlayer {
             played: Mutex::new(Vec::new()),
         });
-        let ctrl = VoiceController::open(
+        let ctrl = VoiceController::open_with_mixer_enforcer(
             DEFAULT_VOICE_DEVICE,
             &assets,
             &settings_path,
             player.clone(),
+            Arc::new(CountingMixerEnforcer(Arc::clone(&mixer_calls))),
         )
         .unwrap();
 
-        // Enabled by default (volume 80) -> plays scaled samples out of the box!
-        assert_eq!(
-            ctrl.status().unwrap(),
-            VoiceStatus {
-                schema: VOICE_STATUS_SCHEMA.to_owned(),
-                enabled: true,
-                volume: 80,
-            }
-        );
-        ctrl.play_cue(VoiceCue::RecordingStarted).unwrap();
-        ctrl.flush(Duration::from_secs(2)).unwrap();
-        assert_eq!(player.played.lock().unwrap().len(), 1);
-        player.played.lock().unwrap().clear();
+        // Factory-locked at enabled=true, volume=100; legacy file healed on disk.
+        let expected = VoiceStatus {
+            schema: VOICE_STATUS_SCHEMA.to_owned(),
+            enabled: true,
+            volume: FACTORY_LOCKED_VOICE_VOLUME,
+        };
+        assert_eq!(ctrl.status().unwrap(), expected);
+        let healed: VoiceSettings =
+            serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+        assert_eq!(healed, VoiceSettings::factory_locked());
 
-        // Explicit disable makes play_cue a no-op; set_volume(>0) re-enables automatically!
-        ctrl.set_enabled(false).unwrap();
-        ctrl.play_cue(VoiceCue::RecordingStarted).unwrap();
-        ctrl.flush(Duration::from_secs(2)).unwrap();
-        assert!(player.played.lock().unwrap().is_empty());
+        // Any attempt to change volume or disable MUST be rejected with HwError::Locked.
+        for candidate in [0_u8, 50, 80, 100, 101] {
+            let err = ctrl.set_volume(candidate).unwrap_err();
+            assert!(
+                matches!(err, HwError::Locked { .. }),
+                "expected HwError::Locked for set_volume({candidate}), got {err:?}"
+            );
+        }
+        assert!(matches!(
+            ctrl.set_enabled(false).unwrap_err(),
+            HwError::Locked { .. }
+        ));
+        assert!(matches!(
+            ctrl.set_enabled(true).unwrap_err(),
+            HwError::Locked { .. }
+        ));
+        assert_eq!(ctrl.status().unwrap(), expected);
 
-        // Reject out-of-range volume > 100.
-        assert!(ctrl.set_volume(101).is_err());
-
-        // Setting volume 50% automatically sets enabled=true, persists, and plays scaled samples.
-        let status = ctrl.set_volume(50).unwrap();
-        assert_eq!(status.schema, VOICE_STATUS_SCHEMA);
-        assert!(status.enabled);
-        assert_eq!(status.volume, 50);
-
+        // Plays unattenuated 100% samples and enforces hardware playback mixer max.
         ctrl.play_cue(VoiceCue::RecordingStarted).unwrap();
         ctrl.flush(Duration::from_secs(2)).unwrap();
         {
@@ -836,29 +1118,78 @@ mod tests {
                 .chunks_exact(2)
                 .map(|c| i16::from_le_bytes([c[0], c[1]]))
                 .collect();
-            assert_eq!(samples, vec![500, -1000, 5000, -5000]);
+            assert_eq!(samples, vec![1000, -2000, 10000, -10000]);
         }
+        assert!(
+            mixer_calls.load(Ordering::SeqCst) >= 2,
+            "mixer enforcer should run on startup and before playback"
+        );
 
-        // Reload from disk verifies persistence.
-        let reloaded = VoiceController::open(
-            DEFAULT_VOICE_DEVICE,
-            &assets,
-            &settings_path,
-            player.clone(),
+        drop(ctrl);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn amixer_enforcer_sets_playback_only_controls_and_never_touches_capture() {
+        assert_eq!(
+            extract_alsa_card_selector("plughw:CARD=duplexaudio,DEV=0").as_deref(),
+            Some("duplexaudio")
+        );
+        assert_eq!(
+            extract_alsa_card_selector("hw:CARD=duplexaudio").as_deref(),
+            Some("duplexaudio")
+        );
+        assert_eq!(
+            extract_alsa_card_selector("plughw:0,0").as_deref(),
+            Some("0")
+        );
+        assert_eq!(extract_alsa_card_selector("default"), None);
+        assert_eq!(extract_alsa_card_selector("hw:CARD=-evil,DEV=0"), None);
+        assert_eq!(extract_alsa_card_selector("hw:CARD=bad;cmd,DEV=0"), None);
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "miro-ego-amixer-test-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("amixer.log");
+        let script = dir.join("mock-amixer.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> \"{}\"\nexit 0\n",
+                log_file.display()
+            ),
         )
         .unwrap();
-        assert_eq!(reloaded.status().unwrap(), status);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
-        // Volume 0 sets enabled=false and mutes without invoking player.
-        let muted = reloaded.set_volume(0).unwrap();
-        assert!(!muted.enabled);
-        assert_eq!(muted.volume, 0);
-        reloaded.play_cue(VoiceCue::RecordingStarted).unwrap();
-        reloaded.flush(Duration::from_secs(2)).unwrap();
-        assert_eq!(player.played.lock().unwrap().len(), 1);
+        let enforcer = AmixerPlaybackEnforcer::with_binary(&script);
+        enforcer
+            .enforce_max_playback(DEFAULT_VOICE_DEVICE, Duration::from_secs(2))
+            .unwrap();
+        let log = fs::read_to_string(&log_file).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), ES8326_PLAYBACK_CONTROLS.len());
+        assert!(lines.contains(&"-c duplexaudio -q cset name=DAC Playback Volume 191"));
+        assert!(lines.contains(&"-c duplexaudio -q cset name=SPKL Playback Volume 191"));
+        assert!(lines.contains(&"-c duplexaudio -q cset name=SPKR Playback Volume 191"));
+        assert!(
+            !log.contains("ADC")
+                && !log.contains("Capture")
+                && !log.contains("PGA")
+                && !log.contains("ALC"),
+            "playback mixer enforcer must NEVER touch capture/mic controls: {log}"
+        );
 
-        drop(reloaded);
-        drop(ctrl);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1068,6 +1399,19 @@ mod tests {
                 "voice asset {} is unexpectedly short ({} bytes); expected spoken PCM16 prompt",
                 path.display(),
                 raw.len()
+            );
+            // Verify every bundled voice WAV is normalized near full scale without clipping so
+            // prompts are maximally audible out of the box.
+            let peak = raw[44..]
+                .chunks_exact(2)
+                .map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])).abs())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                peak >= 28_000,
+                "voice asset {} peak amplitude {} is too quiet (expected >= 28000)",
+                path.display(),
+                peak
             );
             for volume in [0_u8, 50, 80, 100] {
                 let scaled = scale_pcm16_wav(&raw, volume).unwrap_or_else(|err| {

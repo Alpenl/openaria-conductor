@@ -273,7 +273,7 @@ fn is_retryable_udev_delay_err(err: &HwError) -> bool {
             let lower = message.to_ascii_lowercase();
             lower.contains("permission denied") || lower.contains("eacces")
         }
-        HwError::Core(_) => false,
+        HwError::Locked { .. } | HwError::Core(_) => false,
     }
 }
 

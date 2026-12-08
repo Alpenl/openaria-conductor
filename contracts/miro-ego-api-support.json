@@ -9,8 +9,8 @@
     {
       "major": 1,
       "path": "contracts/miro-ego-device-v1.openapi.yaml",
-      "sha256": "2811a1c5749dcd8e602f2c231495e164538f38712415ea74b1579f2e4197a7bc",
-      "bytes": 169623,
+      "sha256": "689bc27e00146f44aeeacf7fdc5d3ee573b226d7fac98d1ad51194437c19c877",
+      "bytes": 169783,
       "info_version": "1.0.0",
       "server_base_path": "/api/v1",
       "lifecycle": "current"

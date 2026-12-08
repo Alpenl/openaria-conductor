@@ -1013,7 +1013,6 @@ pub struct ProductionGatewayBackend {
     log_etag_cache: Arc<LogEtagCache>,
     clock: Arc<ClockStateService>,
     announced_device_ready: Arc<AtomicBool>,
-    voice_fallback_volume: Mutex<u8>,
     firmware: Arc<Mutex<FirmwareRuntimeState>>,
     web_assets: HashMap<String, StaticAsset>,
 }
@@ -1179,7 +1178,6 @@ impl ProductionGatewayBackend {
             log_etag_cache: Arc::new(LogEtagCache::default()),
             clock,
             announced_device_ready: Arc::new(AtomicBool::new(false)),
-            voice_fallback_volume: Mutex::new(80),
             firmware: Arc::new(Mutex::new(FirmwareRuntimeState::default())),
             web_assets: load_embedded_web_assets(),
         }
@@ -3788,11 +3786,10 @@ impl GatewayBackend for ProductionGatewayBackend {
             .await;
         }
         if self.config.mock_mode {
-            let volume = self.voice_fallback_volume.lock().map(|g| *g).unwrap_or(80);
             return Ok(json!({
                 "schema": miro_ego_hw::VOICE_STATUS_SCHEMA,
-                "enabled": volume > 0,
-                "volume": volume,
+                "enabled": true,
+                "volume": miro_ego_hw::FACTORY_LOCKED_VOICE_VOLUME,
             }));
         }
         Ok(json!({
@@ -3874,52 +3871,12 @@ impl GatewayBackend for ProductionGatewayBackend {
         encode_json_bytes(&val, "voice status")
     }
 
-    async fn set_voice_volume(&self, volume: u8) -> ApiResult<Value> {
-        if self
-            .coordinator
-            .phase()
-            .map_err(map_storage_error)?
-            .is_busy()
-        {
-            return Err(ApiError::conflict(
-                "capture_active",
-                "voice volume cannot be modified while capture is active",
-            )
-            .with_error_code_header());
-        }
-        if let Some(voice) = self.config.voice_controller.clone() {
-            return run_blocking_with_permit(
-                &self.device_config_write_sem,
-                BACKEND_SEMAPHORE_WAIT,
-                device_config_busy_error,
-                move || {
-                    let status = voice.set_volume(volume).map_err(map_hw_error)?;
-                    serde_json::to_value(status).map_err(|err| {
-                        ApiError::internal(
-                            "serialize_failed",
-                            format!("serialize voice status: {err}"),
-                        )
-                    })
-                },
-            )
-            .await;
-        }
-        if !self.config.mock_mode {
-            return Err(ApiError::service_unavailable(
-                "voice_unavailable",
-                "voice prompt controller is unavailable; volume cannot be persisted",
-            )
-            .with_header("Retry-After", "1")
-            .with_error_code_header());
-        }
-        if let Ok(mut guard) = self.voice_fallback_volume.lock() {
-            *guard = volume;
-        }
-        Ok(json!({
-            "schema": miro_ego_hw::VOICE_STATUS_SCHEMA,
-            "enabled": volume > 0,
-            "volume": volume,
-        }))
+    async fn set_voice_volume(&self, _volume: u8) -> ApiResult<Value> {
+        Err(ApiError::forbidden(
+            "voice_volume_locked",
+            "voice prompt volume is factory-locked at maximum (100%) and cannot be modified",
+        )
+        .with_error_code_header())
     }
 
     async fn network_status(&self) -> ApiResult<Value> {

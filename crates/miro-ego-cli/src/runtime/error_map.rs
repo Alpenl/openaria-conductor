@@ -276,6 +276,9 @@ pub fn map_hw_error(err: HwError) -> ApiError {
         HwError::Unavailable { message } => {
             ApiError::service_unavailable("hardware_unavailable", message).with_error_code_header()
         }
+        HwError::Locked { message } => {
+            ApiError::forbidden("voice_volume_locked", message).with_error_code_header()
+        }
         HwError::Io { message } => {
             ApiError::internal("hardware_io_failed", message).with_error_code_header()
         }

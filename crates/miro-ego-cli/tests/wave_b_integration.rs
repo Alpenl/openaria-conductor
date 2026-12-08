@@ -2922,7 +2922,13 @@ async fn dynamic_calibration_capability_clock_eviction_firmware_fail_closed_voic
     );
     assert!(dev_idle["capabilities"]["calibration_capture"]["disabled_reason"].is_null());
 
-    // 2. Mock voice volume reports `enabled: volume > 0`:
+    // 2. Voice volume is factory-locked at enabled=true, volume=100; POST /api/v1/voice rejects changes:
+    let (vg_code, _, vg_body) = http_request(addr, Method::GET, "/api/v1/voice", &[], None).await;
+    assert_eq!(vg_code, 200);
+    let vg_json: Value = serde_json::from_slice(&vg_body).unwrap();
+    assert_eq!(vg_json["enabled"], true);
+    assert_eq!(vg_json["volume"], 100);
+
     let (v_code, _, v_body) = http_request(
         addr,
         Method::POST,
@@ -2934,10 +2940,9 @@ async fn dynamic_calibration_capability_clock_eviction_firmware_fail_closed_voic
         ),
     )
     .await;
-    assert_eq!(v_code, 200);
+    assert_eq!(v_code, 403);
     let v_json: Value = serde_json::from_slice(&v_body).unwrap();
-    assert_eq!(v_json["enabled"], true);
-    assert_eq!(v_json["volume"], 55);
+    assert_eq!(v_json["error"]["code"], "voice_volume_locked");
 
     // 3. Firmware update/rollback with `deploy_socket = None` fails closed with `503` (never stuck 202!):
     let (fw_up_code, fw_up_hdrs, fw_up_body) = http_request(
@@ -3614,8 +3619,8 @@ async fn safe_swap_stream_leases_drain_timeout_released_volume_gates_and_restart
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn voice_cues_cover_clock_calibration_start_stop_safeswap_and_failures_with_real_wavs() {
     use miro_ego_hw::{
-        ALL_VOICE_CUES, AudioPlayer, DEFAULT_VOICE_DEVICE, VoiceController, VoiceCue,
-        cue_asset_filename, scale_pcm16_wav,
+        ALL_VOICE_CUES, AudioPlayer, DEFAULT_VOICE_DEVICE, FACTORY_LOCKED_VOICE_VOLUME,
+        VoiceController, VoiceCue, cue_asset_filename, scale_pcm16_wav,
     };
     use std::collections::HashMap;
 
@@ -3648,7 +3653,11 @@ async fn voice_cues_cover_clock_calibration_start_stop_safeswap_and_failures_wit
     let mut expected = HashMap::new();
     for &cue in ALL_VOICE_CUES {
         let raw = fs::read(share_voice.join(cue_asset_filename(cue))).unwrap();
-        let scaled = scale_pcm16_wav(&raw, 80).unwrap();
+        let scaled = scale_pcm16_wav(&raw, FACTORY_LOCKED_VOICE_VOLUME).unwrap();
+        assert_eq!(
+            scaled, raw,
+            "factory-locked max volume must play unattenuated WAV"
+        );
         assert!(
             expected.insert(scaled, cue).is_none(),
             "voice cue {cue:?} must have a distinct WAV asset"

@@ -42,9 +42,10 @@ use miro_ego_hw::thermal::{
     read_thermal_zones_in,
 };
 use miro_ego_hw::{
-    AplayAudioPlayer, ButtonConfig, ButtonMonitor, DEFAULT_BUTTON_CONFIG_PATH,
-    DEFAULT_LEDS_SYSFS_ROOT, DEFAULT_VOICE_DEVICE, GpioButtonInput, GpioPin, IndicatorState,
-    LocalHttpCaptureClient, PlatformGpioPin, SysfsGpioPin, SysfsLedController, VoiceController,
+    AmixerPlaybackEnforcer, AplayAudioPlayer, ButtonConfig, ButtonMonitor,
+    DEFAULT_BUTTON_CONFIG_PATH, DEFAULT_LEDS_SYSFS_ROOT, DEFAULT_VOICE_DEVICE, GpioButtonInput,
+    IndicatorState, LocalHttpCaptureClient, PlatformGpioPin, SysfsGpioPin, SysfsLedController,
+    VoiceController,
 };
 use miro_ego_network::{
     AuthoritativeNetworkController, ControllerConfig, DEFAULT_AVAHI_SERVICES_DIR,
@@ -942,11 +943,12 @@ fn run_serve(args: ServeArgs) -> Result<(), String> {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_VOICE_ASSETS_DIR));
         let voice_settings_path = device_config.state_root.join("voice.json");
-        match VoiceController::open(
+        match VoiceController::open_with_mixer_enforcer(
             voice_device,
             voice_assets_dir,
             &voice_settings_path,
             Arc::new(AplayAudioPlayer::default()),
+            Arc::new(AmixerPlaybackEnforcer::default()),
         ) {
             Ok(voice) => {
                 options.voice_controller = Some(Arc::new(voice));
@@ -1624,13 +1626,19 @@ fn run_button(args: ButtonArgs) -> Result<(), String> {
         })?
     };
 
-    let poll_slice_ms = if pin.supports_edge_events() {
-        button_cfg.poll_ms.max(250)
-    } else {
-        button_cfg.poll_ms
-    };
+    let pin_desc = pin.describe();
+    let poll_slice_ms = button_cfg.poll_ms;
     let input = GpioButtonInput::new(pin, button_cfg.clone())
         .map_err(|err| format!("failed to initialize GPIO button input: {err}"))?;
+    eprintln!(
+        "miro-ego-button: ready (physical_pin={}, active_low={}, debounce_ms={}, cooldown_ms={}, poll_ms={}, gpio={})",
+        button_cfg.physical_pin,
+        button_cfg.active_low,
+        button_cfg.debounce_ms,
+        button_cfg.cooldown_ms,
+        button_cfg.poll_ms,
+        pin_desc
+    );
 
     let monitor = ButtonMonitor::new(input, client);
     let stop = Arc::new(AtomicBool::new(false));
