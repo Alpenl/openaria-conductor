@@ -1516,6 +1516,15 @@ pub trait StoreLayer: Send + Sync {
     fn put_object(&self, src: &Path, expected_sha256: &str) -> DeployResult<()>;
 }
 
+/// Report returned by [`LocalCasStore::gc_bounded`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CasGcReport {
+    pub evicted_objects: usize,
+    pub evicted_bytes: u64,
+    pub retained_objects: usize,
+    pub retained_bytes: u64,
+}
+
 /// Simple filesystem-backed content-addressed store (`<root>/<sha[0..2]>/<sha>`).
 #[derive(Debug, Clone)]
 pub struct LocalCasStore {
@@ -1527,6 +1536,10 @@ impl LocalCasStore {
         Self { root: root.into() }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     fn object_path(&self, sha256: &str) -> DeployResult<PathBuf> {
         if !is_valid_sha256(sha256) {
             return Err(DeployError::InvalidBundle {
@@ -1535,13 +1548,165 @@ impl LocalCasStore {
         }
         Ok(self.root.join(&sha256[..2]).join(sha256))
     }
+
+    /// Return the path to a verified CAS object if it exists as a regular non-symlink file and
+    /// its content matches `sha256` (and optional `expected_bytes`).
+    pub fn verified_object_path(
+        &self,
+        sha256: &str,
+        expected_bytes: Option<u64>,
+    ) -> DeployResult<Option<PathBuf>> {
+        let path = self.object_path(sha256)?;
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return Ok(None);
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Ok(None);
+        }
+        if let Some(exp_len) = expected_bytes
+            && meta.len() != exp_len
+        {
+            return Ok(None);
+        }
+        let Ok((actual_len, actual_sha, _)) = hash_file_safe(&path) else {
+            return Ok(None);
+        };
+        if actual_sha != sha256 {
+            return Ok(None);
+        }
+        if let Some(exp_len) = expected_bytes
+            && actual_len != exp_len
+        {
+            return Ok(None);
+        }
+        Ok(Some(path))
+    }
+
+    /// Garbage-collect old/unused CAS objects so `<root>` never exceeds `max_bytes` or
+    /// `max_objects`. Non-preserved objects are evicted oldest-mtime first; if the retained set
+    /// still exceeds bounds, oldest objects are evicted to strictly honor the cap.
+    pub fn gc_bounded(
+        &self,
+        preserve_hashes: &HashSet<String>,
+        max_bytes: u64,
+        max_objects: usize,
+    ) -> DeployResult<CasGcReport> {
+        let Ok(root_meta) = fs::symlink_metadata(&self.root) else {
+            return Ok(CasGcReport::default());
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+            return Ok(CasGcReport::default());
+        }
+
+        struct CasEntry {
+            path: PathBuf,
+            bytes: u64,
+            mtime: std::time::SystemTime,
+            preserved: bool,
+        }
+
+        let mut entries: Vec<CasEntry> = Vec::new();
+        let mut fanout_dirs: Vec<PathBuf> = Vec::new();
+        let Ok(top_iter) = fs::read_dir(&self.root) else {
+            return Ok(CasGcReport::default());
+        };
+        for bucket in top_iter.filter_map(Result::ok) {
+            let bucket_path = bucket.path();
+            let Ok(bmeta) = fs::symlink_metadata(&bucket_path) else {
+                continue;
+            };
+            if bmeta.file_type().is_symlink() || !bmeta.file_type().is_dir() {
+                continue;
+            }
+            let bucket_name = bucket.file_name();
+            let b_bytes = bucket_name.as_bytes();
+            if b_bytes.len() != 2
+                || !b_bytes
+                    .iter()
+                    .all(|&b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                continue;
+            }
+            fanout_dirs.push(bucket_path.clone());
+            let Ok(obj_iter) = fs::read_dir(&bucket_path) else {
+                continue;
+            };
+            for obj in obj_iter.filter_map(Result::ok) {
+                let obj_path = obj.path();
+                let Ok(ometa) = fs::symlink_metadata(&obj_path) else {
+                    continue;
+                };
+                if ometa.file_type().is_symlink() || !ometa.file_type().is_file() {
+                    continue;
+                }
+                let name = obj.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with('.') && name_str.contains(".tmp-") {
+                    let _ = fs::remove_file(&obj_path);
+                    continue;
+                }
+                if !is_valid_sha256(&name_str)
+                    || !name_str.starts_with(&*bucket_name.to_string_lossy())
+                {
+                    let _ = fs::remove_file(&obj_path);
+                    continue;
+                }
+                let mtime = ometa.modified().unwrap_or(std::time::UNIX_EPOCH);
+                let preserved = preserve_hashes.contains(name_str.as_ref());
+                entries.push(CasEntry {
+                    path: obj_path,
+                    bytes: ometa.len(),
+                    mtime,
+                    preserved,
+                });
+            }
+        }
+
+        // Eviction priority: non-preserved first, oldest mtime first, then deterministic path order.
+        entries.sort_by(|a, b| {
+            a.preserved
+                .cmp(&b.preserved)
+                .then_with(|| a.mtime.cmp(&b.mtime))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+
+        let mut retained_bytes: u64 = entries
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.bytes));
+        let mut retained_objects: usize = entries.len();
+        let mut evicted_objects: usize = 0;
+        let mut evicted_bytes: u64 = 0;
+
+        for entry in entries {
+            if retained_bytes <= max_bytes && retained_objects <= max_objects {
+                break;
+            }
+            if fs::remove_file(&entry.path).is_ok() {
+                retained_bytes = retained_bytes.saturating_sub(entry.bytes);
+                retained_objects = retained_objects.saturating_sub(1);
+                evicted_objects += 1;
+                evicted_bytes = evicted_bytes.saturating_add(entry.bytes);
+            }
+        }
+
+        for dir in fanout_dirs {
+            let _ = fs::remove_dir(&dir);
+        }
+
+        Ok(CasGcReport {
+            evicted_objects,
+            evicted_bytes,
+            retained_objects,
+            retained_bytes,
+        })
+    }
 }
 
 impl StoreLayer for LocalCasStore {
     fn has_object(&self, sha256: &str) -> DeployResult<bool> {
         let path = self.object_path(sha256)?;
         Ok(fs::symlink_metadata(&path)
-            .map(|m| m.file_type().is_file())
+            .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
             .unwrap_or(false))
     }
 
@@ -1551,6 +1716,9 @@ impl StoreLayer for LocalCasStore {
     }
 
     fn put_object(&self, src: &Path, expected_sha256: &str) -> DeployResult<()> {
+        if self.verified_object_path(expected_sha256, None)?.is_some() {
+            return Ok(());
+        }
         let dest = self.object_path(expected_sha256)?;
         let _ = copy_and_verify_safe(None, src, &dest, 0o644, None, expected_sha256, false)?;
         Ok(())
@@ -1915,6 +2083,100 @@ mod tests {
         fs::remove_file(bad_sig_dir.join(BUNDLE_SIGNATURE_FILENAME)).unwrap();
         symlink(&ext_sig, bad_sig_dir.join(BUNDLE_SIGNATURE_FILENAME)).unwrap();
         assert!(verify_bundle_dir(&bad_sig_dir).is_err());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_cas_store_verified_lookup_and_bounded_gc() {
+        let root = temp_dir("cas-gc");
+        let cas = LocalCasStore::new(root.join("cas"));
+
+        // Store 4 blobs of 4 KiB each with distinct modification timestamps.
+        let mut hashes = Vec::new();
+        for idx in 0u8..4 {
+            let src = root.join(format!("blob-{idx}.bin"));
+            let data = vec![idx.wrapping_add(0x11); 4096];
+            let sha = hex_encode(Sha256::digest(&data).as_slice());
+            fs::write(&src, &data).unwrap();
+            cas.put_object(&src, &sha).unwrap();
+            assert!(cas.has_object(&sha).unwrap());
+            let obj_path = cas
+                .verified_object_path(&sha, Some(4096))
+                .unwrap()
+                .expect("stored CAS blob must verify");
+            let t = std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_700_000_000 + u64::from(idx) * 60);
+            fs::File::options()
+                .write(true)
+                .open(&obj_path)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+            hashes.push(sha);
+        }
+
+        // Plant a stray temp file inside a fan-out dir and verify GC cleans it up.
+        let first_bucket = cas.root().join(&hashes[0][..2]);
+        let stray_tmp = first_bucket.join(".orphan.tmp-9999");
+        fs::write(&stray_tmp, b"partial").unwrap();
+
+        // Corrupt blob 3 on disk -> verified_object_path MUST reject it (return None).
+        let corrupt_path = cas.root().join(&hashes[3][..2]).join(&hashes[3]);
+        let mut bad = fs::read(&corrupt_path).unwrap();
+        bad[0] ^= 0xFF;
+        fs::write(&corrupt_path, &bad).unwrap();
+        assert!(
+            cas.verified_object_path(&hashes[3], Some(4096))
+                .unwrap()
+                .is_none()
+        );
+        // Restore blob 3 so GC byte accounting tests clean eviction priority.
+        let orig3 = vec![3u8.wrapping_add(0x11); 4096];
+        fs::write(&corrupt_path, &orig3).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&corrupt_path)
+            .unwrap()
+            .set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + 3 * 60),
+            )
+            .unwrap();
+
+        // Preserve oldest blob (hashes[0]) and cap store to 8192 bytes / 2 objects.
+        // Expected: hashes[0] preserved + newest non-preserved hashes[3] retained;
+        // older non-preserved hashes[1] and hashes[2] evicted!
+        let mut preserve = HashSet::new();
+        preserve.insert(hashes[0].clone());
+        let report = cas.gc_bounded(&preserve, 8192, 2).unwrap();
+        assert_eq!(report.evicted_objects, 2);
+        assert_eq!(report.evicted_bytes, 8192);
+        assert_eq!(report.retained_objects, 2);
+        assert_eq!(report.retained_bytes, 8192);
+        assert!(!stray_tmp.exists(), "GC must remove stray .tmp-* files");
+        assert!(
+            cas.verified_object_path(&hashes[0], Some(4096))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            cas.verified_object_path(&hashes[3], Some(4096))
+                .unwrap()
+                .is_some()
+        );
+        assert!(!cas.has_object(&hashes[1]).unwrap());
+        assert!(!cas.has_object(&hashes[2]).unwrap());
+
+        // Strict cap smaller than preserved set still enforces hard bound.
+        let report2 = cas.gc_bounded(&preserve, 4096, 1).unwrap();
+        assert_eq!(report2.retained_objects, 1);
+        assert_eq!(report2.retained_bytes, 4096);
+        assert!(
+            cas.verified_object_path(&hashes[0], Some(4096))
+                .unwrap()
+                .is_some()
+        );
+        assert!(!cas.has_object(&hashes[3]).unwrap());
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -52,12 +53,25 @@ from scripts.build_rdk_x5_bundle import (  # noqa: E402
     validate_pcm16_wav,
     validate_relative_path,
 )
+from scripts.delta_patch import (  # noqa: E402
+    DELTA_PATCH_FORMAT,
+    DELTA_PATCH_HEADER_LEN,
+    MAX_DELTA_PATCH_RAW_BYTES,
+    apply_delta_patch,
+    compress_deterministic_gzip,
+    generate_delta_patch,
+    parse_delta_patch_header,
+)
 from scripts.release_version import VERSION as MIRO_EGO_VERSION_RE  # noqa: E402
 from scripts.release_version import release_tag  # noqa: E402
 
 BUNDLE_SIGNATURE_FILENAME = "bundle.json.sig"
 RELEASE_MANIFEST_SIGNATURE_FILENAME = "latest.json.sig"
 RELEASE_MANIFEST_SIG_DOMAIN = b"miro-ego.rdk-x5-release-manifest.v1\n"
+DELTA_MANIFEST_SCHEMA = "miro-ego.rdk-x5-delta.v1"
+DELTA_MANIFEST_FILENAME = "delta.json"
+DELTA_MANIFEST_SIGNATURE_FILENAME = "delta.json.sig"
+DELTA_MANIFEST_SIG_DOMAIN = b"miro-ego.rdk-x5-delta-manifest.v1\n"
 DEFAULT_RELEASE_CHANNEL = "production"
 RELEASE_CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}\Z")
 RELEASE_SCHEMA = "miro-ego.rdk-x5-release.v1"
@@ -69,12 +83,49 @@ SIG_HEX_RE = re.compile(r"[0-9a-f]{128}\Z")
 SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)\Z")
 BUNDLE_MANIFEST_KEYS = frozenset({"schema", "platform", "version", "commit", "binaries", "assets"})
 BUNDLE_ENTRY_KEYS = frozenset({"path", "bytes", "sha256", "executable"})
+DELTA_MANIFEST_ALLOWED_KEYS = frozenset(
+    {
+        "schema",
+        "platform",
+        "target_version",
+        "target_commit",
+        "bundle_bytes",
+        "bundle_sha256",
+        "bundle_manifest_sha256",
+        "public_key_hex",
+        "bundle_json",
+        "bundle_json_sig",
+        "sha256sums",
+        "files",
+        "deltas",
+    }
+)
+DELTA_OBJECT_ALLOWED_KEYS = frozenset({"url", "bytes", "sha256"})
+DELTA_FILE_ALLOWED_KEYS = frozenset({"path", "bytes", "sha256", "executable", "object"})
+DELTA_PATCH_ENTRY_ALLOWED_KEYS = frozenset(
+    {
+        "path",
+        "base_version",
+        "base_commit",
+        "base_bytes",
+        "base_sha256",
+        "target_bytes",
+        "target_sha256",
+        "patch_format",
+        "patch_raw_bytes",
+        "patch_raw_sha256",
+        "patch",
+    }
+)
 MAX_DEPLOY_ASSET_BYTES = 1024 * 1024
 MAX_MANIFEST_FILE_BYTES = 128 * 1024
+MAX_DELTA_MANIFEST_FILE_BYTES = 512 * 1024
+MAX_DELTA_ENTRIES = MAX_BUNDLE_FILES * 8
 MAX_SIG_FILE_BYTES = 256
 MAX_SHA256SUMS_FILE_BYTES = 256 * 1024
 MAX_INSTALL_SCRIPT_BYTES = 512 * 1024
 MAX_LOCK_FILE_BYTES = 2 * 1024 * 1024
+DELTA_MIN_ASSET_BYTES = 1024
 
 
 class PublishError(RuntimeError):
@@ -187,6 +238,52 @@ def verify_release_manifest_signature(
         signature_hex,
         payload,
         label=RELEASE_MANIFEST_SIGNATURE_FILENAME,
+    )
+
+
+def delta_manifest_signing_payload(
+    raw_delta_json: bytes, *, channel: str = DEFAULT_RELEASE_CHANNEL
+) -> bytes:
+    validated_channel = validate_release_channel(channel)
+    return DELTA_MANIFEST_SIG_DOMAIN + validated_channel.encode("ascii") + b"\n" + raw_delta_json
+
+
+def sign_delta_manifest_bytes(
+    raw_delta_json: bytes,
+    seed: bytes,
+    *,
+    channel: str = DEFAULT_RELEASE_CHANNEL,
+) -> tuple[str, str]:
+    """Sign detached ``delta.json.sig`` payload and return ``(sig_hex, public_key_hex)``."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    if len(seed) != 32:
+        raise ValueError("Ed25519 signing seed must be exactly 32 bytes")
+    private_key = Ed25519PrivateKey.from_private_bytes(seed)
+    public_key_hex = (
+        private_key.public_key()
+        .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        .hex()
+    )
+    payload = delta_manifest_signing_payload(raw_delta_json, channel=channel)
+    signature_hex = private_key.sign(payload).hex()
+    return signature_hex, public_key_hex
+
+
+def verify_delta_manifest_signature(
+    raw_delta_json: bytes,
+    signature_hex: str,
+    public_key_hex: str,
+    *,
+    channel: str = DEFAULT_RELEASE_CHANNEL,
+) -> None:
+    payload = delta_manifest_signing_payload(raw_delta_json, channel=channel)
+    _verify_ed25519_signature(
+        public_key_hex,
+        signature_hex,
+        payload,
+        label=DELTA_MANIFEST_SIGNATURE_FILENAME,
     )
 
 
@@ -954,6 +1051,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path, PurePosixPath
@@ -2151,6 +2249,759 @@ def _verify_archive_ustar_and_signature(
         raise ValueError("Refusing to publish mock-SDK miro-ego-encoder to public OSS")
 
 
+def _extract_https_origin_tuple(url: str) -> tuple[str, int]:
+    require_https_url(url)
+    parsed = urllib.parse.urlparse(url)
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or not parsed.hostname
+    ):
+        raise ValueError(f"Invalid HTTPS URL origin: {url!r}")
+    return (parsed.hostname.lower(), parsed.port or 443)
+
+
+def _decompress_gzip_bounded(
+    gz_path: Path, *, max_bytes: int, label: str
+) -> tuple[int, str, bytes]:
+    """Bounded gzip decompression from a verified regular non-symlink file."""
+    fd, _st = _open_regular_nofollow(gz_path)
+    try:
+        with os.fdopen(fd, "rb") as raw_stream:
+            fd = -1
+            out = bytearray()
+            hasher = hashlib.sha256()
+            with gzip.GzipFile(fileobj=raw_stream, mode="rb") as gz:
+                while True:
+                    chunk = gz.read(65536)
+                    if not chunk:
+                        break
+                    if len(out) + len(chunk) > max_bytes:
+                        raise ValueError(f"{label} decompressed payload exceeds {max_bytes} bytes")
+                    out.extend(chunk)
+                    hasher.update(chunk)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    data = bytes(out)
+    return len(data), hasher.hexdigest(), data
+
+
+def load_base_bundle_files(
+    base_source: Path,
+    *,
+    public_key_hex: str,
+    allow_mock_encoder: bool = False,
+) -> dict[str, Any]:
+    """Load and cryptographically verify a base bundle dir or ``.tar``/``.tar.gz`` archive."""
+    if base_source.is_symlink():
+        raise ValueError(f"Base bundle path must not be a symlink: {base_source}")
+    resolved_pub = normalize_public_key_hex(public_key_hex)
+
+    if base_source.is_dir():
+        info = load_and_verify_native_bundle(
+            base_source,
+            public_key_hex=resolved_pub,
+            allow_mock_encoder=allow_mock_encoder,
+        )
+        bdir: Path = info["bundle_dir"]
+        manifest: dict[str, Any] = info["manifest"]
+        files: dict[str, tuple[int, str, bytes]] = {}
+        for section in ("binaries", "assets"):
+            for item in manifest[section]:
+                rel = str(item["path"])
+                exp_sz = int(item["bytes"])
+                exp_sha = str(item["sha256"])
+                raw = _read_regular_file_bounded(bdir / rel, MAX_BINARY_BYTES, rel)
+                if len(raw) != exp_sz or sha256_bytes(raw) != exp_sha:
+                    raise ValueError(f"Base bundle file digest changed while reading: {rel}")
+                files[rel] = (exp_sz, exp_sha, raw)
+        return {
+            "version": info["version"],
+            "commit": info["commit"],
+            "files": files,
+        }
+
+    if not base_source.is_file():
+        raise ValueError(f"Base bundle path does not exist: {base_source}")
+
+    # Archive path (`.tar.gz`, `.tgz`, or `.tar`): verify signature & all members before trusting.
+    fd, st = _open_regular_nofollow(base_source)
+    if st.st_size <= 0 or st.st_size > MAX_TOTAL_BUNDLE_BYTES:
+        os.close(fd)
+        raise ValueError(f"Base bundle archive size {st.st_size} out of bounds")
+    members_raw: dict[str, bytes] = {}
+    total_unpacked = 0
+    try:
+        with os.fdopen(fd, "rb") as raw_stream:
+            fd = -1
+            magic = raw_stream.read(2)
+            raw_stream.seek(0)
+            is_gz = magic == b"\x1f\x8b"
+            if is_gz:
+                gz_ctx: Any = gzip.GzipFile(fileobj=raw_stream, mode="rb")
+            else:
+                gz_ctx = None
+            tar_fileobj = gz_ctx if gz_ctx is not None else raw_stream
+            try:
+                with tarfile.open(fileobj=tar_fileobj, mode="r|") as tar:
+                    count = 0
+                    for member in tar:
+                        count += 1
+                        if count > MAX_BUNDLE_FILES + 16:
+                            raise ValueError("Base bundle archive exceeds member count cap")
+                        if member.isdir():
+                            continue
+                        if not member.isreg():
+                            raise ValueError(
+                                f"Non-regular member forbidden in base bundle: {member.name!r}"
+                            )
+                        rel = member.name[2:] if member.name.startswith("./") else member.name
+                        validate_relative_path(rel)
+                        if rel in members_raw:
+                            raise ValueError(f"Duplicate member in base bundle archive: {rel}")
+                        if member.size < 0 or member.size > MAX_BINARY_BYTES:
+                            raise ValueError(f"Base bundle member size out of bounds: {rel}")
+                        total_unpacked += member.size
+                        if total_unpacked > MAX_TOTAL_BUNDLE_BYTES:
+                            raise ValueError("Base bundle unpacked size exceeds cap")
+                        extracted = tar.extractfile(member)
+                        if extracted is None:
+                            raise ValueError(f"Cannot read base bundle archive member: {rel}")
+                        data = extracted.read(member.size + 1)
+                        if len(data) != member.size:
+                            raise ValueError(f"Truncated member in base bundle archive: {rel}")
+                        members_raw[rel] = data
+            finally:
+                if gz_ctx is not None:
+                    gz_ctx.close()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    manifest_raw = members_raw.get("bundle.json")
+    sig_raw = members_raw.get(BUNDLE_SIGNATURE_FILENAME)
+    if manifest_raw is None or sig_raw is None:
+        raise ValueError("Base bundle archive missing bundle.json or bundle.json.sig")
+    try:
+        sig_text = sig_raw.decode("ascii").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError("Base bundle bundle.json.sig is not ASCII") from exc
+    _verify_ed25519_signature(resolved_pub, sig_text, BUNDLE_SIG_DOMAIN + manifest_raw)
+
+    meta = json.loads(manifest_raw.decode("utf-8"))
+    if not isinstance(meta, dict) or set(meta) - BUNDLE_MANIFEST_KEYS:
+        raise ValueError("Invalid bundle.json schema in base bundle archive")
+    if meta.get("schema") != BUNDLE_SCHEMA or meta.get("platform") != TARGET_PLATFORM:
+        raise ValueError("Unexpected schema/platform in base bundle archive")
+    version = str(meta.get("version", ""))
+    commit = str(meta.get("commit", ""))
+    if not MIRO_EGO_VERSION_RE.fullmatch(version) or not COMMIT_RE.fullmatch(commit):
+        raise ValueError("Invalid version or commit in base bundle archive")
+
+    files = {}
+    for section in ("binaries", "assets"):
+        entries = meta.get(section)
+        if not isinstance(entries, list):
+            raise ValueError(f"Malformed {section} in base bundle archive")
+        for item in entries:
+            rel = str(item["path"])
+            exp_sz = int(item["bytes"])
+            exp_sha = str(item["sha256"])
+            raw = members_raw.get(rel)
+            if raw is None or len(raw) != exp_sz or sha256_bytes(raw) != exp_sha:
+                raise ValueError(f"Base bundle archive member mismatch: {rel}")
+            if section == "binaries":
+                validate_aarch64_elf64(raw[:64], rel)
+                if (
+                    not allow_mock_encoder
+                    and rel == "bin/miro-ego-encoder"
+                    and MOCK_ENCODER_MARKER in raw
+                ):
+                    raise ValueError("Base bundle contains mock-SDK encoder")
+            files[rel] = (exp_sz, exp_sha, raw)
+    return {"version": version, "commit": commit, "files": files}
+
+
+def fetch_previous_public_release_bundle(
+    config: dict[str, Any],
+    dest_path: Path,
+    *,
+    public_key_hex: str,
+    channel: str = DEFAULT_RELEASE_CHANNEL,
+    current_commit: str | None = None,
+) -> Path | None:
+    """Fetch & verify the currently published public ``bundle.tar.gz`` via anonymous HTTPS.
+
+    Requires ZERO OSS credentials so ``sign-release`` stays strictly isolated (REL-02/REL-03).
+    Returns ``None`` cleanly when no signed previous release exists (e.g. 404 or same commit).
+    """
+    base_url = require_https_url(config["public_base_url"]).rstrip("/")
+    expected_origin = _extract_https_origin_tuple(base_url)
+    latest_url = f"{base_url}/latest.json"
+    latest_sig_url = f"{base_url}/{RELEASE_MANIFEST_SIGNATURE_FILENAME}"
+
+    headers = {"User-Agent": "miro-ego-release/0.3", "Cache-Control": "no-cache"}
+    try:
+        with _urlopen_https(urllib.request.Request(latest_url, headers=headers), timeout=20) as r:
+            latest_raw = r.read(MAX_MANIFEST_FILE_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            print(
+                "No previous public latest.json found (404); skipping delta base",
+                file=sys.stderr,
+            )
+            return None
+        raise
+    if len(latest_raw) > MAX_MANIFEST_FILE_BYTES:
+        raise ValueError("Previous public latest.json exceeds 128 KiB limit")
+
+    try:
+        with _urlopen_https(
+            urllib.request.Request(latest_sig_url, headers=headers), timeout=20
+        ) as r:
+            sig_raw = r.read(MAX_SIG_FILE_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            print(
+                "Previous public latest.json.sig missing (404); skipping unsigned base",
+                file=sys.stderr,
+            )
+            return None
+        raise
+    if len(sig_raw) > MAX_SIG_FILE_BYTES:
+        raise ValueError("Previous public latest.json.sig exceeds size limit")
+
+    sig_text = sig_raw.decode("ascii").strip()
+    verify_release_manifest_signature(latest_raw, sig_text, public_key_hex, channel=channel)
+
+    doc = json.loads(latest_raw.decode("utf-8"))
+    if not isinstance(doc, dict) or doc.get("schema") != RELEASE_SCHEMA:
+        raise ValueError("Previous public latest.json has unexpected schema")
+    prev_commit = str(doc.get("commit", ""))
+    if not COMMIT_RE.fullmatch(prev_commit):
+        raise ValueError(f"Previous public latest.json has invalid commit: {prev_commit!r}")
+    if current_commit is not None and prev_commit == current_commit:
+        print(
+            f"Previous public release matches target commit {prev_commit}; skipping self-delta",
+            file=sys.stderr,
+        )
+        return None
+
+    bundle_obj = doc.get("bundle")
+    if not isinstance(bundle_obj, dict):
+        raise ValueError("Previous public latest.json missing bundle metadata")
+    b_url = str(bundle_obj.get("url", ""))
+    b_bytes = bundle_obj.get("bytes")
+    b_sha = str(bundle_obj.get("sha256", ""))
+    if _extract_https_origin_tuple(b_url) != expected_origin:
+        raise ValueError("Previous public bundle URL origin mismatches public_base_url")
+    if (
+        type(b_bytes) is not int
+        or not (1 <= b_bytes <= MAX_TOTAL_BUNDLE_BYTES)
+        or not SHA256_RE.fullmatch(b_sha)
+    ):
+        raise ValueError("Previous public bundle metadata invalid")
+
+    tmp_path = dest_path.with_suffix(".part")
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        with (
+            _urlopen_https(urllib.request.Request(b_url, headers=headers), timeout=180) as resp,
+            tmp_path.open("wb") as out,
+        ):
+            while chunk := resp.read(256 * 1024):
+                total += len(chunk)
+                if total > b_bytes:
+                    raise ValueError("Previous public bundle download exceeded declared bytes")
+                out.write(chunk)
+                hasher.update(chunk)
+        if total != b_bytes or hasher.hexdigest() != b_sha:
+            raise ValueError("Previous public bundle download size/SHA-256 mismatch")
+        os.replace(tmp_path, dest_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    print(
+        f"Fetched verified previous release {doc.get('version')} ({prev_commit[:12]}, "
+        f"{b_bytes} bytes) for delta generation",
+        file=sys.stderr,
+        flush=True,
+    )
+    return dest_path
+
+
+def _prepare_delta_artifacts(
+    *,
+    info: dict[str, Any],
+    output: Path,
+    base_url: str,
+    commit: str,
+    version: str,
+    archive_bytes: int,
+    archive_sha: str,
+    resolved_pub_hex: str,
+    signing_seed: bytes,
+    channel: str,
+    config: dict[str, Any],
+    base_bundles: list[Path] | None,
+    fetch_previous_release: bool,
+    allow_mock_encoder: bool,
+) -> dict[str, Any]:
+    """Emit CAS ``.gz`` objects, Layer B ``MEGO-DELTA-v1`` patches, and signed ``delta.json``."""
+    bdir: Path = info["bundle_dir"]
+    bundle_manifest: dict[str, Any] = info["manifest"]
+    expected_entries: dict[str, tuple[int, str, bool]] = info["expected_entries"]
+
+    cas_out_dir = output / "cas" / "sha256"
+    cas_out_dir.mkdir(parents=True, exist_ok=True)
+
+    delta_files: list[dict[str, Any]] = []
+    target_payloads: dict[str, tuple[bytes, str, int]] = {}
+    cas_uploads_by_key: dict[str, tuple[Path, str, int]] = {}
+
+    for section in ("binaries", "assets"):
+        for item in bundle_manifest[section]:
+            rel = str(item["path"])
+            exp_sz, exp_sha, exp_exec = expected_entries[rel]
+            raw = _read_regular_file_bounded(bdir / rel, MAX_BINARY_BYTES, rel)
+            if len(raw) != exp_sz or sha256_bytes(raw) != exp_sha:
+                raise ValueError(f"Bundle payload changed during delta preparation: {rel}")
+            gz_bytes = compress_deterministic_gzip(raw, compresslevel=9)
+            gz_sha = sha256_bytes(gz_bytes)
+            gz_len = len(gz_bytes)
+            cas_rel_key = f"cas/sha256/{gz_sha}.gz"
+            cas_local = cas_out_dir / f"{gz_sha}.gz"
+            if not cas_local.exists():
+                cas_local.write_bytes(gz_bytes)
+                cas_local.chmod(0o644)
+            cas_uploads_by_key[cas_rel_key] = (cas_local, gz_sha, gz_len)
+            target_payloads[rel] = (raw, exp_sha, gz_len)
+            delta_files.append(
+                {
+                    "path": rel,
+                    "bytes": exp_sz,
+                    "sha256": exp_sha,
+                    "executable": exp_exec,
+                    "object": {
+                        "url": f"{base_url}/{cas_rel_key}",
+                        "bytes": gz_len,
+                        "sha256": gz_sha,
+                    },
+                }
+            )
+
+    # Collect verified base bundles from explicit --base-bundle args and optional public fetch.
+    loaded_bases: list[dict[str, Any]] = []
+    seen_base_commits: set[str] = set()
+    with tempfile.TemporaryDirectory(prefix="miro-ego-delta-base-") as tmp_base_dir:
+        candidate_paths: list[Path] = list(base_bundles or [])
+        if fetch_previous_release:
+            prev_path = fetch_previous_public_release_bundle(
+                config,
+                Path(tmp_base_dir) / "previous-bundle.tar.gz",
+                public_key_hex=resolved_pub_hex,
+                channel=channel,
+                current_commit=commit,
+            )
+            if prev_path is not None:
+                candidate_paths.append(prev_path)
+
+        for src_path in candidate_paths:
+            base_info = load_base_bundle_files(
+                src_path,
+                public_key_hex=resolved_pub_hex,
+                allow_mock_encoder=allow_mock_encoder,
+            )
+            base_commit = str(base_info["commit"])
+            if base_commit == commit or base_commit in seen_base_commits:
+                continue
+            seen_base_commits.add(base_commit)
+            loaded_bases.append(base_info)
+
+    delta_patches: list[dict[str, Any]] = []
+    patch_uploads_by_key: dict[str, tuple[Path, str, int]] = {}
+    seen_patch_pairs: set[tuple[str, str, str]] = set()
+    deltas_out_dir = output / "deltas"
+
+    for base_info in loaded_bases:
+        base_version = str(base_info["version"])
+        base_commit = str(base_info["commit"])
+        base_files: dict[str, tuple[int, str, bytes]] = base_info["files"]
+        for rel, (target_raw, target_sha, target_gz_len) in target_payloads.items():
+            base_entry = base_files.get(rel)
+            if base_entry is None:
+                continue
+            base_sz, base_sha, base_raw = base_entry
+            if base_sha == target_sha:
+                continue
+            if not rel.startswith("bin/") and len(target_raw) < DELTA_MIN_ASSET_BYTES:
+                continue
+            pair_key = (rel, base_sha, target_sha)
+            if pair_key in seen_patch_pairs:
+                continue
+            seen_patch_pairs.add(pair_key)
+
+            raw_patch = generate_delta_patch(base_raw, target_raw)
+            if apply_delta_patch(base_raw, raw_patch) != target_raw:
+                raise ValueError(f"Delta patch self-verification failed for {rel}")
+            gz_patch = compress_deterministic_gzip(raw_patch, compresslevel=9)
+            if len(gz_patch) >= target_gz_len:
+                continue
+
+            patch_raw_sha = sha256_bytes(raw_patch)
+            patch_gz_sha = sha256_bytes(gz_patch)
+            patch_gz_len = len(gz_patch)
+            deltas_out_dir.mkdir(parents=True, exist_ok=True)
+            patch_local = deltas_out_dir / f"{patch_gz_sha}.patch.gz"
+            if not patch_local.exists():
+                patch_local.write_bytes(gz_patch)
+                patch_local.chmod(0o644)
+            patch_rel_key = f"releases/{commit}/deltas/{patch_gz_sha}.patch.gz"
+            patch_uploads_by_key[patch_rel_key] = (patch_local, patch_gz_sha, patch_gz_len)
+            delta_patches.append(
+                {
+                    "path": rel,
+                    "base_version": base_version,
+                    "base_commit": base_commit,
+                    "base_bytes": base_sz,
+                    "base_sha256": base_sha,
+                    "target_bytes": len(target_raw),
+                    "target_sha256": target_sha,
+                    "patch_format": DELTA_PATCH_FORMAT,
+                    "patch_raw_bytes": len(raw_patch),
+                    "patch_raw_sha256": patch_raw_sha,
+                    "patch": {
+                        "url": f"{base_url}/{patch_rel_key}",
+                        "bytes": patch_gz_len,
+                        "sha256": patch_gz_sha,
+                    },
+                }
+            )
+
+    bundle_json_text = _read_regular_file_bounded(
+        bdir / "bundle.json", MAX_MANIFEST_FILE_BYTES, "bundle.json"
+    ).decode("utf-8")
+    bundle_sig_text = _read_regular_file_bounded(
+        bdir / BUNDLE_SIGNATURE_FILENAME, MAX_SIG_FILE_BYTES, BUNDLE_SIGNATURE_FILENAME
+    ).decode("ascii")
+    sha256sums_text = _read_regular_file_bounded(
+        bdir / "SHA256SUMS", MAX_SHA256SUMS_FILE_BYTES, "SHA256SUMS"
+    ).decode("utf-8")
+
+    delta_doc: dict[str, Any] = {
+        "schema": DELTA_MANIFEST_SCHEMA,
+        "platform": TARGET_PLATFORM,
+        "target_version": version,
+        "target_commit": commit,
+        "bundle_bytes": archive_bytes,
+        "bundle_sha256": archive_sha,
+        "bundle_manifest_sha256": info["manifest_sha256"],
+        "public_key_hex": resolved_pub_hex,
+        "bundle_json": bundle_json_text,
+        "bundle_json_sig": bundle_sig_text,
+        "sha256sums": sha256sums_text,
+        "files": delta_files,
+        "deltas": delta_patches,
+    }
+    delta_bytes = (json.dumps(delta_doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if len(delta_bytes) > MAX_DELTA_MANIFEST_FILE_BYTES:
+        raise ValueError(
+            f"Generated delta.json ({len(delta_bytes)} bytes) exceeds "
+            f"{MAX_DELTA_MANIFEST_FILE_BYTES} byte cap"
+        )
+    delta_sha = sha256_bytes(delta_bytes)
+    delta_path = output / DELTA_MANIFEST_FILENAME
+    delta_path.write_bytes(delta_bytes)
+    delta_path.chmod(0o644)
+
+    delta_sig_hex, _ = sign_delta_manifest_bytes(delta_bytes, signing_seed, channel=channel)
+    verify_delta_manifest_signature(delta_bytes, delta_sig_hex, resolved_pub_hex, channel=channel)
+    delta_sig_bytes = f"{delta_sig_hex}\n".encode("ascii")
+    delta_sig_sha = sha256_bytes(delta_sig_bytes)
+    delta_sig_path = output / DELTA_MANIFEST_SIGNATURE_FILENAME
+    delta_sig_path.write_bytes(delta_sig_bytes)
+    delta_sig_path.chmod(0o644)
+
+    return {
+        "delta_enabled": True,
+        "delta_manifest": delta_doc,
+        "delta_key": f"releases/{commit}/{DELTA_MANIFEST_FILENAME}",
+        "delta_bytes": delta_bytes,
+        "delta_sha256": delta_sha,
+        "delta_sig_key": f"releases/{commit}/{DELTA_MANIFEST_SIGNATURE_FILENAME}",
+        "delta_sig_bytes": delta_sig_bytes,
+        "delta_sig_sha256": delta_sig_sha,
+        "delta_cas_uploads": [
+            (rel_key, local, sha, sz)
+            for rel_key, (local, sha, sz) in sorted(cas_uploads_by_key.items())
+        ],
+        "delta_patch_uploads": [
+            (rel_key, local, sha, sz)
+            for rel_key, (local, sha, sz) in sorted(patch_uploads_by_key.items())
+        ],
+    }
+
+
+def _verify_prepared_delta_artifacts(
+    *,
+    prepared_dir: Path,
+    manifest: dict[str, Any],
+    base_url: str,
+    resolved_pub_hex: str,
+    channel: str,
+) -> dict[str, Any]:
+    """Verify prepared delta.json, delta.json.sig, cas/sha256/*.gz, and deltas/*.patch.gz
+    using public key ONLY (zero signing seed).
+    """
+    delta_path = prepared_dir / DELTA_MANIFEST_FILENAME
+    delta_sig_path = prepared_dir / DELTA_MANIFEST_SIGNATURE_FILENAME
+    cas_dir = prepared_dir / "cas"
+    deltas_dir = prepared_dir / "deltas"
+
+    any_delta_present = any(
+        p.exists() or p.is_symlink() for p in (delta_path, delta_sig_path, cas_dir, deltas_dir)
+    )
+    if not any_delta_present:
+        return {"delta_enabled": False}
+
+    delta_bytes = _read_regular_file_bounded(
+        delta_path, MAX_DELTA_MANIFEST_FILE_BYTES, DELTA_MANIFEST_FILENAME
+    )
+    delta_sig_bytes = _read_regular_file_bounded(
+        delta_sig_path, MAX_SIG_FILE_BYTES, DELTA_MANIFEST_SIGNATURE_FILENAME
+    )
+    try:
+        delta_sig_text = delta_sig_bytes.decode("ascii").strip()
+    except UnicodeDecodeError as exc:
+        raise ValueError("Invalid ASCII in prepared delta.json.sig") from exc
+    verify_delta_manifest_signature(delta_bytes, delta_sig_text, resolved_pub_hex, channel=channel)
+
+    delta_doc = json.loads(delta_bytes.decode("utf-8"))
+    if not isinstance(delta_doc, dict):
+        raise ValueError("Prepared delta.json must be a JSON object")
+    extra_keys = set(delta_doc) - DELTA_MANIFEST_ALLOWED_KEYS
+    if extra_keys:
+        raise ValueError(f"Prepared delta.json contains unknown field(s): {sorted(extra_keys)}")
+    if delta_doc.get("schema") != DELTA_MANIFEST_SCHEMA:
+        raise ValueError(f"Unexpected prepared delta.json schema: {delta_doc.get('schema')!r}")
+    if delta_doc.get("platform") != TARGET_PLATFORM:
+        raise ValueError(f"Unexpected prepared delta.json platform: {delta_doc.get('platform')!r}")
+
+    version = str(manifest["version"])
+    commit = str(manifest["commit"])
+    b_bytes = int(manifest["bundle"]["bytes"])
+    b_sha = str(manifest["bundle"]["sha256"])
+    m_sha = manifest.get("manifest_sha256")
+    if (
+        delta_doc.get("target_version") != version
+        or delta_doc.get("target_commit") != commit
+        or delta_doc.get("bundle_bytes") != b_bytes
+        or delta_doc.get("bundle_sha256") != b_sha
+        or delta_doc.get("public_key_hex") != resolved_pub_hex
+    ):
+        raise ValueError("Prepared delta.json does not match signed latest.json")
+
+    embedded_bjson = delta_doc.get("bundle_json")
+    embedded_bsig = delta_doc.get("bundle_json_sig")
+    embedded_sums = delta_doc.get("sha256sums")
+    if (
+        not isinstance(embedded_bjson, str)
+        or not isinstance(embedded_bsig, str)
+        or not isinstance(embedded_sums, str)
+    ):
+        raise ValueError("Prepared delta.json missing embedded bundle metadata strings")
+    embedded_bjson_bytes = embedded_bjson.encode("utf-8")
+    _verify_ed25519_signature(
+        resolved_pub_hex,
+        embedded_bsig.strip(),
+        BUNDLE_SIG_DOMAIN + embedded_bjson_bytes,
+    )
+    actual_msha = sha256_bytes(embedded_bjson_bytes)
+    if delta_doc.get("bundle_manifest_sha256") != actual_msha or (
+        m_sha is not None and actual_msha != m_sha
+    ):
+        raise ValueError("Prepared delta.json bundle_manifest_sha256 mismatch")
+
+    bmeta = json.loads(embedded_bjson)
+    expected_files: dict[str, tuple[int, str, bool]] = {}
+    for section in ("binaries", "assets"):
+        for item in bmeta[section]:
+            expected_files[str(item["path"])] = (
+                int(item["bytes"]),
+                str(item["sha256"]),
+                bool(item.get("executable", False)),
+            )
+    expected_sums = {rel: sha for rel, (_sz, sha, _ex) in expected_files.items()}
+    expected_sums["bundle.json"] = actual_msha
+    if _parse_sha256sums(embedded_sums) != expected_sums:
+        raise ValueError("Prepared delta.json sha256sums mismatches embedded bundle.json")
+
+    raw_files = delta_doc.get("files")
+    if not isinstance(raw_files, list) or len(raw_files) != len(expected_files):
+        raise ValueError("Prepared delta.json files list mismatches embedded bundle.json")
+
+    cas_uploads_by_key: dict[str, tuple[Path, str, int]] = {}
+    allowed_cas_paths: set[str] = set()
+    seen_file_paths: set[str] = set()
+    for item in raw_files:
+        if not isinstance(item, dict) or set(item) - DELTA_FILE_ALLOWED_KEYS:
+            raise ValueError("Prepared delta.json contains malformed file entry")
+        rel = str(item.get("path", ""))
+        if rel in seen_file_paths or rel not in expected_files:
+            raise ValueError(f"Prepared delta.json invalid or duplicate file entry: {rel!r}")
+        seen_file_paths.add(rel)
+        exp_sz, exp_sha, exp_exec = expected_files[rel]
+        if (
+            item.get("bytes") != exp_sz
+            or item.get("sha256") != exp_sha
+            or item.get("executable") != exp_exec
+        ):
+            raise ValueError(f"Prepared delta.json entry metadata mismatch: {rel}")
+        obj = item.get("object")
+        if not isinstance(obj, dict) or set(obj) != DELTA_OBJECT_ALLOWED_KEYS:
+            raise ValueError(f"Prepared delta.json malformed object metadata for {rel}")
+        gz_sz = obj["bytes"]
+        gz_sha = obj["sha256"]
+        gz_url = obj["url"]
+        if (
+            type(gz_sz) is not int
+            or not (1 <= gz_sz <= MAX_BINARY_BYTES)
+            or not isinstance(gz_sha, str)
+            or not SHA256_RE.fullmatch(gz_sha)
+        ):
+            raise ValueError(f"Prepared delta.json invalid CAS object size/sha256 for {rel}")
+        cas_rel_key = f"cas/sha256/{gz_sha}.gz"
+        if gz_url != f"{base_url}/{cas_rel_key}":
+            raise ValueError(f"Prepared delta.json CAS URL mismatch for {rel}: {gz_url!r}")
+        cas_local = prepared_dir / cas_rel_key
+        act_gz_sz, act_gz_sha, _, _ = _hash_regular_file_nofollow(
+            cas_local, MAX_BINARY_BYTES, cas_rel_key
+        )
+        if act_gz_sz != gz_sz or act_gz_sha != gz_sha:
+            raise ValueError(f"Prepared CAS object {cas_rel_key} size/SHA-256 mismatch")
+        dec_sz, dec_sha, _ = _decompress_gzip_bounded(
+            cas_local, max_bytes=exp_sz, label=cas_rel_key
+        )
+        if dec_sz != exp_sz or dec_sha != exp_sha:
+            raise ValueError(f"Prepared CAS object {cas_rel_key} decompressed digest mismatch")
+        cas_uploads_by_key[cas_rel_key] = (cas_local, gz_sha, gz_sz)
+        allowed_cas_paths.add(cas_rel_key)
+
+    raw_deltas = delta_doc.get("deltas", [])
+    if not isinstance(raw_deltas, list) or len(raw_deltas) > MAX_DELTA_ENTRIES:
+        raise ValueError("Prepared delta.json deltas list invalid or exceeds cap")
+    patch_uploads_by_key: dict[str, tuple[Path, str, int]] = {}
+    allowed_delta_paths: set[str] = set()
+    for p_item in raw_deltas:
+        if not isinstance(p_item, dict) or set(p_item) - DELTA_PATCH_ENTRY_ALLOWED_KEYS:
+            raise ValueError("Prepared delta.json contains malformed delta patch entry")
+        rel = str(p_item.get("path", ""))
+        if rel not in expected_files:
+            raise ValueError(f"Prepared delta.json patch references undeclared path: {rel!r}")
+        exp_sz, exp_sha, _ = expected_files[rel]
+        if p_item.get("target_bytes") != exp_sz or p_item.get("target_sha256") != exp_sha:
+            raise ValueError(f"Prepared delta.json patch target mismatch for {rel}")
+        if p_item.get("patch_format") != DELTA_PATCH_FORMAT:
+            raise ValueError(f"Unsupported patch_format in prepared delta.json: {p_item!r}")
+        raw_sz = p_item.get("patch_raw_bytes")
+        raw_sha = p_item.get("patch_raw_sha256")
+        if (
+            type(raw_sz) is not int
+            or not (DELTA_PATCH_HEADER_LEN <= raw_sz <= MAX_DELTA_PATCH_RAW_BYTES)
+            or not isinstance(raw_sha, str)
+            or not SHA256_RE.fullmatch(raw_sha)
+        ):
+            raise ValueError(f"Invalid patch_raw metadata in prepared delta.json for {rel}")
+        p_obj = p_item.get("patch")
+        if not isinstance(p_obj, dict) or set(p_obj) != DELTA_OBJECT_ALLOWED_KEYS:
+            raise ValueError(f"Malformed patch object in prepared delta.json for {rel}")
+        pgz_sz = p_obj["bytes"]
+        pgz_sha = p_obj["sha256"]
+        pgz_url = p_obj["url"]
+        if (
+            type(pgz_sz) is not int
+            or not (1 <= pgz_sz <= MAX_BINARY_BYTES)
+            or not isinstance(pgz_sha, str)
+            or not SHA256_RE.fullmatch(pgz_sha)
+        ):
+            raise ValueError(f"Invalid patch compressed metadata in delta.json for {rel}")
+        patch_rel_key = f"releases/{commit}/deltas/{pgz_sha}.patch.gz"
+        if pgz_url != f"{base_url}/{patch_rel_key}":
+            raise ValueError(f"Prepared delta.json patch URL mismatch for {rel}: {pgz_url!r}")
+        local_rel = f"deltas/{pgz_sha}.patch.gz"
+        patch_local = prepared_dir / local_rel
+        act_pgz_sz, act_pgz_sha, _, _ = _hash_regular_file_nofollow(
+            patch_local, MAX_BINARY_BYTES, local_rel
+        )
+        if act_pgz_sz != pgz_sz or act_pgz_sha != pgz_sha:
+            raise ValueError(f"Prepared delta patch {local_rel} size/SHA-256 mismatch")
+        dec_sz, dec_sha, dec_raw = _decompress_gzip_bounded(
+            patch_local, max_bytes=raw_sz, label=local_rel
+        )
+        if dec_sz != raw_sz or dec_sha != raw_sha:
+            raise ValueError(f"Prepared delta patch {local_rel} decompressed digest mismatch")
+        hdr = parse_delta_patch_header(dec_raw)
+        if (
+            hdr["base_len"] != p_item.get("base_bytes")
+            or hdr["base_sha256"] != p_item.get("base_sha256")
+            or hdr["target_len"] != exp_sz
+            or hdr["target_sha256"] != exp_sha
+        ):
+            raise ValueError(f"Prepared delta patch {local_rel} header mismatches delta.json")
+        patch_uploads_by_key[patch_rel_key] = (patch_local, pgz_sha, pgz_sz)
+        allowed_delta_paths.add(local_rel)
+
+    # Reject symlinks or undeclared extra files under cas/ and deltas/.
+    for tree_root, allowed_set, label in (
+        (cas_dir, allowed_cas_paths, "cas"),
+        (deltas_dir, allowed_delta_paths, "deltas"),
+    ):
+        if tree_root.is_symlink():
+            raise ValueError(f"Symlink forbidden at prepared {label} directory")
+        if not tree_root.exists():
+            if allowed_set:
+                raise ValueError(f"Missing prepared {label} directory")
+            continue
+        actual_set: set[str] = set()
+        for entry in tree_root.rglob("*"):
+            if entry.is_symlink():
+                raise ValueError(f"Symlink forbidden in prepared {label}/: {entry}")
+            if entry.is_dir():
+                continue
+            if not entry.is_file():
+                raise ValueError(f"Special file forbidden in prepared {label}/: {entry}")
+            actual_set.add(entry.relative_to(prepared_dir).as_posix())
+        undeclared = sorted(actual_set - allowed_set)
+        if undeclared:
+            raise ValueError(
+                f"Prepared {label}/ contains undeclared file(s): {', '.join(undeclared)}"
+            )
+
+    return {
+        "delta_enabled": True,
+        "delta_manifest": delta_doc,
+        "delta_key": f"releases/{commit}/{DELTA_MANIFEST_FILENAME}",
+        "delta_bytes": delta_bytes,
+        "delta_sha256": sha256_bytes(delta_bytes),
+        "delta_sig_key": f"releases/{commit}/{DELTA_MANIFEST_SIGNATURE_FILENAME}",
+        "delta_sig_bytes": delta_sig_bytes,
+        "delta_sig_sha256": sha256_bytes(delta_sig_bytes),
+        "delta_cas_uploads": [
+            (rel_key, local, sha, sz)
+            for rel_key, (local, sha, sz) in sorted(cas_uploads_by_key.items())
+        ],
+        "delta_patch_uploads": [
+            (rel_key, local, sha, sz)
+            for rel_key, (local, sha, sz) in sorted(patch_uploads_by_key.items())
+        ],
+    }
+
+
 def prepare(
     bundle_dir: Path,
     output: Path,
@@ -2165,6 +3016,9 @@ def prepare(
     allow_mock_encoder: bool = False,
     allow_dev_signing_key: bool = False,
     require_shellcheck: bool = False,
+    emit_delta: bool = False,
+    base_bundles: list[Path] | None = None,
+    fetch_previous_release: bool = False,
 ) -> dict[str, Any]:
     validated_channel = validate_release_channel(channel)
     info = load_and_verify_native_bundle(
@@ -2250,6 +3104,25 @@ def prepare(
     install_path.chmod(0o755)
     shellcheck_ran = validate_install_script(install_path, require_shellcheck=require_shellcheck)
 
+    delta_result: dict[str, Any] = {"delta_enabled": False}
+    if emit_delta or base_bundles or fetch_previous_release:
+        delta_result = _prepare_delta_artifacts(
+            info=info,
+            output=output,
+            base_url=base_url,
+            commit=commit,
+            version=version,
+            archive_bytes=archive_bytes,
+            archive_sha=archive_sha,
+            resolved_pub_hex=resolved_pub_hex,
+            signing_seed=signing_seed,
+            channel=validated_channel,
+            config=config,
+            base_bundles=base_bundles,
+            fetch_previous_release=fetch_previous_release,
+            allow_mock_encoder=allow_mock_encoder,
+        )
+
     return {
         "output": output,
         "channel": validated_channel,
@@ -2269,6 +3142,7 @@ def prepare(
         "install_sha256": install_sha,
         "install_validated_sha256": install_sha,
         "install_validated_shellcheck": shellcheck_ran,
+        **delta_result,
     }
 
 
@@ -2390,6 +3264,13 @@ def load_and_verify_prepared_release(
 
     latest_sha = sha256_bytes(latest_bytes)
     install_sha = sha256_bytes(install_bytes)
+    delta_result = _verify_prepared_delta_artifacts(
+        prepared_dir=prepared_dir,
+        manifest=manifest,
+        base_url=base_url,
+        resolved_pub_hex=resolved_pub_hex,
+        channel=validated_channel,
+    )
     return {
         "output": prepared_dir,
         "channel": validated_channel,
@@ -2409,6 +3290,7 @@ def load_and_verify_prepared_release(
         "install_sha256": install_sha,
         "install_validated_sha256": install_sha,
         "install_validated_shellcheck": shellcheck_ran,
+        **delta_result,
     }
 
 
@@ -2959,6 +3841,23 @@ def publish_to_oss(
     verify_release_manifest_signature(
         prepared["manifest_bytes"], sig_text, manifest_pub, channel=channel
     )
+    if prepared.get("delta_enabled"):
+        delta_sig_raw = prepared.get("delta_sig_bytes")
+        delta_raw = prepared.get("delta_bytes")
+        if (
+            not isinstance(delta_raw, (bytes, bytearray))
+            or not delta_raw
+            or not isinstance(delta_sig_raw, (bytes, bytearray))
+            or not delta_sig_raw
+        ):
+            raise PublishError("Refusing to publish delta artifacts without signed delta.json.sig")
+        try:
+            delta_sig_text = bytes(delta_sig_raw).decode("ascii").strip()
+        except UnicodeDecodeError as exc:
+            raise PublishError("Invalid ASCII in delta.json.sig") from exc
+        verify_delta_manifest_signature(
+            bytes(delta_raw), delta_sig_text, manifest_pub, channel=channel
+        )
 
     if aliyun_profile:
         ak, sk, token = load_oss_credentials(aliyun_profile)
@@ -3097,7 +3996,7 @@ def publish_to_oss(
                     return "no-prior-and-delete-denied"
                 return f"delete-failed({_fmt_oss_err('delete_object/rollback', key, del_exc)})"
 
-        # 1. Upload immutable content-addressed archive + manifest + signature & verify download.
+        # 1. Upload immutable content-addressed archive + optional delta objects + manifest + sig.
         upload_file(
             prepared["bundle_path"],
             prepared["bundle_key"],
@@ -3106,6 +4005,43 @@ def publish_to_oss(
             expected_sha=prepared["bundle_sha256"],
             expected_len=prepared["bundle_bytes"],
         )
+        if prepared.get("delta_enabled"):
+            for cas_key, cas_local, cas_sha, cas_len in prepared.get("delta_cas_uploads", []):
+                upload_file(
+                    cas_local,
+                    cas_key,
+                    "application/gzip",
+                    immutable=True,
+                    expected_sha=cas_sha,
+                    expected_len=cas_len,
+                )
+            for patch_key, patch_local, patch_sha, patch_len in prepared.get(
+                "delta_patch_uploads", []
+            ):
+                upload_file(
+                    patch_local,
+                    patch_key,
+                    "application/gzip",
+                    immutable=True,
+                    expected_sha=patch_sha,
+                    expected_len=patch_len,
+                )
+            upload_file(
+                output_dir / DELTA_MANIFEST_FILENAME,
+                prepared["delta_key"],
+                "application/json; charset=utf-8",
+                immutable=True,
+                expected_sha=prepared["delta_sha256"],
+                expected_len=len(prepared["delta_bytes"]),
+            )
+            upload_file(
+                output_dir / DELTA_MANIFEST_SIGNATURE_FILENAME,
+                prepared["delta_sig_key"],
+                "text/plain; charset=ascii",
+                immutable=True,
+                expected_sha=prepared["delta_sig_sha256"],
+                expected_len=len(prepared["delta_sig_bytes"]),
+            )
         upload_file(
             output_dir / "latest.json",
             prepared["manifest_key"],
@@ -3229,11 +4165,41 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Fail if shellcheck binary is unavailable when validating install.sh",
     )
+    parser.add_argument(
+        "--emit-delta",
+        action="store_true",
+        help="Emit signed delta.json + delta.json.sig and immutable cas/sha256/*.gz objects",
+    )
+    parser.add_argument(
+        "--base-bundle",
+        action="append",
+        type=Path,
+        default=None,
+        help=(
+            "Optional previous signed bundle directory or .tar/.tar.gz archive used to generate "
+            "MEGO-DELTA-v1 binary patches (may be passed multiple times)"
+        ),
+    )
+    parser.add_argument(
+        "--fetch-previous-release",
+        action="store_true",
+        help=(
+            "Fetch and verify the currently published public latest.json + bundle.tar.gz over "
+            "anonymous HTTPS (zero OSS credentials) as a delta patch base"
+        ),
+    )
     args = parser.parse_args(argv)
 
     channel = validate_release_channel(args.channel)
     if args.bundle_dir is not None and args.output is None:
         raise ValueError("--output is required when using --bundle-dir")
+    if args.prepared_dir is not None and (
+        args.emit_delta or args.base_bundle or args.fetch_previous_release
+    ):
+        raise ValueError(
+            "--emit-delta/--base-bundle/--fetch-previous-release cannot be combined with "
+            "--prepared-dir"
+        )
 
     config = json.loads(args.config.read_text(encoding="utf-8"))
     for env_key, cfg_key in (
@@ -3270,6 +4236,11 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.prepared_dir is not None:
+        if args.emit_delta or args.base_bundle or args.fetch_previous_release:
+            raise ValueError(
+                "--emit-delta, --base-bundle, and --fetch-previous-release "
+                "cannot be combined with --prepared-dir"
+            )
         prepared = load_and_verify_prepared_release(
             args.prepared_dir,
             config,
@@ -3295,6 +4266,9 @@ def main(argv: list[str] | None = None) -> int:
             allow_mock_encoder=args.allow_mock_encoder,
             allow_dev_signing_key=args.allow_dev_signing_key,
             require_shellcheck=args.require_shellcheck,
+            emit_delta=args.emit_delta,
+            base_bundles=args.base_bundle,
+            fetch_previous_release=args.fetch_previous_release,
         )
 
     if args.publish:
@@ -3318,7 +4292,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     base_url = config["public_base_url"].rstrip("/")
-    summary = {
+    summary: dict[str, Any] = {
         "schema": RELEASE_SCHEMA,
         "channel": channel,
         "published": bool(args.publish),
@@ -3332,6 +4306,13 @@ def main(argv: list[str] | None = None) -> int:
         "latest_sig_sha256": prepared["manifest_sig_sha256"],
         "install_url": base_url + "/install.sh",
     }
+    if prepared.get("delta_enabled"):
+        summary["delta_url"] = base_url + "/" + prepared["delta_key"]
+        summary["delta_sig_url"] = base_url + "/" + prepared["delta_sig_key"]
+        summary["delta_sha256"] = prepared["delta_sha256"]
+        summary["delta_sig_sha256"] = prepared["delta_sig_sha256"]
+        summary["delta_cas_objects"] = len(prepared.get("delta_cas_uploads", []))
+        summary["delta_patches"] = len(prepared.get("delta_patch_uploads", []))
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0
 

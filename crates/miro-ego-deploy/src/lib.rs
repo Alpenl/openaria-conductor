@@ -3,6 +3,7 @@
 //! `/data/updates/` to protect the 20 GiB system disk).
 
 pub mod bundle;
+pub mod delta;
 pub mod manager;
 pub mod ota;
 pub mod rpc;
@@ -14,15 +15,26 @@ use thiserror::Error;
 
 pub use bundle::{
     BUNDLE_SCHEMA, BUNDLE_SIGNATURE_DOMAIN, BUNDLE_SIGNATURE_FILENAME, BundleFileEntry,
-    BundleManifest, DEFAULT_RELEASE_SIGNING_SEED_LABEL, DefaultOfflinePackageHook, LocalCasStore,
-    MAX_BINARY_BYTES, MAX_BUNDLE_FILES, MAX_MANIFEST_BYTES, MAX_SIGNATURE_FILE_BYTES,
-    MAX_TOTAL_BUNDLE_BYTES, OfflinePackageDescriptor, OfflinePackageHook, ParsedSemVer,
-    REQUIRED_BINARIES, StoreLayer, TARGET_PLATFORM, VerifiedBundle, compare_semver_strict,
-    copy_and_verify_safe, default_release_public_key, default_release_signing_seed, hash_file_safe,
-    is_allowed_bundle_asset_path, is_using_default_dev_signing_key, parse_semver_strict,
-    sign_bundle_manifest_with_seed, validate_aarch64_elf64_header, validate_bundle_relative_path,
-    validate_commit_sha, verify_bundle_dir, verify_bundle_dir_with_key, verify_bundle_manifest,
+    BundleManifest, CasGcReport, DEFAULT_RELEASE_SIGNING_SEED_LABEL, DefaultOfflinePackageHook,
+    LocalCasStore, MAX_BINARY_BYTES, MAX_BUNDLE_FILES, MAX_MANIFEST_BYTES,
+    MAX_SIGNATURE_FILE_BYTES, MAX_TOTAL_BUNDLE_BYTES, OfflinePackageDescriptor, OfflinePackageHook,
+    ParsedSemVer, REQUIRED_BINARIES, StoreLayer, TARGET_PLATFORM, VerifiedBundle,
+    compare_semver_strict, copy_and_verify_safe, default_release_public_key,
+    default_release_signing_seed, hash_file_safe, is_allowed_bundle_asset_path,
+    is_using_default_dev_signing_key, parse_semver_strict, sign_bundle_manifest_with_seed,
+    validate_aarch64_elf64_header, validate_bundle_relative_path, validate_commit_sha,
+    verify_bundle_dir, verify_bundle_dir_with_key, verify_bundle_manifest,
     verify_bundle_manifest_with_key,
+};
+pub use delta::{
+    DEFAULT_CAS_MAX_BYTES, DEFAULT_CAS_MAX_OBJECTS, DELTA_MANIFEST_FILENAME, DELTA_MANIFEST_SCHEMA,
+    DELTA_MANIFEST_SIGNATURE_DOMAIN, DELTA_MANIFEST_SIGNATURE_FILENAME, DELTA_PATCH_FORMAT,
+    DELTA_PATCH_HEADER_LEN, DELTA_PATCH_MAGIC, DeltaBundleFileEntry, DeltaPatchEntry,
+    DeltaPatchHeader, DeltaReleaseManifest, MAX_DELTA_ENTRIES, MAX_DELTA_MANIFEST_BYTES,
+    MAX_DELTA_OPS, MAX_DELTA_PATCH_COMPRESSED_BYTES, MAX_DELTA_PATCH_RAW_BYTES, RemoteDeltaObject,
+    apply_delta_patch_bytes, apply_delta_patch_files, delta_manifest_urls_for_bundle,
+    parse_and_validate_delta_manifest, parse_delta_patch_header,
+    sign_delta_release_manifest_with_seed, verify_delta_release_manifest_signature,
 };
 pub use manager::{
     ACTIVATION_FAILURE_SCHEMA, ACTIVATION_SYSTEMCTL_TIMEOUT, ActivationFailureRecord, AssetSpec,
@@ -35,10 +47,11 @@ pub use manager::{
 };
 pub use ota::{
     CurlOtaTransport, DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT, DEFAULT_RELEASE_CHANNEL,
-    DEFAULT_RELEASE_MANIFEST_URL, MAX_RELEASE_NOTES_BYTES, MAX_REMOTE_MANIFEST_BYTES, OtaTransport,
-    RELEASE_MANIFEST_SCHEMA, RELEASE_MANIFEST_SIGNATURE_DOMAIN, RemoteBundleAsset,
-    RemoteReleaseManifest, StagingCleanupGuard, configured_manifest_url,
-    configured_release_channel, download_and_verify_ota_bundle, extract_bundle_archive_safe,
+    DEFAULT_RELEASE_MANIFEST_URL, MAX_RELEASE_NOTES_BYTES, MAX_REMOTE_MANIFEST_BYTES,
+    OtaLocalSources, OtaTransport, RELEASE_MANIFEST_SCHEMA, RELEASE_MANIFEST_SIGNATURE_DOMAIN,
+    RemoteBundleAsset, RemoteReleaseManifest, StagingCleanupGuard, configured_manifest_url,
+    configured_release_channel, download_and_verify_ota_bundle,
+    download_and_verify_ota_bundle_with_sources, extract_bundle_archive_safe,
     fetch_remote_release_manifest, fetch_remote_release_manifest_with_key_and_channel,
     is_newer_version, parse_and_validate_remote_manifest, parse_rfc3339_utc_secs,
     parse_semver_tuple, release_manifest_signature_url, sign_remote_release_manifest_with_seed,

@@ -1413,6 +1413,24 @@ impl ReleaseManager {
         self.install_verified_with_locks(verified, activate, &mut locks)
     }
 
+    /// Transactionally install an already-verified online OTA [`VerifiedBundle`] while consuming
+    /// its [`StagingCleanupGuard`] (enabling zero-copy same-FS moves when staged under
+    /// `releases_dir` and removing transient `.ota-*` directories before `syncfs`).
+    pub fn install_ota_verified(
+        &self,
+        verified: &VerifiedBundle,
+        ota_cleanup: StagingCleanupGuard,
+        activate: bool,
+    ) -> DeployResult<DeploymentStatus> {
+        let mut locks = self.acquire_exclusive_locks()?;
+        self.install_verified_with_locks_consuming(
+            verified,
+            Some(ota_cleanup),
+            activate,
+            &mut locks,
+        )
+    }
+
     pub(crate) fn install_verified_with_locks(
         &self,
         verified: &VerifiedBundle,

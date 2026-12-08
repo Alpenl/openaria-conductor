@@ -30,10 +30,12 @@ use miro_ego_core::paths::{
 };
 use miro_ego_core::sys::fs::{read_bounded_bytes, set_exfat_hidden, write_bytes_atomic};
 use miro_ego_deploy::{
-    DEFAULT_ALLOWED_UPDATES_ROOT, DEFAULT_DEPLOY_SOCKET_PATH, DeployRpcClient, DeployRpcServer,
+    CurlOtaTransport, DEFAULT_ALLOWED_UPDATES_ROOT, DEFAULT_DEPLOY_SOCKET_PATH,
+    DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT, DeployRpcClient, DeployRpcServer,
     DeployRpcServerConfig, FIRMWARE_STATUS_SCHEMA, HealthChecker, LocalHttpHealthChecker,
-    RealSystemctlRunner, ReleaseManager, ReleaseManagerPaths, SYSTEM_DEPLOY_STATE_DIR,
-    SystemctlRunner,
+    OtaLocalSources, RealSystemctlRunner, ReleaseManager, ReleaseManagerPaths,
+    SYSTEM_DEPLOY_STATE_DIR, SystemctlRunner, configured_manifest_url, default_release_public_key,
+    download_and_verify_ota_bundle_with_sources, fetch_remote_release_manifest,
 };
 use miro_ego_hw::thermal::{
     DEFAULT_THERMAL_ROOT, is_rdk_x5_model, read_board_model, read_soc_temperature_c,
@@ -125,6 +127,11 @@ pub enum DeployAction {
     Install {
         bundle_dir: PathBuf,
         activate: bool,
+    },
+    Ota {
+        manifest_url: Option<String>,
+        activate: bool,
+        updates_root: Option<PathBuf>,
     },
     Rollback {
         activate: bool,
@@ -515,7 +522,7 @@ fn parse_deploy_args(args: &[String]) -> Result<Command, String> {
     }
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(
-            "usage: miro-ego deploy <status | install <bundle-dir> | rollback | recover | uninstall | serve-rpc> [options]"
+            "usage: miro-ego deploy <status | install <bundle-dir> | ota | rollback | recover | uninstall | serve-rpc> [options]"
                 .to_owned(),
         );
     };
@@ -539,6 +546,7 @@ fn parse_deploy_args(args: &[String]) -> Result<Command, String> {
         .and_then(|raw| raw.trim().parse::<u64>().ok());
     let mut updates_root: Option<PathBuf> =
         env::var_os("MIRO_EGO_ALLOWED_UPDATES_ROOT").map(PathBuf::from);
+    let mut manifest_url: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -568,6 +576,9 @@ fn parse_deploy_args(args: &[String]) -> Result<Command, String> {
                     &mut i,
                     "--updates-root",
                 )?));
+            }
+            "--manifest-url" => {
+                manifest_url = Some(next_flag_value(args, &mut i, "--manifest-url")?.to_string());
             }
             "--idle-timeout" => {
                 let raw = next_flag_value(args, &mut i, "--idle-timeout")?;
@@ -624,6 +635,16 @@ fn parse_deploy_args(args: &[String]) -> Result<Command, String> {
                 activate,
             }
         }
+        "ota" => {
+            if !positional.is_empty() {
+                return Err("deploy ota takes no positional arguments".to_owned());
+            }
+            DeployAction::Ota {
+                manifest_url,
+                activate,
+                updates_root,
+            }
+        }
         "rollback" => {
             if !positional.is_empty() {
                 return Err("deploy rollback takes no positional arguments".to_owned());
@@ -661,7 +682,7 @@ fn parse_deploy_args(args: &[String]) -> Result<Command, String> {
         }
         other => {
             return Err(format!(
-                "unknown deploy action '{other}'; expected status, install, rollback, recover, uninstall, or serve-rpc"
+                "unknown deploy action '{other}'; expected status, install, ota, rollback, recover, uninstall, or serve-rpc"
             ));
         }
     };
@@ -822,7 +843,7 @@ pub fn run(command: Command) -> Result<(), String> {
                  \tserve [--config <path>] [--mock] [--listen <host:port>]\n\
                  \tnetwork-control [serve | watchdog-mode | status | rescue-reconnect] [--socket <path>]\n\
                  \tbutton [--config <path>] [--device-config <path>]\n\
-                 \tdeploy <status | install <bundle-dir> | rollback | recover | uninstall | serve-rpc>\n\
+                 \tdeploy <status | install <bundle-dir> | ota | rollback | recover | uninstall | serve-rpc>\n\
                  \tvolume <init [--relaxed-volume] [mountpoint] | hide <path> | inspect [mountpoint]>\n\
                  \tstatus [--config <path>] [--network-socket <path>] [--deploy-socket <path>]\n\
                  \tprobe\n\
@@ -1697,6 +1718,46 @@ fn run_deploy(args: DeployArgs) -> Result<(), String> {
             let st = manager
                 .install(&bundle_dir, activate)
                 .map_err(|err| format!("deploy install failed: {err}"))?;
+            print_json(&st)
+        }
+        DeployAction::Ota {
+            manifest_url,
+            activate,
+            updates_root,
+        } => {
+            let resolved_url = manifest_url
+                .or_else(configured_manifest_url)
+                .ok_or_else(|| "online OTA release channel is disabled".to_owned())?;
+            let transport = CurlOtaTransport::default();
+            eprintln!("正在获取固件发布清单…");
+            let manifest =
+                fetch_remote_release_manifest(&transport, &resolved_url, DEFAULT_MANIFEST_TIMEOUT)
+                    .map_err(|err| format!("deploy ota manifest fetch failed: {err}"))?;
+            let releases_dir = manager.paths().releases_dir();
+            let cas_dir = manager.paths().deploy_state_root.join("cas");
+            let local_sources = OtaLocalSources::from_install_root(
+                &manager.paths().install_root,
+                Some(cas_dir),
+                updates_root.as_deref(),
+            );
+            let pubkey = default_release_public_key();
+            let (verified, cleanup_guard) = download_and_verify_ota_bundle_with_sources(
+                &transport,
+                &manifest,
+                &manifest.commit,
+                &releases_dir,
+                &releases_dir,
+                &pubkey,
+                DEFAULT_DOWNLOAD_TIMEOUT,
+                &local_sources,
+                None,
+                |stage_msg| eprintln!("{stage_msg}"),
+            )
+            .map_err(|err| format!("deploy ota download/verify failed: {err}"))?;
+            eprintln!("正在安装固件 v{} 并重启服务…", verified.version());
+            let st = manager
+                .install_ota_verified(&verified, cleanup_guard, activate)
+                .map_err(|err| format!("deploy ota install failed: {err}"))?;
             print_json(&st)
         }
         DeployAction::Rollback { activate } => {
@@ -3791,6 +3852,7 @@ mod tests {
             &["button", "--help"],
             &["deploy", "--help"],
             &["deploy", "install", "--help"],
+            &["deploy", "ota", "--help"],
             &["deploy", "serve-rpc", "-h"],
             &["volume", "--help"],
             &["volume", "init", "--help"],
@@ -3817,6 +3879,44 @@ mod tests {
         assert!(parse_args(&args(&["volume", "hide"])).is_err());
         assert!(parse_args(&args(&["deploy"])).is_err());
         assert!(parse_args(&args(&["unknown"])).is_err());
+
+        // Incremental online OTA CLI (`miro-ego deploy ota`).
+        assert!(matches!(
+            parse_args(&args(&["deploy", "ota"])).unwrap(),
+            Command::Deploy(DeployArgs {
+                no_systemctl: false,
+                action: DeployAction::Ota {
+                    manifest_url: None,
+                    activate: true,
+                    updates_root: None,
+                },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_args(&args(&[
+                "deploy",
+                "ota",
+                "--manifest-url",
+                "https://firmware.example.invalid/rdk-x5/latest.json",
+                "--updates-root",
+                "/tmp/updates",
+                "--no-activate",
+                "--no-systemctl",
+            ]))
+            .unwrap(),
+            Command::Deploy(DeployArgs {
+                no_systemctl: true,
+                action: DeployAction::Ota {
+                    manifest_url: Some(ref url),
+                    activate: false,
+                    updates_root: Some(ref uroot),
+                },
+                ..
+            }) if url == "https://firmware.example.invalid/rdk-x5/latest.json"
+                && uroot == Path::new("/tmp/updates")
+        ));
+        assert!(parse_args(&args(&["deploy", "ota", "unexpected-arg"])).is_err());
     }
 
     #[test]
