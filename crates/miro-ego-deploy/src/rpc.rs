@@ -9,8 +9,8 @@
 use crate::bundle::{default_release_public_key, validate_commit_sha, verify_bundle_manifest};
 use crate::manager::{DeploymentStatus, HeldDeployLocks, ReleaseManager};
 use crate::ota::{
-    CurlOtaTransport, DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT, OtaTransport,
-    configured_manifest_url, download_and_verify_ota_bundle_with_extract_root,
+    CurlOtaTransport, DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MANIFEST_TIMEOUT, OtaLocalSources,
+    OtaTransport, configured_manifest_url, download_and_verify_ota_bundle_with_extract_root,
     fetch_remote_release_manifest_cancellable, sweep_stale_ota_staging_dirs,
     verify_updates_root_mounted,
 };
@@ -734,6 +734,11 @@ impl DeployTaskCoordinator {
                 }
                 mgr.check_anti_downgrade(&manifest.version, &expected_commit, false)?;
                 let pubkey = default_release_public_key();
+                let local_sources = OtaLocalSources::from_install_root(
+                    &mgr.paths().install_root,
+                    Some(mgr.paths().deploy_state_root.join("cas")),
+                    Some(&updates_root),
+                );
                 let (verified, cleanup_guard) = download_and_verify_ota_bundle_with_extract_root(
                     transport.as_ref(),
                     &manifest,
@@ -742,6 +747,7 @@ impl DeployTaskCoordinator {
                     &releases_dir,
                     &pubkey,
                     DEFAULT_DOWNLOAD_TIMEOUT,
+                    &local_sources,
                     Some(cancel.as_ref()),
                     |stage_msg| coord_for_progress.update_task_message(&task_id, stage_msg),
                 )?;
@@ -3539,6 +3545,421 @@ mod tests {
             srv2.shutdown();
         }
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ota_update_rpc_uses_incremental_slot_reuse_without_touching_updates_root() {
+        use crate::bundle::{
+            BUNDLE_SCHEMA, BUNDLE_SIGNATURE_FILENAME, BundleFileEntry, BundleManifest,
+            TARGET_PLATFORM, default_release_public_key, default_release_signing_seed,
+            sign_bundle_manifest_with_seed,
+        };
+        use crate::delta::test_helpers::{TestDeltaOp, encode_patch};
+        use crate::delta::{
+            DELTA_MANIFEST_SCHEMA, DELTA_PATCH_FORMAT, DeltaBundleFileEntry, DeltaPatchEntry,
+            DeltaReleaseManifest, RemoteDeltaObject, sign_delta_release_manifest_with_seed,
+        };
+        use crate::ota::{
+            DEFAULT_RELEASE_CHANNEL, RELEASE_MANIFEST_SCHEMA,
+            sign_remote_release_manifest_with_seed,
+        };
+        use sha2::{Digest, Sha256};
+        use std::collections::HashMap;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let sha = |b: &[u8]| {
+            let d = Sha256::digest(b);
+            d.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let gzip_det = |raw: &[u8]| -> Vec<u8> {
+            let mut ch = Command::new("gzip")
+                .args(["-9", "-n", "-c"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            ch.stdin.take().unwrap().write_all(raw).unwrap();
+            let out = ch.wait_with_output().unwrap();
+            assert!(out.status.success());
+            out.stdout
+        };
+        let make_elf = |mut seed: u64, payload_len: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; 64];
+            buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+            buf[4] = 2;
+            buf[5] = 1;
+            buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+            buf[18..20].copy_from_slice(&183u16.to_le_bytes());
+            while buf.len() < 64 + payload_len {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                buf.extend_from_slice(&seed.to_le_bytes());
+            }
+            buf.truncate(64 + payload_len);
+            buf
+        };
+
+        let (root, paths) = temp_env("rpc-inc-ota");
+        let seed = default_release_signing_seed();
+        let pubkey_hex = default_release_public_key()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+
+        let commit_v1 = "3".repeat(40);
+        let commit_v2 = "4".repeat(40);
+
+        let v1_miro = make_elf(0x1010_2020_3030_4040, 128 * 1024);
+        let shared_enc = make_elf(0x5050_6060_7070_8080, 128 * 1024);
+        let shared_wav = b"RIFF$\x00\x00\x00WAVEfmt shared-wav-cue".to_vec();
+
+        // Install v1 as active release in ReleaseManager (`current` -> releases/<commit_v1>).
+        let v1_src = root.join("v1-src");
+        fs::create_dir_all(v1_src.join("bin")).unwrap();
+        fs::create_dir_all(v1_src.join("share/voice")).unwrap();
+        fs::write(v1_src.join("bin/miro-ego"), &v1_miro).unwrap();
+        fs::write(v1_src.join("bin/miro-ego-encoder"), &shared_enc).unwrap();
+        fs::write(v1_src.join("share/voice/device_ready.wav"), &shared_wav).unwrap();
+        let v1_manifest = BundleManifest {
+            schema: BUNDLE_SCHEMA.to_owned(),
+            platform: TARGET_PLATFORM.to_owned(),
+            version: "0.3.7".to_owned(),
+            commit: commit_v1.clone(),
+            binaries: vec![
+                BundleFileEntry {
+                    path: "bin/miro-ego".to_owned(),
+                    bytes: v1_miro.len() as u64,
+                    sha256: sha(&v1_miro),
+                    executable: true,
+                },
+                BundleFileEntry {
+                    path: "bin/miro-ego-encoder".to_owned(),
+                    bytes: shared_enc.len() as u64,
+                    sha256: sha(&shared_enc),
+                    executable: true,
+                },
+            ],
+            assets: vec![BundleFileEntry {
+                path: "share/voice/device_ready.wav".to_owned(),
+                bytes: shared_wav.len() as u64,
+                sha256: sha(&shared_wav),
+                executable: false,
+            }],
+        };
+        let v1_json = serde_json::to_string_pretty(&v1_manifest).unwrap();
+        let v1_sig = format!(
+            "{}\n",
+            sign_bundle_manifest_with_seed(v1_json.as_bytes(), &seed)
+        );
+        fs::write(v1_src.join("bundle.json"), &v1_json).unwrap();
+        fs::write(v1_src.join(BUNDLE_SIGNATURE_FILENAME), &v1_sig).unwrap();
+
+        let mgr = Arc::new(ReleaseManager::new(
+            paths.clone(),
+            Arc::new(NoopSystemctl),
+            Arc::new(OkHealth),
+        ));
+        mgr.install(&v1_src, true).unwrap();
+
+        // Build v2 with small edit to bin/miro-ego + identical encoder & wav.
+        let mut v2_miro = v1_miro.clone();
+        v2_miro[64..80].copy_from_slice(b"MIRO_EGO_V0_3_8!");
+        let diff_head: Vec<u8> = (64..80)
+            .map(|i| v2_miro[i].wrapping_sub(v1_miro[i]))
+            .collect();
+        let raw_patch = encode_patch(
+            &v1_miro,
+            &v2_miro,
+            &[
+                TestDeltaOp::Copy {
+                    base_offset: 0,
+                    len: 64,
+                },
+                TestDeltaOp::Diff {
+                    base_offset: 64,
+                    diff: &diff_head,
+                },
+                TestDeltaOp::Copy {
+                    base_offset: 80,
+                    len: (v1_miro.len() - 80) as u64,
+                },
+            ],
+        );
+
+        let v2_src = root.join("v2-src");
+        fs::create_dir_all(v2_src.join("bin")).unwrap();
+        fs::create_dir_all(v2_src.join("share/voice")).unwrap();
+        fs::write(v2_src.join("bin/miro-ego"), &v2_miro).unwrap();
+        fs::write(v2_src.join("bin/miro-ego-encoder"), &shared_enc).unwrap();
+        fs::write(v2_src.join("share/voice/device_ready.wav"), &shared_wav).unwrap();
+        let v2_manifest = BundleManifest {
+            schema: BUNDLE_SCHEMA.to_owned(),
+            platform: TARGET_PLATFORM.to_owned(),
+            version: "0.3.8".to_owned(),
+            commit: commit_v2.clone(),
+            binaries: vec![
+                BundleFileEntry {
+                    path: "bin/miro-ego".to_owned(),
+                    bytes: v2_miro.len() as u64,
+                    sha256: sha(&v2_miro),
+                    executable: true,
+                },
+                BundleFileEntry {
+                    path: "bin/miro-ego-encoder".to_owned(),
+                    bytes: shared_enc.len() as u64,
+                    sha256: sha(&shared_enc),
+                    executable: true,
+                },
+            ],
+            assets: vec![BundleFileEntry {
+                path: "share/voice/device_ready.wav".to_owned(),
+                bytes: shared_wav.len() as u64,
+                sha256: sha(&shared_wav),
+                executable: false,
+            }],
+        };
+        let v2_json = serde_json::to_string_pretty(&v2_manifest).unwrap();
+        let v2_msha = sha(v2_json.as_bytes());
+        let v2_sig = format!(
+            "{}\n",
+            sign_bundle_manifest_with_seed(v2_json.as_bytes(), &seed)
+        );
+        let mut sums = [
+            format!("{}  bin/miro-ego", sha(&v2_miro)),
+            format!("{}  bin/miro-ego-encoder", sha(&shared_enc)),
+            format!("{}  share/voice/device_ready.wav", sha(&shared_wav)),
+            format!("{v2_msha}  bundle.json"),
+        ];
+        sums.sort();
+        let v2_sums = format!("{}\n", sums.join("\n"));
+        fs::write(v2_src.join("bundle.json"), &v2_json).unwrap();
+        fs::write(v2_src.join(BUNDLE_SIGNATURE_FILENAME), &v2_sig).unwrap();
+        fs::write(v2_src.join("SHA256SUMS"), &v2_sums).unwrap();
+
+        let archive_path = root.join("v2.tar.gz");
+        assert!(
+            Command::new("tar")
+                .args(["-czf"])
+                .arg(&archive_path)
+                .arg("-C")
+                .arg(&v2_src)
+                .arg(".")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let archive_bytes = fs::read(&archive_path).unwrap();
+        let archive_sha = sha(&archive_bytes);
+
+        let base_url = "https://firmware.example.invalid/rdk-x5";
+        let latest_url = format!("{base_url}/latest.json");
+        let latest_sig_url = format!("{base_url}/latest.json.sig");
+        let bundle_url = format!("{base_url}/releases/{commit_v2}/{archive_sha}.tar.gz");
+        let delta_url = format!("{base_url}/releases/{commit_v2}/delta.json");
+        let delta_sig_url = format!("{base_url}/releases/{commit_v2}/delta.json.sig");
+
+        let latest_raw = serde_json::to_vec(&serde_json::json!({
+            "schema": RELEASE_MANIFEST_SCHEMA,
+            "platform": TARGET_PLATFORM,
+            "version": "0.3.8",
+            "commit": commit_v2,
+            "release_notes": "RPC incremental OTA test",
+            "published_at": "2026-12-08T12:00:00Z",
+            "bundle": {
+                "url": bundle_url,
+                "bytes": archive_bytes.len(),
+                "sha256": archive_sha,
+            }
+        }))
+        .unwrap();
+        let latest_sig = format!(
+            "{}\n",
+            sign_remote_release_manifest_with_seed(&latest_raw, DEFAULT_RELEASE_CHANNEL, &seed)
+        )
+        .into_bytes();
+
+        let miro_gz = gzip_det(&v2_miro);
+        let enc_gz = gzip_det(&shared_enc);
+        let wav_gz = gzip_det(&shared_wav);
+        let patch_gz = gzip_det(&raw_patch);
+        let patch_gz_sha = sha(&patch_gz);
+        let patch_url = format!("{base_url}/releases/{commit_v2}/deltas/{patch_gz_sha}.patch.gz");
+
+        let delta_doc = DeltaReleaseManifest {
+            schema: DELTA_MANIFEST_SCHEMA.to_owned(),
+            platform: TARGET_PLATFORM.to_owned(),
+            target_version: "0.3.8".to_owned(),
+            target_commit: commit_v2.clone(),
+            bundle_bytes: archive_bytes.len() as u64,
+            bundle_sha256: archive_sha,
+            bundle_manifest_sha256: v2_msha,
+            public_key_hex: pubkey_hex,
+            bundle_json: v2_json,
+            bundle_json_sig: v2_sig,
+            sha256sums: v2_sums,
+            files: vec![
+                DeltaBundleFileEntry {
+                    path: "bin/miro-ego".to_owned(),
+                    bytes: v2_miro.len() as u64,
+                    sha256: sha(&v2_miro),
+                    executable: true,
+                    object: RemoteDeltaObject {
+                        url: format!("{base_url}/cas/sha256/{}.gz", sha(&miro_gz)),
+                        bytes: miro_gz.len() as u64,
+                        sha256: sha(&miro_gz),
+                    },
+                },
+                DeltaBundleFileEntry {
+                    path: "bin/miro-ego-encoder".to_owned(),
+                    bytes: shared_enc.len() as u64,
+                    sha256: sha(&shared_enc),
+                    executable: true,
+                    object: RemoteDeltaObject {
+                        url: format!("{base_url}/cas/sha256/{}.gz", sha(&enc_gz)),
+                        bytes: enc_gz.len() as u64,
+                        sha256: sha(&enc_gz),
+                    },
+                },
+                DeltaBundleFileEntry {
+                    path: "share/voice/device_ready.wav".to_owned(),
+                    bytes: shared_wav.len() as u64,
+                    sha256: sha(&shared_wav),
+                    executable: false,
+                    object: RemoteDeltaObject {
+                        url: format!("{base_url}/cas/sha256/{}.gz", sha(&wav_gz)),
+                        bytes: wav_gz.len() as u64,
+                        sha256: sha(&wav_gz),
+                    },
+                },
+            ],
+            deltas: vec![DeltaPatchEntry {
+                path: "bin/miro-ego".to_owned(),
+                base_version: "0.3.7".to_owned(),
+                base_commit: commit_v1,
+                base_bytes: v1_miro.len() as u64,
+                base_sha256: sha(&v1_miro),
+                target_bytes: v2_miro.len() as u64,
+                target_sha256: sha(&v2_miro),
+                patch_format: DELTA_PATCH_FORMAT.to_owned(),
+                patch_raw_bytes: raw_patch.len() as u64,
+                patch_raw_sha256: sha(&raw_patch),
+                patch: RemoteDeltaObject {
+                    url: patch_url.clone(),
+                    bytes: patch_gz.len() as u64,
+                    sha256: patch_gz_sha,
+                },
+            }],
+        };
+        let delta_raw = serde_json::to_vec_pretty(&delta_doc).unwrap();
+        let delta_sig = format!(
+            "{}\n",
+            sign_delta_release_manifest_with_seed(&delta_raw, DEFAULT_RELEASE_CHANNEL, &seed)
+        )
+        .into_bytes();
+
+        struct MapOtaTransport {
+            routes: HashMap<String, Vec<u8>>,
+            fetched: Mutex<Vec<String>>,
+        }
+        impl OtaTransport for MapOtaTransport {
+            fn fetch_bytes(
+                &self,
+                url: &str,
+                _max_bytes: usize,
+                _timeout: Duration,
+            ) -> DeployResult<Vec<u8>> {
+                self.fetched.lock().unwrap().push(url.to_owned());
+                self.routes
+                    .get(url)
+                    .cloned()
+                    .ok_or_else(|| DeployError::Failed {
+                        message: format!("404: {url}"),
+                    })
+            }
+            fn download_to_file(
+                &self,
+                url: &str,
+                dest: &Path,
+                _max_bytes: u64,
+                _timeout: Duration,
+            ) -> DeployResult<()> {
+                self.fetched.lock().unwrap().push(url.to_owned());
+                let body = self.routes.get(url).ok_or_else(|| DeployError::Failed {
+                    message: format!("404: {url}"),
+                })?;
+                if let Some(p) = dest.parent() {
+                    fs::create_dir_all(p).unwrap();
+                }
+                fs::write(dest, body).unwrap();
+                Ok(())
+            }
+        }
+
+        let mut routes = HashMap::new();
+        routes.insert(latest_url.clone(), latest_raw);
+        routes.insert(latest_sig_url, latest_sig);
+        routes.insert(bundle_url.clone(), archive_bytes);
+        routes.insert(delta_url, delta_raw);
+        routes.insert(delta_sig_url, delta_sig);
+        routes.insert(patch_url.clone(), patch_gz);
+        let transport = Arc::new(MapOtaTransport {
+            routes,
+            fetched: Mutex::new(Vec::new()),
+        });
+
+        let untouched_updates = root.join("unmounted-updates");
+        let sock = paths.run_dir.join("inc-ota.sock");
+        let server = DeployRpcServer::bind(
+            &sock,
+            Arc::clone(&mgr),
+            DeployRpcServerConfig::default()
+                .with_allowed_updates_root(&untouched_updates)
+                .with_ota_manifest_url(Some(latest_url))
+                .with_ota_transport(Arc::clone(&transport) as Arc<dyn OtaTransport>),
+        )
+        .unwrap();
+        let client = DeployRpcClient::new(&sock);
+        let _ = client
+            .ota_update_idempotent(&commit_v2, true, Some("op"), Some("k-inc-ota"), None)
+            .unwrap();
+        let finished = server
+            .wait_for_idle(Duration::from_secs(15))
+            .unwrap()
+            .expect("OTA task must complete");
+        assert_eq!(
+            finished.status,
+            FirmwareTaskStatus::Succeeded,
+            "{finished:?}"
+        );
+
+        let status = mgr.status().unwrap();
+        assert_eq!(status.current.as_deref(), Some(commit_v2.as_str()));
+        assert_eq!(status.current_version.as_deref(), Some("0.3.8"));
+
+        let fetched = transport.fetched.lock().unwrap().clone();
+        assert!(
+            fetched.contains(&patch_url),
+            "RPC OTA must download binary delta patch: {fetched:?}"
+        );
+        assert!(
+            !fetched.contains(&bundle_url),
+            "RPC incremental OTA must NOT download full bundle.tar.gz: {fetched:?}"
+        );
+        assert!(
+            !untouched_updates.exists(),
+            "online incremental OTA must NOT create/touch unmounted updates root"
+        );
+        assert!(
+            paths.deploy_state_root.join("cas").is_dir(),
+            "online incremental OTA must populate rootfs deploy_state_root/cas"
+        );
+
+        server.shutdown();
         let _ = fs::remove_dir_all(root);
     }
 }

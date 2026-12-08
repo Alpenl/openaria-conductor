@@ -3,12 +3,18 @@
 //! Ed25519 + SHA-256 bundle verification.
 
 use crate::bundle::{
-    BUNDLE_SIGNATURE_FILENAME, MAX_BINARY_BYTES, MAX_BUNDLE_FILES, MAX_MANIFEST_BYTES,
-    MAX_SIGNATURE_FILE_BYTES, MAX_TOTAL_BUNDLE_BYTES, REQUIRED_BINARIES, TARGET_PLATFORM,
-    VerifiedBundle, decode_signature_hex_strict, default_release_public_key,
-    ensure_trusted_release_signing_key, is_allowed_bundle_asset_path,
+    BUNDLE_SIGNATURE_FILENAME, LocalCasStore, MAX_BINARY_BYTES, MAX_BUNDLE_FILES,
+    MAX_MANIFEST_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_TOTAL_BUNDLE_BYTES, REQUIRED_BINARIES,
+    StoreLayer, TARGET_PLATFORM, VerifiedBundle, copy_and_verify_into_staging_direct,
+    decode_signature_hex_strict, default_release_public_key, ensure_trusted_release_signing_key,
+    hash_file_safe, is_allowed_bundle_asset_path, resolve_no_symlinks,
     validate_aarch64_elf64_header, validate_bundle_relative_path, validate_commit_sha,
-    verify_bundle_manifest_bytes,
+    verify_bundle_dir_with_key, verify_bundle_manifest_bytes,
+};
+use crate::delta::{
+    DEFAULT_CAS_MAX_BYTES, DEFAULT_CAS_MAX_OBJECTS, DeltaBundleFileEntry, DeltaPatchEntry,
+    MAX_DELTA_MANIFEST_BYTES, apply_delta_patch_files, delta_manifest_urls_for_bundle,
+    parse_and_validate_delta_manifest, verify_delta_release_manifest_signature,
 };
 use crate::{DeployError, DeployResult};
 use miro_ego_core::ids::{hex_encode, is_valid_sha256, new_uuid_v4};
@@ -817,7 +823,7 @@ impl CurlSink<'_> {
     }
 }
 
-fn create_exclusive_file_nofollow(path: &Path, mode: u32) -> DeployResult<File> {
+pub(crate) fn create_exclusive_file_nofollow(path: &Path, mode: u32) -> DeployResult<File> {
     let parent = path.parent().ok_or_else(|| DeployError::Failed {
         message: format!("target path has no parent: {}", path.display()),
     })?;
@@ -2909,9 +2915,1001 @@ pub fn extract_bundle_archive_safe(archive: &Path, dest_dir: &Path) -> DeployRes
     Ok(())
 }
 
-/// Download a verified remote OTA bundle onto `updates_root` (`/data/updates/.ota-*`), verify
-/// archive SHA-256 + extract in a single streaming pass from one open fd, and strictly verify
-/// `bundle.json.sig` + `SHA256SUMS` + all file digests against `trusted_pubkey`.
+/// Local read-only release slots and bounded CAS directories used by incremental/delta OTA.
+#[derive(Debug, Clone)]
+pub struct OtaLocalSources {
+    /// Resolved release directories searched read-only for unchanged files and delta bases
+    /// (e.g., `/opt/miro-ego/releases/<current>`, `/opt/miro-ego/releases/<previous>`).
+    pub base_release_dirs: Vec<PathBuf>,
+    /// Optional writable [`LocalCasStore`] directory populated and bounded-GC'd after
+    /// incremental bundle assembly (created lazily only when writing blobs).
+    pub cas_dir: Option<PathBuf>,
+    /// Optional extra read-only CAS store directories checked without writing (e.g., an existing
+    /// mounted `/data/updates/cas`).
+    pub read_only_cas_dirs: Vec<PathBuf>,
+    /// Hard upper bound on total bytes retained in `cas_dir` after bounded GC.
+    pub cas_max_bytes: u64,
+    /// Hard upper bound on total objects retained in `cas_dir` after bounded GC.
+    pub cas_max_objects: usize,
+    /// Optional explicit release channel bound into `delta.json.sig` (defaults to
+    /// [`configured_release_channel`]).
+    pub channel: Option<String>,
+}
+
+impl Default for OtaLocalSources {
+    fn default() -> Self {
+        Self {
+            base_release_dirs: Vec::new(),
+            cas_dir: None,
+            read_only_cas_dirs: Vec::new(),
+            cas_max_bytes: DEFAULT_CAS_MAX_BYTES,
+            cas_max_objects: DEFAULT_CAS_MAX_OBJECTS,
+            channel: None,
+        }
+    }
+}
+
+impl OtaLocalSources {
+    /// Discover active (`current`) and rollback (`previous`) release directories safely beneath
+    /// `install_root` (e.g. `/opt/miro-ego`), wire `cas_dir`, and optionally register an existing
+    /// mounted `<updates_root>/cas` as a read-only lookup source without ever creating it.
+    pub fn from_install_root(
+        install_root: &Path,
+        cas_dir: Option<PathBuf>,
+        optional_updates_root: Option<&Path>,
+    ) -> Self {
+        let mut base_release_dirs = Vec::new();
+        for link_name in ["current", "previous"] {
+            let link_path = install_root.join(link_name);
+            let Ok(target) = fs::read_link(&link_path) else {
+                continue;
+            };
+            let rendered = target.to_string_lossy();
+            let Some(commit) = rendered.strip_prefix("releases/") else {
+                continue;
+            };
+            if commit.contains('/') || validate_commit_sha(commit).is_err() {
+                continue;
+            }
+            let release_dir = install_root.join("releases").join(commit);
+            if fs::symlink_metadata(&release_dir)
+                .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+                .unwrap_or(false)
+                && !base_release_dirs.contains(&release_dir)
+            {
+                base_release_dirs.push(release_dir);
+            }
+        }
+
+        let mut read_only_cas_dirs = Vec::new();
+        if let Some(updates_root) = optional_updates_root
+            && verify_updates_root_mounted(updates_root).is_ok()
+        {
+            let updates_cas = updates_root.join("cas");
+            if fs::symlink_metadata(&updates_cas)
+                .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+                .unwrap_or(false)
+                && cas_dir.as_deref() != Some(updates_cas.as_path())
+            {
+                read_only_cas_dirs.push(updates_cas);
+            }
+        }
+
+        Self {
+            base_release_dirs,
+            cas_dir,
+            read_only_cas_dirs,
+            cas_max_bytes: DEFAULT_CAS_MAX_BYTES,
+            cas_max_objects: DEFAULT_CAS_MAX_OBJECTS,
+            channel: None,
+        }
+    }
+}
+
+fn is_ota_cancelled_err(err: &DeployError) -> bool {
+    matches!(err, DeployError::Blocked { message } if message.starts_with("ota_cancelled"))
+}
+
+fn write_exclusive_bytes_nofollow(path: &Path, data: &[u8], mode: u32) -> DeployResult<()> {
+    let mut f = create_exclusive_file_nofollow(path, 0o600)?;
+    let res = (|| -> DeployResult<()> {
+        f.write_all(data).map_err(|err| DeployError::Failed {
+            message: format!("failed writing {}: {err}", path.display()),
+        })?;
+        f.flush().map_err(|err| DeployError::Failed {
+            message: format!("failed flushing {}: {err}", path.display()),
+        })?;
+        f.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|err| DeployError::Failed {
+                message: format!("failed setting permissions on {}: {err}", path.display()),
+            })?;
+        Ok(())
+    })();
+    drop(f);
+    if res.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    res
+}
+
+/// Strictly verify compressed byte length & SHA-256 on a single pinned fd BEFORE spawning
+/// `/usr/bin/gzip -dc`, bound decompressed output strictly to `expected_uncompressed_bytes`,
+/// verify uncompressed SHA-256, and write atomically into an exclusive non-symlink `dest_path`.
+#[allow(clippy::too_many_arguments)]
+fn decompress_gzip_file_verified_to_file(
+    gz_path: &Path,
+    dest_path: &Path,
+    expected_gz_bytes: u64,
+    expected_gz_sha256: &str,
+    expected_uncompressed_bytes: u64,
+    expected_uncompressed_sha256: &str,
+    mode: u32,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> DeployResult<u64> {
+    let mut gz_file = open_readonly_safe(gz_path).map_err(|err| DeployError::InvalidBundle {
+        message: format!(
+            "cannot safely open gzip object {}: {err}",
+            gz_path.display()
+        ),
+    })?;
+    let stat = fstat(gz_file.as_raw_fd()).map_err(|err| DeployError::InvalidBundle {
+        message: format!("cannot stat gzip object {}: {err}", gz_path.display()),
+    })?;
+    let actual_gz_size = u64::try_from(stat.st_size).unwrap_or(0);
+    if actual_gz_size != expected_gz_bytes {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "downloaded gzip object size mismatch: expected {expected_gz_bytes}, got {actual_gz_size}"
+            ),
+        });
+    }
+    let deadline = Instant::now() + timeout.max(Duration::from_secs(5));
+    verify_archive_fd_digest_before_extract(
+        &mut gz_file,
+        expected_gz_bytes,
+        expected_gz_sha256,
+        deadline,
+        cancel,
+    )?;
+
+    let mut magic = [0u8; 2];
+    gz_file
+        .read_exact(&mut magic)
+        .map_err(|err| DeployError::InvalidBundle {
+            message: format!("failed reading gzip header: {err}"),
+        })?;
+    if magic != [0x1f, 0x8b] {
+        return Err(DeployError::InvalidBundle {
+            message: "downloaded compressed object is not valid gzip".to_owned(),
+        });
+    }
+    gz_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|err| DeployError::InvalidBundle {
+            message: format!("failed rewinding gzip fd: {err}"),
+        })?;
+
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| DeployError::Failed {
+            message: format!(
+                "failed creating parent directory {}: {err}",
+                parent.display()
+            ),
+        })?;
+    }
+
+    let gzip_bin = if Path::new("/usr/bin/gzip").is_file() {
+        Path::new("/usr/bin/gzip")
+    } else {
+        Path::new("gzip")
+    };
+    let mut cmd = Command::new(gzip_bin);
+    cmd.args(["-dc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|err| DeployError::Failed {
+        message: format!("failed spawning gzip -dc for incremental object: {err}"),
+    })?;
+    let mut child_stdin = child.stdin.take().ok_or_else(|| DeployError::Failed {
+        message: "gzip child stdin unavailable".to_owned(),
+    })?;
+    let child_stdout = child.stdout.take().ok_or_else(|| DeployError::Failed {
+        message: "gzip child stdout unavailable".to_owned(),
+    })?;
+    let child_stderr = child.stderr.take();
+
+    let writer_abort = std::sync::Arc::new(AtomicBool::new(false));
+    let writer_abort_clone = std::sync::Arc::clone(&writer_abort);
+    let writer_handle = std::thread::spawn(move || -> DeployResult<(u64, String)> {
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        let mut pipe_broken = false;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if writer_abort_clone.load(Ordering::Acquire) {
+                break;
+            }
+            let n = gz_file
+                .read(&mut buf)
+                .map_err(|err| DeployError::InvalidBundle {
+                    message: format!("failed reading gzip object: {err}"),
+                })?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > expected_gz_bytes {
+                return Err(DeployError::InvalidBundle {
+                    message: "gzip object exceeded declared compressed length".to_owned(),
+                });
+            }
+            hasher.update(&buf[..n]);
+            if !pipe_broken && child_stdin.write_all(&buf[..n]).is_err() {
+                pipe_broken = true;
+            }
+        }
+        drop(child_stdin);
+        Ok((total, hex_encode(hasher.finalize().as_slice())))
+    });
+
+    // SAFETY: `child_stdout` is an owned pipe fd from `child`.
+    let stdout_file =
+        unsafe { File::from_raw_fd(std::os::fd::IntoRawFd::into_raw_fd(child_stdout)) };
+    let mut guard = ChildProcessGroupGuard::new(&mut child);
+    let mut pipe_reader =
+        BoundedDeadlinePipeReader::new(stdout_file, deadline, expected_uncompressed_bytes, cancel);
+
+    let out_file = create_exclusive_file_nofollow(dest_path, 0o600)?;
+    let stream_res = (|| -> DeployResult<(u64, String)> {
+        let mut out_writer = io::BufWriter::with_capacity(64 * 1024, out_file);
+        let mut out_hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut total_written: u64 = 0;
+        loop {
+            let n = pipe_reader.read_chunk(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out_hasher.update(&buf[..n]);
+            out_writer
+                .write_all(&buf[..n])
+                .map_err(|err| DeployError::Failed {
+                    message: format!(
+                        "failed writing decompressed object {}: {err}",
+                        dest_path.display()
+                    ),
+                })?;
+            total_written = total_written.saturating_add(n as u64);
+        }
+        out_writer.flush().map_err(|err| DeployError::Failed {
+            message: format!(
+                "failed flushing decompressed object {}: {err}",
+                dest_path.display()
+            ),
+        })?;
+        let inner = out_writer.into_inner().map_err(|err| DeployError::Failed {
+            message: format!(
+                "failed finalizing decompressed object {}: {}",
+                dest_path.display(),
+                err.error()
+            ),
+        })?;
+        inner
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|err| DeployError::Failed {
+                message: format!("failed setting mode on {}: {err}", dest_path.display()),
+            })?;
+        Ok((total_written, hex_encode(out_hasher.finalize().as_slice())))
+    })();
+    drop(pipe_reader);
+
+    let (written_bytes, actual_uncompressed_sha) = match stream_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            writer_abort.store(true, Ordering::Release);
+            drop(guard);
+            let _ = writer_handle.join();
+            let _ = fs::remove_file(dest_path);
+            return Err(err);
+        }
+    };
+
+    let mut gzip_stderr = Vec::new();
+    if let Some(mut err_pipe) = child_stderr {
+        let mut tmp = [0u8; 1024];
+        while gzip_stderr.len() < MAX_STDERR_DIAG_BYTES {
+            match err_pipe.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let take = n.min(MAX_STDERR_DIAG_BYTES - gzip_stderr.len());
+                    gzip_stderr.extend_from_slice(&tmp[..take]);
+                }
+            }
+        }
+    }
+
+    let writer_res = writer_handle.join().map_err(|_| {
+        let _ = fs::remove_file(dest_path);
+        DeployError::Failed {
+            message: "gzip hashing worker panicked".to_owned(),
+        }
+    })?;
+
+    let status = loop {
+        match guard.child.try_wait() {
+            Ok(Some(st)) => {
+                guard.mark_reaped();
+                break st;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(guard);
+                    let _ = fs::remove_file(dest_path);
+                    return Err(DeployError::InvalidBundle {
+                        message: "gzip decompression timed out waiting for exit".to_owned(),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => {
+                drop(guard);
+                let _ = fs::remove_file(dest_path);
+                return Err(DeployError::Failed {
+                    message: format!("failed waiting on gzip: {err}"),
+                });
+            }
+        }
+    };
+
+    let (compressed_total, actual_gz_sha) = match writer_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = fs::remove_file(dest_path);
+            return Err(err);
+        }
+    };
+    if compressed_total != expected_gz_bytes
+        || !bool::from(
+            actual_gz_sha
+                .as_bytes()
+                .ct_eq(expected_gz_sha256.as_bytes()),
+        )
+    {
+        let _ = fs::remove_file(dest_path);
+        return Err(DeployError::InvalidBundle {
+            message: "gzip object compressed digest changed during decompression".to_owned(),
+        });
+    }
+    if !status.success() {
+        let _ = fs::remove_file(dest_path);
+        let err_txt = String::from_utf8_lossy(&gzip_stderr).trim().to_owned();
+        return Err(DeployError::InvalidBundle {
+            message: if err_txt.is_empty() {
+                format!("gzip decompression failed (exit {:?})", status.code())
+            } else {
+                format!("gzip decompression failed: {err_txt}")
+            },
+        });
+    }
+
+    if written_bytes != expected_uncompressed_bytes
+        || !bool::from(
+            actual_uncompressed_sha
+                .as_bytes()
+                .ct_eq(expected_uncompressed_sha256.as_bytes()),
+        )
+    {
+        let _ = fs::remove_file(dest_path);
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "decompressed object digest/size mismatch (expected {} B {}, got {} B {})",
+                expected_uncompressed_bytes,
+                expected_uncompressed_sha256,
+                written_bytes,
+                actual_uncompressed_sha
+            ),
+        });
+    }
+    Ok(written_bytes)
+}
+
+enum PlannedFileSource<'a> {
+    ReuseLocal {
+        src_path: PathBuf,
+    },
+    ApplyDelta {
+        base_path: PathBuf,
+        patch: &'a DeltaPatchEntry,
+    },
+    DownloadCasObject,
+}
+
+struct PlannedBundleFile<'a> {
+    entry: &'a DeltaBundleFileEntry,
+    source: PlannedFileSource<'a>,
+}
+
+type BaseSlotFileCache = HashMap<(usize, String), Option<(u64, String, PathBuf)>>;
+
+fn find_verified_local_file(
+    sha256: &str,
+    expected_bytes: u64,
+    rel_path: &str,
+    cas_stores: &[LocalCasStore],
+    base_release_dirs: &[PathBuf],
+    base_hash_cache: &mut BaseSlotFileCache,
+) -> Option<PathBuf> {
+    for store in cas_stores {
+        if let Ok(Some(p)) = store.verified_object_path(sha256, Some(expected_bytes)) {
+            return Some(p);
+        }
+    }
+    let rel = validate_bundle_relative_path(rel_path).ok()?;
+    for (dir_idx, base_dir) in base_release_dirs.iter().enumerate() {
+        let cache_key = (dir_idx, rel_path.to_owned());
+        let cached = if let Some(existing) = base_hash_cache.get(&cache_key) {
+            existing.clone()
+        } else {
+            let computed = resolve_no_symlinks(base_dir, &rel)
+                .ok()
+                .and_then(|resolved| {
+                    let meta = fs::symlink_metadata(&resolved).ok()?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        return None;
+                    }
+                    let (sz, digest, _) = hash_file_safe(&resolved).ok()?;
+                    Some((sz, digest, resolved))
+                });
+            base_hash_cache.insert(cache_key, computed.clone());
+            computed
+        };
+        if let Some((sz, digest, resolved)) = cached
+            && sz == expected_bytes
+            && bool::from(digest.as_bytes().ct_eq(sha256.as_bytes()))
+        {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+fn populate_and_gc_local_cas(
+    cas_dir: &Path,
+    bundle_dir: &Path,
+    verified: &VerifiedBundle,
+    max_bytes: u64,
+    max_objects: usize,
+) {
+    let store = LocalCasStore::new(cas_dir);
+    let mut preserve_hashes = HashSet::new();
+    for entry in verified.all_entries() {
+        preserve_hashes.insert(entry.sha256.clone());
+        let src = bundle_dir.join(&entry.path);
+        if let Err(err) = store.put_object(&src, &entry.sha256) {
+            eprintln!(
+                "miro-ego-deploy: warning: failed caching {} into local CAS: {err}",
+                entry.path
+            );
+        }
+    }
+    if let Err(err) = store.gc_bounded(&preserve_hashes, max_bytes, max_objects) {
+        eprintln!("miro-ego-deploy: warning: local CAS GC failed: {err}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_download_and_assemble_incremental_bundle(
+    transport: &dyn OtaTransport,
+    manifest: &RemoteReleaseManifest,
+    expected_commit: &str,
+    download_root: &Path,
+    extract_root: &Path,
+    trusted_pubkey: &[u8; 32],
+    download_timeout: Duration,
+    sources: &OtaLocalSources,
+    cancel: Option<&AtomicBool>,
+    on_stage: &mut impl FnMut(&str),
+) -> DeployResult<Option<(VerifiedBundle, StagingCleanupGuard)>> {
+    let (delta_url, delta_sig_url) = match delta_manifest_urls_for_bundle(&manifest.bundle.url) {
+        Ok(urls) => urls,
+        Err(err) => {
+            eprintln!("miro-ego-deploy: incremental OTA skipped (invalid delta URL): {err}");
+            return Ok(None);
+        }
+    };
+    let channel = match sources.channel.as_deref() {
+        Some(ch) => ch.to_owned(),
+        None => match configured_release_channel() {
+            Ok(ch) => ch,
+            Err(err) => {
+                eprintln!("miro-ego-deploy: incremental OTA skipped (invalid channel): {err}");
+                return Ok(None);
+            }
+        },
+    };
+
+    let raw_delta = match transport.fetch_bytes_cancellable(
+        &delta_url,
+        MAX_DELTA_MANIFEST_BYTES,
+        DEFAULT_MANIFEST_TIMEOUT.min(download_timeout),
+        cancel,
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) if is_ota_cancelled_err(&err) => return Err(err),
+        Err(err) => {
+            eprintln!(
+                "miro-ego-deploy: delta.json unavailable ({delta_url}), using full bundle: {err}"
+            );
+            return Ok(None);
+        }
+    };
+    let raw_sig = match transport.fetch_bytes_cancellable(
+        &delta_sig_url,
+        MAX_SIGNATURE_FILE_BYTES,
+        DEFAULT_MANIFEST_TIMEOUT.min(download_timeout),
+        cancel,
+    ) {
+        Ok(bytes) => bytes,
+        Err(err) if is_ota_cancelled_err(&err) => return Err(err),
+        Err(err) => {
+            eprintln!(
+                "miro-ego-deploy: delta.json.sig unavailable ({delta_sig_url}), using full bundle: {err}"
+            );
+            return Ok(None);
+        }
+    };
+
+    if let Err(err) =
+        verify_delta_release_manifest_signature(&raw_delta, &raw_sig, &channel, trusted_pubkey)
+    {
+        eprintln!(
+            "miro-ego-deploy: delta.json.sig verification failed, falling back to full bundle: {err}"
+        );
+        return Ok(None);
+    }
+
+    let (delta, _bundle_manifest) = match parse_and_validate_delta_manifest(
+        &raw_delta,
+        manifest,
+        trusted_pubkey,
+    ) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!(
+                "miro-ego-deploy: delta.json validation failed, falling back to full bundle: {err}"
+            );
+            return Ok(None);
+        }
+    };
+
+    // Build read-only CAS lookup list (writable CAS + extra read-only CAS dirs).
+    let mut cas_stores: Vec<LocalCasStore> = Vec::new();
+    if let Some(ref cas_dir) = sources.cas_dir {
+        cas_stores.push(LocalCasStore::new(cas_dir));
+    }
+    for ro_dir in &sources.read_only_cas_dirs {
+        cas_stores.push(LocalCasStore::new(ro_dir));
+    }
+
+    // Group available binary delta patches by target relative path.
+    let mut deltas_by_path: HashMap<&str, Vec<&DeltaPatchEntry>> = HashMap::new();
+    for patch_entry in &delta.deltas {
+        deltas_by_path
+            .entry(patch_entry.path.as_str())
+            .or_default()
+            .push(patch_entry);
+    }
+
+    let mut base_hash_cache: BaseSlotFileCache = HashMap::new();
+    let mut plan: Vec<PlannedBundleFile<'_>> = Vec::with_capacity(delta.files.len());
+    let mut reused_count: usize = 0;
+    let mut patched_count: usize = 0;
+    let mut estimated_download_bytes: u64 = 0;
+    let mut max_temp_work_bytes: u64 = 0;
+    let mut total_target_bytes: u64 = 0;
+
+    for entry in &delta.files {
+        total_target_bytes = total_target_bytes.saturating_add(entry.bytes);
+        if let Some(local_exact) = find_verified_local_file(
+            &entry.sha256,
+            entry.bytes,
+            &entry.path,
+            &cas_stores,
+            &sources.base_release_dirs,
+            &mut base_hash_cache,
+        ) {
+            reused_count += 1;
+            plan.push(PlannedBundleFile {
+                entry,
+                source: PlannedFileSource::ReuseLocal {
+                    src_path: local_exact,
+                },
+            });
+            continue;
+        }
+
+        // Layer B: look for the cheapest binary delta whose base is verified locally and smaller
+        // than downloading the full gzipped CAS object.
+        let mut best_delta: Option<(PathBuf, &DeltaPatchEntry)> = None;
+        if let Some(candidates) = deltas_by_path.get(entry.path.as_str()) {
+            let mut sorted = candidates.clone();
+            sorted.sort_by_key(|d| d.patch.bytes);
+            for cand in sorted {
+                if cand.patch.bytes >= entry.object.bytes {
+                    continue;
+                }
+                if let Some(base_path) = find_verified_local_file(
+                    &cand.base_sha256,
+                    cand.base_bytes,
+                    &cand.path,
+                    &cas_stores,
+                    &sources.base_release_dirs,
+                    &mut base_hash_cache,
+                ) {
+                    best_delta = Some((base_path, cand));
+                    break;
+                }
+            }
+        }
+
+        if let Some((base_path, patch_entry)) = best_delta {
+            patched_count += 1;
+            estimated_download_bytes =
+                estimated_download_bytes.saturating_add(patch_entry.patch.bytes);
+            max_temp_work_bytes = max_temp_work_bytes.max(
+                patch_entry
+                    .patch
+                    .bytes
+                    .saturating_add(patch_entry.patch_raw_bytes),
+            );
+            plan.push(PlannedBundleFile {
+                entry,
+                source: PlannedFileSource::ApplyDelta {
+                    base_path,
+                    patch: patch_entry,
+                },
+            });
+        } else {
+            estimated_download_bytes = estimated_download_bytes.saturating_add(entry.object.bytes);
+            max_temp_work_bytes = max_temp_work_bytes.max(entry.object.bytes);
+            plan.push(PlannedBundleFile {
+                entry,
+                source: PlannedFileSource::DownloadCasObject,
+            });
+        }
+    }
+
+    if (reused_count == 0 && patched_count == 0)
+        || estimated_download_bytes >= manifest.bundle.bytes
+    {
+        eprintln!(
+            "miro-ego-deploy: incremental OTA not beneficial (reused={reused_count}, patched={patched_count}, est={estimated_download_bytes} B >= full={} B); falling back to full bundle",
+            manifest.bundle.bytes
+        );
+        return Ok(None);
+    }
+
+    // Space preflight for incremental staging + scratch temp files.
+    let same_fs = match (
+        fs::symlink_metadata(download_root),
+        fs::symlink_metadata(extract_root),
+    ) {
+        (Ok(dl_meta), Ok(ex_meta)) => dl_meta.dev() == ex_meta.dev(),
+        _ => extract_root == download_root,
+    };
+    let (dl_req, ex_req) = if same_fs {
+        let combined = total_target_bytes
+            .saturating_add(max_temp_work_bytes)
+            .saturating_add(MIN_OTA_FREE_SPACE_MARGIN_BYTES);
+        (combined, combined)
+    } else {
+        (
+            max_temp_work_bytes.saturating_add(MIN_OTA_FREE_SPACE_MARGIN_BYTES),
+            total_target_bytes.saturating_add(MIN_OTA_FREE_SPACE_MARGIN_BYTES),
+        )
+    };
+    if let Err(err) = check_filesystem_free_space(download_root, dl_req, "OTA download root") {
+        eprintln!(
+            "miro-ego-deploy: incremental OTA space preflight failed, falling back to full bundle: {err}"
+        );
+        return Ok(None);
+    }
+    if !same_fs
+        && let Err(err) = check_filesystem_free_space(extract_root, ex_req, "OTA extract root")
+    {
+        eprintln!(
+            "miro-ego-deploy: incremental OTA extract space preflight failed, falling back to full bundle: {err}"
+        );
+        return Ok(None);
+    }
+
+    let suffix = format!(".ota-inc-{}-{}", expected_commit, new_uuid_v4());
+    let download_work_dir = download_root.join(&suffix);
+    let _ = ensure_dir_with_mode_nofollow(&download_work_dir, 0o700)?;
+    let (extract_work_dir, cleanup) = if extract_root == download_root {
+        (
+            download_work_dir.clone(),
+            StagingCleanupGuard::new(download_work_dir.clone()),
+        )
+    } else {
+        let ext_dir = extract_root.join(&suffix);
+        let _ = ensure_dir_with_mode_nofollow(&ext_dir, 0o700)?;
+        (
+            ext_dir.clone(),
+            StagingCleanupGuard::with_extra(ext_dir, download_work_dir.clone()),
+        )
+    };
+    let bundle_dir = extract_work_dir.join("bundle");
+    let _ = ensure_dir_with_mode_nofollow(&bundle_dir, 0o700)?;
+
+    on_stage(&format!("正在增量下载固件 v{}…", manifest.version));
+
+    let assemble_res = (|| -> DeployResult<VerifiedBundle> {
+        // Write verified metadata files into the reconstructed bundle directory.
+        write_exclusive_bytes_nofollow(
+            &bundle_dir.join("bundle.json"),
+            delta.bundle_json.as_bytes(),
+            0o644,
+        )?;
+        write_exclusive_bytes_nofollow(
+            &bundle_dir.join(BUNDLE_SIGNATURE_FILENAME),
+            delta.bundle_json_sig.as_bytes(),
+            0o644,
+        )?;
+        write_exclusive_bytes_nofollow(
+            &bundle_dir.join("SHA256SUMS"),
+            delta.sha256sums.as_bytes(),
+            0o644,
+        )?;
+
+        let mut announced_patching = false;
+        let mut temp_seq: usize = 0;
+
+        for item in &plan {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(DeployError::Blocked {
+                    message: "ota_cancelled: incremental OTA cancelled during shutdown".to_owned(),
+                });
+            }
+            let entry = item.entry;
+            let rel = validate_bundle_relative_path(&entry.path)?;
+            let dst = bundle_dir.join(&rel);
+            let is_binary = entry.path.starts_with("bin/");
+            let mode = if is_binary || entry.executable {
+                0o755
+            } else {
+                0o644
+            };
+
+            match &item.source {
+                PlannedFileSource::ReuseLocal { src_path } => {
+                    let Some(src_parent) = src_path.parent() else {
+                        return Err(DeployError::InvalidBundle {
+                            message: format!("invalid local source path {}", src_path.display()),
+                        });
+                    };
+                    let Some(src_name) = src_path.file_name() else {
+                        return Err(DeployError::InvalidBundle {
+                            message: format!(
+                                "invalid local source filename {}",
+                                src_path.display()
+                            ),
+                        });
+                    };
+                    let _ = copy_and_verify_into_staging_direct(
+                        src_parent,
+                        Path::new(src_name),
+                        &dst,
+                        mode,
+                        Some(entry.bytes),
+                        &entry.sha256,
+                        is_binary,
+                    )?;
+                }
+                PlannedFileSource::DownloadCasObject => {
+                    temp_seq += 1;
+                    let tmp_gz = download_work_dir.join(format!("obj-{temp_seq}.gz"));
+                    transport.download_to_file_cancellable(
+                        &entry.object.url,
+                        &tmp_gz,
+                        entry.object.bytes,
+                        download_timeout,
+                        cancel,
+                    )?;
+                    let decomp_res = decompress_gzip_file_verified_to_file(
+                        &tmp_gz,
+                        &dst,
+                        entry.object.bytes,
+                        &entry.object.sha256,
+                        entry.bytes,
+                        &entry.sha256,
+                        mode,
+                        download_timeout.min(DEFAULT_EXTRACT_TIMEOUT),
+                        cancel,
+                    );
+                    let _ = fs::remove_file(&tmp_gz);
+                    decomp_res?;
+                }
+                PlannedFileSource::ApplyDelta { base_path, patch } => {
+                    temp_seq += 1;
+                    let tmp_patch_gz = download_work_dir.join(format!("patch-{temp_seq}.patch.gz"));
+                    let tmp_patch_raw = download_work_dir.join(format!("patch-{temp_seq}.patch"));
+                    transport.download_to_file_cancellable(
+                        &patch.patch.url,
+                        &tmp_patch_gz,
+                        patch.patch.bytes,
+                        download_timeout,
+                        cancel,
+                    )?;
+                    let decomp_res = decompress_gzip_file_verified_to_file(
+                        &tmp_patch_gz,
+                        &tmp_patch_raw,
+                        patch.patch.bytes,
+                        &patch.patch.sha256,
+                        patch.patch_raw_bytes,
+                        &patch.patch_raw_sha256,
+                        0o600,
+                        download_timeout.min(DEFAULT_EXTRACT_TIMEOUT),
+                        cancel,
+                    );
+                    let _ = fs::remove_file(&tmp_patch_gz);
+                    decomp_res?;
+
+                    if !announced_patching {
+                        on_stage(&format!("正在应用增量补丁 v{}…", manifest.version));
+                        announced_patching = true;
+                    }
+                    if let Some(parent) = dst.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent).map_err(|err| DeployError::Failed {
+                            message: format!(
+                                "failed creating staged parent dir {}: {err}",
+                                parent.display()
+                            ),
+                        })?;
+                    }
+                    let patch_res = apply_delta_patch_files(
+                        base_path,
+                        &tmp_patch_raw,
+                        &dst,
+                        &patch.base_sha256,
+                        &patch.target_sha256,
+                        patch.target_bytes,
+                        mode,
+                    );
+                    let _ = fs::remove_file(&tmp_patch_raw);
+                    patch_res?;
+                }
+            }
+        }
+
+        if download_work_dir != extract_work_dir {
+            let _ = fs::remove_dir_all(&download_work_dir);
+        }
+
+        on_stage(&format!("正在校验固件 v{} 签名与完整性…", manifest.version));
+        let verified = verify_bundle_dir_with_key(&bundle_dir, trusted_pubkey)?;
+        verify_verified_bundle_matches_remote(
+            &verified,
+            manifest,
+            expected_commit,
+            trusted_pubkey,
+        )?;
+
+        // Defense-in-depth: also verify SHA256SUMS on disk matches the verified bundle entries.
+        let mut digest_map: HashMap<String, ExtractedEntryDigest> = HashMap::new();
+        digest_map.insert(
+            "bundle.json".to_owned(),
+            ExtractedEntryDigest {
+                bytes: delta.bundle_json.len() as u64,
+                sha256: verified.manifest_sha256.clone(),
+                header_64: Vec::new(),
+            },
+        );
+        for entry in verified.all_entries() {
+            digest_map.insert(
+                entry.path.clone(),
+                ExtractedEntryDigest {
+                    bytes: entry.bytes,
+                    sha256: entry.sha256.clone(),
+                    header_64: Vec::new(),
+                },
+            );
+        }
+        let sums_disk =
+            fs::read(bundle_dir.join("SHA256SUMS")).map_err(|err| DeployError::InvalidBundle {
+                message: format!("failed reading reconstructed SHA256SUMS: {err}"),
+            })?;
+        verify_sha256sums_against_digests(&sums_disk, &digest_map)?;
+
+        if let Some(ref cas_dir) = sources.cas_dir {
+            populate_and_gc_local_cas(
+                cas_dir,
+                &bundle_dir,
+                &verified,
+                sources.cas_max_bytes,
+                sources.cas_max_objects,
+            );
+        }
+
+        Ok(verified)
+    })();
+
+    match assemble_res {
+        Ok(verified) => Ok(Some((verified, cleanup))),
+        Err(err) if is_ota_cancelled_err(&err) => {
+            drop(cleanup);
+            Err(err)
+        }
+        Err(err) => {
+            drop(cleanup);
+            eprintln!(
+                "miro-ego-deploy: incremental OTA failed during assembly, falling back to full bundle: {err}"
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn verify_verified_bundle_matches_remote(
+    verified: &VerifiedBundle,
+    manifest: &RemoteReleaseManifest,
+    expected_commit: &str,
+    trusted_pubkey: &[u8; 32],
+) -> DeployResult<()> {
+    if verified.commit() != expected_commit {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "commit_mismatch: verified bundle commit {} != expected {expected_commit}",
+                verified.commit()
+            ),
+        });
+    }
+    if verified.version() != manifest.version {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "version_mismatch: verified bundle version {} != manifest {}",
+                verified.version(),
+                manifest.version
+            ),
+        });
+    }
+    if let Some(ref expected_manifest_sha256) = manifest.manifest_sha256
+        && verified.manifest_sha256 != *expected_manifest_sha256
+    {
+        return Err(DeployError::InvalidBundle {
+            message: format!(
+                "manifest_sha256_mismatch: verified bundle manifest sha256 {} != channel manifest {expected_manifest_sha256}",
+                verified.manifest_sha256
+            ),
+        });
+    }
+    if let Some(ref expected_pubkey_hex) = manifest.public_key_hex {
+        let trusted_pubkey_hex = hex_encode(trusted_pubkey);
+        if trusted_pubkey_hex != *expected_pubkey_hex {
+            return Err(DeployError::InvalidBundle {
+                message: format!(
+                    "public_key_mismatch: channel manifest public_key_hex {expected_pubkey_hex} does not match trusted key {trusted_pubkey_hex}"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Download a verified remote OTA bundle onto `updates_root` (`/data/updates/.ota-*`), trying
+/// incremental CAS + binary delta assembly when available and automatically falling back to
+/// full-archive single-pass streaming verification & extraction against `trusted_pubkey`.
 #[allow(clippy::too_many_arguments)]
 pub fn download_and_verify_ota_bundle(
     transport: &dyn OtaTransport,
@@ -2922,7 +3920,11 @@ pub fn download_and_verify_ota_bundle(
     download_timeout: Duration,
     on_stage: impl FnMut(&str),
 ) -> DeployResult<(VerifiedBundle, StagingCleanupGuard)> {
-    download_and_verify_ota_bundle_with_extract_root(
+    let sources = OtaLocalSources {
+        cas_dir: Some(updates_root.join("cas")),
+        ..OtaLocalSources::default()
+    };
+    download_and_verify_ota_bundle_with_sources(
         transport,
         manifest,
         expected_commit,
@@ -2930,16 +3932,17 @@ pub fn download_and_verify_ota_bundle(
         updates_root,
         trusted_pubkey,
         download_timeout,
+        &sources,
         None,
         on_stage,
     )
 }
 
-/// Download into `download_root` (verifying `/data` mount if under `/data`) and extract in a
-/// single streaming pass into a `root:root 0700` directory under `extract_root` (e.g.
-/// `/var/lib/miro-ego-deploy`, immune to unprivileged `miro-ego` exFAT TOCTOU).
+/// Download and verify a remote OTA bundle using explicit [`OtaLocalSources`] (`current`/`previous`
+/// slots + bounded `LocalCasStore`) for two-layer incremental updates, automatically falling back
+/// to full `bundle.tar.gz` download if delta metadata or patching is unavailable or invalid.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn download_and_verify_ota_bundle_with_extract_root(
+pub fn download_and_verify_ota_bundle_with_sources(
     transport: &dyn OtaTransport,
     manifest: &RemoteReleaseManifest,
     expected_commit: &str,
@@ -2947,6 +3950,7 @@ pub(crate) fn download_and_verify_ota_bundle_with_extract_root(
     extract_root: &Path,
     trusted_pubkey: &[u8; 32],
     download_timeout: Duration,
+    sources: &OtaLocalSources,
     cancel: Option<&AtomicBool>,
     mut on_stage: impl FnMut(&str),
 ) -> DeployResult<(VerifiedBundle, StagingCleanupGuard)> {
@@ -2976,7 +3980,23 @@ pub(crate) fn download_and_verify_ota_bundle_with_extract_root(
         })?;
     }
 
-    // Preflight available filesystem space before downloading or extracting onto rootfs/storage.
+    // Layer A + Layer B incremental OTA attempt with fail-closed fallback to full `bundle.tar.gz`.
+    if let Some(incremental_result) = try_download_and_assemble_incremental_bundle(
+        transport,
+        manifest,
+        expected_commit,
+        download_root,
+        extract_root,
+        trusted_pubkey,
+        download_timeout,
+        sources,
+        cancel,
+        &mut on_stage,
+    )? {
+        return Ok(incremental_result);
+    }
+
+    // Full-archive fallback path (100% compatible with legacy releases without `delta.json`).
     let same_fs = match (
         fs::symlink_metadata(download_root),
         fs::symlink_metadata(extract_root),
@@ -3034,44 +4054,38 @@ pub(crate) fn download_and_verify_ota_bundle_with_extract_root(
     }
 
     let verified = verify_extracted_report_against_key(&bundle_dir, &report, trusted_pubkey)?;
-    if verified.commit() != expected_commit {
-        return Err(DeployError::InvalidBundle {
-            message: format!(
-                "commit_mismatch: verified bundle commit {} != expected {expected_commit}",
-                verified.commit()
-            ),
-        });
-    }
-    if verified.version() != manifest.version {
-        return Err(DeployError::InvalidBundle {
-            message: format!(
-                "version_mismatch: verified bundle version {} != manifest {}",
-                verified.version(),
-                manifest.version
-            ),
-        });
-    }
-    if let Some(ref expected_manifest_sha256) = manifest.manifest_sha256
-        && verified.manifest_sha256 != *expected_manifest_sha256
-    {
-        return Err(DeployError::InvalidBundle {
-            message: format!(
-                "manifest_sha256_mismatch: verified bundle manifest sha256 {} != channel manifest {expected_manifest_sha256}",
-                verified.manifest_sha256
-            ),
-        });
-    }
-    if let Some(ref expected_pubkey_hex) = manifest.public_key_hex {
-        let trusted_pubkey_hex = hex_encode(trusted_pubkey);
-        if trusted_pubkey_hex != *expected_pubkey_hex {
-            return Err(DeployError::InvalidBundle {
-                message: format!(
-                    "public_key_mismatch: channel manifest public_key_hex {expected_pubkey_hex} does not match trusted key {trusted_pubkey_hex}"
-                ),
-            });
-        }
-    }
+    verify_verified_bundle_matches_remote(&verified, manifest, expected_commit, trusted_pubkey)?;
     Ok((verified, cleanup))
+}
+
+/// Download into `download_root` (verifying `/data` mount if under `/data`) and extract in a
+/// single streaming pass into a `root:root 0700` directory under `extract_root` (e.g.
+/// `/var/lib/miro-ego-deploy`, immune to unprivileged `miro-ego` exFAT TOCTOU).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn download_and_verify_ota_bundle_with_extract_root(
+    transport: &dyn OtaTransport,
+    manifest: &RemoteReleaseManifest,
+    expected_commit: &str,
+    download_root: &Path,
+    extract_root: &Path,
+    trusted_pubkey: &[u8; 32],
+    download_timeout: Duration,
+    sources: &OtaLocalSources,
+    cancel: Option<&AtomicBool>,
+    on_stage: impl FnMut(&str),
+) -> DeployResult<(VerifiedBundle, StagingCleanupGuard)> {
+    download_and_verify_ota_bundle_with_sources(
+        transport,
+        manifest,
+        expected_commit,
+        download_root,
+        extract_root,
+        trusted_pubkey,
+        download_timeout,
+        sources,
+        cancel,
+        on_stage,
+    )
 }
 
 #[cfg(test)]
@@ -3080,6 +4094,10 @@ mod tests {
     use crate::bundle::{
         BUNDLE_SCHEMA, BUNDLE_SIGNATURE_FILENAME, BundleFileEntry, BundleManifest,
         default_release_public_key, default_release_signing_seed, sign_bundle_manifest_with_seed,
+    };
+    use crate::delta::{
+        DELTA_MANIFEST_SCHEMA, DELTA_PATCH_FORMAT, DeltaBundleFileEntry, DeltaPatchEntry,
+        DeltaReleaseManifest, RemoteDeltaObject, sign_delta_release_manifest_with_seed,
     };
     use std::sync::Mutex;
 
@@ -4040,6 +5058,646 @@ esac
         assert!(
             !extract_dest.exists(),
             "DEP-02: pre-gzip SHA-256 failure must reject BEFORE spawning gzip or creating extract dir"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    struct RouteMockOtaTransport {
+        routes: Mutex<HashMap<String, Vec<u8>>>,
+        downloads: Mutex<Vec<(String, usize)>>,
+    }
+
+    impl RouteMockOtaTransport {
+        fn new() -> Self {
+            Self {
+                routes: Mutex::new(HashMap::new()),
+                downloads: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn insert(&self, url: impl Into<String>, body: Vec<u8>) {
+            self.routes.lock().unwrap().insert(url.into(), body);
+        }
+
+        fn remove(&self, url: &str) {
+            self.routes.lock().unwrap().remove(url);
+        }
+
+        fn fetched_urls(&self) -> Vec<String> {
+            self.downloads
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(u, _)| u.clone())
+                .collect()
+        }
+
+        fn total_bytes_downloaded(&self) -> usize {
+            self.downloads.lock().unwrap().iter().map(|(_, n)| *n).sum()
+        }
+
+        fn reset_log(&self) {
+            self.downloads.lock().unwrap().clear();
+        }
+    }
+
+    impl OtaTransport for RouteMockOtaTransport {
+        fn fetch_bytes(
+            &self,
+            url: &str,
+            max_bytes: usize,
+            _timeout: Duration,
+        ) -> DeployResult<Vec<u8>> {
+            let body = self
+                .routes
+                .lock()
+                .unwrap()
+                .get(url)
+                .cloned()
+                .ok_or_else(|| DeployError::Failed {
+                    message: format!("HTTP 404 Not Found: {url}"),
+                })?;
+            if body.len() > max_bytes {
+                return Err(DeployError::InvalidBundle {
+                    message: format!("response exceeds {max_bytes} bytes"),
+                });
+            }
+            self.downloads
+                .lock()
+                .unwrap()
+                .push((url.to_owned(), body.len()));
+            Ok(body)
+        }
+
+        fn download_to_file(
+            &self,
+            url: &str,
+            dest: &Path,
+            max_bytes: u64,
+            _timeout: Duration,
+        ) -> DeployResult<()> {
+            let body = self
+                .routes
+                .lock()
+                .unwrap()
+                .get(url)
+                .cloned()
+                .ok_or_else(|| DeployError::Failed {
+                    message: format!("HTTP 404 Not Found: {url}"),
+                })?;
+            if body.len() as u64 > max_bytes {
+                return Err(DeployError::InvalidBundle {
+                    message: format!("download exceeds {max_bytes} bytes"),
+                });
+            }
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(dest, &body).unwrap();
+            self.downloads
+                .lock()
+                .unwrap()
+                .push((url.to_owned(), body.len()));
+            Ok(())
+        }
+    }
+
+    fn deterministic_prng_bytes(mut seed: u64, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            out.extend_from_slice(&seed.to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    fn gzip_bytes_deterministic(raw: &[u8]) -> Vec<u8> {
+        let mut child = Command::new("gzip")
+            .args(["-9", "-n", "-c"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(raw).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "gzip -9 -n -c failed");
+        output.stdout
+    }
+
+    struct IncrementalTestFixture {
+        v1_dir: PathBuf,
+        v2_commit: String,
+        remote: RemoteReleaseManifest,
+        bundle_url: String,
+        delta_url: String,
+        delta_sig_url: String,
+        delta_doc: DeltaReleaseManifest,
+        delta_raw: Vec<u8>,
+        delta_sig_raw: Vec<u8>,
+        patch_url: String,
+        patch_gz_bytes: Vec<u8>,
+        unchanged_cas_urls: Vec<String>,
+        transport: RouteMockOtaTransport,
+    }
+
+    fn build_incremental_ota_fixture(root: &Path) -> IncrementalTestFixture {
+        use crate::delta::test_helpers::{TestDeltaOp, encode_patch};
+
+        let seed = default_release_signing_seed();
+        let pubkey = default_release_public_key();
+        let pubkey_hex = hex_encode(&pubkey);
+        let sha = |b: &[u8]| hex_encode(Sha256::digest(b).as_slice());
+
+        let v1_commit = "1".repeat(40);
+        let v2_commit = "2".repeat(40);
+
+        // Incompressible pseudo-random payloads so bundle.tar.gz is ~450 KiB while delta is tiny!
+        let v1_miro =
+            aarch64_elf_stub(&deterministic_prng_bytes(0x1111_2222_3333_4444, 256 * 1024));
+        let unchanged_enc =
+            aarch64_elf_stub(&deterministic_prng_bytes(0x5555_6666_7777_8888, 128 * 1024));
+        let mut unchanged_wav = b"RIFF$\x00\x00\x00WAVEfmt ".to_vec();
+        unchanged_wav
+            .extend_from_slice(&deterministic_prng_bytes(0x9999_AAAA_BBBB_CCCC, 64 * 1024));
+        let unchanged_svc = b"[Unit]\nDescription=Miro-Ego\n".to_vec();
+
+        // v2 `bin/miro-ego`: insert 1024 new bytes in the middle + sparse 20-byte diffs -> tiny patch!
+        let split = 100 * 1024;
+        let inserted = deterministic_prng_bytes(0xDEAD_BEEF_CAFE_0001, 1024);
+        let tail_len = v1_miro.len() - split;
+        let mut diff_stream = vec![0u8; tail_len];
+        for i in (0..tail_len).step_by(4096) {
+            diff_stream[i] = 0x10;
+            if i + 1 < tail_len {
+                diff_stream[i + 1] = 0xfe;
+            }
+        }
+        let mut v2_miro = Vec::with_capacity(v1_miro.len() + inserted.len());
+        v2_miro.extend_from_slice(&v1_miro[..split]);
+        v2_miro.extend_from_slice(&inserted);
+        for (i, &d) in diff_stream.iter().enumerate() {
+            v2_miro.push(v1_miro[split + i].wrapping_add(d));
+        }
+        let new_conf = b"[Service]\nEnvironment=MIRO_EGO_DELTA=1\n".to_vec();
+
+        // Materialize installed v1 slot directory.
+        let v1_dir = root.join("v1-slot");
+        fs::create_dir_all(v1_dir.join("bin")).unwrap();
+        fs::create_dir_all(v1_dir.join("deploy/miro-ego")).unwrap();
+        fs::create_dir_all(v1_dir.join("share/voice")).unwrap();
+        fs::write(v1_dir.join("bin/miro-ego"), &v1_miro).unwrap();
+        fs::write(v1_dir.join("bin/miro-ego-encoder"), &unchanged_enc).unwrap();
+        fs::write(
+            v1_dir.join("deploy/miro-ego/miro-ego.service"),
+            &unchanged_svc,
+        )
+        .unwrap();
+        fs::write(v1_dir.join("share/voice/device_ready.wav"), &unchanged_wav).unwrap();
+
+        // Build v2 bundle dir, bundle.json, bundle.json.sig, SHA256SUMS, and bundle.tar.gz.
+        let v2_dir = root.join("v2-src");
+        fs::create_dir_all(v2_dir.join("bin")).unwrap();
+        fs::create_dir_all(v2_dir.join("deploy/miro-ego/miro-ego.service.d")).unwrap();
+        fs::create_dir_all(v2_dir.join("share/voice")).unwrap();
+        fs::write(v2_dir.join("bin/miro-ego"), &v2_miro).unwrap();
+        fs::write(v2_dir.join("bin/miro-ego-encoder"), &unchanged_enc).unwrap();
+        fs::write(
+            v2_dir.join("deploy/miro-ego/miro-ego.service"),
+            &unchanged_svc,
+        )
+        .unwrap();
+        fs::write(
+            v2_dir.join("deploy/miro-ego/miro-ego.service.d/override.conf"),
+            &new_conf,
+        )
+        .unwrap();
+        fs::write(v2_dir.join("share/voice/device_ready.wav"), &unchanged_wav).unwrap();
+
+        let v2_files_spec: Vec<(&str, &[u8], bool, bool)> = vec![
+            ("bin/miro-ego", &v2_miro, true, true),
+            ("bin/miro-ego-encoder", &unchanged_enc, true, true),
+            (
+                "deploy/miro-ego/miro-ego.service",
+                &unchanged_svc,
+                false,
+                false,
+            ),
+            (
+                "deploy/miro-ego/miro-ego.service.d/override.conf",
+                &new_conf,
+                false,
+                false,
+            ),
+            ("share/voice/device_ready.wav", &unchanged_wav, false, false),
+        ];
+
+        let mut binaries = Vec::new();
+        let mut assets = Vec::new();
+        for &(rel, bytes, exec, is_bin) in &v2_files_spec {
+            let entry = BundleFileEntry {
+                path: rel.to_owned(),
+                bytes: bytes.len() as u64,
+                sha256: sha(bytes),
+                executable: exec,
+            };
+            if is_bin {
+                binaries.push(entry);
+            } else {
+                assets.push(entry);
+            }
+        }
+        let v2_manifest = BundleManifest {
+            schema: BUNDLE_SCHEMA.to_owned(),
+            platform: TARGET_PLATFORM.to_owned(),
+            version: "0.3.8".to_owned(),
+            commit: v2_commit.clone(),
+            binaries,
+            assets,
+        };
+        let bundle_json = serde_json::to_string_pretty(&v2_manifest).unwrap();
+        let bundle_manifest_sha = sha(bundle_json.as_bytes());
+        let bundle_sig = format!(
+            "{}\n",
+            sign_bundle_manifest_with_seed(bundle_json.as_bytes(), &seed)
+        );
+        let mut sums_lines: Vec<String> = v2_files_spec
+            .iter()
+            .map(|(rel, bytes, _, _)| format!("{}  {rel}", sha(bytes)))
+            .collect();
+        sums_lines.push(format!("{bundle_manifest_sha}  bundle.json"));
+        sums_lines.sort();
+        let sha256sums = format!("{}\n", sums_lines.join("\n"));
+
+        fs::write(v2_dir.join("bundle.json"), &bundle_json).unwrap();
+        fs::write(v2_dir.join(BUNDLE_SIGNATURE_FILENAME), &bundle_sig).unwrap();
+        fs::write(v2_dir.join("SHA256SUMS"), &sha256sums).unwrap();
+
+        let archive_path = root.join("v2.tar.gz");
+        let status = Command::new("tar")
+            .args(["-czf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&v2_dir)
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(status.success(), "tar -czf failed");
+        let archive_bytes = fs::read(&archive_path).unwrap();
+        let archive_sha = sha(&archive_bytes);
+
+        let base_url = "https://firmware.example.invalid/rdk-x5";
+        let bundle_url = format!("{base_url}/releases/{v2_commit}/{archive_sha}.tar.gz");
+        let delta_url = format!("{base_url}/releases/{v2_commit}/delta.json");
+        let delta_sig_url = format!("{base_url}/releases/{v2_commit}/delta.json.sig");
+
+        let transport = RouteMockOtaTransport::new();
+        transport.insert(&bundle_url, archive_bytes.clone());
+
+        let mut delta_files = Vec::new();
+        let mut unchanged_cas_urls = Vec::new();
+        for &(rel, raw, exec, _) in &v2_files_spec {
+            let gz = gzip_bytes_deterministic(raw);
+            let gz_sha = sha(&gz);
+            let obj_url = format!("{base_url}/cas/sha256/{gz_sha}.gz");
+            transport.insert(&obj_url, gz.clone());
+            if rel != "bin/miro-ego" && rel != "deploy/miro-ego/miro-ego.service.d/override.conf" {
+                unchanged_cas_urls.push(obj_url.clone());
+            }
+            delta_files.push(DeltaBundleFileEntry {
+                path: rel.to_owned(),
+                bytes: raw.len() as u64,
+                sha256: sha(raw),
+                executable: exec,
+                object: RemoteDeltaObject {
+                    url: obj_url,
+                    bytes: gz.len() as u64,
+                    sha256: gz_sha,
+                },
+            });
+        }
+
+        let raw_patch = encode_patch(
+            &v1_miro,
+            &v2_miro,
+            &[
+                TestDeltaOp::Copy {
+                    base_offset: 0,
+                    len: split as u64,
+                },
+                TestDeltaOp::Extra(&inserted),
+                TestDeltaOp::Diff {
+                    base_offset: split as u64,
+                    diff: &diff_stream,
+                },
+            ],
+        );
+        let patch_gz_bytes = gzip_bytes_deterministic(&raw_patch);
+        let patch_gz_sha = sha(&patch_gz_bytes);
+        let patch_url = format!("{base_url}/releases/{v2_commit}/deltas/{patch_gz_sha}.patch.gz");
+        transport.insert(&patch_url, patch_gz_bytes.clone());
+
+        let delta_doc = DeltaReleaseManifest {
+            schema: DELTA_MANIFEST_SCHEMA.to_owned(),
+            platform: TARGET_PLATFORM.to_owned(),
+            target_version: "0.3.8".to_owned(),
+            target_commit: v2_commit.clone(),
+            bundle_bytes: archive_bytes.len() as u64,
+            bundle_sha256: archive_sha.clone(),
+            bundle_manifest_sha256: bundle_manifest_sha.clone(),
+            public_key_hex: pubkey_hex.clone(),
+            bundle_json,
+            bundle_json_sig: bundle_sig,
+            sha256sums,
+            files: delta_files,
+            deltas: vec![DeltaPatchEntry {
+                path: "bin/miro-ego".to_owned(),
+                base_version: "0.3.7".to_owned(),
+                base_commit: v1_commit,
+                base_bytes: v1_miro.len() as u64,
+                base_sha256: sha(&v1_miro),
+                target_bytes: v2_miro.len() as u64,
+                target_sha256: sha(&v2_miro),
+                patch_format: DELTA_PATCH_FORMAT.to_owned(),
+                patch_raw_bytes: raw_patch.len() as u64,
+                patch_raw_sha256: sha(&raw_patch),
+                patch: RemoteDeltaObject {
+                    url: patch_url.clone(),
+                    bytes: patch_gz_bytes.len() as u64,
+                    sha256: patch_gz_sha,
+                },
+            }],
+        };
+
+        let delta_raw = serde_json::to_vec_pretty(&delta_doc).unwrap();
+        let delta_sig_raw = format!(
+            "{}\n",
+            sign_delta_release_manifest_with_seed(&delta_raw, DEFAULT_RELEASE_CHANNEL, &seed)
+        )
+        .into_bytes();
+        transport.insert(&delta_url, delta_raw.clone());
+        transport.insert(&delta_sig_url, delta_sig_raw.clone());
+
+        let remote = RemoteReleaseManifest {
+            schema: RELEASE_MANIFEST_SCHEMA.to_owned(),
+            platform: TARGET_PLATFORM.to_owned(),
+            version: "0.3.8".to_owned(),
+            commit: v2_commit.clone(),
+            release_notes: Some("Delta OTA test".to_owned()),
+            published_at: Some("2026-12-08T12:00:00Z".to_owned()),
+            manifest_sha256: Some(bundle_manifest_sha),
+            public_key_hex: Some(pubkey_hex),
+            bundle: RemoteBundleAsset {
+                url: bundle_url.clone(),
+                bytes: archive_bytes.len() as u64,
+                sha256: archive_sha,
+            },
+        };
+
+        IncrementalTestFixture {
+            v1_dir,
+            v2_commit,
+            remote,
+            bundle_url,
+            delta_url,
+            delta_sig_url,
+            delta_doc,
+            delta_raw,
+            delta_sig_raw,
+            patch_url,
+            patch_gz_bytes,
+            unchanged_cas_urls,
+            transport,
+        }
+    }
+
+    #[test]
+    fn incremental_ota_cas_reuse_and_binary_delta_saves_bandwidth_and_verifies_bundle() {
+        let root = std::env::temp_dir().join(format!("miro-ego-inc-ota-{}", new_uuid_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let fx = build_incremental_ota_fixture(&root);
+        let pubkey = default_release_public_key();
+
+        let cas_dir = root.join("local-cas");
+        let sources = OtaLocalSources {
+            base_release_dirs: vec![fx.v1_dir.clone()],
+            cas_dir: Some(cas_dir.clone()),
+            read_only_cas_dirs: Vec::new(),
+            cas_max_bytes: DEFAULT_CAS_MAX_BYTES,
+            cas_max_objects: DEFAULT_CAS_MAX_OBJECTS,
+            channel: Some(DEFAULT_RELEASE_CHANNEL.to_owned()),
+        };
+
+        let mut stages = Vec::new();
+        let (verified, guard) = download_and_verify_ota_bundle_with_sources(
+            &fx.transport,
+            &fx.remote,
+            &fx.v2_commit,
+            &root.join("stage-ok"),
+            &root.join("stage-ok"),
+            &pubkey,
+            DEFAULT_DOWNLOAD_TIMEOUT,
+            &sources,
+            None,
+            |s| stages.push(s.to_owned()),
+        )
+        .unwrap();
+
+        assert_eq!(verified.manifest.version, "0.3.8");
+        assert_eq!(verified.manifest.commit, fx.v2_commit);
+        assert!(verified.payloads_verified);
+        assert!(
+            verified
+                .root
+                .join("deploy/miro-ego/miro-ego.service.d/override.conf")
+                .is_file()
+        );
+
+        // Full bundle.tar.gz and all unchanged CAS objects MUST NOT be downloaded!
+        let fetched = fx.transport.fetched_urls();
+        assert!(
+            !fetched.contains(&fx.bundle_url),
+            "incremental OTA must NOT download full bundle.tar.gz: {fetched:?}"
+        );
+        for unchanged_url in &fx.unchanged_cas_urls {
+            assert!(
+                !fetched.contains(unchanged_url),
+                "unchanged file {unchanged_url} must be reused locally without download"
+            );
+        }
+        assert!(
+            fetched.contains(&fx.patch_url),
+            "expected binary delta patch to be downloaded: {fetched:?}"
+        );
+
+        // Total downloaded bytes MUST be dramatically smaller than full bundle.tar.gz (<10%).
+        let total_dl = fx.transport.total_bytes_downloaded() as u64;
+        assert!(
+            total_dl * 10 < fx.remote.bundle.bytes,
+            "expected >90% bandwidth savings: downloaded {total_dl} B vs full {} B",
+            fx.remote.bundle.bytes
+        );
+
+        // Chinese progress messages cover incremental download, delta patching, and verification.
+        assert!(
+            stages.iter().any(|s| s.contains("正在增量下载固件 v0.3.8")),
+            "expected incremental download stage, got {stages:?}"
+        );
+        assert!(
+            stages.iter().any(|s| s.contains("正在应用增量补丁 v0.3.8")),
+            "expected delta patching stage, got {stages:?}"
+        );
+        assert!(
+            stages.iter().any(|s| s.contains("正在校验固件 v0.3.8")),
+            "expected verification stage, got {stages:?}"
+        );
+
+        // Writable LocalCasStore MUST have been populated with verified v2 objects.
+        let cas = LocalCasStore::new(&cas_dir);
+        for entry in verified.all_entries() {
+            assert!(
+                cas.verified_object_path(&entry.sha256, Some(entry.bytes))
+                    .unwrap()
+                    .is_some(),
+                "CAS must retain verified object for {}",
+                entry.path
+            );
+        }
+
+        drop(guard);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn incremental_ota_fail_closed_fallbacks_and_cancellation() {
+        let root = std::env::temp_dir().join(format!("miro-ego-inc-fb-{}", new_uuid_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let pubkey = default_release_public_key();
+        let seed = default_release_signing_seed();
+
+        let assert_fallback =
+            |label: &str, fx: &IncrementalTestFixture, sources: &OtaLocalSources| {
+                fx.transport.reset_log();
+                let stage = root.join(format!("stage-{label}"));
+                let (verified, guard) = download_and_verify_ota_bundle_with_sources(
+                    &fx.transport,
+                    &fx.remote,
+                    &fx.v2_commit,
+                    &stage,
+                    &stage,
+                    &pubkey,
+                    DEFAULT_DOWNLOAD_TIMEOUT,
+                    sources,
+                    None,
+                    |_| {},
+                )
+                .unwrap_or_else(|e| {
+                    panic!("fallback case {label} should succeed via full bundle: {e}")
+                });
+                assert_eq!(verified.manifest.version, "0.3.8");
+                assert!(
+                    fx.transport.fetched_urls().contains(&fx.bundle_url),
+                    "fallback case {label} must download full bundle.tar.gz"
+                );
+                drop(guard);
+            };
+
+        // Case 1: delta.json returns 404 -> seamless fallback to bundle.tar.gz.
+        let fx = build_incremental_ota_fixture(&root);
+        let base_sources = OtaLocalSources {
+            base_release_dirs: vec![fx.v1_dir.clone()],
+            cas_dir: None,
+            read_only_cas_dirs: Vec::new(),
+            cas_max_bytes: DEFAULT_CAS_MAX_BYTES,
+            cas_max_objects: DEFAULT_CAS_MAX_OBJECTS,
+            channel: Some(DEFAULT_RELEASE_CHANNEL.to_owned()),
+        };
+        fx.transport.remove(&fx.delta_url);
+        assert_fallback("delta-404", &fx, &base_sources);
+
+        // Case 2: delta.json.sig signed for wrong channel ("staging") -> fails closed & falls back.
+        fx.transport.insert(&fx.delta_url, fx.delta_raw.clone());
+        let wrong_ch_sig = format!(
+            "{}\n",
+            sign_delta_release_manifest_with_seed(&fx.delta_raw, "staging", &seed)
+        )
+        .into_bytes();
+        fx.transport.insert(&fx.delta_sig_url, wrong_ch_sig);
+        assert_fallback("wrong-channel-sig", &fx, &base_sources);
+
+        // Case 3: Cross-origin URL inside signed delta.json -> fails closed & falls back.
+        let mut ssrf_doc = fx.delta_doc.clone();
+        ssrf_doc.files[0].object.url = "https://evil.invalid/rdk-x5/cas/sha256/bad.gz".to_owned();
+        let ssrf_raw = serde_json::to_vec(&ssrf_doc).unwrap();
+        let ssrf_sig = format!(
+            "{}\n",
+            sign_delta_release_manifest_with_seed(&ssrf_raw, DEFAULT_RELEASE_CHANNEL, &seed)
+        )
+        .into_bytes();
+        fx.transport.insert(&fx.delta_url, ssrf_raw);
+        fx.transport.insert(&fx.delta_sig_url, ssrf_sig);
+        assert_fallback("ssrf-origin", &fx, &base_sources);
+
+        // Case 4: Corrupted `.patch.gz` bytes -> fails closed & falls back.
+        fx.transport.insert(&fx.delta_url, fx.delta_raw.clone());
+        fx.transport
+            .insert(&fx.delta_sig_url, fx.delta_sig_raw.clone());
+        let mut bad_patch = fx.patch_gz_bytes.clone();
+        let last = bad_patch.len() - 1;
+        bad_patch[last] ^= 0xFF;
+        fx.transport.insert(&fx.patch_url, bad_patch);
+        assert_fallback("corrupt-patch", &fx, &base_sources);
+        fx.transport
+            .insert(&fx.patch_url, fx.patch_gz_bytes.clone());
+
+        // Case 5: Empty local sources (no reusable base/CAS) -> skips incremental downloads
+        // immediately (zero CAS/patch fetches) and falls back directly to bundle.tar.gz!
+        let empty_sources = OtaLocalSources::default();
+        assert_fallback("no-local-base-cost-gate", &fx, &empty_sources);
+        assert!(
+            !fx.transport.fetched_urls().contains(&fx.patch_url),
+            "cost-benefit gate must not download patches when nothing can be reused locally"
+        );
+
+        // Case 6: Local base file tampered on disk -> base SHA mismatch -> skips patch & falls back
+        // (remove CAS fallback for bin/miro-ego so incremental must fail closed to bundle.tar.gz).
+        let miro_cas_url = fx.delta_doc.files[0].object.url.clone();
+        fx.transport.remove(&miro_cas_url);
+        let v1_miro_path = fx.v1_dir.join("bin/miro-ego");
+        let orig_v1_miro = fs::read(&v1_miro_path).unwrap();
+        let mut bad_v1_miro = orig_v1_miro.clone();
+        bad_v1_miro[100] ^= 0x55;
+        fs::write(&v1_miro_path, &bad_v1_miro).unwrap();
+        assert_fallback("corrupt-local-base", &fx, &base_sources);
+        fs::write(&v1_miro_path, &orig_v1_miro).unwrap();
+
+        // Case 7: Shutdown cancellation (`cancel = true`) MUST propagate `ota_cancelled`
+        // immediately without falling back to full bundle download!
+        fx.transport.reset_log();
+        let cancel = AtomicBool::new(true);
+        let cancel_err = download_and_verify_ota_bundle_with_sources(
+            &fx.transport,
+            &fx.remote,
+            &fx.v2_commit,
+            &root.join("stage-cancel"),
+            &root.join("stage-cancel"),
+            &pubkey,
+            DEFAULT_DOWNLOAD_TIMEOUT,
+            &base_sources,
+            Some(&cancel),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            cancel_err.to_string().contains("ota_cancelled"),
+            "expected ota_cancelled, got: {cancel_err}"
+        );
+        assert!(
+            !fx.transport.fetched_urls().contains(&fx.bundle_url),
+            "cancelled OTA must not fall back to bundle.tar.gz"
         );
 
         let _ = fs::remove_dir_all(&root);

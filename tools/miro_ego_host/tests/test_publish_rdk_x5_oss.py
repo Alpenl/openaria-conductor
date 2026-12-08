@@ -1182,10 +1182,14 @@ echo "CONTINUED" > {str(marker_file)!r}
             "bundle_tar_gz_sha256",
             "latest_json_sha256",
             "latest_json_sig_sha256",
+            "delta_json_sha256",
+            "delta_json_sig_sha256",
             "install_sh_sha256",
             "release_notes_sha256",
         ):
             self.assertIn(out_key, sign_rel["outputs"])
+        self.assertIn("--emit-delta", sign_dump)
+        self.assertIn("--fetch-previous-release", sign_dump)
 
         # requirements-sign.txt contains ONLY binary wheel deps (cryptography, cffi, pycparser).
         req_sign_raw = (ROOT / ".github" / "workflows" / "requirements-sign.txt").read_text(
@@ -1197,12 +1201,14 @@ echo "CONTINUED" > {str(marker_file)!r}
         self.assertNotIn("oss2==", req_sign_raw)
         self.assertNotIn("crcmod==", req_sign_raw)
 
-        # publish-release: OSS keys + public key ONLY, ZERO signing seed, checks all 5 digests.
+        # publish-release: OSS keys + public key ONLY, ZERO signing seed, checks all 7 digests.
         pub_dump = json.dumps(pub_rel)
         self.assertNotIn("MIRO_EGO_RELEASE_SIGNING_SEED_HEX", pub_dump)
         self.assertNotIn("cargo ", pub_dump)
         self.assertNotIn("zig ", pub_dump)
         self.assertIn("sha256sum --check --strict", pub_dump)
+        self.assertIn("EXPECTED_DELTA_SHA", pub_dump)
+        self.assertIn("EXPECTED_DELTA_SIG_SHA", pub_dump)
         self.assertIn("--prepared-dir dist-oss-release", pub_dump)
         self.assertIn("--require-shellcheck", pub_dump)
         self.assertIn("/tmp/miro-ego-oss-venv/bin/python", pub_dump)
@@ -1215,20 +1221,25 @@ echo "CONTINUED" > {str(marker_file)!r}
         ):
             self.assertIn(oss_secret, pub_dump)
 
-        # publish-github-release: tag gate, verifies all 5 files, attaches .sig, no --clobber.
+        # publish-github-release: tag gate, verifies all 7 files, attaches .sig/delta, no --clobber.
         gh_dump = json.dumps(gh_rel)
         self.assertIn("refs/tags/v*", gh_dump)
         self.assertIn("sha256sum --check --strict", gh_dump)
         self.assertIn("latest.json.sig", gh_dump)
+        self.assertIn("delta.json", gh_dump)
+        self.assertIn("delta.json.sig", gh_dump)
         self.assertIn("release-notes.txt", gh_dump)
         self.assertNotIn("--clobber", gh_dump)
         self.assertNotIn("dist-oss-dryrun", bundle_raw)
 
         # R2-REL-02: build-smoke compiles mock encoder in-job and is strictly non-release.
         smoke_job = bundle_doc["jobs"]["build-smoke"]
+        smoke_dump = json.dumps(smoke_job)
         self.assertIn("publish_release != 'true'", smoke_job["if"])
-        self.assertIn("mock_hobot_sdk.c", json.dumps(smoke_job))
-        self.assertIn("readelf -lW", json.dumps(smoke_job))
+        self.assertIn("mock_hobot_sdk.c", smoke_dump)
+        self.assertIn("readelf -lW", smoke_dump)
+        self.assertIn("--emit-delta", smoke_dump)
+        self.assertIn("--prepared-dir dist-oss-release", smoke_dump)
 
         # R2-REL-15: Parallel CI jobs, 3-way parallel tag verify vs zero-cache release build,
         # pinned rust-toolchain.toml.
