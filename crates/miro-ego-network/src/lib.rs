@@ -28,12 +28,12 @@ pub use mdns::{
 };
 pub use nmcli::{
     CommandOutput, CommandRunner, ConnectionSummary, DEFAULT_ETHERNET_INTERFACE,
-    DEFAULT_HOTSPOT_IPV4_CIDR, DEFAULT_WIFI_INTERFACE, DeviceLinkSnapshot, NetworkDeviceInfo,
-    NmcliBackend, ObservedDefaultRoute, ObservedInterfaceStatus, ObservedNetworkState, ProfileSpec,
-    RESCUE_HOTSPOT_PSK_FILENAME, RescueHotspotInfo, StaticIpv4Config, SystemCommandRunner,
-    WifiScanEntry, WifiSecurity, derive_rescue_identity, generate_rescue_hotspot_psk,
-    is_managed_hotspot_profile, is_weak_rescue_psk, managed_profile_name, parse_wifi_scan_output,
-    validate_interface_name, validate_managed_profile_name,
+    DEFAULT_HOTSPOT_IPV4_CIDR, DEFAULT_RESCUE_HOTSPOT_PSK, DEFAULT_WIFI_INTERFACE,
+    DeviceLinkSnapshot, NetworkDeviceInfo, NmcliBackend, ObservedDefaultRoute,
+    ObservedInterfaceStatus, ObservedNetworkState, ProfileSpec, RESCUE_HOTSPOT_PSK_FILENAME,
+    RescueHotspotInfo, StaticIpv4Config, SystemCommandRunner, WifiScanEntry, WifiSecurity,
+    derive_rescue_identity, is_managed_hotspot_profile, managed_profile_name,
+    parse_wifi_scan_output, validate_interface_name, validate_managed_profile_name,
 };
 pub use rpc::{
     CONTROL_REQUEST_SCHEMA, CONTROL_RESPONSE_SCHEMA, DEFAULT_CONTROL_SOCKET_PATH,
