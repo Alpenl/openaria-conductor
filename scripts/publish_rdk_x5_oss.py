@@ -2445,33 +2445,44 @@ def fetch_previous_public_release_bundle(
     latest_sig_url = f"{base_url}/{RELEASE_MANIFEST_SIGNATURE_FILENAME}"
 
     headers = {"User-Agent": "miro-ego-release/0.3", "Cache-Control": "no-cache"}
-    try:
-        with _urlopen_https(urllib.request.Request(latest_url, headers=headers), timeout=20) as r:
-            latest_raw = r.read(MAX_MANIFEST_FILE_BYTES + 1)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            print(
-                "No previous public latest.json found (404); skipping delta base",
-                file=sys.stderr,
-            )
-            return None
-        raise
+
+    def _fetch_bounded_with_retry(url: str, max_bytes: int, timeout: int) -> bytes | None:
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with _urlopen_https(req, timeout=timeout) as r:
+                    return r.read(max_bytes + 1)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    return None
+                if (exc.code == 429 or exc.code >= 500) and attempt < 2:
+                    time.sleep(2 ** (attempt + 1))
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError):
+                if attempt < 2:
+                    time.sleep(2 ** (attempt + 1))
+                    continue
+                raise
+        return None
+
+    latest_raw = _fetch_bounded_with_retry(latest_url, MAX_MANIFEST_FILE_BYTES, 20)
+    if latest_raw is None:
+        print(
+            "No previous public latest.json found (404); skipping delta base",
+            file=sys.stderr,
+        )
+        return None
     if len(latest_raw) > MAX_MANIFEST_FILE_BYTES:
         raise ValueError("Previous public latest.json exceeds 128 KiB limit")
 
-    try:
-        with _urlopen_https(
-            urllib.request.Request(latest_sig_url, headers=headers), timeout=20
-        ) as r:
-            sig_raw = r.read(MAX_SIG_FILE_BYTES + 1)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            print(
-                "Previous public latest.json.sig missing (404); skipping unsigned base",
-                file=sys.stderr,
-            )
-            return None
-        raise
+    sig_raw = _fetch_bounded_with_retry(latest_sig_url, MAX_SIG_FILE_BYTES, 20)
+    if sig_raw is None:
+        print(
+            "Previous public latest.json.sig missing (404); skipping unsigned base",
+            file=sys.stderr,
+        )
+        return None
     if len(sig_raw) > MAX_SIG_FILE_BYTES:
         raise ValueError("Previous public latest.json.sig exceeds size limit")
 
@@ -2507,25 +2518,39 @@ def fetch_previous_public_release_bundle(
         raise ValueError("Previous public bundle metadata invalid")
 
     tmp_path = dest_path.with_suffix(".part")
-    hasher = hashlib.sha256()
-    total = 0
-    try:
-        with (
-            _urlopen_https(urllib.request.Request(b_url, headers=headers), timeout=180) as resp,
-            tmp_path.open("wb") as out,
-        ):
-            while chunk := resp.read(256 * 1024):
-                total += len(chunk)
-                if total > b_bytes:
-                    raise ValueError("Previous public bundle download exceeded declared bytes")
-                out.write(chunk)
-                hasher.update(chunk)
-        if total != b_bytes or hasher.hexdigest() != b_sha:
-            raise ValueError("Previous public bundle download size/SHA-256 mismatch")
-        os.replace(tmp_path, dest_path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    for attempt in range(3):
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            with (
+                _urlopen_https(urllib.request.Request(b_url, headers=headers), timeout=180) as resp,
+                tmp_path.open("wb") as out,
+            ):
+                while chunk := resp.read(256 * 1024):
+                    total += len(chunk)
+                    if total > b_bytes:
+                        raise ValueError("Previous public bundle download exceeded declared bytes")
+                    out.write(chunk)
+                    hasher.update(chunk)
+            if total != b_bytes or hasher.hexdigest() != b_sha:
+                raise ValueError("Previous public bundle download size/SHA-256 mismatch")
+            os.replace(tmp_path, dest_path)
+            break
+        except urllib.error.HTTPError as exc:
+            tmp_path.unlink(missing_ok=True)
+            if (exc.code == 429 or exc.code >= 500) and attempt < 2:
+                time.sleep(2 ** (attempt + 1))
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            tmp_path.unlink(missing_ok=True)
+            if attempt < 2:
+                time.sleep(2 ** (attempt + 1))
+                continue
+            raise
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
     print(
         f"Fetched verified previous release {doc.get('version')} ({prev_commit[:12]}, "
         f"{b_bytes} bytes) for delta generation",
