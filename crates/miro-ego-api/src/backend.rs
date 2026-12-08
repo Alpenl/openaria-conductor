@@ -475,7 +475,6 @@ mod mock {
         safe_swap_receipt: Option<Value>,
         timer_enabled: bool,
         timer_duration_seconds: u64,
-        voice_volume: u8,
         recording_video_layout: VideoLayout,
         recording_imu_sidecar: ImuSidecarMode,
         focus_supported: bool,
@@ -704,7 +703,6 @@ mod mock {
                     safe_swap_receipt: Some(safe_swap_receipt),
                     timer_enabled: false,
                     timer_duration_seconds: 600,
-                    voice_volume: 80,
                     recording_video_layout: VideoLayout::default(),
                     recording_imu_sidecar: ImuSidecarMode::default(),
                     focus_supported: true,
@@ -2347,28 +2345,20 @@ mod mock {
         }
 
         async fn voice_status(&self) -> ApiResult<Value> {
-            let state = self.lock_state()?;
+            let _state = self.lock_state()?;
             Ok(json!({
                 "schema": "miro-ego.voice.v1",
                 "enabled": true,
-                "volume": state.voice_volume
+                "volume": 100
             }))
         }
 
-        async fn set_voice_volume(&self, volume: u8) -> ApiResult<Value> {
-            let mut state = self.lock_state()?;
-            if state.device_state != "idle" {
-                return Err(ApiError::conflict(
-                    "capture_active",
-                    "voice volume cannot be modified while capture is active",
-                ));
-            }
-            state.voice_volume = volume;
-            Ok(json!({
-                "schema": "miro-ego.voice.v1",
-                "enabled": true,
-                "volume": state.voice_volume
-            }))
+        async fn set_voice_volume(&self, _volume: u8) -> ApiResult<Value> {
+            Err(ApiError::forbidden(
+                "voice_volume_locked",
+                "voice prompt volume is factory-locked at maximum (100%) and cannot be modified",
+            )
+            .with_error_code_header())
         }
 
         async fn recording_format(&self) -> ApiResult<Value> {

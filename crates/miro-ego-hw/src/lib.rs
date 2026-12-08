@@ -26,15 +26,19 @@ pub use thermal::{
     read_thermal_zones_in,
 };
 pub use voice::{
-    ALL_VOICE_CUES, AplayAudioPlayer, AudioPlayer, DEFAULT_VOICE_DEVICE, VOICE_SETTINGS_SCHEMA,
-    VOICE_STATUS_SCHEMA, VoiceController, VoiceSettings, VoiceStatus, cue_asset_filename,
-    scale_pcm16_wav,
+    ALL_VOICE_CUES, AmixerPlaybackEnforcer, AplayAudioPlayer, AudioPlayer, DEFAULT_VOICE_DEVICE,
+    ES8326_PLAYBACK_CONTROLS, FACTORY_LOCKED_VOICE_VOLUME, NoopPlaybackMixerEnforcer,
+    PlaybackMixerEnforcer, VOICE_SETTINGS_SCHEMA, VOICE_STATUS_SCHEMA, VoiceController,
+    VoiceSettings, VoiceStatus, cue_asset_filename, extract_alsa_card_selector, scale_pcm16_wav,
 };
 
 #[derive(Debug, Error)]
 pub enum HwError {
     #[error("peripheral unavailable: {message}")]
     Unavailable { message: String },
+
+    #[error("peripheral setting is factory-locked: {message}")]
+    Locked { message: String },
 
     #[error("peripheral I/O failure: {message}")]
     Io { message: String },

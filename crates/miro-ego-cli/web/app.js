@@ -2873,15 +2873,6 @@ function validateVoiceStatus(doc) {
 
 const VoiceApi = {
   get: (signal) => apiJson("/voice", { signal }).then(validateVoiceStatus),
-  set: (volume) =>
-    apiJson("/voice", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        schema: "miro-ego.voice-set.v1",
-        volume,
-      }),
-    }).then(validateVoiceStatus),
 };
 
 function validateRecordingFormatStatus(doc) {
@@ -5117,15 +5108,11 @@ function DeviceClockControl({ connected, idle, readinessBlockedByClock, startBlo
   });
 }
 
-function VoiceVolumeControl({ connected, idle }) {
+function VoiceVolumeControl({ connected }) {
   const [voiceDoc, setVoiceDoc] = useState(null);
   const [unsupported, setUnsupported] = useState(false);
-  const [draftVolume, setDraftVolume] = useState(100);
   const [errMsg, setErrMsg] = useState("");
-  const [saving, setSaving] = useState(false);
   const dialogRef = useRef(null);
-  const epochRef = useRef(0);
-  const dirtyDraftRef = useRef(false);
   const fetchVoiceRef = useRef(null);
 
   useEffect(() => {
@@ -5142,20 +5129,16 @@ function VoiceVolumeControl({ connected, idle }) {
     async function fetchVoice() {
       if (cancelled || isUnsupported || inFlight) return;
       inFlight = true;
-      const myEpoch = epochRef.current;
       try {
         const res = await VoiceApi.get(controller.signal);
-        if (!cancelled && myEpoch === epochRef.current) {
+        if (!cancelled) {
           loaded = true;
           setVoiceDoc(res);
           setUnsupported(false);
           setErrMsg("");
-          if (dialogRef.current?.open && !dirtyDraftRef.current) {
-            setDraftVolume(res.volume ?? 100);
-          }
         }
       } catch (err) {
-        if (!cancelled && myEpoch === epochRef.current) {
+        if (!cancelled) {
           if (err instanceof DeviceApiError && err.status === 404) {
             isUnsupported = true;
             setUnsupported(true);
@@ -5176,7 +5159,6 @@ function VoiceVolumeControl({ connected, idle }) {
     };
 
     document.addEventListener("visibilitychange", onVisibilityChange);
-    // Fetch once on connect (when visible); refresh on demand when opening the modal.
     if (!document.hidden) {
       fetchVoice();
     }
@@ -5188,37 +5170,15 @@ function VoiceVolumeControl({ connected, idle }) {
     };
   }, [connected]);
 
-  const canSave = connected && idle && !saving && voiceDoc !== null;
-
-  async function saveVolume() {
-    if (!canSave) return;
-    epochRef.current += 1;
-    setSaving(true);
-    setErrMsg("");
-    try {
-      const updated = await VoiceApi.set(draftVolume);
-      epochRef.current += 1;
-      setVoiceDoc(updated);
-      dialogRef.current?.close();
-    } catch (err) {
-      epochRef.current += 1;
-      setErrMsg(`保存失败：${err instanceof Error ? err.message : "请重试"}`);
-    } finally {
-      setSaving(false);
-    }
-  }
-
   if (unsupported) return null;
   return h(Fragment, {
     children: [
       h("button", {
         type: "button",
         class: "capture-timer-trigger",
-        "aria-label": "提示音量设置",
-        disabled: !connected || saving,
+        "aria-label": "提示音状态（已出厂锁定最大音量）",
+        disabled: !connected,
         onClick: () => {
-          dirtyDraftRef.current = false;
-          setDraftVolume(voiceDoc?.volume ?? 100);
           setErrMsg("");
           dialogRef.current?.showModal();
           fetchVoiceRef.current?.();
@@ -5227,62 +5187,27 @@ function VoiceVolumeControl({ connected, idle }) {
           errMsg && !dialogRef.current?.open
             ? "提示音状态待确认"
             : voiceDoc
-              ? voiceDoc.volume === 0
-                ? "提示音：静音"
-                : `提示音：${voiceDoc.volume}%`
-              : "读取提示音设置…",
+              ? "提示音：最大（已锁定）"
+              : "读取提示音状态…",
       }),
       h("dialog", {
         ref: dialogRef,
         class: "capture-timer-dialog",
         "aria-labelledby": "voice-volume-title",
-        onKeyDown: (ev) => {
-          if (ev.key === "Enter" && ev.target instanceof HTMLInputElement) {
-            ev.preventDefault();
-            saveVolume();
-          }
-        },
         children: [
-          h("h2", { id: "voice-volume-title", children: "提示音量" }),
-          h("p", { children: "调节设备的开始录制、封存和故障语音提示音量，不影响麦克风采集增益。" }),
-          h("label", {
-            class: "voice-volume-control",
-            children: [
-              "提示音量：",
-              draftVolume === 0 ? "静音" : `${draftVolume}%`,
-              h("input", {
-                "aria-label": "提示音量",
-                type: "range",
-                min: "0",
-                max: "100",
-                step: "1",
-                value: draftVolume,
-                disabled: !canSave,
-                onInput: (ev) => {
-                  dirtyDraftRef.current = true;
-                  setDraftVolume(Number(ev.currentTarget.value));
-                },
-              }),
-            ],
+          h("h2", { id: "voice-volume-title", children: "提示音量（已锁定）" }),
+          h("p", {
+            children:
+              "设备开始录制、停止封存和异常语音提示已出厂锁定为最大音量（100%），不可调低或静音，且不影响麦克风采集增益。",
           }),
-          h("p", { children: "0 为静音，保存后持久生效。" }),
-          !idle ? h("p", { children: "请在录制结束后调整提示音量。" }) : null,
-          !connected ? h("p", { role: "alert", children: "设备已断开，暂时无法保存。" }) : null,
           errMsg ? h("p", { role: "alert", children: errMsg }) : null,
           h("div", {
             class: "capture-timer-actions",
             children: [
               h("button", {
                 type: "button",
-                disabled: saving,
                 onClick: () => dialogRef.current?.close(),
                 children: "关闭",
-              }),
-              h("button", {
-                type: "button",
-                disabled: !canSave,
-                onClick: () => saveVolume(),
-                children: saving ? "正在保存…" : "保存音量",
               }),
             ],
           }),
@@ -5778,7 +5703,6 @@ function BottomCommandDeck({ state }) {
                   }),
                   h(VoiceVolumeControl, {
                     connected,
-                    idle: deviceState === "idle" && !state.commandPending,
                   }),
                   h(CaptureTimerControl, {
                     connected,

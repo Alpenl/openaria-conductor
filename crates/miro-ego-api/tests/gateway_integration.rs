@@ -402,13 +402,13 @@ async fn all_37_openapi_operations_match_contract_and_respond_with_options_and_4
     assert_eq!(dev["capabilities"]["preview_h264"], true);
     assert_eq!(dev["capabilities"]["diagnostic_logs"], true);
 
-    // GET & POST /voice
+    // GET & POST /voice (factory-locked at enabled=true, volume=100; POST rejected with 403 voice_volume_locked)
     let (st, _, b) = http_request(srv.addr, Method::GET, "/api/v1/voice", &[], None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&b).unwrap()["schema"],
-        "miro-ego.voice.v1"
-    );
+    let voice_doc = serde_json::from_slice::<Value>(&b).unwrap();
+    assert_eq!(voice_doc["schema"], "miro-ego.voice.v1");
+    assert_eq!(voice_doc["enabled"], true);
+    assert_eq!(voice_doc["volume"], 100);
     let (st, _, b) = http_request(
         srv.addr,
         Method::POST,
@@ -419,8 +419,11 @@ async fn all_37_openapi_operations_match_contract_and_respond_with_options_and_4
         )),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["volume"], 65);
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b).unwrap()["error"]["code"],
+        "voice_volume_locked"
+    );
 
     // GET & POST /recording/format
     let (st, _, b) =
@@ -1014,7 +1017,9 @@ async fn live_rustls_https_enforces_bearer_auth_csrf_permissions_host_rebinding_
         "csrf_forbidden"
     );
 
-    // 6. Customer mutation with valid Bearer + same-origin Origin + X-CSRF-Token -> 200 OK
+    // 6. Customer mutation with valid Bearer + same-origin Origin + X-CSRF-Token -> 403 voice_volume_locked
+    //    (proves auth/origin/CSRF passed to handler, which enforces factory-locked max voice),
+    //    and a writable Customer mutation (/capture/timer) succeeds with 200 OK.
     let (st, _, body) = https_request(
         srv.addr,
         &connector,
@@ -1029,10 +1034,33 @@ async fn live_rustls_https_enforces_bearer_auth_csrf_permissions_host_rebinding_
         Some(voice_payload),
     )
     .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+        "voice_volume_locked"
+    );
+    let timer_payload = Bytes::from(
+        json!({"schema": "miro-ego.capture-timer-set.v1", "enabled": true, "duration_seconds": 120})
+            .to_string(),
+    );
+    let (st, _, body) = https_request(
+        srv.addr,
+        &connector,
+        Method::POST,
+        "/api/v1/capture/timer",
+        &[
+            ("Authorization", "Bearer admin-secret-token-9999"),
+            ("Origin", &https_origin),
+            ("Content-Type", "application/json"),
+            ("X-CSRF-Token", "customer-csrf-secret"),
+        ],
+        Some(timer_payload),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap()["volume"],
-        42
+        serde_json::from_slice::<Value>(&body).unwrap()["settings"]["duration_seconds"],
+        120
     );
 
     // 7. Host DNS-rebinding rejection on BOTH HTTP GET and OPTIONS (0.0.0.0, [::], evil.example)
@@ -2038,9 +2066,10 @@ async fn customer_echoed_bearer_csrf_and_resource_scoped_session_deletion() {
         "csrf_forbidden"
     );
 
-    // 3. Each principal echoing its own bearer token in X-CSRF-Token succeeds (200 OK)
+    // 3. Each principal echoing its own bearer token in X-CSRF-Token passes CSRF check
+    //    (reaches factory-locked voice_volume_locked instead of csrf_forbidden, and succeeds on writable /capture/timer).
     for tok in ["bearer-tok-alpha-1111", "bearer-tok-bravo-2222"] {
-        let (st, _, _) = https_request(
+        let (st, _, body) = https_request(
             srv.addr,
             &connector,
             Method::POST,
@@ -2054,7 +2083,16 @@ async fn customer_echoed_bearer_csrf_and_resource_scoped_session_deletion() {
             Some(voice_body.clone()),
         )
         .await;
-        assert_eq!(st, StatusCode::OK, "echoed bearer CSRF failed for {tok}");
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "echoed bearer CSRF should reach factory-locked voice rejection for {tok}"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["error"]["code"],
+            "voice_volume_locked",
+            "echoed bearer CSRF failed for {tok}"
+        );
     }
 
     // 4. Resource-scoped operator-b attempting to delete unauthorized sid_b -> 403 forbidden

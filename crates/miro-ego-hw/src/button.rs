@@ -39,41 +39,45 @@ pub const RDK_X5_GPIO_PINS: &[u8] = &[
 ];
 
 /// Translate a D-Robotics RDK X5 40-pin `BOARD` physical header pin (`1..=40`) to its
-/// Sunrise X5 Linux sysfs SoC GPIO number (`lsio_gpio0` `@379..410`, `lsio_gpio1` `@347..363`,
-/// `dsp_gpio0` `@411..433`, `aon_gpio0` `@498..505`).
+/// Sunrise X5 Linux sysfs SoC GPIO number, matching official RDK OS 3.5.0 `Hobot.GPIO`
+/// (`RDK_X5_PIN` in `/usr/lib/hobot-gpio/lib/python/Hobot/GPIO/gpio_pin_data.py`) and
+/// `/boot/hobot/x5-rdk.dtb`:
+/// - `34120000.gpio` (`ls_gpio0`, `base=379`, `ngpio=32`)
+/// - `34130000.gpio` (`ls_gpio1`, `base=347`, `ngpio=17`)
+/// - `32150000.gpio` (`dsp_gpio0`, `base=411`, `ngpio=23`)
 ///
 /// In particular, the default recording button pin `37` (`LSIO_SPI2_MISO` / `LSIO_GPIO0_22`)
-/// maps to SoC GPIO `401`.
+/// maps to SoC GPIO `401` (`34120000.gpio`, line offset `22`).
 pub fn rdk_x5_board_pin_to_soc_gpio(physical_pin: u8) -> HwResult<u32> {
     let soc_gpio = match physical_pin {
-        3 => 390,  // LSIO_I2C5_SDA  (LSIO_GPIO0_11)
-        5 => 389,  // LSIO_I2C5_SCL  (LSIO_GPIO0_10)
-        7 => 498,  // AON_GPIO0_00
-        8 => 384,  // LSIO_UART1_TX  (LSIO_GPIO0_05)
-        10 => 383, // LSIO_UART1_RX  (LSIO_GPIO0_04)
-        11 => 386, // LSIO_UART1_RTS (LSIO_GPIO0_07)
-        12 => 421, // DSP_I2S1_SCLK  (DSP_GPIO0_10)
-        13 => 500, // AON_GPIO0_02
-        15 => 501, // AON_GPIO0_03
-        16 => 402, // LSIO_SPI2_MOSI (LSIO_GPIO0_23)
-        18 => 403, // LSIO_SPI3_SCLK (LSIO_GPIO0_24)
-        19 => 398, // LSIO_SPI1_MOSI (LSIO_GPIO0_19)
-        21 => 397, // LSIO_SPI1_MISO (LSIO_GPIO0_18)
-        22 => 502, // AON_GPIO0_04
-        23 => 395, // LSIO_SPI1_SCLK (LSIO_GPIO0_16)
-        24 => 396, // LSIO_SPI1_SSN  (LSIO_GPIO0_17 / LPWM1_OUT3)
-        26 => 394, // LSIO_SPI1_SSN1 (LSIO_GPIO0_15)
-        27 => 355, // LSIO_I2C0_SDA  (LSIO_GPIO1_08 / LPWM2_OUT5)
-        28 => 354, // LSIO_I2C0_SCL  (LSIO_GPIO1_07 / LPWM2_OUT4)
-        29 => 399, // LSIO_SPI2_SCLK (LSIO_GPIO0_20 / LPWM0_OUT0)
-        31 => 400, // LSIO_SPI2_SSN  (LSIO_GPIO0_21 / LPWM0_OUT1)
-        32 => 347, // LSIO_SPI5_SCLK (LSIO_GPIO1_00 / LPWM3_OUT6)
-        33 => 348, // LSIO_SPI5_SSN  (LSIO_GPIO1_01 / LPWM3_OUT7)
-        35 => 422, // DSP_I2S1_WS    (DSP_GPIO0_11)
-        36 => 385, // LSIO_UART1_CTS (LSIO_GPIO0_06)
-        37 => 401, // LSIO_SPI2_MISO (LSIO_GPIO0_22 / LPWM1_OUT2)
-        38 => 423, // DSP_I2S1_DI    (DSP_GPIO0_12)
-        40 => 424, // DSP_I2S1_DO    (DSP_GPIO0_13)
+        3 => 390,  // I2C5_SDA   (34120000.gpio, offset 11)
+        5 => 389,  // I2C5_SCL   (34120000.gpio, offset 10)
+        7 => 420,  // I2S1_MCLK  (32150000.gpio, offset 9)
+        8 => 383,  // UART1_TXD  (34120000.gpio, offset 4)
+        10 => 384, // UART1_RXD  (34120000.gpio, offset 5)
+        11 => 380, // UART7_TXD  (34120000.gpio, offset 1)
+        12 => 421, // I2S1_BCLK  (32150000.gpio, offset 10)
+        13 => 379, // UART7_RXD  (34120000.gpio, offset 0)
+        15 => 388, // UART2_TXD  (34120000.gpio, offset 9)
+        16 => 382, // UART6_TXD  (34120000.gpio, offset 3)
+        18 => 402, // SPI2_MOSI  (34120000.gpio, offset 23)
+        19 => 398, // SPI1_MOSI  (34120000.gpio, offset 19)
+        21 => 397, // SPI1_MISO  (34120000.gpio, offset 18)
+        22 => 387, // UART2_RXD  (34120000.gpio, offset 8)
+        23 => 395, // SPI1_SCLK  (34120000.gpio, offset 16)
+        24 => 394, // SPI1_CSN1  (34120000.gpio, offset 15)
+        26 => 396, // SPI1_CSN0  (34120000.gpio, offset 17)
+        27 => 355, // I2C0_SDA   (34130000.gpio, offset 8)
+        28 => 354, // I2C0_SCL   (34130000.gpio, offset 7)
+        29 => 399, // SPI2_SCLK  (34120000.gpio, offset 20)
+        31 => 400, // SPI2_SSN   (34120000.gpio, offset 21)
+        32 => 356, // PWM6       (34130000.gpio, offset 9)
+        33 => 357, // PWM7       (34130000.gpio, offset 10)
+        35 => 422, // I2S1_LRCK  (32150000.gpio, offset 11)
+        36 => 381, // UART6_RXD  (34120000.gpio, offset 2)
+        37 => 401, // SPI2_MISO  (34120000.gpio, offset 22)
+        38 => 423, // I2S1_SDIN  (32150000.gpio, offset 12)
+        40 => 424, // I2S1_SDOUT (32150000.gpio, offset 13)
         other => {
             return Err(HwError::Io {
                 message: format!(
@@ -86,13 +90,13 @@ pub fn rdk_x5_board_pin_to_soc_gpio(physical_pin: u8) -> HwResult<u32> {
 }
 
 /// Map a Sunrise X5 SoC GPIO number (`347..=505`) to `(bank_keywords, line_offset)` for
-/// `/dev/gpiochip*` character-device resolution.
+/// `/dev/gpiochip*` character-device resolution, matching `/boot/hobot/x5-rdk.dtb`.
 pub fn rdk_x5_soc_gpio_to_bank_offset(soc_gpio: u32) -> Option<(&'static [&'static str], u32)> {
     match soc_gpio {
-        347..=363 => Some((&["lsio_gpio1", "32150000"], soc_gpio - 347)),
-        379..=410 => Some((&["lsio_gpio0", "32140000"], soc_gpio - 379)),
-        411..=433 => Some((&["dsp_gpio0", "31040000"], soc_gpio - 411)),
-        498..=505 => Some((&["aon_gpio0", "31020000"], soc_gpio - 498)),
+        347..=363 => Some((&["34130000", "ls_gpio1", "lsio_gpio1"], soc_gpio - 347)),
+        379..=410 => Some((&["34120000", "ls_gpio0", "lsio_gpio0"], soc_gpio - 379)),
+        411..=433 => Some((&["32150000", "dsp_gpio0"], soc_gpio - 411)),
+        498..=505 => Some((&["31020000", "aon_gpio0"], soc_gpio - 498)),
         _ => None,
     }
 }
@@ -585,8 +589,21 @@ impl CharDevGpioPin {
     pub fn open_line(chip_path: &Path, line_offset: u32) -> HwResult<Self> {
         let chip_file = OpenOptions::new()
             .read(true)
+            .write(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(chip_path)
+            .or_else(|err| {
+                if matches!(err.kind(), ErrorKind::PermissionDenied)
+                    || err.raw_os_error() == Some(libc::EROFS)
+                {
+                    OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                        .open(chip_path)
+                } else {
+                    Err(err)
+                }
+            })
             .map_err(|err| {
                 if err.kind() == ErrorKind::NotFound {
                     HwError::Unavailable {
@@ -624,15 +641,14 @@ impl CharDevGpioPin {
                 });
             }
             Ok(None) => {}
-            Err(edge_err) if is_v2_edge_fallback_errno(&edge_err) => {}
-            Err(err) => {
-                return Err(HwError::Io {
-                    message: format!(
-                        "failed requesting GPIO v2 edge line {} on {}: {err}",
-                        line_offset,
-                        chip_path.display()
-                    ),
-                });
+            Err(edge_err) => {
+                if !is_v2_edge_fallback_errno(&edge_err) {
+                    eprintln!(
+                        "miro-ego-button: GPIO v2 edge request on {} line {} failed ({edge_err}); falling back to plain input polling",
+                        chip_path.display(),
+                        line_offset
+                    );
+                }
             }
         }
         match ops.request_line_v2(chip_fd, line_offset) {
@@ -940,6 +956,20 @@ impl PlatformGpioPin {
     pub fn from_value_path(path: impl Into<PathBuf>) -> Self {
         Self::Sysfs(SysfsGpioPin::from_value_path(path))
     }
+
+    /// Human-readable description of the resolved GPIO backend for startup diagnostics.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::CharDev(c) => format!(
+                "chardev({}, line={}, abi={:?}, edge_events={})",
+                c.chip_path.display(),
+                c.line_offset,
+                c.abi,
+                c.edge_events_enabled
+            ),
+            Self::Sysfs(s) => format!("sysfs({})", s.value_path.display()),
+        }
+    }
 }
 
 impl GpioPin for PlatformGpioPin {
@@ -1141,8 +1171,9 @@ impl ButtonClassifier {
     }
 
     /// When enabled (used automatically by [`ButtonMonitor`]), emits [`ButtonEvent::ShortPress`]
-    /// immediately on debounced release without 400ms double-press suppression, and never lets
-    /// unhandled `DoublePress`/`LongPress` gestures swallow taps or stamp `cooldown_ms`.
+    /// immediately on debounced press (matching v0.2.16 `DebouncedButton` semantics) and disarms
+    /// until a full stable release, so taps and long holds both toggle capture reliably without
+    /// waiting for release or being silently swallowed as `LongPress`.
     pub fn with_single_press_only(mut self, single_press_only: bool) -> Self {
         self.set_single_press_only(single_press_only);
         self
@@ -1242,15 +1273,25 @@ impl ButtonClassifier {
                 }
             } else if self.armed {
                 // Stable press while armed.
+                if self.single_press_only {
+                    // Fire immediately on debounced press and disarm until a full stable release,
+                    // matching v0.2.16 `DebouncedButton` so neither short taps nor long holds can
+                    // be lost or silently swallowed as unhandled `LongPress`.
+                    self.armed = false;
+                    self.stable_pressed = true;
+                    self.press_started_ms = Some(now_ms);
+                    self.long_press_fired = false;
+                    self.pending_short_deadline_ms = None;
+                    self.second_press_in_window = false;
+                    return self.emit_if_cooled_down(ButtonEvent::ShortPress, now_ms);
+                }
                 if !self.stable_pressed {
                     self.stable_pressed = true;
                     self.press_started_ms = Some(now_ms);
                     self.long_press_fired = false;
-                    if !self.single_press_only {
-                        if let Some(deadline) = self.pending_short_deadline_ms {
-                            if self.candidate_since_ms <= deadline || now_ms <= deadline {
-                                self.second_press_in_window = true;
-                            }
+                    if let Some(deadline) = self.pending_short_deadline_ms {
+                        if self.candidate_since_ms <= deadline || now_ms <= deadline {
+                            self.second_press_in_window = true;
                         }
                     }
                 } else if !self.long_press_fired {
@@ -1259,10 +1300,6 @@ impl ButtonClassifier {
                             self.long_press_fired = true;
                             self.pending_short_deadline_ms = None;
                             self.second_press_in_window = false;
-                            if self.single_press_only {
-                                // Do NOT stamp `last_event_ms` (`cooldown_ms`) for unhandled LongPress!
-                                return Some(ButtonEvent::LongPress);
-                            }
                             return self.emit_if_cooled_down(ButtonEvent::LongPress, now_ms);
                         }
                     }
@@ -1352,10 +1389,14 @@ impl<G: GpioPin> ButtonInput for GpioButtonInput<G> {
                 return Ok(None);
             }
             let remaining = deadline.saturating_duration_since(now);
+            let wait_cap = poll_interval.min(remaining);
             if quiescent && self.pin.supports_edge_events() {
-                let _ = self.pin.wait_edge(remaining)?;
+                // Cap edge wait to `poll_interval` (default 20ms) so hardware edge IRQs wake
+                // immediately when working, while missed/single-edge IRQs on `dw-apb-gpio`
+                // still fall back to full-cadence level sampling with zero missed presses.
+                let _ = self.pin.wait_edge(wait_cap)?;
             } else {
-                std::thread::sleep(poll_interval.min(remaining));
+                std::thread::sleep(wait_cap);
             }
         }
     }
@@ -1842,12 +1883,32 @@ fn complete_content_length_total(raw: &[u8]) -> Option<usize> {
     None
 }
 
+fn format_api_error_detail(body: &Value) -> String {
+    let code = body
+        .get("error")
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_str);
+    let detail = body
+        .get("detail")
+        .or_else(|| body.get("error").and_then(|e| e.get("message")))
+        .and_then(Value::as_str);
+    match (code, detail) {
+        (Some(c), Some(d)) if !d.is_empty() => format!(" ({c}: {d})"),
+        (Some(c), _) => format!(" ({c})"),
+        (None, Some(d)) if !d.is_empty() => format!(" ({d})"),
+        _ => String::new(),
+    }
+}
+
 impl CaptureToggleClient for LocalHttpCaptureClient {
     fn toggle_capture(&self) -> HwResult<CaptureToggleAction> {
         let (code, status_doc) = self.http_json("GET", "/capture/status", None)?;
         if !(200..300).contains(&code) {
             return Err(HwError::Io {
-                message: format!("/capture/status returned HTTP {code}"),
+                message: format!(
+                    "/capture/status returned HTTP {code}{}",
+                    format_api_error_detail(&status_doc)
+                ),
             });
         }
         let device_state = status_doc
@@ -1861,7 +1922,7 @@ impl CaptureToggleClient for LocalHttpCaptureClient {
 
         match device_state {
             "recording" | "paused" => {
-                let (stop_code, _) = self.http_json(
+                let (stop_code, stop_doc) = self.http_json(
                     "POST",
                     "/capture/stop",
                     Some(&json!({
@@ -1871,13 +1932,16 @@ impl CaptureToggleClient for LocalHttpCaptureClient {
                 )?;
                 if !(200..300).contains(&stop_code) {
                     return Err(HwError::Io {
-                        message: format!("/capture/stop returned HTTP {stop_code}"),
+                        message: format!(
+                            "/capture/stop returned HTTP {stop_code}{}",
+                            format_api_error_detail(&stop_doc)
+                        ),
                     });
                 }
                 Ok(CaptureToggleAction::Stopped)
             }
             "idle" => {
-                let (start_code, _) = self.http_json(
+                let (start_code, start_doc) = self.http_json(
                     "POST",
                     "/capture/start",
                     Some(&json!({
@@ -1888,7 +1952,10 @@ impl CaptureToggleClient for LocalHttpCaptureClient {
                 )?;
                 if !(200..300).contains(&start_code) {
                     return Err(HwError::Io {
-                        message: format!("/capture/start returned HTTP {start_code}"),
+                        message: format!(
+                            "/capture/start returned HTTP {start_code}{}",
+                            format_api_error_detail(&start_doc)
+                        ),
                     });
                 }
                 Ok(CaptureToggleAction::Started)
@@ -1971,8 +2038,13 @@ impl<B: ButtonInput, C: CaptureToggleClient> ButtonMonitor<B, C> {
             if event == ButtonEvent::ShortPress {
                 let toggle_res = self.client.toggle_capture();
                 self.input.disarm();
-                if let Err(err) = toggle_res {
-                    eprintln!("miro-ego-button: transient toggle error (continuing): {err}");
+                match toggle_res {
+                    Ok(action) => {
+                        eprintln!("miro-ego-button: toggle action={action:?}");
+                    }
+                    Err(err) => {
+                        eprintln!("miro-ego-button: transient toggle error (continuing): {err}");
+                    }
                 }
             }
         }
@@ -2044,7 +2116,17 @@ mod tests {
         assert_eq!(rdk_x5_board_pin_to_soc_gpio(37).unwrap(), 401);
         assert_eq!(
             rdk_x5_soc_gpio_to_bank_offset(401),
-            Some((&["lsio_gpio0", "32140000"][..], 22))
+            Some((&["34120000", "ls_gpio0", "lsio_gpio0"][..], 22))
+        );
+        assert_eq!(rdk_x5_board_pin_to_soc_gpio(7).unwrap(), 420);
+        assert_eq!(
+            rdk_x5_soc_gpio_to_bank_offset(420),
+            Some((&["32150000", "dsp_gpio0"][..], 9))
+        );
+        assert_eq!(rdk_x5_board_pin_to_soc_gpio(33).unwrap(), 357);
+        assert_eq!(
+            rdk_x5_soc_gpio_to_bank_offset(357),
+            Some((&["34130000", "ls_gpio1", "lsio_gpio1"][..], 10))
         );
         assert!(rdk_x5_board_pin_to_soc_gpio(1).is_err());
         assert!(rdk_x5_board_pin_to_soc_gpio(6).is_err());
@@ -2108,7 +2190,7 @@ mod tests {
         }
         impl GpioIoctlOps for MockGpioIoctl {
             fn query_chip_info(&self, _chip_fd: RawFd) -> std::io::Result<(String, String, u32)> {
-                Ok(("gpiochip0".to_owned(), "32140000.gpio".to_owned(), 32))
+                Ok(("gpiochip0".to_owned(), "34120000.gpio".to_owned(), 32))
             }
             fn request_line_v2(
                 &self,
@@ -2233,31 +2315,40 @@ mod tests {
     }
 
     #[test]
-    fn single_press_only_mode_emits_immediately_and_long_press_never_stamps_cooldown() {
+    fn single_press_only_mode_emits_immediately_on_press_and_never_swallows_long_holds() {
         let mut clf = ButtonClassifier::new(50, 1000, 400, 1000).with_single_press_only(true);
 
-        // Arm via initial release.
-        assert_eq!(clf.update(false, 0), None);
-        assert_eq!(clf.update(false, 60), None);
-
-        // Short tap emits ShortPress IMMEDIATELY on debounced release (0ms double-press wait!).
+        // Startup while held must NOT fire until a stable release arms the button.
+        assert_eq!(clf.update(true, 0), None);
         assert_eq!(clf.update(true, 100), None);
-        assert_eq!(clf.update(true, 160), None);
-        assert_eq!(clf.update(false, 200), None);
-        assert_eq!(clf.update(false, 260), Some(ButtonEvent::ShortPress));
 
-        // Long press after cooldown emits LongPress WITHOUT stamping cooldown_ms, so an
-        // immediate follow-up short tap at 2650ms (< 1000ms after LongPress) still fires!
-        assert_eq!(clf.update(true, 1400), None);
-        assert_eq!(clf.update(true, 1460), None);
-        assert_eq!(clf.update(true, 2500), Some(ButtonEvent::LongPress));
+        // Arm via initial stable release.
+        assert_eq!(clf.update(false, 200), None);
+        assert_eq!(clf.update(false, 260), None);
+
+        // Short tap emits ShortPress IMMEDIATELY on debounced press (0ms release wait!).
+        assert_eq!(clf.update(true, 300), None);
+        assert_eq!(clf.update(true, 360), Some(ButtonEvent::ShortPress));
+        // Holding past long_press_ms (1000ms) and releasing must NOT re-trigger or emit LongPress.
+        assert_eq!(clf.update(true, 1500), None);
+        assert_eq!(clf.update(true, 2500), None);
         assert_eq!(clf.update(false, 2520), None);
         assert_eq!(clf.update(false, 2580), None);
 
+        // Immediate follow-up press after release + cooldown fires cleanly on press.
         assert_eq!(clf.update(true, 2600), None);
-        assert_eq!(clf.update(true, 2660), None);
+        assert_eq!(clf.update(true, 2660), Some(ButtonEvent::ShortPress));
         assert_eq!(clf.update(false, 2700), None);
-        assert_eq!(clf.update(false, 2760), Some(ButtonEvent::ShortPress));
+        assert_eq!(clf.update(false, 2760), None);
+
+        // Press inside cooldown window (2660 + 1000 = 3660) is suppressed, then next press after
+        // release + cooldown succeeds.
+        assert_eq!(clf.update(true, 3000), None);
+        assert_eq!(clf.update(true, 3060), None);
+        assert_eq!(clf.update(false, 3100), None);
+        assert_eq!(clf.update(false, 3160), None);
+        assert_eq!(clf.update(true, 3700), None);
+        assert_eq!(clf.update(true, 3760), Some(ButtonEvent::ShortPress));
     }
 
     #[test]
@@ -2559,7 +2650,7 @@ mod tests {
         }
         impl GpioIoctlOps for EdgeMockOps {
             fn query_chip_info(&self, _chip_fd: RawFd) -> std::io::Result<(String, String, u32)> {
-                Ok(("gpiochip0".to_owned(), "32140000.gpio".to_owned(), 32))
+                Ok(("gpiochip0".to_owned(), "34120000.gpio".to_owned(), 32))
             }
             fn request_line_v2_with_edges(
                 &self,
@@ -2693,5 +2784,79 @@ mod tests {
         // Disarming leaves quiescent until stable release re-arms.
         clf.disarm();
         assert!(!clf.is_quiescent(810));
+    }
+
+    #[test]
+    fn poll_event_caps_edge_wait_to_poll_ms_so_silent_irq_never_misses_press() {
+        struct SilentIrqPin {
+            pressed: AtomicBool,
+            max_wait_ms: Mutex<u128>,
+        }
+        impl GpioPin for SilentIrqPin {
+            fn read_level(&self) -> HwResult<bool> {
+                Ok(self.pressed.load(Ordering::SeqCst))
+            }
+            fn supports_edge_events(&self) -> bool {
+                true
+            }
+            fn wait_edge(&self, timeout: Duration) -> HwResult<bool> {
+                let mut guard = self.max_wait_ms.lock().unwrap();
+                *guard = (*guard).max(timeout.as_millis());
+                drop(guard);
+                std::thread::sleep(timeout);
+                Ok(false)
+            }
+        }
+
+        let pin = Arc::new(SilentIrqPin {
+            pressed: AtomicBool::new(false),
+            max_wait_ms: Mutex::new(0),
+        });
+        struct SharedPin(Arc<SilentIrqPin>);
+        impl GpioPin for SharedPin {
+            fn read_level(&self) -> HwResult<bool> {
+                self.0.read_level()
+            }
+            fn supports_edge_events(&self) -> bool {
+                self.0.supports_edge_events()
+            }
+            fn wait_edge(&self, timeout: Duration) -> HwResult<bool> {
+                self.0.wait_edge(timeout)
+            }
+        }
+
+        let cfg = ButtonConfig {
+            poll_ms: 10,
+            debounce_ms: 30,
+            ..Default::default()
+        };
+        let input = GpioButtonInput::new(SharedPin(Arc::clone(&pin)), cfg)
+            .unwrap()
+            .with_single_press_only(true);
+
+        // Arm via stable release while quiescent wait_edge is called with a 250ms outer slice.
+        assert_eq!(input.poll_event(60).unwrap(), None);
+        assert!(
+            *pin.max_wait_ms.lock().unwrap() <= 10,
+            "wait_edge must be bounded to poll_ms (10ms), got {}ms",
+            *pin.max_wait_ms.lock().unwrap()
+        );
+
+        // Press and release briefly in background even though wait_edge never wakes early.
+        let pin_bg = Arc::clone(&pin);
+        let presser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            pin_bg.pressed.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(65));
+            pin_bg.pressed.store(false, Ordering::SeqCst);
+        });
+
+        let ev = input.poll_event(300).unwrap();
+        presser.join().unwrap();
+        assert_eq!(
+            ev,
+            Some(ButtonEvent::ShortPress),
+            "short press must still be detected when kernel edge IRQ stays silent"
+        );
     }
 }

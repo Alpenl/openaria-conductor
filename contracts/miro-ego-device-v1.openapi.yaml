@@ -111,13 +111,13 @@ paths:
     get:
       tags: [Device]
       operationId: getVoice
-      summary: Read persistent voice prompt volume
+      summary: Read factory-locked voice prompt status
       x-miro-ego-lab-access: allowed
       security:
         - bearerAuth: []
       responses:
         "200":
-          description: Voice prompt settings; does not describe microphone gain
+          description: Voice prompt settings (factory-locked enabled at 100% maximum volume); does not describe microphone gain
           content:
             application/json:
               schema:
@@ -131,8 +131,8 @@ paths:
     post:
       tags: [Device]
       operationId: setVoiceVolume
-      summary: Save voice prompt volume while idle
-      description: Applies to future prompts. Zero mutes; 100 preserves original prompt amplitude. Does not change ALSA capture gain. Uses Origin and CSRF protection. Repeated replacement is safe.
+      summary: Reject voice prompt volume changes (factory-locked at maximum)
+      description: Voice prompt output is factory-locked enabled at maximum volume (100% software scale and 0 dB ES8326 playback DAC) and cannot be adjusted or muted; modification attempts return 403 Forbidden (voice_volume_locked). Never modifies ALSA capture/microphone gain.
       x-miro-ego-lab-access: allowed
       security:
         - bearerAuth: []
