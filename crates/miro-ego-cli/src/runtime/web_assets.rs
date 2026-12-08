@@ -170,5 +170,13 @@ mod tests {
         assert!(js.contains("function ElapsedSecondsReadout("));
         assert!(js.contains("if (document.hidden) stop();"));
         assert!(js.contains("setInterval(tick, 100)"));
+        // Network desired-vs-observed drift invariants: never disable hotspot/ethernet buttons
+        // solely on desired.mode while observed interface is inactive or drifted.
+        assert!(js.contains("function isHotspotObservedActive("));
+        assert!(js.contains("function isEthernetDhcpObservedActive("));
+        assert!(js.contains("function deriveConnectionMethod("));
+        assert!(js.contains("supersededByTerminal"));
+        assert!(!js.contains("desired.mode !== \"hotspot\""));
+        assert!(!js.contains("desired.mode !== \"ethernet-dhcp\""));
     }
 }

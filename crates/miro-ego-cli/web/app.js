@@ -3299,18 +3299,28 @@ function reduceState(state, action) {
       const txId = state.networkCommand.transactionId;
       const cur = action.payload?.transaction.current ?? null;
       const lat = action.payload?.transaction.latest ?? null;
-      const matched = [cur, lat].find((tx) => tx?.transaction_id === txId);
-      const nextCmd = matched
-        ? {
-            ...state.networkCommand,
-            phase:
-              matched.status === "committed" ||
-              matched.status === "rescued" ||
-              matched.status === "failed"
-                ? "idle"
-                : "accepted",
-          }
-        : state.networkCommand;
+      const matched = txId ? [cur, lat].find((tx) => tx?.transaction_id === txId) : null;
+      let nextCmd = state.networkCommand;
+      if (matched) {
+        nextCmd = {
+          ...state.networkCommand,
+          phase:
+            matched.status === "committed" ||
+            matched.status === "rescued" ||
+            matched.status === "failed"
+              ? "idle"
+              : "accepted",
+        };
+      } else if (state.networkCommand.phase === "accepted") {
+        const epochChanged =
+          action.payload === null ||
+          (state.networkStatus !== null &&
+            action.payload.authority_epoch !== state.networkStatus.authority_epoch);
+        const supersededByTerminal = cur === null && lat !== null && lat.transaction_id !== txId;
+        if (epochChanged || supersededByTerminal) {
+          nextCmd = { operation: null, phase: "idle", transactionId: null };
+        }
+      }
       return { ...state, networkStatus: action.payload, networkCommand: nextCmd };
     }
     case "network.scan.pending":
@@ -5639,8 +5649,15 @@ function BottomCommandDeck({ state }) {
           ? "开始标定录制"
           : "开始录制";
 
+  useEffect(() => {
+    if (readiness.status?.code === "ready" && state.safeSwapReceipt !== null) {
+      Store.refreshSafeSwap();
+    }
+  }, [readiness.status?.code, state.safeSwapReceipt]);
+
   const volumeAlreadyReleased =
-    readiness.status?.code === "volume_released" || state.safeSwapReceipt !== null;
+    readiness.status?.code === "volume_released" ||
+    (readiness.status?.code !== "ready" && state.safeSwapReceipt !== null);
   const canIdleSafeEject =
     connected &&
     deviceState === "idle" &&
@@ -6074,6 +6091,10 @@ function OpticsSection({ state }) {
   const focus = runtime?.camera_focus;
   const [draftFocus, setDraftFocus] = useState(null);
 
+  useEffect(() => {
+    if (focus?.auto_enabled === true) setDraftFocus(null);
+  }, [focus?.auto_enabled]);
+
   if (runtime?.camera.state !== "connected" || !focus) {
     const disconnected = runtime?.camera.state === "disconnected";
     return h("section", {
@@ -6311,7 +6332,7 @@ function DevicePanel({ state }) {
                   h("div", {
                     children: [
                       h("dt", { children: "连接方式" }),
-                      h("dd", { children: formatConnectionMethod(runtime?.connection_method) }),
+                      h("dd", { children: formatConnectionMethod(deriveConnectionMethod(state)) }),
                     ],
                   }),
                   h("div", {
@@ -6860,21 +6881,74 @@ const NET_STAGE_PROGRESS = {
 
 const WIFI_COLLAPSE_COUNT = 6;
 
+function isHotspotObservedActive(net) {
+  const obs = net?.observed;
+  if (!obs) return false;
+  return (
+    IFACE_UP_STATES.has(obs.ap.state) && !IFACE_UP_STATES.has(obs.wifi_client.state)
+  );
+}
+
+function isEthernetDhcpObservedActive(net) {
+  const obs = net?.observed;
+  if (!obs) return false;
+  return (
+    net.desired.mode === "ethernet-dhcp" &&
+    net.verified === true &&
+    IFACE_UP_STATES.has(obs.wired.state) &&
+    obs.default_route === "wired" &&
+    !IFACE_UP_STATES.has(obs.ap.state)
+  );
+}
+
+function deriveConnectionMethod(state) {
+  const runtime = state.capture?.snapshot.runtime ?? state.device?.runtime ?? null;
+  const obs = state.networkStatus?.observed ?? runtime?.network ?? null;
+  if (obs) {
+    const wifiUp = IFACE_UP_STATES.has(obs.wifi_client.state);
+    const wiredUp = IFACE_UP_STATES.has(obs.wired.state);
+    const apUp = IFACE_UP_STATES.has(obs.ap.state);
+    if (obs.default_route === "wired" && wiredUp) return "ethernet_lan";
+    if (obs.default_route === "wifi_client" && wifiUp) return "wifi_client";
+    if (wifiUp) return "wifi_client";
+    if (apUp) return "wifi_ap";
+    if (wiredUp) return "ethernet_direct";
+    return "offline";
+  }
+  return runtime?.connection_method ?? null;
+}
+
 function describeNetworkCapability(state) {
   const net = state.networkStatus;
   const cap = net?.mutation_capability;
   if (!cap) return "网络状态不可用";
   if (!cap.enabled) return NET_DISABLED_LABELS[cap.disabled_reason ?? "not_enabled"] ?? "网络修改不可用";
+  const obs = net.observed;
+  const apActive = isHotspotObservedActive(net);
+  const wifiUp = IFACE_UP_STATES.has(obs?.wifi_client.state);
+  const wiredUp = IFACE_UP_STATES.has(obs?.wired.state);
   const tx = net.transaction.current ?? net.transaction.latest;
-  if (
-    net.desired.mode === "hotspot" &&
-    tx?.desired.mode === "hotspot" &&
-    tx.status === "committed" &&
-    tx.rescue.ap_validated
-  ) {
-    return "热点配置已验证";
+  if (net.desired.mode === "hotspot") {
+    if (apActive) {
+      if (tx?.desired.mode === "hotspot" && tx.status === "committed" && tx.rescue.ap_validated) {
+        return "热点配置已验证";
+      }
+      return "设备热点已启用";
+    }
+    return "目标为设备热点，当前未激活（可重新启用）";
   }
-  return net.verified ? "配置已保存并验证" : "网络修改可用";
+  if (net.verified) {
+    const desiredWifiSsid = net.desired.wifi_client?.ssid ?? null;
+    const observedWifiSsid = obs?.wifi_client.peer_or_ssid ?? null;
+    const matchesSaved =
+      net.desired.mode === "wifi-client"
+        ? wifiUp && (!desiredWifiSsid || !observedWifiSsid || observedWifiSsid === desiredWifiSsid)
+        : wiredUp && !IFACE_UP_STATES.has(obs?.ap.state);
+    if (matchesSaved) return "配置已保存并验证";
+    if (IFACE_UP_STATES.has(obs?.ap.state)) return "已回退至救援热点";
+    return "当前连接与已保存配置不一致";
+  }
+  return "网络修改可用";
 }
 
 function getVisibleNetworkTransaction(state) {
@@ -6935,9 +7009,9 @@ function summarizeCurrentConnection(state) {
   if (!obs) {
     return { name: "网络状态不可用", kind: "网络", address: null, connected: false };
   }
-  const wifiUp = obs.wifi_client.state === "connected";
-  const wiredUp = obs.wired.state === "connected";
-  const apUp = ["active", "connected"].includes(obs.ap.state);
+  const wifiUp = IFACE_UP_STATES.has(obs.wifi_client.state);
+  const wiredUp = IFACE_UP_STATES.has(obs.wired.state);
+  const apUp = IFACE_UP_STATES.has(obs.ap.state);
   const desiredWifi =
     state.networkStatus?.desired.mode === "wifi-client"
       ? state.networkStatus.desired.wifi_client
@@ -6989,7 +7063,7 @@ function summarizeCurrentConnection(state) {
 function isCurrentWifiNetwork(state, entry) {
   const obs = state.networkStatus?.observed;
   const desired = state.networkStatus?.desired;
-  if (obs?.wifi_client.state !== "connected") return false;
+  if (!IFACE_UP_STATES.has(obs?.wifi_client.state)) return false;
   const activeSsid =
     obs.wifi_client.peer_or_ssid ?? (desired?.mode === "wifi-client" ? desired.wifi_client?.ssid : null);
   return activeSsid === entry.ssid;
@@ -7049,8 +7123,14 @@ function NetworkProvisioningSection({ state }) {
   const hotspotActivating = applyBusy && pendingTarget === "hotspot";
   const ethActivating = applyBusy && pendingTarget === "ethernet-dhcp";
 
-  const canEnableHotspot = canMutate && state.networkStatus?.desired.mode !== "hotspot";
-  const canEnableEthDhcp = canMutate && state.networkStatus?.desired.mode !== "ethernet-dhcp";
+  const hotspotActive =
+    state.networkStatus?.desired.mode === "hotspot" && isHotspotObservedActive(state.networkStatus);
+  const ethDhcpActive = isEthernetDhcpObservedActive(state.networkStatus);
+  const canEnableHotspot = canMutate && !hotspotActive;
+  const canEnableEthDhcp = canMutate && !ethDhcpActive;
+  const isEthernetDesired =
+    state.networkStatus?.desired.mode === "ethernet-dhcp" ||
+    state.networkStatus?.desired.mode === "ethernet-static";
   const forgetBusy = cmdBusy && state.networkCommand.operation === "forget";
   const showForget = state.networkStatus?.saved === true || forgetBusy;
 
@@ -7321,7 +7401,7 @@ function NetworkProvisioningSection({ state }) {
             },
             children: hotspotActivating
               ? "正在启用热点"
-              : state.networkStatus?.desired.mode === "hotspot"
+              : hotspotActive
                 ? "设备热点已启用"
                 : "启用设备热点",
           }),
@@ -7339,7 +7419,7 @@ function NetworkProvisioningSection({ state }) {
             },
             children: ethActivating
               ? "正在切换有线"
-              : state.networkStatus?.desired.mode === "ethernet-dhcp"
+              : ethDhcpActive
                 ? "有线 DHCP 已启用"
                 : "有线 DHCP",
           }),
@@ -7356,7 +7436,11 @@ function NetworkProvisioningSection({ state }) {
                     setConfirmKind("forget");
                   }
                 },
-                children: forgetBusy ? "正在忘记" : "忘记 Wi-Fi",
+                children: forgetBusy
+                  ? "正在忘记"
+                  : isEthernetDesired
+                    ? "清除已保存网络"
+                    : "忘记 Wi-Fi",
               })
             : null,
         ],
@@ -7446,7 +7530,10 @@ function NetworkProvisioningSection({ state }) {
               }
             },
             children: [
-              h("strong", { id: "network-forget-title", children: "忘记已保存的 Wi-Fi" }),
+              h("strong", {
+                id: "network-forget-title",
+                children: isEthernetDesired ? "清除已保存的网络配置" : "忘记已保存的 Wi-Fi",
+              }),
               h("p", { id: "network-forget-description", children: "设备将擦除已保存凭据并回到救援热点。" }),
               h("div", {
                 class: "network-confirm-actions",
@@ -10296,7 +10383,7 @@ function TopBar({ state, onVersion }) {
   const deviceState = snapshot?.device_state ?? null;
   const storage = state.device?.storage;
   const runtime = snapshot?.runtime ?? state.device?.runtime ?? null;
-  const connMethod = formatConnectionMethod(runtime?.connection_method);
+  const connMethod = formatConnectionMethod(deriveConnectionMethod(state));
   const logsSupported = state.device?.capabilities.diagnostic_logs !== false;
 
   return h("header", {

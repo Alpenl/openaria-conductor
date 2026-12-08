@@ -103,12 +103,12 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Resolved Miro-Ego ${version} (${commit}), publish_release=${publish_release}, run_full_checks=${run_full_checks}"
 
-  verify:
-    name: Full Hardware-Free Verification Suite
+  verify-host:
+    name: Static Analysis, C Encoder, and Host Tools (Release Verify)
     needs: prepare
     if: needs.prepare.outputs.run_full_checks == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -132,105 +132,61 @@ jobs:
             sudo apt-get install -y "${missing_pkgs[@]}"
           fi
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: bundle-verify
-
-      - name: Run full hardware-free checks
+      - name: Run static analysis, contracts, C encoder, and Python test suite
         run: |
           uv sync --frozen --extra dev
-          CI=true uv run --extra dev python scripts/check.py --require-shellcheck
+          CI=true uv run --frozen --extra dev python scripts/check.py --require-shellcheck --stage host
 
-  build-encoder-aarch64:
-    name: Cross-Compile Mock AArch64 C Encoder (Non-Release Smoke)
+  verify-rust-clippy:
+    name: Rust Clippy (Release Verify)
     needs: prepare
-    if: needs.prepare.outputs.publish_release != 'true'
+    if: needs.prepare.outputs.run_full_checks == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    outputs:
-      mock_sdk: ${{ steps.compile_encoder.outputs.mock_sdk }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+      - name: Activate pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          enable-cache: false
+          key: ci-clippy
 
-      - name: Cache AArch64 zig cross-compilation toolchain (non-release smoke)
-        id: cross-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Run cargo clippy across workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  verify-rust-test:
+    name: Rust Workspace Tests (Release Verify)
+    needs: prepare
+    if: needs.prepare.outputs.run_full_checks == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Activate pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: /tmp/miro-ego-cross
-          key: ${{ runner.os }}-miro-ego-cross-smoke-${{ hashFiles('.github/workflows/requirements-cross.txt') }}
+          key: ci-test
 
-      - name: Install zig and cargo-zigbuild for non-release smoke cross-compilation
-        run: |
-          if [ ! -x /tmp/miro-ego-cross/bin/cargo-zigbuild ]; then
-            uv venv --no-project /tmp/miro-ego-cross
-            uv pip install --require-hashes --no-deps --only-binary :all: --python /tmp/miro-ego-cross/bin/python -r .github/workflows/requirements-cross.txt
-          fi
-          zig_dir="$(
-            /tmp/miro-ego-cross/bin/python - <<'PY'
-          from pathlib import Path
-          import ziglang
-          print(Path(ziglang.__file__).resolve().parent)
-          PY
-          )"
-          test -x "$zig_dir/zig"
-          echo "$zig_dir" >> "$GITHUB_PATH"
-          "$zig_dir/zig" version
+      - name: Pre-compile mock C encoder binary for Rust E2E tests
+        run: make -C csrc/miro-ego-encoder tests/build/miro-ego-encoder-mock
 
-      - name: Cross-compile mock C miro-ego-encoder for non-release smoke verification
-        id: compile_encoder
-        run: |
-          mkdir -p dist-aarch64
-          SRCS=(
-            csrc/miro-ego-encoder/miro_ego_stereo_encoder.c
-            csrc/miro-ego-encoder/miro_ego_stereo_pipeline.c
-            csrc/miro-ego-encoder/miro_ego_shm_ring.c
-            csrc/miro-ego-encoder/miro_ego_sha256.c
-            csrc/miro-ego-encoder/miro_ego_split.c
-            csrc/miro-ego-encoder/miro_ego_flac.c
-            csrc/miro-ego-encoder/miro_ego_fmp4.c
-          )
-          echo "Building non-release CI smoke miro-ego-encoder against mock_hobot_sdk.c"
-          zig cc -target aarch64-linux-gnu.2.28 -mcpu=cortex_a55 -O2 \
-            -fPIE -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 \
-            -ffunction-sections -fdata-sections \
-            -Wall -Wextra -Werror -std=gnu11 \
-            -Icsrc/miro-ego-encoder/tests/stubs -Icsrc/miro-ego-encoder -Icsrc/miro-ego-encoder/tests \
-            "${SRCS[@]}" csrc/miro-ego-encoder/tests/mock_hobot_sdk.c \
-            -pie -Wl,--gc-sections -Wl,-s -Wl,-z,relro,-z,now -Wl,-z,noexecstack -lpthread \
-            -o dist-aarch64/miro-ego-encoder
-          echo "mock_sdk=1" >> "$GITHUB_OUTPUT"
-
-      - name: Verify AArch64 mock encoder ELF hardening
-        run: |
-          bin="dist-aarch64/miro-ego-encoder"
-          readelf -hW "$bin" | grep -Eq 'Type:[[:space:]]+DYN'
-          readelf -hW "$bin" | grep -Eq 'Machine:[[:space:]]+AArch64'
-          readelf -lW "$bin" | grep -q 'GNU_RELRO'
-          readelf -lW "$bin" | grep -Eq 'GNU_STACK.*[[:space:]]RW[[:space:]]'
-          ! readelf -lW "$bin" | grep -Eq 'GNU_STACK.*RWE'
-          readelf -dW "$bin" | grep -Eq 'BIND_NOW|\bNOW\b'
-          readelf --dyn-syms -W "$bin" | grep -q '__stack_chk_fail'
-          readelf --dyn-syms -W "$bin" | grep -Eq '__[a-z0-9_]+_chk@'
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: miro-ego-encoder-aarch64-${{ github.sha }}
-          path: dist-aarch64/miro-ego-encoder
-          if-no-files-found: error
-          retention-days: 3
+      - name: Run cargo test across workspace
+        run: cargo test --locked --workspace
 
   build-smoke:
     name: Build Dev-Signed CI Smoke Bundle (Non-Release)
-    needs: [prepare, verify, build-encoder-aarch64]
+    needs: [prepare, verify-host, verify-rust-clippy, verify-rust-test]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
-      (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
-      needs.build-encoder-aarch64.result == 'success' &&
+      (needs.verify-host.result == 'success' || needs.verify-host.result == 'skipped') &&
+      (needs.verify-rust-clippy.result == 'success' || needs.verify-rust-clippy.result == 'skipped') &&
+      (needs.verify-rust-test.result == 'success' || needs.verify-rust-test.result == 'skipped') &&
       needs.prepare.outputs.publish_release != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -278,11 +234,39 @@ jobs:
           echo "/tmp/miro-ego-cross/bin" >> "$GITHUB_PATH"
           echo "$zig_dir" >> "$GITHUB_PATH"
 
-      - name: Download cross-compiled mock C encoder
-        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        with:
-          name: miro-ego-encoder-aarch64-${{ github.sha }}
-          path: dist-aarch64
+      - name: Cross-compile mock C miro-ego-encoder for non-release smoke verification
+        run: |
+          mkdir -p dist-aarch64
+          SRCS=(
+            csrc/miro-ego-encoder/miro_ego_stereo_encoder.c
+            csrc/miro-ego-encoder/miro_ego_stereo_pipeline.c
+            csrc/miro-ego-encoder/miro_ego_shm_ring.c
+            csrc/miro-ego-encoder/miro_ego_sha256.c
+            csrc/miro-ego-encoder/miro_ego_split.c
+            csrc/miro-ego-encoder/miro_ego_flac.c
+            csrc/miro-ego-encoder/miro_ego_fmp4.c
+          )
+          echo "Building non-release CI smoke miro-ego-encoder against mock_hobot_sdk.c"
+          zig cc -target aarch64-linux-gnu.2.28 -mcpu=cortex_a55 -O2 \
+            -fPIE -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 \
+            -ffunction-sections -fdata-sections \
+            -Wall -Wextra -Werror -std=gnu11 \
+            -Icsrc/miro-ego-encoder/tests/stubs -Icsrc/miro-ego-encoder -Icsrc/miro-ego-encoder/tests \
+            "${SRCS[@]}" csrc/miro-ego-encoder/tests/mock_hobot_sdk.c \
+            -pie -Wl,--gc-sections -Wl,-s -Wl,-z,relro,-z,now -Wl,-z,noexecstack -lpthread \
+            -o dist-aarch64/miro-ego-encoder
+
+      - name: Verify AArch64 mock encoder ELF hardening
+        run: |
+          bin="dist-aarch64/miro-ego-encoder"
+          readelf -hW "$bin" | grep -Eq 'Type:[[:space:]]+DYN'
+          readelf -hW "$bin" | grep -Eq 'Machine:[[:space:]]+AArch64'
+          readelf -lW "$bin" | grep -q 'GNU_RELRO'
+          readelf -lW "$bin" | grep -Eq 'GNU_STACK.*[[:space:]]RW[[:space:]]'
+          ! readelf -lW "$bin" | grep -Eq 'GNU_STACK.*RWE'
+          readelf -dW "$bin" | grep -Eq 'BIND_NOW|\bNOW\b'
+          readelf --dyn-syms -W "$bin" | grep -q '__stack_chk_fail'
+          readelf --dyn-syms -W "$bin" | grep -Eq '__[a-z0-9_]+_chk@'
 
       - name: Cross-compile pure-Rust miro-ego for smoke verification (no production signing secret)
         env:
@@ -297,14 +281,14 @@ jobs:
         env:
           MIRO_EGO_VERSION: ${{ needs.prepare.outputs.version }}
           MIRO_EGO_COMMIT: ${{ needs.prepare.outputs.commit }}
-          MIRO_EGO_MOCK_SDK: ${{ needs.build-encoder-aarch64.outputs.mock_sdk }}
+          MIRO_EGO_MOCK_SDK: "1"
         run: |
           mkdir -p dist-rdk-x5
           archive_name="rdk-x5-ci-mock-smoke-bundle.tar"
           artifact_name="rdk-x5-ci-mock-smoke-bundle"
           echo "MIRO_EGO_ARTIFACT_NAME=${artifact_name}" >> "$GITHUB_ENV"
 
-          uv run --extra dev python scripts/build_rdk_x5_bundle.py \
+          uv run --frozen --extra dev python scripts/build_rdk_x5_bundle.py \
             --miro-ego-bin target/aarch64-unknown-linux-gnu/release/miro-ego \
             --encoder-bin dist-aarch64/miro-ego-encoder \
             --output dist-rdk-x5/bundle \
@@ -321,7 +305,7 @@ jobs:
           EOF
 
           (cd dist-rdk-x5/bundle && sha256sum --check --strict SHA256SUMS)
-          PYTHONPATH=tools uv run --extra dev python - "$archive_name" <<'PY'
+          PYTHONPATH=tools uv run --frozen --extra dev python - "$archive_name" <<'PY'
           import sys
           from pathlib import Path
           from miro_ego_host.factory_recovery.provision import require_native_bundle
@@ -331,7 +315,7 @@ jobs:
           print(f"Host provision.require_native_bundle({archive}) verification PASSED")
           PY
 
-          uv run --extra dev python scripts/publish_rdk_x5_oss.py \
+          uv run --frozen --extra dev python scripts/publish_rdk_x5_oss.py \
             --bundle-dir dist-rdk-x5/bundle \
             --output dist-oss-release \
             --allow-dev-signing-key \
@@ -559,11 +543,13 @@ jobs:
 
   sign-release:
     name: Sign and Package Production Release (Wheel-Only, Zero-Cache, Tags Only)
-    needs: [prepare, verify, build-release-unsigned]
+    needs: [prepare, verify-host, verify-rust-clippy, verify-rust-test, build-release-unsigned]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
-      needs.verify.result == 'success' &&
+      needs.verify-host.result == 'success' &&
+      needs.verify-rust-clippy.result == 'success' &&
+      needs.verify-rust-test.result == 'success' &&
       needs.build-release-unsigned.result == 'success' &&
       needs.prepare.outputs.publish_release == 'true'
     environment: release
