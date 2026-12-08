@@ -23,11 +23,17 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_WIFI_INTERFACE: &str = "wlan0";
 pub const DEFAULT_ETHERNET_INTERFACE: &str = "eth0";
 pub const DEFAULT_HOTSPOT_IPV4_CIDR: &str = "10.42.0.1/24";
-/// Filename for the persisted per-device cryptographically random rescue hotspot PSK (`0600 root:root`).
+/// Intentional product-design default WPA2 passphrase for the offline out-of-box / rescue
+/// hotspot (`MiroEgo-XXXXXXXX`). Operators may still customize `[wifi-security] psk=` in the
+/// `.nmconnection` profile, which [`NmcliBackend::ensure_rescue_hotspot`] preserves.
+/// See `docs/reports/2026-11-27-0.3.0-audit-and-fixes.md` ("零、设计约定").
+pub const DEFAULT_RESCUE_HOTSPOT_PSK: &str = "12345678";
+/// Legacy filename used by 0.3.1–0.3.6 to persist an auto-generated random rescue hotspot PSK.
+/// Kept strictly so upgrades from 0.3.1–0.3.6 can detect that an existing profile's PSK was
+/// auto-generated (not operator-customized) and migrate it cleanly back to
+/// [`DEFAULT_RESCUE_HOTSPOT_PSK`].
 pub const RESCUE_HOTSPOT_PSK_FILENAME: &str = "rescue-hotspot.psk";
-const LEGACY_INSECURE_RESCUE_PSK: &str = "12345678";
 const MAX_RESCUE_PSK_FILE_BYTES: usize = 256;
-const RESCUE_PSK_ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 pub const DEFAULT_ACTIVATION_WAIT_SECS: u64 = 25;
 pub const DEFAULT_NMCLI_TIMEOUT: Duration = Duration::from_secs(27);
 pub const MAX_SCAN_ENTRIES: usize = 256;
@@ -61,147 +67,44 @@ pub trait CommandRunner: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemCommandRunner;
 
-/// Return `true` when `psk` is empty, fails WPA2 PSK validation, or matches the legacy insecure
-/// `"12345678"` default PSK.
-pub fn is_weak_rescue_psk(psk: &str) -> bool {
-    psk == LEGACY_INSECURE_RESCUE_PSK || validate_wifi_psk(psk).is_err()
-}
-
-fn fill_csprng_bytes(buf: &mut [u8]) -> NetworkResult<()> {
-    let mut offset = 0usize;
-    while offset < buf.len() {
-        // SAFETY: `buf[offset..]` is a valid writable byte slice.
-        let rc = unsafe {
-            libc::getrandom(
-                buf[offset..].as_mut_ptr().cast::<libc::c_void>(),
-                buf.len() - offset,
-                0,
-            )
-        };
-        if rc > 0 {
-            offset += rc as usize;
-            continue;
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == ErrorKind::Interrupted {
-            continue;
-        }
-        if err.raw_os_error() == Some(libc::ENOSYS) {
-            let mut urandom =
-                fs::File::open("/dev/urandom").map_err(|io_err| NetworkError::Backend {
-                    message: format!("failed opening /dev/urandom for rescue PSK: {io_err}"),
-                })?;
-            urandom
-                .read_exact(&mut buf[offset..])
-                .map_err(|io_err| NetworkError::Backend {
-                    message: format!("failed reading /dev/urandom for rescue PSK: {io_err}"),
-                })?;
-            return Ok(());
-        }
-        return Err(NetworkError::Backend {
-            message: format!("getrandom failed while generating rescue PSK: {err}"),
-        });
-    }
-    Ok(())
-}
-
-/// Generate a cryptographically random per-device WPA2 rescue hotspot PSK (`XXXX-XXXX-XXXX-XXXX`,
-/// 80 bits of entropy) using Linux `getrandom(2)` (with `/dev/urandom` fallback).
-pub fn generate_rescue_hotspot_psk() -> NetworkResult<String> {
-    let mut raw = [0u8; 16];
-    fill_csprng_bytes(&mut raw)?;
-    let mut out = String::with_capacity(19);
-    for (idx, byte) in raw.iter().enumerate() {
-        if idx > 0 && idx % 4 == 0 {
-            out.push('-');
-        }
-        out.push(RESCUE_PSK_ALPHABET[usize::from(byte & 0x1f)] as char);
-    }
-    Ok(out)
-}
-
-fn read_rescue_psk_file_safe(path: &Path) -> NetworkResult<Option<String>> {
-    let file = match OpenOptions::new()
+fn read_legacy_rescue_psk_file_safe(path: &Path) -> Option<String> {
+    let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
-    {
-        Ok(f) => f,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(NetworkError::Backend {
-                message: format!("cannot open rescue PSK file {}: {err}", path.display()),
-            });
-        }
-    };
-    let meta = file.metadata().map_err(|err| NetworkError::Backend {
-        message: format!("cannot stat rescue PSK file {}: {err}", path.display()),
-    })?;
+        .ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.file_type().is_file() || meta.nlink() != 1 {
-        return Err(NetworkError::Invalid {
-            message: format!(
-                "rescue PSK file {} must be a single-link regular file",
-                path.display()
-            ),
-        });
-    }
-    if (meta.permissions().mode() & 0o777) != 0o600 {
-        // SAFETY: `file` is an open fd to the verified regular file.
-        let _ = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
-    }
-    if unsafe { libc::geteuid() } == 0 && (meta.uid() != 0 || meta.gid() != 0) {
-        // SAFETY: `file` is an open fd to the verified regular file.
-        let _ = unsafe { libc::fchown(file.as_raw_fd(), 0, 0) };
+        return None;
     }
     let mut buf = Vec::new();
     file.take((MAX_RESCUE_PSK_FILE_BYTES + 1) as u64)
         .read_to_end(&mut buf)
-        .map_err(|err| NetworkError::Backend {
-            message: format!("cannot read rescue PSK file {}: {err}", path.display()),
-        })?;
+        .ok()?;
     if buf.len() > MAX_RESCUE_PSK_FILE_BYTES {
-        return Err(NetworkError::Invalid {
-            message: format!("rescue PSK file {} exceeds max bytes", path.display()),
-        });
+        return None;
     }
-    let raw = String::from_utf8(buf).map_err(|_| NetworkError::Invalid {
-        message: format!("rescue PSK file {} is not valid UTF-8", path.display()),
-    })?;
+    let raw = String::from_utf8(buf).ok()?;
     let trimmed = raw.trim_end_matches(['\r', '\n']);
     if trimmed.is_empty() {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(trimmed.to_owned()))
+    Some(trimmed.to_owned())
 }
 
-fn persist_rescue_psk_file_safe(path: &Path, psk: &str) -> NetworkResult<()> {
-    if let Some(parent) = path.parent()
+fn cleanup_legacy_rescue_psk_file(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.file_type().is_file() {
+        return;
+    }
+    if fs::remove_file(path).is_ok()
+        && let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent).map_err(|err| NetworkError::Backend {
-            message: format!(
-                "failed creating rescue PSK directory {}: {err}",
-                parent.display()
-            ),
-        })?;
+        let _ = fsync_directory(parent);
     }
-    let payload = format!("{psk}\n");
-    write_bytes_atomic(path, payload.as_bytes(), 0o600, true).map_err(|err| {
-        NetworkError::Backend {
-            message: format!("failed writing rescue PSK file {}: {err}", path.display()),
-        }
-    })?;
-    if unsafe { libc::geteuid() } == 0
-        && let Ok(file) = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-    {
-        // SAFETY: `file` is an open fd to the newly written regular PSK file.
-        let _ = unsafe { libc::fchown(file.as_raw_fd(), 0, 0) };
-        let _ = unsafe { libc::fchmod(file.as_raw_fd(), 0o600) };
-    }
-    Ok(())
 }
 
 fn set_fd_nonblocking(fd: libc::c_int) -> NetworkResult<()> {
@@ -1522,7 +1425,6 @@ pub struct NmcliBackend {
     ethernet_interface: String,
     rescue_psk_path: Option<PathBuf>,
     rescue_psk_override: Option<String>,
-    reject_weak_rescue_psk: bool,
     inflight_scan: Mutex<Option<Arc<ScanFlight>>>,
     ssid_cache: Mutex<HashMap<String, (String, Instant)>>,
 }
@@ -1550,7 +1452,6 @@ impl NmcliBackend {
             ethernet_interface: ethernet_interface.into(),
             rescue_psk_path: None,
             rescue_psk_override: None,
-            reject_weak_rescue_psk: true,
             inflight_scan: Mutex::new(None),
             ssid_cache: Mutex::new(HashMap::new()),
         }
@@ -1563,23 +1464,16 @@ impl NmcliBackend {
         self
     }
 
-    /// Configure the `0600 root:root` path where the per-device generated rescue hotspot PSK is
-    /// persisted (e.g. `/var/lib/miro-ego-network/rescue-hotspot.psk`).
+    /// Configure the path of the legacy 0.3.1–0.3.6 `rescue-hotspot.psk` file used to detect
+    /// unintended auto-generated PSKs during upgrade migration back to [`DEFAULT_RESCUE_HOTSPOT_PSK`].
     pub fn with_rescue_psk_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.rescue_psk_path = Some(path.into());
         self
     }
 
-    /// Override the rescue hotspot PSK (intended for deterministic factory provisioning or tests).
+    /// Override the default rescue hotspot PSK (intended for deterministic factory provisioning or tests).
     pub fn with_rescue_psk_override(mut self, psk: impl Into<String>) -> Self {
         self.rescue_psk_override = Some(psk.into());
-        self
-    }
-
-    /// Control whether the legacy insecure `"12345678"` rescue PSK is rejected and rotated
-    /// automatically (defaults to `true`).
-    pub fn with_reject_weak_rescue_psk(mut self, reject: bool) -> Self {
-        self.reject_weak_rescue_psk = reject;
         self
     }
 
@@ -1589,35 +1483,20 @@ impl NmcliBackend {
         }
     }
 
-    /// Load the persisted per-device rescue hotspot PSK from disk (`0600 root:root`), or generate
-    /// and atomically persist a fresh cryptographically random PSK if absent or weak.
-    pub fn load_or_generate_rescue_psk(&self) -> NetworkResult<String> {
+    fn legacy_rescue_psk_path(&self) -> PathBuf {
+        self.rescue_psk_path
+            .clone()
+            .unwrap_or_else(|| self.profile_dir.join(RESCUE_HOTSPOT_PSK_FILENAME))
+    }
+
+    /// Return the effective default rescue hotspot PSK ([`DEFAULT_RESCUE_HOTSPOT_PSK`] =
+    /// `"12345678"`, or an explicit override configured via [`Self::with_rescue_psk_override`]).
+    pub fn default_rescue_psk(&self) -> NetworkResult<String> {
         if let Some(ref override_psk) = self.rescue_psk_override {
             validate_wifi_psk(override_psk)?;
-            if self.reject_weak_rescue_psk && is_weak_rescue_psk(override_psk) {
-                return Err(NetworkError::Invalid {
-                    message:
-                        "weak_rescue_psk_rejected: default rescue hotspot PSK 12345678 is forbidden"
-                            .to_owned(),
-                });
-            }
             return Ok(override_psk.clone());
         }
-
-        let psk_path = self
-            .rescue_psk_path
-            .clone()
-            .unwrap_or_else(|| self.profile_dir.join(RESCUE_HOTSPOT_PSK_FILENAME));
-        if let Some(existing) = read_rescue_psk_file_safe(&psk_path)?
-            && validate_wifi_psk(&existing).is_ok()
-            && (!self.reject_weak_rescue_psk || !is_weak_rescue_psk(&existing))
-        {
-            return Ok(existing);
-        }
-
-        let generated = generate_rescue_hotspot_psk()?;
-        persist_rescue_psk_file_safe(&psk_path, &generated)?;
-        Ok(generated)
+        Ok(DEFAULT_RESCUE_HOTSPOT_PSK.to_owned())
     }
 
     pub(crate) fn invalidate_ssid_cache(&self) {
@@ -2034,8 +1913,10 @@ impl NmcliBackend {
         Ok(path)
     }
 
-    /// Ensure the per-device rescue hotspot `MiroEgo-XXXXXXXX` exists while PRESERVING any
-    /// existing PSK (and operator customizations) instead of overwriting them!
+    /// Ensure the per-device rescue hotspot `MiroEgo-XXXXXXXX` exists using
+    /// [`DEFAULT_RESCUE_HOTSPOT_PSK`] (`"12345678"`) by default, while PRESERVING any
+    /// operator-customized PSK and migrating unintended 0.3.1–0.3.6 auto-generated PSKs back to
+    /// [`DEFAULT_RESCUE_HOTSPOT_PSK`].
     pub fn ensure_rescue_hotspot(
         &self,
         device_id: &str,
@@ -2049,6 +1930,7 @@ impl NmcliBackend {
             ),
         })?;
         let path = self.profile_path(&profile_name)?;
+        let legacy_psk_path = self.legacy_rescue_psk_path();
 
         if path.exists() {
             let meta = fs::symlink_metadata(&path).map_err(|err| NetworkError::Backend {
@@ -2063,19 +1945,28 @@ impl NmcliBackend {
                 message: format!("cannot read rescue profile {}: {err}", path.display()),
             })?;
             let inspected = inspect_existing_hotspot_profile(&previous, &ssid);
-            let existing_psk_acceptable = inspected.existing_psk.as_deref().is_some_and(|psk| {
-                validate_wifi_psk(psk).is_ok()
-                    && (!self.reject_weak_rescue_psk || !is_weak_rescue_psk(psk))
-            });
+            let legacy_generated_psk = read_legacy_rescue_psk_file_safe(&legacy_psk_path);
+            let existing_is_legacy_generated =
+                legacy_generated_psk.as_deref().is_some_and(|generated| {
+                    inspected.existing_psk.as_deref() == Some(generated)
+                        && generated != DEFAULT_RESCUE_HOTSPOT_PSK
+                });
+            let existing_psk_acceptable = inspected
+                .existing_psk
+                .as_deref()
+                .is_some_and(|psk| validate_wifi_psk(psk).is_ok())
+                && !existing_is_legacy_generated;
             let has_preserved_psk = preserve_existing_psk && existing_psk_acceptable;
 
             if inspected.customized_outside_psk || has_preserved_psk {
-                // Preserve acceptable existing PSK and custom fields; rotate weak/missing PSK,
-                // ensure `[wifi-security]` has `key-mgmt=wpa-psk` (never leaving an open AP),
-                // and enforce autoconnect=false, band=bg, and powersave=2.
+                // Preserve valid existing PSK (including the intentional default `"12345678"` and
+                // operator-customized PSKs) and custom fields; reset missing/invalid or unintended
+                // 0.3.1–0.3.6 auto-generated PSKs back to `DEFAULT_RESCUE_HOTSPOT_PSK`, ensure
+                // `[wifi-security]` has `key-mgmt=wpa-psk` (never leaving an open AP), and enforce
+                // `autoconnect=false`, `band=bg`, and `powersave=2`.
                 let mut updated = previous.clone();
                 if !has_preserved_psk {
-                    let fresh_psk = self.load_or_generate_rescue_psk()?;
+                    let default_psk = self.default_rescue_psk()?;
                     if !inspected.has_wifi_security_key_mgmt {
                         updated =
                             rewrite_section_key(&updated, "[wifi-security]", "key-mgmt", "wpa-psk");
@@ -2084,7 +1975,7 @@ impl NmcliBackend {
                         &updated,
                         "[wifi-security]",
                         "psk",
-                        &keyfile_escape(&fresh_psk),
+                        &keyfile_escape(&default_psk),
                     );
                 } else if !inspected.has_wifi_security_key_mgmt {
                     updated =
@@ -2102,6 +1993,9 @@ impl NmcliBackend {
                 if updated != previous {
                     self.atomic_update_with_rollback(&path, &previous, &updated)?;
                 }
+                if legacy_generated_psk.is_some() {
+                    cleanup_legacy_rescue_psk_file(&legacy_psk_path);
+                }
                 // Ensure strict 0600 permissions.
                 let mode = meta.permissions().mode() & 0o777;
                 if mode != 0o600 {
@@ -2115,12 +2009,12 @@ impl NmcliBackend {
                 });
             }
 
-            let fresh_psk = self.load_or_generate_rescue_psk()?;
+            let default_psk = self.default_rescue_psk()?;
             let expected = render_nmconnection(
                 &profile_name,
                 &ProfileSpec::Hotspot {
                     ssid: ssid.clone(),
-                    psk: fresh_psk,
+                    psk: default_psk,
                     ipv4_cidr: DEFAULT_HOTSPOT_IPV4_CIDR.to_owned(),
                 },
                 &self.wifi_interface,
@@ -2128,6 +2022,9 @@ impl NmcliBackend {
             )?;
             if previous != expected {
                 self.atomic_update_with_rollback(&path, &previous, &expected)?;
+            }
+            if legacy_generated_psk.is_some() {
+                cleanup_legacy_rescue_psk_file(&legacy_psk_path);
             }
             return Ok(RescueHotspotInfo {
                 profile_name,
@@ -2137,16 +2034,17 @@ impl NmcliBackend {
             });
         }
 
-        // First-time creation of rescue hotspot profile with a per-device CSPRNG PSK.
-        let fresh_psk = self.load_or_generate_rescue_psk()?;
+        // First-time creation of rescue hotspot profile with the intentional default PSK (`"12345678"`).
+        let default_psk = self.default_rescue_psk()?;
         self.write_profile(
             &profile_name,
             &ProfileSpec::Hotspot {
                 ssid: ssid.clone(),
-                psk: fresh_psk,
+                psk: default_psk,
                 ipv4_cidr: DEFAULT_HOTSPOT_IPV4_CIDR.to_owned(),
             },
         )?;
+        cleanup_legacy_rescue_psk_file(&legacy_psk_path);
         Ok(RescueHotspotInfo {
             profile_name,
             ssid,
@@ -3602,7 +3500,7 @@ mod tests {
     }
 
     #[test]
-    fn rescue_hotspot_preserves_existing_psk_instead_of_overwriting() {
+    fn rescue_hotspot_uses_default_12345678_preserves_custom_and_migrates_legacy_random_psk() {
         let dir = temp_dir("rescue-psk");
         let runner = Arc::new(CountingScanRunner {
             calls: AtomicUsize::new(0),
@@ -3615,41 +3513,72 @@ mod tests {
         assert!(first.ssid.starts_with(HOTSPOT_SSID_PREFIX));
         assert!(!first.preserved_existing_psk);
 
-        // Generated per-device PSK must NOT be the insecure legacy "12345678", and must be
-        // persisted with mode 0600!
+        // Default rescue hotspot PSK MUST be the intentional product-design `"12345678"`,
+        // and no `rescue-hotspot.psk` file should be created.
         let path = backend.profile_path(&first.profile_name).unwrap();
         let original = fs::read_to_string(&path).unwrap();
-        assert!(!original.contains("psk=12345678"));
+        assert!(original.contains("psk=12345678\n"));
         let psk_file = dir.join(RESCUE_HOTSPOT_PSK_FILENAME);
-        assert!(psk_file.is_file());
-        assert_eq!(
-            fs::symlink_metadata(&psk_file)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        let generated_psk = fs::read_to_string(&psk_file).unwrap().trim().to_owned();
-        assert!(!is_weak_rescue_psk(&generated_psk));
-        assert!(original.contains(&format!("psk={generated_psk}\n")));
+        assert!(!psk_file.exists());
 
-        // Legacy weak "12345678" PSK in an existing profile MUST be rotated even when
-        // preserve_existing_psk=true.
-        let weakened = original.replace(&format!("psk={generated_psk}"), "psk=12345678");
-        write_bytes_atomic(&path, weakened.as_bytes(), 0o600, true).unwrap();
-        let rotated = backend.ensure_rescue_hotspot("board-001", true).unwrap();
-        assert!(!rotated.preserved_existing_psk);
-        let after_rotate = fs::read_to_string(&path).unwrap();
-        assert!(!after_rotate.contains("psk=12345678"));
-        assert!(after_rotate.contains(&format!("psk={generated_psk}\n")));
+        // Subsequent ensure with preserve_existing_psk=true preserves `"12345678"` without rotating.
+        let preserved_default = backend.ensure_rescue_hotspot("board-001", true).unwrap();
+        assert!(preserved_default.preserved_existing_psk);
+        let after_default = fs::read_to_string(&path).unwrap();
+        assert!(after_default.contains("psk=12345678\n"));
 
-        // Simulate operator customizing PSK (strong) and setting autoconnect=true.
-        let customized = after_rotate
+        // Upgrade migration from 0.3.1–0.3.6 (fresh never-activated profile without timestamp):
+        // auto-generated PSK matching `rescue-hotspot.psk` MUST reset to `"12345678"` and remove
+        // `rescue-hotspot.psk`.
+        let legacy_random_psk_clean = "QRST-UVWX-2345-6789";
+        write_bytes_atomic(
+            &psk_file,
+            format!("{legacy_random_psk_clean}\n").as_bytes(),
+            0o600,
+            true,
+        )
+        .unwrap();
+        let from_036_clean =
+            original.replace("psk=12345678", &format!("psk={legacy_random_psk_clean}"));
+        write_bytes_atomic(&path, from_036_clean.as_bytes(), 0o600, true).unwrap();
+        let migrated_clean = backend.ensure_rescue_hotspot("board-001", true).unwrap();
+        assert!(!migrated_clean.preserved_existing_psk);
+        let after_migrate_clean = fs::read_to_string(&path).unwrap();
+        assert!(after_migrate_clean.contains("psk=12345678\n"));
+        assert!(!after_migrate_clean.contains(legacy_random_psk_clean));
+        assert!(!psk_file.exists());
+
+        // Upgrade migration from 0.3.1–0.3.6 (previously activated profile where NetworkManager
+        // added `timestamp=...`): MUST reset PSK back to `"12345678"`, preserve `timestamp`, and
+        // remove the stale `rescue-hotspot.psk`.
+        let legacy_random_psk = "ABCD-EFGH-JKLM-NPQR";
+        write_bytes_atomic(
+            &psk_file,
+            format!("{legacy_random_psk}\n").as_bytes(),
+            0o600,
+            true,
+        )
+        .unwrap();
+        let from_036 = original
+            .replace("psk=12345678", &format!("psk={legacy_random_psk}"))
             .replace(
-                &format!("psk={generated_psk}"),
-                "psk=CustomOperatorSecret99!",
-            )
+                "autoconnect=false",
+                "autoconnect=false\ntimestamp=1765000000",
+            );
+        write_bytes_atomic(&path, from_036.as_bytes(), 0o600, true).unwrap();
+        let migrated = backend.ensure_rescue_hotspot("board-001", true).unwrap();
+        assert!(!migrated.preserved_existing_psk);
+        let after_migrate = fs::read_to_string(&path).unwrap();
+        assert!(after_migrate.contains("psk=12345678\n"));
+        assert!(!after_migrate.contains(legacy_random_psk));
+        assert!(after_migrate.contains("timestamp=1765000000"));
+        assert!(!psk_file.exists());
+
+        // Simulate operator customizing PSK while an unrelated stale `rescue-hotspot.psk` exists
+        // and setting autoconnect=true: operator PSK MUST be preserved and stale file cleaned up.
+        write_bytes_atomic(&psk_file, b"WXYZ-2345-6789-ABCD\n", 0o600, true).unwrap();
+        let customized = after_migrate
+            .replace("psk=12345678", "psk=CustomOperatorSecret99!")
             .replace("autoconnect=false", "autoconnect=true");
         write_bytes_atomic(&path, customized.as_bytes(), 0o600, true).unwrap();
 
@@ -3660,6 +3589,7 @@ mod tests {
         assert!(after.contains("autoconnect=false"));
         assert!(after.contains("powersave=2"));
         assert!(!after.contains("psk=12345678"));
+        assert!(!psk_file.exists());
 
         let wifi_rendered = render_nmconnection(
             "miro-ego-wifi-client-powersave",
@@ -4443,21 +4373,25 @@ mod tests {
     }
 
     #[test]
-    fn system_command_runner_poll_captures_streams_and_rejects_weak_rescue_psk() {
-        // DEP-03: CSPRNG PSKs are unique, high-entropy, valid WPA2 PSKs, and "12345678" is rejected.
-        let p1 = generate_rescue_hotspot_psk().unwrap();
-        let p2 = generate_rescue_hotspot_psk().unwrap();
-        assert_eq!(p1.len(), 19);
-        assert_ne!(p1, p2);
-        assert!(!is_weak_rescue_psk(&p1));
-        assert!(is_weak_rescue_psk("12345678"));
-        validate_wifi_psk(&p1).unwrap();
+    fn system_command_runner_poll_captures_streams_and_accepts_default_rescue_psk() {
+        // Intentional product design: default rescue hotspot PSK is `"12345678"`, and explicit
+        // overrides must still satisfy WPA2 passphrase validation.
+        assert_eq!(DEFAULT_RESCUE_HOTSPOT_PSK, "12345678");
+        validate_wifi_psk(DEFAULT_RESCUE_HOTSPOT_PSK).unwrap();
 
         let dir = temp_dir("psk-and-poll");
-        let backend_weak = NmcliBackend::new(Arc::new(SystemCommandRunner), &dir, "wlan0", "eth0")
-            .with_rescue_psk_override("12345678");
-        let err = backend_weak.load_or_generate_rescue_psk().unwrap_err();
-        assert!(err.to_string().contains("weak_rescue_psk_rejected"));
+        let backend_default =
+            NmcliBackend::new(Arc::new(SystemCommandRunner), &dir, "wlan0", "eth0");
+        assert_eq!(backend_default.default_rescue_psk().unwrap(), "12345678");
+
+        let backend_override =
+            NmcliBackend::new(Arc::new(SystemCommandRunner), &dir, "wlan0", "eth0")
+                .with_rescue_psk_override("12345678");
+        assert_eq!(backend_override.default_rescue_psk().unwrap(), "12345678");
+
+        let backend_short = NmcliBackend::new(Arc::new(SystemCommandRunner), &dir, "wlan0", "eth0")
+            .with_rescue_psk_override("short");
+        assert!(backend_short.default_rescue_psk().is_err());
 
         // DEP-19: Single-thread poll() runner captures both stdout and stderr cleanly.
         let out = SystemCommandRunner
@@ -4558,11 +4492,8 @@ mod tests {
             "R2-DEP-09: key-mgmt=wpa-psk must be populated:\n{updated}"
         );
         assert!(
-            updated.lines().any(|l| {
-                l.strip_prefix("psk=")
-                    .is_some_and(|v| validate_wifi_psk(v).is_ok() && !is_weak_rescue_psk(v))
-            }),
-            "R2-DEP-09: strong CSPRNG psk must be populated:\n{updated}"
+            updated.contains("psk=12345678\n"),
+            "R2-DEP-09: default rescue psk must be populated:\n{updated}"
         );
 
         // Also test `[wifi-security]` present with `key-mgmt=none` + valid PSK -> forces wpa-psk.

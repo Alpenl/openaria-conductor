@@ -2669,7 +2669,7 @@ impl NetworkController for AuthoritativeNetworkController {
         let _lock = self.core.acquire_op_lock()?;
         let profile_name = managed_profile_name("hotspot", ssid);
         let existing_path = self.core.backend.profile_path(&profile_name)?;
-        let psk = self.core.backend.load_or_generate_rescue_psk()?;
+        let psk = self.core.backend.default_rescue_psk()?;
         let spec = ProfileSpec::Hotspot {
             ssid: ssid.to_owned(),
             psk,
