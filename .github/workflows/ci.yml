@@ -45,7 +45,7 @@ jobs:
         run: uv sync --frozen --extra dev
 
       - name: Run static analysis, contracts, C encoder, and Python test suite
-        run: CI=true uv run --extra dev python scripts/check.py --require-shellcheck --stage host
+        run: CI=true uv run --frozen --extra dev python scripts/check.py --require-shellcheck --stage host
 
   rust-clippy:
     name: Rust Clippy
@@ -77,6 +77,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ci-test
+
+      - name: Pre-compile mock C encoder binary for Rust E2E tests
+        run: make -C csrc/miro-ego-encoder tests/build/miro-ego-encoder-mock
 
       - name: Run cargo test across workspace
         run: cargo test --locked --workspace

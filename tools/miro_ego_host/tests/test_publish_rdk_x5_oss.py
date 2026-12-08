@@ -1087,7 +1087,13 @@ echo "CONTINUED" > {str(marker_file)!r}
 
         # Never pass --signing-seed-hex on argv; non-release jobs never receive prod secrets.
         self.assertNotIn("--signing-seed-hex", bundle_raw)
-        for non_release_job in ("prepare", "verify", "build-encoder-aarch64", "build-smoke"):
+        for non_release_job in (
+            "prepare",
+            "verify-host",
+            "verify-rust-clippy",
+            "verify-rust-test",
+            "build-smoke",
+        ):
             job_json = json.dumps(bundle_doc["jobs"][non_release_job])
             self.assertNotIn("secrets.MIRO_EGO_RELEASE_SIGNING_SEED_HEX", job_json)
             self.assertNotIn("secrets.OSS_ACCESS_KEY_ID", job_json)
@@ -1218,15 +1224,29 @@ echo "CONTINUED" > {str(marker_file)!r}
         self.assertNotIn("--clobber", gh_dump)
         self.assertNotIn("dist-oss-dryrun", bundle_raw)
 
-        # R2-REL-02: build-encoder-aarch64 is non-release mock-only and skips uv.lock cache.
-        enc_job = bundle_doc["jobs"]["build-encoder-aarch64"]
-        self.assertIn("publish_release != 'true'", enc_job["if"])
-        self.assertNotIn('"enable-cache": true', json.dumps(enc_job))
+        # R2-REL-02: build-smoke compiles mock encoder in-job and is strictly non-release.
+        smoke_job = bundle_doc["jobs"]["build-smoke"]
+        self.assertIn("publish_release != 'true'", smoke_job["if"])
+        self.assertIn("mock_hobot_sdk.c", json.dumps(smoke_job))
+        self.assertIn("readelf -lW", json.dumps(smoke_job))
 
-        # R2-REL-15: Parallel CI jobs, parallel release build vs verify, pinned rust-toolchain.toml.
+        # R2-REL-15: Parallel CI jobs, 3-way parallel tag verify vs zero-cache release build,
+        # pinned rust-toolchain.toml.
         self.assertGreaterEqual(len(ci_doc["jobs"]), 4)
+        for verify_job_name in ("verify-host", "verify-rust-clippy", "verify-rust-test"):
+            self.assertEqual(bundle_doc["jobs"][verify_job_name]["needs"], "prepare")
+            self.assertIn("run_full_checks == 'true'", bundle_doc["jobs"][verify_job_name]["if"])
         self.assertEqual(build_rel["needs"], "prepare")
-        self.assertEqual(sign_rel["needs"], ["prepare", "verify", "build-release-unsigned"])
+        self.assertEqual(
+            sign_rel["needs"],
+            [
+                "prepare",
+                "verify-host",
+                "verify-rust-clippy",
+                "verify-rust-test",
+                "build-release-unsigned",
+            ],
+        )
         self.assertEqual(pub_rel["needs"], ["prepare", "sign-release"])
         self.assertEqual(gh_rel["needs"], ["prepare", "sign-release", "publish-release"])
         self.assertNotIn("rustup toolchain install stable", ci_raw)

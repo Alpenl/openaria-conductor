@@ -632,7 +632,9 @@ impl AuthoritativeNetworkController {
         // Perform startup recovery & link reconciliation; if physical radio hardware is
         // temporarily absent at boot, interrupted transactions are still settled cleanly
         // while keeping the RPC socket available.
-        let _ = controller.reconcile_startup();
+        if let Err(err) = controller.reconcile_startup() {
+            eprintln!("miro-ego-network: startup reconciliation failed: {err}");
+        }
         Ok(controller)
     }
 
@@ -710,7 +712,27 @@ impl AuthoritativeNetworkController {
         });
 
         match full.desired.mode {
-            DesiredMode::Hotspot => self.core.activate_rescue_hotspot_locked(),
+            DesiredMode::Hotspot => {
+                // On an uninitialized fresh state (never explicitly configured via the network
+                // controller), preserve an already healthy pre-provisioned Wi-Fi client link
+                // rather than tearing it down for the rescue AP.
+                let uninitialized_default =
+                    full.source_revision == 0 && full.transaction.latest.is_none();
+                if uninitialized_default
+                    && !self.core.is_rescue_hotspot_active_on_wlan()
+                    && self.core.backend.is_any_wifi_client_connected_healthy()
+                {
+                    self.core.invalidate_observed_cache();
+                    return Ok(());
+                }
+                // Avoid tearing down and re-activating an already healthy rescue AP across
+                // service restarts / OTA upgrades so connected clients are not dropped.
+                if self.core.is_rescue_hotspot_already_healthy_locked() {
+                    self.core.invalidate_observed_cache();
+                    return Ok(());
+                }
+                self.core.activate_rescue_hotspot_locked()
+            }
             DesiredMode::WifiClient => {
                 if full.verified || !latest_unhealthy {
                     if let (Some(lkg_profile), Some(wifi)) =
@@ -1976,8 +1998,10 @@ impl ControllerCore {
             },
         )?;
 
+        let mut ap_activated = false;
         let result = (|| -> NetworkResult<()> {
             self.activate_rescue_hotspot_locked()?;
+            ap_activated = true;
             self.cleanup_managed_ethernet_if_leaving()?;
             let keep = HashSet::new();
             let _ = self.backend.prune_managed_profiles(&keep)?;
@@ -2008,7 +2032,29 @@ impl ControllerCore {
                 )?;
                 Ok(TransactionStatus::Committed)
             }
-            Err(err) => self.fallback_to_rescue(tx_id, &err, None),
+            Err(err) if ap_activated => self.fallback_to_rescue(tx_id, &err, None),
+            Err(err) => {
+                let mut tx_err = map_transaction_error(&err);
+                tx_err.retryable = false;
+                self.state.transition(
+                    tx_id,
+                    TransactionUpdate {
+                        status: TransactionStatus::Failed,
+                        stage: TransactionStage::Failed,
+                        updated_at: utc_now_iso8601(),
+                        deadline: None,
+                        recovery_action: RecoveryAction::ServiceRequired,
+                        ap_validated: Some(false),
+                        error: Some(tx_err),
+                        desired: None,
+                        publish_desired: false,
+                        saved: None,
+                        verified: Some(false),
+                        retained_candidate: Some(None),
+                    },
+                )?;
+                Ok(TransactionStatus::Failed)
+            }
         }
     }
 
@@ -2091,7 +2137,30 @@ impl ControllerCore {
                 )?;
                 Ok(TransactionStatus::Committed)
             }
-            Err(err) => self.fallback_to_rescue(tx_id, &err, None),
+            Err(err) => {
+                // Rescue hotspot activation already failed above; record terminal Failed directly
+                // without redundantly invoking `activate_rescue_hotspot_locked()` a second time.
+                let mut tx_err = map_transaction_error(&err);
+                tx_err.retryable = false;
+                self.state.transition(
+                    tx_id,
+                    TransactionUpdate {
+                        status: TransactionStatus::Failed,
+                        stage: TransactionStage::Failed,
+                        updated_at: utc_now_iso8601(),
+                        deadline: None,
+                        recovery_action: RecoveryAction::ServiceRequired,
+                        ap_validated: Some(false),
+                        error: Some(tx_err),
+                        desired: None,
+                        publish_desired: false,
+                        saved: None,
+                        verified: Some(false),
+                        retained_candidate: Some(None),
+                    },
+                )?;
+                Ok(TransactionStatus::Failed)
+            }
         }
     }
 
@@ -2258,6 +2327,7 @@ impl ControllerCore {
                         .backend
                         .disconnect_device(self.backend.wifi_interface());
                     if let Some(existing_wifi) = self.state.lkg_wifi_profile().ok().flatten() {
+                        let _ = self.backend.demote_wifi_client_autoconnect(&existing_wifi);
                         keep.insert(existing_wifi);
                     }
                     self.state
@@ -2347,6 +2417,9 @@ impl ControllerCore {
             )
         };
 
+        let mut tx_err = map_transaction_error(cause);
+        tx_err.retryable = retained.is_some();
+
         self.state.transition(
             tx_id,
             TransactionUpdate {
@@ -2356,7 +2429,7 @@ impl ControllerCore {
                 deadline: None,
                 recovery_action,
                 ap_validated: Some(rescued),
-                error: Some(map_transaction_error(cause)),
+                error: Some(tx_err),
                 desired: None,
                 publish_desired: false,
                 saved: None,
@@ -2365,6 +2438,30 @@ impl ControllerCore {
             },
         )?;
         Ok(status)
+    }
+
+    fn is_rescue_hotspot_already_healthy_locked(&self) -> bool {
+        let Some(info) = self
+            .rescue_info
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| {
+                self.backend
+                    .ensure_rescue_hotspot(&self.config.device_id, true)
+                    .ok()
+            })
+        else {
+            return false;
+        };
+        let hotspot_spec = ProfileSpec::Hotspot {
+            ssid: info.ssid.clone(),
+            psk: "placeholder-preserved".to_owned(),
+            ipv4_cidr: DEFAULT_HOTSPOT_IPV4_CIDR.to_owned(),
+        };
+        self.backend
+            .verify_activated_profile(&info.profile_name, &hotspot_spec)
+            .is_ok()
     }
 
     fn activate_rescue_hotspot_locked(&self) -> NetworkResult<()> {
@@ -5359,5 +5456,285 @@ mod tests {
 
         drop(ctrl);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reconcile_startup_preserves_healthy_links_avoids_double_rescue_and_false_retryable() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Uninitialized default state (`source_revision == 0`, `latest == None`) preserves an
+        // already healthy pre-provisioned Wi-Fi client link instead of tearing it down for AP.
+        struct HealthyWifiRunner {
+            up_calls: Arc<AtomicUsize>,
+        }
+        impl CommandRunner for HealthyWifiRunner {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _t: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                if program == "nmcli" && args.contains(&"up") {
+                    self.up_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                if program == "nmcli" && args.contains(&"show") && args.contains(&"device") {
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: concat!(
+                            "GENERAL.DEVICE:wlan0\n",
+                            "GENERAL.TYPE:wifi\n",
+                            "GENERAL.STATE:100 (connected)\n",
+                            "GENERAL.CONNECTION:FactoryLabWiFi\n",
+                            "IP4.ADDRESS[1]:192.168.110.2/24\n",
+                            "IP4.ROUTE[1]:dst = 0.0.0.0/0, nh = 192.168.110.1, mt = 600\n",
+                        )
+                        .to_owned(),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let root1 = temp_root("startup-preserve-wifi");
+        fs::create_dir_all(root1.join("profiles")).unwrap();
+        let up_calls_1 = Arc::new(AtomicUsize::new(0));
+        let backend1 = NmcliBackend::new(
+            Arc::new(HealthyWifiRunner {
+                up_calls: Arc::clone(&up_calls_1),
+            }),
+            root1.join("profiles"),
+            "wlan0",
+            "eth0",
+        );
+        let state1 = NetworkStateStore::open_or_init(root1.join("state.json")).unwrap();
+        let ctrl1 = AuthoritativeNetworkController::new(
+            backend1,
+            state1,
+            ControllerConfig::new("rdk-x5-preserve-wifi", root1.join("run")),
+        )
+        .unwrap();
+        assert_eq!(
+            up_calls_1.load(Ordering::SeqCst),
+            0,
+            "uninitialized default state must preserve already healthy Wi-Fi client"
+        );
+        drop(ctrl1);
+        fs::remove_dir_all(root1).unwrap();
+
+        // 2. Explicit `Hotspot` mode with an already healthy rescue AP must NOT call `nmcli up`
+        // again on startup / OTA restart.
+        struct HealthyHotspotRunner {
+            rescue_profile: String,
+            up_calls: Arc<AtomicUsize>,
+        }
+        impl CommandRunner for HealthyHotspotRunner {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _t: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                if program == "nmcli" && args.contains(&"up") {
+                    self.up_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                if program == "nmcli" && args.contains(&"show") && args.contains(&"device") {
+                    return Ok(CommandOutput {
+                        exit_code: 0,
+                        stdout: format!(
+                            "GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:{}\nIP4.ADDRESS[1]:10.42.0.1/24\n",
+                            self.rescue_profile
+                        ),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let root2 = temp_root("startup-preserve-ap");
+        fs::create_dir_all(root2.join("profiles")).unwrap();
+        let (_, rescue_prof) = derive_rescue_identity("rdk-x5-preserve-ap").unwrap();
+        let state2 = NetworkStateStore::open_or_init(root2.join("state.json")).unwrap();
+        let acc2 = state2
+            .accept_transaction(
+                TransactionOperation::Apply,
+                DesiredState::hotspot(),
+                "op-1",
+                "k-ap-1",
+                &"d".repeat(64),
+                utc_now_iso8601(),
+                true,
+                None,
+            )
+            .unwrap();
+        state2
+            .transition(
+                &acc2.receipt.transaction.transaction_id,
+                TransactionUpdate {
+                    status: TransactionStatus::Committed,
+                    stage: TransactionStage::Committed,
+                    updated_at: utc_now_iso8601(),
+                    deadline: None,
+                    recovery_action: RecoveryAction::ReconnectRescueAp,
+                    ap_validated: Some(true),
+                    error: None,
+                    desired: Some(DesiredState::hotspot()),
+                    publish_desired: true,
+                    saved: Some(false),
+                    verified: Some(false),
+                    retained_candidate: Some(None),
+                },
+            )
+            .unwrap();
+        let up_calls_2 = Arc::new(AtomicUsize::new(0));
+        let backend2 = NmcliBackend::new(
+            Arc::new(HealthyHotspotRunner {
+                rescue_profile: rescue_prof,
+                up_calls: Arc::clone(&up_calls_2),
+            }),
+            root2.join("profiles"),
+            "wlan0",
+            "eth0",
+        );
+        let ctrl2 = AuthoritativeNetworkController::new(
+            backend2,
+            state2,
+            ControllerConfig::new("rdk-x5-preserve-ap", root2.join("run")),
+        )
+        .unwrap();
+        assert_eq!(
+            up_calls_2.load(Ordering::SeqCst),
+            0,
+            "already healthy rescue hotspot must not be bounced on startup/OTA restart"
+        );
+        drop(ctrl2);
+        fs::remove_dir_all(root2).unwrap();
+
+        // 3. `execute_rescue_commit` failure does NOT invoke `nmcli connection up` twice and
+        // marks `retryable == false` (no retained candidate).
+        struct FailingUpRunner {
+            up_calls: Arc<AtomicUsize>,
+        }
+        impl CommandRunner for FailingUpRunner {
+            fn run(
+                &self,
+                program: &str,
+                args: &[&str],
+                _t: Duration,
+            ) -> NetworkResult<CommandOutput> {
+                if program == "nmcli" && args.contains(&"up") {
+                    self.up_calls.fetch_add(1, Ordering::SeqCst);
+                    return Ok(CommandOutput {
+                        exit_code: 4,
+                        stdout: String::new(),
+                        stderr: "Error: Connection activation failed".to_owned(),
+                    });
+                }
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let root3 = temp_root("rescue-fail-once");
+        fs::create_dir_all(root3.join("profiles")).unwrap();
+        let up_calls_3 = Arc::new(AtomicUsize::new(0));
+        let backend3 = NmcliBackend::new(
+            Arc::new(FailingUpRunner {
+                up_calls: Arc::clone(&up_calls_3),
+            }),
+            root3.join("profiles"),
+            "wlan0",
+            "eth0",
+        );
+        let state3 = NetworkStateStore::open_or_init(root3.join("state.json")).unwrap();
+        let ctrl3 = AuthoritativeNetworkController::new(
+            backend3,
+            state3,
+            ControllerConfig::new("rdk-x5-fail-once", root3.join("run"))
+                .with_synchronous_mutations(true),
+        )
+        .unwrap();
+        up_calls_3.store(0, Ordering::SeqCst);
+        let outcome = ctrl3
+            .apply(
+                "op-1",
+                "k-fail-ap",
+                &ApplyDesiredState {
+                    mode: DesiredMode::Hotspot,
+                    wifi_client: None,
+                    ethernet: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.final_status, TransactionStatus::Failed);
+        assert_eq!(
+            up_calls_3.load(Ordering::SeqCst),
+            1,
+            "failed rescue commit must not redundantly retry hotspot activation twice"
+        );
+        let latest = ctrl3
+            .controller_status()
+            .unwrap()
+            .transaction
+            .latest
+            .unwrap();
+        assert_eq!(
+            latest.error.as_ref().map(|e| e.retryable),
+            Some(false),
+            "failed rescue commit without retained candidate must have retryable=false"
+        );
+        drop(ctrl3);
+        fs::remove_dir_all(root3).unwrap();
+
+        // 4. Startup Ethernet fallback message mentions Ethernet (not Wi-Fi) and `retryable=false`,
+        // and interrupted transaction recovery sets `retryable=false`.
+        let root4 = temp_root("startup-eth-msg");
+        let state4 = NetworkStateStore::open_or_init(root4.join("state.json")).unwrap();
+        let acc4 = state4
+            .accept_transaction(
+                TransactionOperation::Apply,
+                DesiredState::ethernet_dhcp(),
+                "op-1",
+                "k-eth-1",
+                &"e".repeat(64),
+                utc_now_iso8601(),
+                true,
+                None,
+            )
+            .unwrap();
+        let recovered = state4
+            .recover_interrupted_transaction(true, utc_now_iso8601())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recovered.error.as_ref().map(|e| e.retryable),
+            Some(false),
+            "interrupted recovery clears retained_candidate so retryable must be false"
+        );
+        let _ = acc4;
+        state4
+            .record_startup_rescue_preserving_verified(true, utc_now_iso8601())
+            .unwrap();
+        let eth_fallback_tx = state4.snapshot().unwrap().transaction.latest.unwrap();
+        let eth_err = eth_fallback_tx.error.unwrap();
+        assert!(
+            eth_err.message.contains("Ethernet"),
+            "Ethernet startup fallback must not report Wi-Fi message: {}",
+            eth_err.message
+        );
+        assert!(
+            !eth_err.retryable,
+            "startup fallback without retained_candidate must have retryable=false"
+        );
+        fs::remove_dir_all(root4).unwrap();
     }
 }

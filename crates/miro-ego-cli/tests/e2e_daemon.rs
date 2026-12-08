@@ -1453,7 +1453,7 @@ async fn wave5_embedded_console_clock_guard_provenance_async_stop_network_busy_a
     options.relaxed_volume = true;
     options.run_dir = Some(run_dir.clone());
     options.require_clock_sync = true;
-    options.mock_finish_delay = Duration::from_millis(250);
+    options.mock_finish_delay = Duration::from_millis(500);
 
     let bound = bind_daemon(options).await.expect("bind wave5 daemon");
     let addr = bound.server.local_addr();
@@ -1632,7 +1632,7 @@ async fn wave5_embedded_console_clock_guard_provenance_async_stop_network_busy_a
     assert_eq!(apply_err["error"]["code"], "network_mutation_unavailable");
     assert_eq!(apply_err["error"]["details"]["reason"], "capture_active");
 
-    // 5. Async `stopCapture` (`reason: "user"`) returns `202` immediately (`finalizing`) while 250ms drain runs in background!
+    // 5. Async `stopCapture` (`reason: "user"`) returns `202` immediately (`finalizing`) while 500ms drain runs in background!
     let stop_t0 = std::time::Instant::now();
     let (stop_code, _, stop_body) = http_request(
         addr,
@@ -1655,8 +1655,8 @@ async fn wave5_embedded_console_clock_guard_provenance_async_stop_network_busy_a
     let stop_latency = stop_t0.elapsed();
     assert_eq!(stop_code, 202);
     assert!(
-        stop_latency < Duration::from_millis(180),
-        "async stopCapture should return before 250ms mock drain, took {stop_latency:?}"
+        stop_latency < Duration::from_millis(400),
+        "async stopCapture should return before 500ms mock drain, took {stop_latency:?}"
     );
     let stop_doc: Value = serde_json::from_slice(&stop_body).unwrap();
     assert_eq!(

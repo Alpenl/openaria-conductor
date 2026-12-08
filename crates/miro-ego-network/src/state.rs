@@ -667,7 +667,7 @@ impl NetworkStateStore {
         interrupted.error = Some(TransactionError {
             code: "network_manager_unavailable".to_owned(),
             message: "network transaction was interrupted by controller restart".to_owned(),
-            retryable: true,
+            retryable: false,
         });
 
         let tx_id = interrupted.transaction_id.clone();
@@ -775,9 +775,15 @@ impl NetworkStateStore {
             },
             error: Some(TransactionError {
                 code: "dhcp_timeout".to_owned(),
-                message: "verified Wi-Fi router unreachable at startup; rescue hotspot active"
-                    .to_owned(),
-                retryable: true,
+                message: match next.desired.mode {
+                    DesiredMode::EthernetDhcp | DesiredMode::EthernetStatic => {
+                        "verified Ethernet link unreachable at startup; rescue hotspot active"
+                            .to_owned()
+                    }
+                    _ => "verified Wi-Fi router unreachable at startup; rescue hotspot active"
+                        .to_owned(),
+                },
+                retryable: false,
             }),
         };
         next.transaction.latest = Some(tx);

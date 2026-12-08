@@ -127,14 +127,16 @@ fn start_idle_imu_preview_worker(
 
 fn derive_connection_method_from_observed(st: &ControllerStatus) -> &'static str {
     let is_up = |state: &str| matches!(state, "connected" | "active" | "degraded");
-    if matches!(st.observed.default_route, ObservedDefaultRoute::Wired) {
+    if matches!(st.observed.default_route, ObservedDefaultRoute::Wired)
+        && is_up(&st.observed.wired.state)
+    {
         "ethernet_lan"
-    } else if is_up(&st.observed.wired.state) {
-        "ethernet_direct"
     } else if is_up(&st.observed.wifi_client.state) {
         "wifi_client"
     } else if is_up(&st.observed.ap.state) {
         "wifi_ap"
+    } else if is_up(&st.observed.wired.state) {
+        "ethernet_direct"
     } else {
         "offline"
     }

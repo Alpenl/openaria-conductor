@@ -1804,19 +1804,31 @@ impl NmcliBackend {
     /// `nmcli connection modify id <profile> connection.autoconnect yes` while preserving any
     /// stored keyfile passphrase on disk.
     pub fn promote_wifi_client_autoconnect(&self, profile_name: &str) -> NetworkResult<()> {
+        self.set_wifi_client_autoconnect(profile_name, true)
+    }
+
+    /// Demote a retained `WifiClient` profile to `autoconnect=false` (e.g., when switching to
+    /// wired Ethernet) so NetworkManager does not race to reconnect Wi-Fi on reboot before
+    /// `reconcile_startup()` runs.
+    pub fn demote_wifi_client_autoconnect(&self, profile_name: &str) -> NetworkResult<()> {
+        self.set_wifi_client_autoconnect(profile_name, false)
+    }
+
+    fn set_wifi_client_autoconnect(&self, profile_name: &str, enabled: bool) -> NetworkResult<()> {
         let path = self.profile_path(profile_name)?;
         let mut rollback_prev: Option<String> = None;
         if path.is_file() {
             let previous = fs::read_to_string(&path).map_err(|err| NetworkError::Backend {
                 message: format!("cannot read Wi-Fi profile {}: {err}", path.display()),
             })?;
-            let updated = rewrite_autoconnect(&previous, true);
+            let updated = rewrite_autoconnect(&previous, enabled);
             if updated == previous {
                 return Ok(());
             }
             self.atomic_update_with_rollback(&path, &previous, &updated)?;
             rollback_prev = Some(previous);
         }
+        let nm_val = if enabled { "yes" } else { "no" };
         let modify_res = self.runner.run(
             "nmcli",
             &[
@@ -1825,7 +1837,7 @@ impl NmcliBackend {
                 "id",
                 profile_name,
                 "connection.autoconnect",
-                "yes",
+                nm_val,
             ],
             Duration::from_secs(10),
         );
@@ -1838,7 +1850,7 @@ impl NmcliBackend {
                 }
                 Err(NetworkError::Backend {
                     message: format!(
-                        "autoconnect_promote_failed: {profile_name}: {}",
+                        "autoconnect_update_failed: {profile_name}: {}",
                         out.stderr.trim()
                     ),
                 })
@@ -2348,6 +2360,21 @@ impl NmcliBackend {
         obs.wifi_client.state == "connected"
             && obs.wifi_client.peer_or_ssid.as_deref() == Some(ssid)
             && matches!(obs.default_route, ObservedDefaultRoute::WifiClient)
+    }
+
+    /// Return `true` when `wifi_interface` is already actively connected as a Wi-Fi client
+    /// (not AP mode) with a usable IPv4 address. Used on uninitialized fresh installs so
+    /// healthy pre-provisioned Wi-Fi is preserved rather than torn down for the rescue AP.
+    pub fn is_any_wifi_client_connected_healthy(&self) -> bool {
+        let obs = self.observed_network_state(
+            None,
+            "miro-ego",
+            crate::mdns::DEFAULT_MDNS_PORT,
+            crate::mdns::MdnsScheme::Http,
+        );
+        obs.wifi_client.state == "connected"
+            && obs.ap.state != "active"
+            && !obs.wifi_client.addresses.is_empty()
     }
 
     fn read_profile_ssid(&self, profile_name: &str) -> Option<String> {
